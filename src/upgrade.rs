@@ -1,9 +1,10 @@
 //! `omar upgrade [VERSION]`: install another build of omar and carry every
 //! session over to it.
 //!
-//! Nothing stops until the new build is downloaded, its checksum matches the
-//! release's and it runs. Then each running session goes `down` (its running
-//! workflows pause at their next tag boundary), the release's files are
+//! Nothing stops until the new build is ready and runs: a release downloaded
+//! with its checksum matching the release's, or, for `dev`, main built from
+//! source with the Makefile. Then each running session goes `down` (its
+//! running workflows pause at their next tag boundary), the build is
 //! installed where this omar is, and the new build restarts each session at
 //! the same URL with its EA chats, resuming the workflows that were running.
 //! Sessions the operator had stopped, and workflows they had paused, stay so.
@@ -21,6 +22,8 @@ use sha2::{Digest, Sha256};
 use crate::sessions::{self, Session};
 
 const RELEASES: &str = "https://github.com/omar-os/omar/releases";
+/// What `omar upgrade dev` builds: main of this repository.
+const SOURCE: &str = "https://github.com/omar-os/omar.git";
 /// The installer this build shipped with: it knows every tarball layout.
 const INSTALLER: &str = include_str!("../install.sh");
 
@@ -28,6 +31,14 @@ const INSTALLER: &str = include_str!("../install.sh");
 struct Paused {
     session: Session,
     runs: Vec<Run>,
+}
+
+/// How the new build gets installed.
+enum Install {
+    /// install.sh, from this verified release tarball.
+    Tarball(PathBuf),
+    /// `make install`, in this checkout of main, already built.
+    Make(PathBuf),
 }
 
 /// A running workflow: its id and the EA it belongs to, which `resume`
@@ -85,20 +96,47 @@ async fn upgrade(
     timeout: u64,
 ) -> Result<()> {
     // 1. The new build, verified, before anything stops.
-    let tarball = download(base, tag, staging).await?;
-    let version = Command::new(staging.join("omar/omar"))
+    let (binary, install, tag) = if tag == "dev" {
+        // make install has no sudo step, and running it as root would build
+        // as root.
+        anyhow::ensure!(
+            writable(install_dir),
+            "omar upgrade dev installs with make install, and {} is not writable",
+            install_dir.display()
+        );
+        let (tree, commit) = build_main()?;
+        (
+            tree.join("target/release/omar"),
+            Install::Make(tree),
+            format!("main @ {commit}"),
+        )
+    } else {
+        (
+            staging.join("omar/omar"),
+            Install::Tarball(download(base, tag, staging).await?),
+            tag.to_string(),
+        )
+    };
+    let tag = tag.as_str();
+    let ran = Command::new(&binary)
         .arg("--version")
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .with_context(|| format!("the {tag} build does not run on this machine"))?;
-    println!("Downloaded {tag} ({version}); checksum verified");
+    anyhow::ensure!(
+        ran.status.success(),
+        "the {tag} build does not run on this machine: {}",
+        String::from_utf8_lossy(&ran.stderr).trim()
+    );
+    let version = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    match install {
+        Install::Tarball(_) => println!("Downloaded {tag} ({version}); checksum verified"),
+        Install::Make(_) => println!("Built {tag} ({version})"),
+    }
 
     // Each session runs the build it was started on, so an omar already on
     // this build can still have sessions to carry over. Builds, not
-    // versions: a dev build shares its version with a release.
-    let build = digest(&staging.join("omar/omar"))?;
+    // versions: main shares its version with the last release.
+    let build = digest(&binary)?;
     let all = sessions::discover()?;
     if digest(executable)? == build
         && all
@@ -194,21 +232,33 @@ async fn upgrade(
     let paused = stopped;
 
     // 3. Install where this omar is.
-    if !writable(install_dir) {
-        println!(
-            "{} is not writable; sudo installs into it",
-            install_dir.display()
-        );
-    }
-    // Its output is for a first install; sudo still asks on the terminal.
-    let installed = Command::new("sh")
-        .arg("-c")
-        .arg(INSTALLER)
-        .env("OMAR_TARBALL", &tarball)
-        .env("OMAR_VERSION", tag.trim_start_matches('v'))
-        .env("OMAR_INSTALL_DIR", install_dir)
-        .stderr(std::process::Stdio::inherit())
-        .output();
+    let installed = match &install {
+        Install::Tarball(tarball) => {
+            if !writable(install_dir) {
+                println!(
+                    "{} is not writable; sudo installs into it",
+                    install_dir.display()
+                );
+            }
+            // Its output is for a first install; sudo still asks on the terminal.
+            Command::new("sh")
+                .arg("-c")
+                .arg(INSTALLER)
+                .env("OMAR_TARBALL", tarball)
+                .env("OMAR_VERSION", tag.trim_start_matches('v'))
+                .env("OMAR_INSTALL_DIR", install_dir)
+                .stderr(std::process::Stdio::inherit())
+                .output()
+        }
+        // Built before anything stopped; `-o` keeps make from building again
+        // while the sessions are down, so only the install recipe runs.
+        Install::Make(tree) => Command::new("make")
+            .current_dir(tree)
+            .args(["-o", "build", "-o", "omarc", "install"])
+            .arg(format!("INSTALL_DIR={}", install_dir.display()))
+            .stderr(std::process::Stdio::inherit())
+            .output(),
+    };
     if !installed
         .as_ref()
         .is_ok_and(|output| output.status.success())
@@ -292,6 +342,48 @@ fn digest(path: &Path) -> Result<String> {
     std::io::copy(&mut fs::File::open(path)?, &mut hash)
         .with_context(|| format!("cannot read {}", path.display()))?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Bring the checkout of main that `omar upgrade dev` keeps up to date, and
+/// build it as `make install` does. The checkout stays, so the next build is
+/// incremental; it is omar's own, and local changes in it are discarded.
+/// Returns it and the commit built.
+fn build_main() -> Result<(PathBuf, String)> {
+    let source = std::env::var("OMAR_SOURCE_URL").unwrap_or_else(|_| SOURCE.into());
+    let tree = sessions::home_root().join("src/omar");
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&tree)
+            .args(args)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .context("omar upgrade dev needs git")?;
+        anyhow::ensure!(output.status.success(), "git {} failed", args.join(" "));
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    if !tree.join(".git").exists() {
+        fs::create_dir_all(&tree)?;
+        git(&["init", "-q"])?;
+    }
+    println!("Fetching main from {source}");
+    git(&["fetch", "-q", "--depth", "1", &source, "main"])?;
+    git(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"])?;
+    let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+    println!(
+        "Building main @ {commit} in {} (make build omarc)",
+        tree.display()
+    );
+    let built = Command::new("make")
+        .current_dir(&tree)
+        .args(["build", "omarc"])
+        .status()
+        .context("omar upgrade dev needs make")?;
+    anyhow::ensure!(
+        built.success(),
+        "building main @ {commit} failed; nothing was changed"
+    );
+    Ok((tree, commit))
 }
 
 /// The latest release's tag, from where /releases/latest redirects. This

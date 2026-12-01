@@ -22,7 +22,7 @@ esac
 
 # Get latest version or use OMAR_VERSION. OMAR_TARBALL: install this
 # already-downloaded tarball instead (what `omar upgrade` does once it has
-# checked it); `dev` is the rolling build of main.
+# checked it).
 if [ -n "${OMAR_TARBALL:-}" ]; then
   OMAR_VERSION="${OMAR_VERSION:-local}"
 elif [ -z "${OMAR_VERSION:-}" ]; then
@@ -36,13 +36,9 @@ elif [ -z "${OMAR_VERSION:-}" ]; then
 fi
 
 TARBALL="omar-${OS}-${ARCH}.tar.gz"
-TAG="v${OMAR_VERSION}"
-if [ "$OMAR_VERSION" = dev ]; then
-  TAG=dev
-fi
-URL="https://github.com/$REPO/releases/download/${TAG}/${TARBALL}"
+URL="https://github.com/$REPO/releases/download/v${OMAR_VERSION}/${TARBALL}"
 
-echo "Installing omar ${TAG} (${OS}/${ARCH})"
+echo "Installing omar v${OMAR_VERSION} (${OS}/${ARCH})"
 echo "  -> ${INSTALL_DIR}"
 
 # Download and extract

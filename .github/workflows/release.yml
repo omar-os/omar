@@ -1,19 +1,11 @@
 name: Release
 
-# A `v*` tag publishes that release. Every push to main refreshes the `dev`
-# prerelease with the same tarballs: what `omar upgrade dev` installs.
 on:
   push:
     tags: ["v*"]
-    branches: [main]
 
 permissions:
   contents: write
-
-# A newer main supersedes a dev build in progress; a tag's build always finishes.
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   # The live topology suite used to gate this. It runs real agents against real
@@ -135,7 +127,6 @@ jobs:
 
   release:
     name: Publish Release
-    if: startsWith(github.ref, 'refs/tags/')
     needs: bundle-sandbox-worker
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -156,38 +147,6 @@ jobs:
             --repo ${{ github.repository }} \
             --generate-notes \
             omar-*/omar-*.tar.gz checksums.txt
-
-  # Never "latest": that stays the newest tagged release, which a plain
-  # `omar upgrade` and the install one-liner install.
-  dev:
-    name: Publish dev
-    if: github.ref == 'refs/heads/main'
-    needs: bundle-sandbox-worker
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/download-artifact@v4
-
-      - name: Generate checksums
-        run: |
-          sha256sum omar-*/omar-*.tar.gz > checksums.txt
-          cat checksums.txt
-
-      - name: Publish the dev prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          title="dev (main @ ${GITHUB_SHA::7})"
-          notes="The latest build of main, at ${GITHUB_SHA}. Install it with: omar upgrade dev"
-          if gh release view dev --repo "$REPO" >/dev/null 2>&1; then
-            gh api -X PATCH "repos/$REPO/git/refs/tags/dev" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-            gh release upload dev --repo "$REPO" --clobber omar-*/omar-*.tar.gz checksums.txt
-            gh release edit dev --repo "$REPO" --prerelease --latest=false --title "$title" --notes "$notes"
-          else
-            gh release create dev --repo "$REPO" --prerelease --latest=false --target "$GITHUB_SHA" \
-              --title "$title" --notes "$notes" omar-*/omar-*.tar.gz checksums.txt
-          fi
 
   update-homebrew:
     name: Update Homebrew Formula
