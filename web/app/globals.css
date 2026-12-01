@@ -861,7 +861,8 @@ h2 {
   font-weight: 600;
 }
 
-/* Actions: hollow rhombus, filled once they carry a value. */
+/* Actions: Lingua Franca's triangle with its kind's letter, hollow until it
+   carries a value. */
 .omar-action {
   fill: var(--dia-node);
   stroke: var(--dia-node-line);
@@ -872,6 +873,13 @@ h2 {
 .omar-action.filled {
   fill: #e6dffa;
   stroke: #6b56a4;
+}
+
+.omar-action-kind {
+  fill: var(--dia-label);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  pointer-events: none;
 }
 
 .omar-action-label {
