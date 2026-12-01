@@ -20,8 +20,12 @@ case "$ARCH" in
   *)               echo "Error: unsupported architecture: $ARCH"; exit 1 ;;
 esac
 
-# Get latest version or use OMAR_VERSION
-if [ -z "${OMAR_VERSION:-}" ]; then
+# Get latest version or use OMAR_VERSION. OMAR_TARBALL: install this
+# already-downloaded tarball instead (what `omar upgrade` does once it has
+# checked it); `dev` is the rolling build of main.
+if [ -n "${OMAR_TARBALL:-}" ]; then
+  OMAR_VERSION="${OMAR_VERSION:-local}"
+elif [ -z "${OMAR_VERSION:-}" ]; then
   OMAR_VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
     | grep '"tag_name"' \
     | sed 's/.*"v\(.*\)".*/\1/')
@@ -32,9 +36,13 @@ if [ -z "${OMAR_VERSION:-}" ]; then
 fi
 
 TARBALL="omar-${OS}-${ARCH}.tar.gz"
-URL="https://github.com/$REPO/releases/download/v${OMAR_VERSION}/${TARBALL}"
+TAG="v${OMAR_VERSION}"
+if [ "$OMAR_VERSION" = dev ]; then
+  TAG=dev
+fi
+URL="https://github.com/$REPO/releases/download/${TAG}/${TARBALL}"
 
-echo "Installing omar v${OMAR_VERSION} (${OS}/${ARCH})"
+echo "Installing omar ${TAG} (${OS}/${ARCH})"
 echo "  -> ${INSTALL_DIR}"
 
 # Download and extract
@@ -43,7 +51,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Not saved as "$TMP/$TARBALL": v0.4.4's darwin tarballs carry a copy of
 # themselves, which extracting would write over the archive being read.
-curl -fsSL "$URL" -o "$TMP/download.tar.gz"
+if [ -n "${OMAR_TARBALL:-}" ]; then
+  cp "$OMAR_TARBALL" "$TMP/download.tar.gz"
+else
+  curl -fsSL "$URL" -o "$TMP/download.tar.gz"
+fi
 tar xzf "$TMP/download.tar.gz" -C "$TMP" --strip-components=1
 
 # Install (use sudo if needed)

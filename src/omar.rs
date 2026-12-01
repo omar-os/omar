@@ -42,6 +42,7 @@ mod test_tmux;
 mod tmux;
 mod topology;
 mod ui;
+mod upgrade;
 mod web_assets;
 mod workspace;
 
@@ -144,6 +145,18 @@ enum Commands {
     Open {
         #[arg(long)]
         print_url: bool,
+    },
+    /// Install another omar and carry every session over to it: running
+    /// workflows pause at their next tag boundary, the build is installed
+    /// where this omar is, and each session restarts at the same URL with its
+    /// chats, resuming what was running
+    Upgrade {
+        /// A release such as 0.4.5, or `dev` for the latest build of main.
+        /// Default: the latest release
+        version: Option<String>,
+        /// Seconds to wait for each session's workflows to pause
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
     },
     /// Create a new independent background runtime, or restart a stopped one by name on this build
     Up(sessions::UpOptions),
@@ -619,6 +632,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             Commands::Messaging { .. }
             | Commands::Open { .. }
             | Commands::Up(_)
+            | Commands::Upgrade { .. }
             | Commands::Ls
             | Commands::Info
             | Commands::Attach { .. }

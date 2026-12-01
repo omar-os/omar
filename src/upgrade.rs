@@ -1,0 +1,370 @@
+//! `omar upgrade [VERSION]`: install another build of omar and carry every
+//! session over to it.
+//!
+//! Nothing stops until the new build is downloaded, its checksum matches the
+//! release's and it runs. Then each running session goes `down` (its running
+//! workflows pause at their next tag boundary), the release's files are
+//! installed where this omar is, and the new build restarts each session at
+//! the same URL with its EA chats, resuming the workflows that were running.
+//! Sessions the operator had stopped, and workflows they had paused, stay so.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::sessions::{self, Session};
+
+const RELEASES: &str = "https://github.com/omar-os/omar/releases";
+/// The installer this build shipped with: it knows every tarball layout.
+const INSTALLER: &str = include_str!("../install.sh");
+
+/// A session that was running, and the runs in it that were running too.
+struct Paused {
+    session: Session,
+    runs: Vec<String>,
+}
+
+pub async fn run(version: Option<&str>, timeout: u64) -> Result<()> {
+    anyhow::ensure!(
+        !sessions::is_managed() && !inside_session_tmux()?,
+        "omar upgrade restarts every session, including the one this terminal is in; \
+         run it from a terminal outside OMAR"
+    );
+    let executable = fs::canonicalize(std::env::current_exe()?)?;
+    anyhow::ensure!(
+        !executable
+            .components()
+            .any(|part| part.as_os_str() == "Cellar"),
+        "omar was installed with Homebrew; brew upgrade omar installs the latest release"
+    );
+    let install_dir = executable
+        .parent()
+        .context("omar has no install directory")?
+        .to_path_buf();
+    let base = std::env::var("OMAR_RELEASES_URL").unwrap_or_else(|_| RELEASES.into());
+    let base = base.trim_end_matches('/');
+    let tag = match version {
+        None => latest(base).await?,
+        Some("dev") => "dev".into(),
+        Some(version) => format!("v{}", version.trim_start_matches('v')),
+    };
+    anyhow::ensure!(
+        tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
+        "not a version: {tag}"
+    );
+    // Each session runs the build it was started on, so an omar already
+    // current can still have sessions to carry over.
+    let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if tag == current
+        && sessions::discover()?
+            .iter()
+            .all(|s| s.state != "ready" || format!("v{}", s.version) == current)
+    {
+        println!("omar is already {current}; nothing to do");
+        return Ok(());
+    }
+
+    let staging = crate::paths::private_temp_dir()?
+        .join(format!("upgrade-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&staging)?;
+    let result = upgrade(base, &tag, &staging, &executable, &install_dir, timeout).await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+async fn upgrade(
+    base: &str,
+    tag: &str,
+    staging: &Path,
+    executable: &Path,
+    install_dir: &Path,
+    timeout: u64,
+) -> Result<()> {
+    // 1. The new build, verified, before anything stops.
+    let tarball = download(base, tag, staging).await?;
+    let version = Command::new(staging.join("omar/omar"))
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .with_context(|| format!("the {tag} build does not run on this machine"))?;
+    println!("Downloaded {tag} ({version}); checksum verified");
+
+    // 2. Pause every running session.
+    let all = sessions::discover()?;
+    let left: Vec<String> = all
+        .iter()
+        .filter(|s| s.state != "ready")
+        .map(|s| s.name.clone())
+        .collect();
+    let mut paused = Vec::new();
+    for session in all.into_iter().filter(|s| s.state == "ready") {
+        let runs = sessions::session_runs(&session)
+            .iter()
+            .filter(|run| matches!(run["status"].as_str(), Some("starting" | "running")))
+            .filter_map(|run| run["run_id"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        println!(
+            "Pausing session {} ({} running workflow(s))",
+            session.name,
+            runs.len()
+        );
+        if let Err(error) = sessions::rpc(
+            &session,
+            json!({"op":"down","force":false}),
+            Duration::from_secs(10),
+        ) {
+            restart(executable, &paused);
+            return Err(error.context(format!("could not pause session {}", session.name)));
+        }
+        paused.push(Paused { session, runs });
+    }
+    for (index, entry) in paused.iter().enumerate() {
+        if let Err(error) = sessions::wait_stopped(&entry.session, Duration::from_secs(timeout)) {
+            // The rest stop in their own time; the slow one is still pausing.
+            for other in paused.iter().skip(index + 1) {
+                let _ = sessions::wait_stopped(&other.session, Duration::from_secs(timeout));
+            }
+            let (before, after) = paused.split_at(index);
+            restart(executable, before);
+            restart(executable, &after[1..]);
+            bail!(
+                "session {} did not pause within {timeout}s, so nothing was installed: {error:#}\n\
+                 Once it stops, omar up -s {} restarts it; omar upgrade --timeout SECONDS waits longer",
+                entry.session.name,
+                entry.session.name
+            );
+        }
+    }
+
+    // 3. Install where this omar is.
+    if !writable(install_dir) {
+        println!(
+            "{} is not writable; sudo installs into it",
+            install_dir.display()
+        );
+    }
+    // Its output is for a first install; sudo still asks on the terminal.
+    let installed = Command::new("sh")
+        .arg("-c")
+        .arg(INSTALLER)
+        .env("OMAR_TARBALL", &tarball)
+        .env("OMAR_VERSION", tag.trim_start_matches('v'))
+        .env("OMAR_INSTALL_DIR", install_dir)
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    if !installed
+        .as_ref()
+        .is_ok_and(|output| output.status.success())
+    {
+        if let Ok(output) = &installed {
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        restart(executable, &paused);
+        bail!(
+            "installing {tag} failed; the sessions were restarted on the build already installed"
+        );
+    }
+    println!("Installed {tag} in {}", install_dir.display());
+
+    // 4. The new build restarts what was running.
+    let failed = restart(executable, &paused);
+    if !left.is_empty() {
+        println!(
+            "Left stopped, as they were: {}. omar up -s NAME starts one on {tag}",
+            left.join(", ")
+        );
+    }
+    if !paused.is_empty() {
+        println!("Mission Control reconnects at the same URLs; omar attach -s NAME --tui reopens the terminal dashboard");
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "{tag} is installed, but these did not come back: {}",
+        failed.join("; ")
+    );
+    Ok(())
+}
+
+/// The latest release's tag, from where /releases/latest redirects. This
+/// needs no API call, so no rate limit.
+async fn latest(base: &str) -> Result<String> {
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .get(format!("{base}/latest"))
+        .send()
+        .await
+        .context("cannot reach the release page")?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .context("cannot find the latest release")?;
+    let tag = location.rsplit('/').next().unwrap_or_default();
+    anyhow::ensure!(tag.starts_with('v'), "cannot find the latest release");
+    Ok(tag.to_string())
+}
+
+/// Download this platform's tarball for `tag`, check it against the
+/// release's checksums, and unpack it into `staging/omar`.
+async fn download(base: &str, tag: &str, staging: &Path) -> Result<PathBuf> {
+    let os = match std::env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        other => bail!("no omar release for {other}"),
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => bail!("no omar release for {other}"),
+    };
+    let name = format!("omar-{os}-{arch}.tar.gz");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    let fetch = |file: String| {
+        let request = client.get(format!("{base}/download/{tag}/{file}")).send();
+        async move {
+            let response = request.await?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "{file}: {}{}",
+                response.status(),
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    format!(" (is {tag} a published release?)")
+                } else {
+                    String::new()
+                }
+            );
+            Ok::<_, anyhow::Error>(response.bytes().await?)
+        }
+    };
+    let sums = String::from_utf8(fetch("checksums.txt".into()).await?.to_vec())?;
+    let bytes = fetch(name.clone()).await?;
+    // Lines are `<sha256>  <dir>/<tarball>`.
+    let expected = sums
+        .lines()
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .find(|(_, file)| Path::new(file.trim()).file_name() == Some(name.as_ref()))
+        .map(|(sum, _)| sum.to_ascii_lowercase())
+        .with_context(|| format!("checksums.txt of {tag} has no {name}"))?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    anyhow::ensure!(
+        actual == expected,
+        "{name} of {tag} does not match its checksum; nothing was changed"
+    );
+    let path = staging.join(&name);
+    fs::write(&path, &bytes)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let unpacked = staging.join("omar");
+    fs::create_dir(&unpacked)?;
+    let status = Command::new("tar")
+        .arg("xzf")
+        .arg(&path)
+        .arg("-C")
+        .arg(&unpacked)
+        .arg("--strip-components=1")
+        .status()?;
+    anyhow::ensure!(status.success(), "cannot unpack {name}");
+    Ok(path)
+}
+
+/// Restart each session on the build installed at `executable`, and resume
+/// the workflows that were running in it. Returns what did not come back.
+fn restart(executable: &Path, paused: &[Paused]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for entry in paused {
+        let name = &entry.session.name;
+        let mut up = Command::new(executable)
+            .args(["up", "-s", name, "--json"])
+            .output();
+        // Builds before 0.4.4 restart a stopped session with `up --name`.
+        if up.as_ref().is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stderr).contains("up creates a new session")
+        }) {
+            up = Command::new(executable)
+                .args(["up", "--name", name, "--json"])
+                .output();
+        }
+        let started = match up {
+            Ok(output) if output.status.success() => {
+                serde_json::from_slice::<Value>(&output.stdout).unwrap_or_default()
+            }
+            Ok(output) => {
+                failed.push(format!(
+                    "session {name}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+                continue;
+            }
+            Err(error) => {
+                failed.push(format!("session {name}: {error}"));
+                continue;
+            }
+        };
+        let mut resumed = 0;
+        for run in &entry.runs {
+            let output = Command::new(executable)
+                .args(["-s", name, "resume", run])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => resumed += 1,
+                Ok(output) => failed.push(format!(
+                    "workflow {run} in {name} (omar -s {name} resume {run}): {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Err(error) => failed.push(format!("workflow {run} in {name}: {error}")),
+            }
+        }
+        println!(
+            "Restarted session {name} at {} on build {}; resumed {resumed} of {} workflow(s)",
+            started["url"].as_str().unwrap_or("its URL"),
+            &started["build_id"].as_str().unwrap_or("?")
+                [..12.min(started["build_id"].as_str().unwrap_or("?").len())],
+            entry.runs.len()
+        );
+    }
+    failed
+}
+
+fn writable(directory: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call's duration.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Whether this terminal is a pane of a session's own tmux server, which a
+/// restart replaces.
+fn inside_session_tmux() -> Result<bool> {
+    let Some(socket) = std::env::var_os("TMUX") else {
+        return Ok(false);
+    };
+    let socket = socket
+        .to_string_lossy()
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let name = Path::new(&socket)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(sessions::discover()?
+        .iter()
+        .any(|session| session.tmux_server == name))
+}

@@ -1427,7 +1427,7 @@ fn daemon_running(pid: u32) -> bool {
     }
 }
 
-fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
+pub(crate) fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
     let deadline = Instant::now() + timeout;
     loop {
         let saved: Session = match fs::read(registry().join(format!("{}.json", session.name))) {
@@ -1458,7 +1458,7 @@ fn print_value(value: Value) -> Result<()> {
 }
 /// The session's runs: asked of a running runtime, read from the state
 /// directory of a stopped one.
-fn session_runs(session: &Session) -> Vec<Value> {
+pub(crate) fn session_runs(session: &Session) -> Vec<Value> {
     if session.state == "ready" {
         return rpc(
             session,
@@ -1710,6 +1710,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             }
             Ok(())
         }),
+        Some(Commands::Upgrade { version, timeout }) => crate::upgrade::run(version.as_deref(), *timeout).await,
         Some(Commands::Ls) => discover().and_then(|sessions| {
             let listed: Vec<(Session, Vec<Value>)> = sessions.into_iter().map(|s| { let runs = session_runs(&s); (s, runs) }).collect();
             if cli.json {

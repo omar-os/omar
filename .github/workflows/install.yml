@@ -43,7 +43,8 @@ env:
 jobs:
   install:
     name: Install ${{ inputs.script || 'hosted' }} (${{ matrix.os }})
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A Release run on main publishes only the dev build; the one-liner installs the latest tag.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'main')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -99,7 +100,8 @@ jobs:
   # run under sh here, so no bashisms.
   minimal:
     name: Install ${{ inputs.script || 'hosted' }} (debian:stable-slim)
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A Release run on main publishes only the dev build; the one-liner installs the latest tag.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: debian:stable-slim
