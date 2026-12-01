@@ -116,34 +116,45 @@ async fn upgrade(
         .filter(|s| s.state != "ready")
         .map(|s| s.name.clone())
         .collect();
-    let mut ready = Vec::new();
-    for session in all.into_iter().filter(|s| s.state == "ready") {
-        let runs = running(&session).with_context(|| {
+    let ready: Vec<Session> = all.into_iter().filter(|s| s.state == "ready").collect();
+    for session in &ready {
+        running(session).with_context(|| {
             format!(
                 "cannot list the workflows of session {}; nothing was changed",
                 session.name
             )
         })?;
-        ready.push(Paused { session, runs });
     }
     let mut paused = Vec::new();
     let mut refused = None;
-    for entry in ready {
+    for session in ready {
+        // Listed again right before its `down`, so the runs to resume are
+        // the ones running when it stops, not when the first was listed.
+        let runs = match running(&session) {
+            Ok(runs) => runs,
+            Err(error) => {
+                refused = Some(format!(
+                    "cannot list the workflows of session {}: {error:#}",
+                    session.name
+                ));
+                break;
+            }
+        };
         println!(
             "Pausing session {} ({} running workflow(s))",
-            entry.session.name,
-            entry.runs.len()
+            session.name,
+            runs.len()
         );
         match sessions::rpc(
-            &entry.session,
+            &session,
             json!({"op":"down","force":false}),
             Duration::from_secs(10),
         ) {
-            Ok(_) => paused.push(entry),
+            Ok(_) => paused.push(Paused { session, runs }),
             Err(error) => {
                 refused = Some(format!(
                     "could not pause session {}: {error:#}",
-                    entry.session.name
+                    session.name
                 ));
                 break;
             }
