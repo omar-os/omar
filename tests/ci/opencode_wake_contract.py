@@ -66,7 +66,12 @@ def main():
                    "OPENCODE_CONFIG_DIR": str(root / "config"), "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
                    "OPENCODE_DISABLE_MODELS_FETCH": "1", "XDG_DATA_HOME": str(root / "data"),
                    "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "xdg-config"),
-                   "XDG_CACHE_HOME": str(root / "cache")}
+                   "XDG_CACHE_HOME": str(root / "cache"),
+                   # OpenCode npm-installs @opencode-ai/plugin into its config
+                   # dir before loading any plugin, and that install's audit
+                   # request can hang with a cold npm cache (#463). The audit
+                   # checks nothing this test needs.
+                   "npm_config_audit": "false"}
             with (root / "server.log").open("w+") as log:
                 process = subprocess.Popen([cli, "serve", "--hostname", "127.0.0.1", "--port", str(port),
                                             "--print-logs", "--log-level", "DEBUG"],
