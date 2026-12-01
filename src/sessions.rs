@@ -1458,7 +1458,7 @@ fn print_value(value: Value) -> Result<()> {
 }
 /// The session's runs: asked of a running runtime, read from the state
 /// directory of a stopped one.
-pub(crate) fn session_runs(session: &Session) -> Vec<Value> {
+fn session_runs(session: &Session) -> Vec<Value> {
     if session.state == "ready" {
         return rpc(
             session,

@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -27,7 +27,14 @@ const INSTALLER: &str = include_str!("../install.sh");
 /// A session that was running, and the runs in it that were running too.
 struct Paused {
     session: Session,
-    runs: Vec<String>,
+    runs: Vec<Run>,
+}
+
+/// A running workflow: its id and the EA it belongs to, which `resume`
+/// needs to find it.
+struct Run {
+    id: String,
+    ea: Option<u64>,
 }
 
 pub async fn run(version: Option<&str>, timeout: u64) -> Result<()> {
@@ -61,18 +68,6 @@ pub async fn run(version: Option<&str>, timeout: u64) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
         "not a version: {tag}"
     );
-    // Each session runs the build it was started on, so an omar already
-    // current can still have sessions to carry over.
-    let current = format!("v{}", env!("CARGO_PKG_VERSION"));
-    if tag == current
-        && sessions::discover()?
-            .iter()
-            .all(|s| s.state != "ready" || format!("v{}", s.version) == current)
-    {
-        println!("omar is already {current}; nothing to do");
-        return Ok(());
-    }
-
     let staging = crate::paths::private_temp_dir()?
         .join(format!("upgrade-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir(&staging)?;
@@ -100,52 +95,92 @@ async fn upgrade(
         .with_context(|| format!("the {tag} build does not run on this machine"))?;
     println!("Downloaded {tag} ({version}); checksum verified");
 
-    // 2. Pause every running session.
+    // Each session runs the build it was started on, so an omar already on
+    // this build can still have sessions to carry over. Builds, not
+    // versions: a dev build shares its version with a release.
+    let build = digest(&staging.join("omar/omar"))?;
     let all = sessions::discover()?;
+    if digest(executable)? == build
+        && all
+            .iter()
+            .all(|s| s.state != "ready" || s.build_id == build)
+    {
+        println!("omar and its sessions already run {tag} ({version}); nothing to do");
+        return Ok(());
+    }
+
+    // 2. Pause every running session, once each one's running workflows are
+    // known: a session that cannot list them stops nothing.
     let left: Vec<String> = all
         .iter()
         .filter(|s| s.state != "ready")
         .map(|s| s.name.clone())
         .collect();
-    let mut paused = Vec::new();
+    let mut ready = Vec::new();
     for session in all.into_iter().filter(|s| s.state == "ready") {
-        let runs = sessions::session_runs(&session)
-            .iter()
-            .filter(|run| matches!(run["status"].as_str(), Some("starting" | "running")))
-            .filter_map(|run| run["run_id"].as_str().map(str::to_string))
-            .collect::<Vec<_>>();
+        let runs = running(&session).with_context(|| {
+            format!(
+                "cannot list the workflows of session {}; nothing was changed",
+                session.name
+            )
+        })?;
+        ready.push(Paused { session, runs });
+    }
+    let mut paused = Vec::new();
+    let mut refused = None;
+    for entry in ready {
         println!(
             "Pausing session {} ({} running workflow(s))",
-            session.name,
-            runs.len()
+            entry.session.name,
+            entry.runs.len()
         );
-        if let Err(error) = sessions::rpc(
-            &session,
+        match sessions::rpc(
+            &entry.session,
             json!({"op":"down","force":false}),
             Duration::from_secs(10),
         ) {
-            restart(executable, &paused);
-            return Err(error.context(format!("could not pause session {}", session.name)));
-        }
-        paused.push(Paused { session, runs });
-    }
-    for (index, entry) in paused.iter().enumerate() {
-        if let Err(error) = sessions::wait_stopped(&entry.session, Duration::from_secs(timeout)) {
-            // The rest stop in their own time; the slow one is still pausing.
-            for other in paused.iter().skip(index + 1) {
-                let _ = sessions::wait_stopped(&other.session, Duration::from_secs(timeout));
+            Ok(_) => paused.push(entry),
+            Err(error) => {
+                refused = Some(format!(
+                    "could not pause session {}: {error:#}",
+                    entry.session.name
+                ));
+                break;
             }
-            let (before, after) = paused.split_at(index);
-            restart(executable, before);
-            restart(executable, &after[1..]);
-            bail!(
-                "session {} did not pause within {timeout}s, so nothing was installed: {error:#}\n\
-                 Once it stops, omar up -s {} restarts it; omar upgrade --timeout SECONDS waits longer",
-                entry.session.name,
-                entry.session.name
-            );
         }
     }
+    // Wait for every shutdown acknowledged, even after a refusal: a session
+    // still pausing cannot be restarted yet.
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let (stopped, slow): (Vec<Paused>, Vec<Paused>) = paused.into_iter().partition(|entry| {
+        sessions::wait_stopped(
+            &entry.session,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .is_ok()
+    });
+    if refused.is_some() || !slow.is_empty() {
+        let mut failed = restart(executable, &stopped);
+        failed.extend(slow.iter().map(|entry| {
+            format!(
+                "session {name} is still pausing; once it stops, omar up -s {name} restarts it{}",
+                resume_hint(entry),
+                name = entry.session.name
+            )
+        }));
+        bail!(
+            "{}, so nothing was installed{}",
+            refused.unwrap_or_else(|| format!(
+                "{} did not pause within {timeout}s (omar upgrade --timeout SECONDS waits longer)",
+                slow.iter()
+                    .map(|entry| format!("session {}", entry.session.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            not_back(&failed)
+        );
+    }
+    let paused = stopped;
 
     // 3. Install where this omar is.
     if !writable(install_dir) {
@@ -170,9 +205,10 @@ async fn upgrade(
         if let Ok(output) = &installed {
             print!("{}", String::from_utf8_lossy(&output.stdout));
         }
-        restart(executable, &paused);
+        let failed = restart(executable, &paused);
         bail!(
-            "installing {tag} failed; the sessions were restarted on the build already installed"
+            "installing {tag} failed; the sessions were restarted on the build already installed{}",
+            not_back(&failed)
         );
     }
     println!("Installed {tag} in {}", install_dir.display());
@@ -188,12 +224,63 @@ async fn upgrade(
     if !paused.is_empty() {
         println!("Mission Control reconnects at the same URLs; omar attach -s NAME --tui reopens the terminal dashboard");
     }
-    anyhow::ensure!(
-        failed.is_empty(),
-        "{tag} is installed, but these did not come back: {}",
-        failed.join("; ")
-    );
+    anyhow::ensure!(failed.is_empty(), "{tag} is installed{}", not_back(&failed));
     Ok(())
+}
+
+/// The running workflows of a running session. Unlike
+/// `sessions::session_runs`, a session that does not answer is an error,
+/// not a session with nothing running.
+fn running(session: &Session) -> Result<Vec<Run>> {
+    let listed = sessions::rpc(
+        session,
+        json!({"op":"runs","ea":"0","all_eas":true}),
+        Duration::from_secs(30),
+    )?;
+    let listed = listed
+        .as_array()
+        .context("the runs it listed are not a list")?;
+    Ok(listed
+        .iter()
+        .filter(|run| matches!(run["status"].as_str(), Some("starting" | "running")))
+        .filter_map(|run| {
+            Some(Run {
+                id: run["run_id"].as_str()?.to_string(),
+                ea: run["ea_id"].as_u64(),
+            })
+        })
+        .collect())
+}
+
+fn resume_command(session: &str, run: &Run) -> String {
+    match run.ea {
+        Some(ea) => format!("omar -s {session} --ea {ea} resume {}", run.id),
+        None => format!("omar -s {session} resume {}", run.id),
+    }
+}
+
+/// How to resume a session's workflows by hand, once it is back.
+fn resume_hint(entry: &Paused) -> String {
+    entry
+        .runs
+        .iter()
+        .map(|run| format!(", then {}", resume_command(&entry.session.name, run)))
+        .collect()
+}
+
+fn not_back(failed: &[String]) -> String {
+    if failed.is_empty() {
+        String::new()
+    } else {
+        format!("\nThese did not come back:\n  {}", failed.join("\n  "))
+    }
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// The latest release's tag, from where /releases/latest redirects. This
@@ -304,28 +391,39 @@ fn restart(executable: &Path, paused: &[Paused]) -> Vec<String> {
             }
             Ok(output) => {
                 failed.push(format!(
-                    "session {name}: {}",
+                    "session {name} (omar up -s {name}{}): {}",
+                    resume_hint(entry),
                     String::from_utf8_lossy(&output.stderr).trim()
                 ));
                 continue;
             }
             Err(error) => {
-                failed.push(format!("session {name}: {error}"));
+                failed.push(format!(
+                    "session {name} (omar up -s {name}{}): {error}",
+                    resume_hint(entry)
+                ));
                 continue;
             }
         };
         let mut resumed = 0;
         for run in &entry.runs {
-            let output = Command::new(executable)
-                .args(["-s", name, "resume", run])
-                .output();
-            match output {
+            let mut resume = Command::new(executable);
+            resume.args(["-s", name]);
+            if let Some(ea) = run.ea {
+                resume.args(["--ea", &ea.to_string()]);
+            }
+            let id = &run.id;
+            match resume.args(["resume", id]).output() {
                 Ok(output) if output.status.success() => resumed += 1,
                 Ok(output) => failed.push(format!(
-                    "workflow {run} in {name} (omar -s {name} resume {run}): {}",
+                    "workflow {id} in {name} ({}): {}",
+                    resume_command(name, run),
                     String::from_utf8_lossy(&output.stderr).trim()
                 )),
-                Err(error) => failed.push(format!("workflow {run} in {name}: {error}")),
+                Err(error) => failed.push(format!(
+                    "workflow {id} in {name} ({}): {error}",
+                    resume_command(name, run)
+                )),
             }
         }
         println!(

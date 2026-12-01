@@ -12,7 +12,9 @@ id differs. omar is "installed" in a directory of its own, as a user's would be.
   the new build, and resumes what was running, without repeating or skipping
   a tag. A workflow the operator paused stays paused; a session they stopped
   stays stopped.
-- `dev` installs the build of main; the version already installed is a no-op.
+- Workflows in every EA resume, each in its own EA.
+- `dev` installs the build of main; the build already installed is a no-op,
+  but a different build of the same version is not.
 - From inside a session it refuses, since the restart would end it.
 """
 import hashlib
@@ -159,8 +161,10 @@ def main():
         try:
             alpha = json.loads(omar("up", "--no-ea", "-s", "alpha", "--json").stdout)
             omar("up", "--no-ea", "-s", "beta", "--json")
-            for team, instance in (("ticker", "w"), ("sleeper", "s")):
-                omar("-s", "alpha", "run", str(source / f"{team}.omar"), "--input", f"{instance}.go=1",
+            # The ticker runs in a second EA: its resume has to name that EA.
+            second = str(json.loads(omar("-s", "alpha", "ea", "create", "--name", "second", "--json").stdout)["id"])
+            for team, instance, ea in (("ticker", "w", second), ("sleeper", "s", "0")):
+                omar("-s", "alpha", "--ea", ea, "run", str(source / f"{team}.omar"), "--input", f"{instance}.go=1",
                      "--checkpoint-period", "2s")
             wait_until(lambda: len(log_lines("alpha")) >= 3, "alpha's ticker")
             # The operator pauses one workflow and stops one session themselves.
@@ -211,16 +215,22 @@ def main():
             assert ls()["alpha"]["build_id"] == hashlib.sha256(dev).hexdigest()
             assert runs("alpha")["Ticker"] == "running"
 
-            # 5. The version already installed changes nothing.
-            version = omar("--version").stdout.split()[-1]
+            # 5. The build already installed changes nothing.
             pid = ls()["alpha"]["pid"]
-            out = omar("upgrade", version).stdout
-            assert f"omar is already v{version}; nothing to do" in out, out
+            out = omar("upgrade", "dev").stdout
+            assert "omar and its sessions already run dev" in out and "nothing to do" in out, out
             assert ls()["alpha"]["pid"] == pid
+
+            # 6. Back to the latest release. Every build here reports the same
+            # version, as dev and the release it follows can: builds decide.
+            out = omar("upgrade").stdout
+            assert "Installed v9.9.9" in out and "resumed 1 of 1 workflow(s)" in out, out
+            assert omar_path.read_bytes() == v9
+            assert ls()["alpha"]["build_id"] == hashlib.sha256(v9).hexdigest()
             print("PASS: omar upgrade checks the tarball before stopping anything; it pauses running workflows, "
                   "installs the build where omar is, restarts each session at the same URL on it and resumes "
                   "what was running, leaving what the operator paused or stopped; dev installs main's build; "
-                  "the installed version is a no-op; inside a session it refuses")
+                  "the installed build is a no-op, another build of the same version is not; inside a session it refuses")
         except Exception:
             for name in names:
                 log = home / ".omar" / "sessions" / name / "logs" / "runtime.log"
