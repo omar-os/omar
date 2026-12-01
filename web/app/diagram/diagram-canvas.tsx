@@ -79,7 +79,8 @@ const REACTION_TEXT_X = 48;
 const WITHIN_RADIUS = 7;
 const WITHIN_ROOM = 40;
 const REACTION_MAX_WIDTH = 380;
-const ACTION_SIZE = { width: 26, height: 26 };
+/** An action's triangle: wider than tall, so its letter has room. */
+const ACTION_SIZE = { width: 28, height: 24 };
 /** A timer's clock face. Larger than an action: it carries two hands. */
 const CLOCK_SIZE = { width: 34, height: 34 };
 const PORT_SIZE = { width: 12, height: 12 };
@@ -281,8 +282,27 @@ function portTriangle({ x, y }: Point): string {
   return `${x - 5},${y - 6.5} ${x + 6.5},${y} ${x - 5},${y + 6.5}`;
 }
 
-function diamondPoints({ x, y }: Point, radius: number): string {
-  return `${x},${y - radius} ${x + radius},${y} ${x},${y + radius} ${x - radius},${y}`;
+/**
+ * An action, the way Lingua Franca draws one: a triangle standing on its base,
+ * with the letter for its kind inside.
+ */
+function actionTriangle({ x, y }: Point): string {
+  const { width, height } = ACTION_SIZE;
+  return `${x - width / 2},${y + height / 2} ${x},${y - height / 2} ${x + width / 2},${y + height / 2}`;
+}
+
+/**
+ * Where a line at height `y` meets the triangle's slope, on the given side.
+ *
+ * ELK routes to the box around the triangle, whose sides the triangle only
+ * touches at the bottom corners; a line stopped at the box would end in the
+ * air beside the slope.
+ */
+function actionEdgeX(center: Point, y: number, side: "left" | "right"): number {
+  const { width, height } = ACTION_SIZE;
+  const down = clamp((y - (center.y - height / 2)) / height, 0, 1);
+  const half = (width / 2) * down;
+  return side === "left" ? center.x - half : center.x + half;
 }
 
 function distance(a: Point, b: Point): number {
@@ -936,6 +956,7 @@ function buildLayout(
       },
     };
   });
+  const actionCenters = new Map(actions.map((action) => [action.id, action.center]));
 
   // The hand's position is derived from the run's own clock rather than from
   // wall time: logical time only moves when the runtime says so, and a hand
@@ -1163,6 +1184,15 @@ function buildLayout(
 
     const start = sourcePort ? 8 : 0;
     const end = targetPort ? 9 : 0;
+    const fromAction = actionCenters.get(edge.source);
+    const toAction = actionCenters.get(edge.target);
+    if (fromAction) {
+      routed[0] = { ...routed[0], x: actionEdgeX(fromAction, routed[0].y, "right") };
+    }
+    if (toAction) {
+      const last = routed[routed.length - 1];
+      routed[routed.length - 1] = { ...last, x: actionEdgeX(toAction, last.y, "left") };
+    }
     const drawn = adjustEnds(squareOff(routed), start, end);
     // A delay is a fact about the connection, so it is written on it. Only for
     // connections: a trigger or an effect is a reaction's own wiring and has
@@ -1861,9 +1891,14 @@ export function DiagramCanvas({
                 >
                   <polygon
                     className={`omar-action${action.hasValue ? " filled" : ""}`}
-                    points={diamondPoints(ORIGIN, ACTION_SIZE.width / 2)}
+                    points={actionTriangle(ORIGIN)}
                   />
-                  <text className="omar-action-label" y={27} textAnchor="middle">
+                  {/* L for logical, as Lingua Franca marks it. OMAR has only
+                      logical actions; LF's physical ones would read P. */}
+                  <text className="omar-action-kind" y={8} textAnchor="middle">
+                    L
+                  </text>
+                  <text className="omar-action-label" y={26} textAnchor="middle">
                     {action.name}
                   </text>
                 </g>
@@ -2097,7 +2132,10 @@ export function DiagramCanvas({
         </span>
         <span>
           <svg viewBox="0 0 12 12" aria-hidden="true">
-            <polygon className="omar-action" points="6,1 11,6 6,11 1,6" />
+            <polygon className="omar-action" points="0.5,11.5 6,0.5 11.5,11.5" />
+            <text className="omar-action-kind" x="6" y="10.5" textAnchor="middle" fontSize="6">
+              L
+            </text>
           </svg>
           action
         </span>

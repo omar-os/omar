@@ -157,6 +157,12 @@ test("the diagram reflects live reaction state from the run, relayed by serve", 
 
   // Effects written during the run mark their action ports as carrying a value.
   await expect(page.locator(".omar-action.filled")).toHaveCount(2);
+  // Drawn as Lingua Franca draws a logical action: a triangle marked L.
+  const actions = page.locator(".omar-actions .omar-action-group");
+  await expect(actions.locator(".omar-action-kind")).toHaveText(
+    Array(await actions.count()).fill("L"),
+  );
+  expect(await actions.locator("polygon").first().evaluate((node) => node.getAttribute("points")!.split(" ").length)).toBe(3);
 });
 
 test("the run header reports how far behind it is, in readable units", async ({
