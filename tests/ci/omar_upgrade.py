@@ -2,8 +2,9 @@
 """`omar upgrade [VERSION]` installs another build and carries the sessions over.
 
 A local release server stands in for GitHub: `latest` redirects to v9.9.9,
-`dev` is the rolling build of main, and v6.6.6 ships a tarball that does not
-match its checksum. Each build is this omar with bytes appended, so its build
+and v6.6.6 ships a tarball that does not match its checksum. A local git
+repository stands in for main: its Makefile has the real one's targets
+(`build`, `omarc`, `install INSTALL_DIR=`), with a prebuilt omar for `build`. Each build is this omar with bytes appended, so its build
 id differs. omar is "installed" in a directory of its own, as a user's would be.
 
 - A tarball that fails its checksum changes nothing: no session stops.
@@ -13,8 +14,9 @@ id differs. omar is "installed" in a directory of its own, as a user's would be.
   a tag. A workflow the operator paused stays paused; a session they stopped
   stays stopped.
 - Workflows in every EA resume, each in its own EA.
-- `dev` installs the build of main; the build already installed is a no-op,
-  but a different build of the same version is not.
+- `dev` builds main with make before stopping anything, then runs only
+  make's install recipe while the sessions are down; the build already
+  installed is a no-op, but a different build of the same version is not.
 - From inside a session it refuses, since the restart would end it.
 """
 import hashlib
@@ -66,6 +68,28 @@ def publish(releases, tag, marker, corrupt=False):
     return omar.read_bytes()
 
 
+def main_repository(path, marker):
+    """A git repository standing in for main. `make build` puts a marked copy
+    of this omar where the real build does and counts its runs."""
+    path.mkdir()
+    binary = path / "prebuilt-omar"
+    shutil.copyfile(BIN, binary)
+    with open(binary, "ab") as handle:
+        handle.write(f"\n# omar {marker}\n".encode())
+    binary.chmod(0o755)
+    (path / "Makefile").write_text(
+        "INSTALL_DIR := $(HOME)/.cargo/bin\n"
+        "build:\n\tmkdir -p target/release && cp prebuilt-omar target/release/omar && echo 1 >> builds\n"
+        "omarc:\n\tmkdir -p lang/.lake/build/bin && printf '#!/bin/sh\\n' > lang/.lake/build/bin/omarc\n"
+        "install: build omarc\n\tinstall -d $(INSTALL_DIR)\n\tinstall target/release/omar $(INSTALL_DIR)/\n"
+        "\tinstall lang/.lake/build/bin/omarc $(INSTALL_DIR)/\n")
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "main"], check=True)
+    return binary.read_bytes()
+
+
 def serve(releases):
     class Releases(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -105,9 +129,10 @@ def main():
         shutil.copyfile(BIN, omar_path)
         omar_path.chmod(0o755)
         v9 = publish(releases, "v9.9.9", "v9.9.9")
-        dev = publish(releases, "dev", "dev")
+        dev = main_repository(root / "main.git", "dev")
         publish(releases, "v6.6.6", "v6.6.6", corrupt=True)
         env = dict(os.environ, HOME=str(home), OMAR_RELEASES_URL=serve(releases),
+                   OMAR_SOURCE_URL=str(root / "main.git"),
                    PATH=str(shims) + os.pathsep + os.environ["PATH"],
                    CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
                    RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
@@ -208,9 +233,12 @@ def main():
             lines = log_lines("alpha")
             assert lines == list(range(1, len(lines) + 1)), f"a tag ran twice or was skipped: {lines}"
 
-            # 4. The build of main, from the build just installed.
+            # 4. main, built from source by the build just installed.
             out = omar("upgrade", "dev").stdout
-            assert "Downloaded dev" in out and "resumed 1 of 1 workflow(s)" in out, out
+            assert "Built main @ " in out and "resumed 1 of 1 workflow(s)" in out, out
+            # make built once, before the pause; the downtime only installs.
+            assert (home / ".omar/src/omar/builds").read_text() == "1\n", out
+            assert (installed / "omarc").exists()
             assert omar_path.read_bytes() == dev
             assert ls()["alpha"]["build_id"] == hashlib.sha256(dev).hexdigest()
             assert runs("alpha")["Ticker"] == "running"
@@ -218,7 +246,7 @@ def main():
             # 5. The build already installed changes nothing.
             pid = ls()["alpha"]["pid"]
             out = omar("upgrade", "dev").stdout
-            assert "omar and its sessions already run dev" in out and "nothing to do" in out, out
+            assert "omar and its sessions already run main @ " in out and "nothing to do" in out, out
             assert ls()["alpha"]["pid"] == pid
 
             # 6. Back to the latest release. Every build here reports the same
@@ -229,7 +257,7 @@ def main():
             assert ls()["alpha"]["build_id"] == hashlib.sha256(v9).hexdigest()
             print("PASS: omar upgrade checks the tarball before stopping anything; it pauses running workflows, "
                   "installs the build where omar is, restarts each session at the same URL on it and resumes "
-                  "what was running, leaving what the operator paused or stopped; dev installs main's build; "
+                  "what was running, leaving what the operator paused or stopped; dev builds main before stopping anything and only installs while down; "
                   "the installed build is a no-op, another build of the same version is not; inside a session it refuses")
         except Exception:
             for name in names:

@@ -151,8 +151,9 @@ enum Commands {
     /// where this omar is, and each session restarts at the same URL with its
     /// chats, resuming what was running
     Upgrade {
-        /// A release such as 0.4.5, or `dev` for the latest build of main.
-        /// Default: the latest release
+        /// A release such as 0.4.5, or `dev` to build main from source with
+        /// `make install` (needs git, cargo, Node and elan; the checkout is
+        /// kept in ~/.omar/src/omar). Default: the latest release
         version: Option<String>,
         /// Seconds to wait for each session's workflows to pause
         #[arg(long, default_value_t = 600)]
