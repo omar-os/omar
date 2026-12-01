@@ -180,6 +180,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .omar-team-body { stroke-width: 1; }
 .omar-team-name { font-family: inherit; font-size: 0.9375rem; font-weight: 650; }
 .omar-team-kind { font-family: inherit; font-size: 0.75rem; }
+.omar-team-class { font-family: inherit; font-size: 0.8125rem; }
 .omar-reaction-body, .omar-reaction.web .omar-reaction-body { stroke-width: 1; }
 .omar-reaction-accent { stroke-width: 3; }
 .omar-reaction-index { font-size: 0.75rem; font-weight: 650; }
@@ -216,6 +217,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root[data-theme="light"] .omar-team.running .omar-team-body { stroke: #d7d5de; }
 :root[data-theme="light"] .omar-team-name { fill: #27242c; }
 :root[data-theme="light"] .omar-team-kind { fill: #7c7684; }
+:root[data-theme="light"] .omar-team-class { fill: #7c7684; }
 :root[data-theme="light"] .omar-reaction-body, :root[data-theme="light"] .omar-reaction.web .omar-reaction-body { fill: #fff; stroke: #dddbe3; filter: drop-shadow(0 3px 4px #24203012); }
 :root[data-theme="light"] .omar-reaction-accent { stroke: #c9c5cf; fill: none; }
 :root[data-theme="light"] .omar-reaction.running .omar-reaction-accent { stroke: #7748ed; }

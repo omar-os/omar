@@ -1797,23 +1797,23 @@ export function DiagramCanvas({
                     <title>{`Runs in Docker Sandbox ${sandbox}`}</title>
                   </rect>
                 ) : null}
-                <text
-                  className="omar-team-name"
-                  x={container.box.x + 14}
-                  y={container.box.y + 20}
-                >
-                  {container.name}
+                {/* `SPLITTER split` over the run's status: the team it came
+                    from, then this instance, so two instances of one team
+                    read apart. */}
+                <text x={container.box.x + 14} y={container.box.y + 20}>
+                  {container.team ? (
+                    <tspan className="omar-team-class">{container.team.toUpperCase()}</tspan>
+                  ) : null}
+                  <tspan className="omar-team-name" dx={container.team ? 6 : 0}>
+                    {container.name}
+                  </tspan>
                 </text>
                 <text
                   className="omar-team-kind"
                   x={container.box.x + 14}
-                  y={container.box.y + 33}
+                  y={container.box.y + 34}
                 >
-                  {/* An instance is drawn as itself; the team it came from is
-                      the subtitle, so two instances of one team read apart. */}
-                  {container.team
-                    ? `${container.team} · ${layout.status}`
-                    : `team · ${layout.status}`}
+                  {layout.status}
                   {sandbox ? (
                     <tspan className="omar-team-sandbox-name">
                       {` · sandbox ${shortSandbox(sandbox)}`}

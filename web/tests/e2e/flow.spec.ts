@@ -1424,17 +1424,16 @@ test("each instance is drawn as its own container", async ({ page }) => {
   await page.getByLabel("Describe a workflow").fill("go");
   await page.getByLabel("Draft workflow").click();
 
-  // One box per instantiation, each titled with the instance and subtitled
-  // with the team it came from.
+  // One box per instantiation, each titled with the team it came from and
+  // the instance.
   const containers = page.locator(".omar-team");
   await expect(containers).toHaveCount(2);
   // The runtime reports instances in name order; the layout places them by
   // data flow, so compare the set rather than the sequence.
   const names = await page.locator(".omar-team-name").allTextContents();
   expect(names.sort()).toEqual(["checker", "producer"]);
-  const subtitles = await page.locator(".omar-team-kind").allTextContents();
-  expect(subtitles.join(" ")).toMatch(/Producer/);
-  expect(subtitles.join(" ")).toMatch(/Checker/);
+  const classes = await page.locator(".omar-team-class").allTextContents();
+  expect(classes.sort()).toEqual(["CHECKER", "PRODUCER"]);
 
   // Ports read locally: the container already says `producer`, so repeating it
   // on every port is what pushed the labels into the shapes.

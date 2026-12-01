@@ -832,6 +832,13 @@ h2 {
   letter-spacing: -0.01em;
 }
 
+.omar-team-class {
+  fill: var(--dia-team-kind);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+
 .omar-team-kind {
   fill: var(--dia-team-kind);
   font-size: 0.75rem;
