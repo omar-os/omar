@@ -94,15 +94,14 @@ const CLOCK_CAPTIONS = 14;
 const CANVAS_MARGIN = 28;
 /** Feedback edges leave and re-enter horizontally before dropping to a lane. */
 /**
- * How far above its box a container's name sits.
+ * Room at the top of a container for its name and subtitle, drawn inside it.
  *
- * The name used to live inside, which meant keeping ports away from the top of
- * the border. Every way of doing that desynchronised the layout: moving ports
- * afterwards left edges on a staircase, and `spacing.portsSurrounding` moves
- * the ports without moving the children ELK routes to, which orphans the
- * task cards. Outside the box there is nothing to avoid.
+ * Reserved as top padding before layout, so ELK places the children and the
+ * ports they connect to below it. Moving ports after layout instead leaves
+ * edges on a staircase, and `spacing.portsSurrounding` moves the ports without
+ * the children ELK routes to.
  */
-const TITLE_BAND = 30;
+const TITLE_BAND = 34;
 /** Least vertical gap between two ports on the same side. */
 const PORT_GAP = 16;
 /** The same, for the triangles on a task card's sides. */
@@ -806,7 +805,7 @@ async function runElk(
           "elk.direction": "RIGHT",
           "elk.portConstraints": "FIXED_SIDE",
           "elk.spacing.portPort": `${PORT_GAP}`,
-          "elk.padding": `[top=${TEAM_PADDING.top},left=${
+          "elk.padding": `[top=${TEAM_PADDING.top + TITLE_BAND},left=${
             TEAM_PADDING.left + room("input")
           },bottom=${TEAM_PADDING.bottom + (timers.length > 0 ? CLOCK_CAPTIONS : 0)},right=${
             TEAM_PADDING.right + room("output")
@@ -1785,15 +1784,13 @@ export function DiagramCanvas({
                 {sandbox ? (
                   // A second frame outside the status border, so running,
                   // done and failed still read on the box itself. It takes
-                  // in the title too: the whole team is in the sandbox.
+                  // around the whole box, title included.
                   <rect
                     className="omar-team-sandbox"
                     x={container.box.x - 6}
-                    // Only 2 above the name: a nested team's title band is its
-                    // parent's top padding, just under the parent's subtitle.
-                    y={container.box.y - TITLE_BAND - 2}
+                    y={container.box.y - 6}
                     width={container.box.width + 12}
-                    height={container.box.height + TITLE_BAND + 8}
+                    height={container.box.height + 12}
                     rx={12}
                     ry={12}
                   >
@@ -1802,15 +1799,15 @@ export function DiagramCanvas({
                 ) : null}
                 <text
                   className="omar-team-name"
-                  x={container.box.x + 2}
-                  y={container.box.y - TITLE_BAND + 12}
+                  x={container.box.x + 14}
+                  y={container.box.y + 20}
                 >
                   {container.name}
                 </text>
                 <text
                   className="omar-team-kind"
-                  x={container.box.x + 2}
-                  y={container.box.y - TITLE_BAND + 25}
+                  x={container.box.x + 14}
+                  y={container.box.y + 33}
                 >
                   {/* An instance is drawn as itself; the team it came from is
                       the subtitle, so two instances of one team read apart. */}
@@ -1965,7 +1962,8 @@ export function DiagramCanvas({
                   {reaction.ports.map((port) => (
                     <polygon
                       key={port.id}
-                      className="omar-port omar-card-port"
+                      className={`omar-port omar-card-port ${port.side}`}
+                      data-port={port.id}
                       points={portTriangle({
                         x: port.side === "in" ? 0 : reaction.box.width,
                         y: port.y,

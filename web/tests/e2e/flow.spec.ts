@@ -2147,32 +2147,45 @@ test("every edge at a task card ends on that card's own triangle", async ({ page
         const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
         return { x: point.x, y: point.y };
       };
-      // Each triangle's centre: its back edge is 5 units behind it.
-      const triangles = [...document.querySelectorAll<SVGPolygonElement>(".omar-card-port")].map(
-        (polygon) => {
-          const [a, , c] = [...polygon.points];
-          return screen(polygon, a.x + 5, (a.y + c.y) / 2);
-        },
-      );
       const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
       const found: string[] = [];
-      const used = new Map<number, number>();
+      const claimed = new Set<Element>();
       for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
+        // `trigger::<port>::<task>` arrives at the task's left side;
+        // `effect::<task>::<port>` leaves from its right.
         const id = path.getAttribute("data-id")!;
         const trigger = path.classList.contains("trigger");
+        const [, a, b] = id.split("::");
+        const task = trigger ? b : a;
+        const side = trigger ? "in" : "out";
+        const triangle = document.querySelector<SVGPolygonElement>(
+          `.omar-card-port[data-port="card-${side}::${CSS.escape(id)}"]`,
+        );
+        if (!triangle) {
+          found.push(`${id}: no triangle`);
+          continue;
+        }
+        claimed.add(triangle);
+        const card = triangle.closest(".omar-reaction");
+        if (card?.getAttribute("data-component") !== task || !triangle.classList.contains(side)) {
+          found.push(`${id}: triangle is on ${card?.getAttribute("data-component")}, not ${side} of ${task}`);
+          continue;
+        }
+        // The triangle's centre: its back edge is 5 units behind it.
+        const [p, , q] = [...triangle.points];
+        const centre = screen(triangle, p.x + 5, (p.y + q.y) / 2);
         const length = path.getTotalLength();
         const raw = path.getPointAtLength(trigger ? length : 0);
         const end = screen(path, raw.x, raw.y);
         // Ends are pulled back from the glyph by a few units, along the line.
-        const hit = triangles.findIndex(
-          (t) => Math.abs(t.y - end.y) <= 1.5 && Math.abs(t.x - end.x) <= 11 * scale,
-        );
-        if (hit < 0) found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)} on no triangle`);
-        else used.set(hit, (used.get(hit) ?? 0) + 1);
+        if (Math.abs(centre.y - end.y) > 1.5 || Math.abs(centre.x - end.x) > 11 * scale) {
+          found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)}, triangle at ${centre.x.toFixed(1)},${centre.y.toFixed(1)}`);
+        }
       }
-      triangles.forEach((_, index) => {
-        if (used.get(index) !== 1) found.push(`triangle ${index} has ${used.get(index) ?? 0} lines`);
-      });
+      // And no triangle that no line uses.
+      for (const triangle of document.querySelectorAll(".omar-card-port")) {
+        if (!claimed.has(triangle)) found.push(`${triangle.getAttribute("data-port")}: no line`);
+      }
       return found;
     });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
