@@ -1618,13 +1618,16 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     {
         // Workspace reads expose host files; editor launch grants shell access.
         // Reject cross-site requests, including simple POSTs, rather than only
-        // withholding CORS headers after executing the operation.
+        // withholding CORS headers after executing the operation. The view
+        // port is public by design and answers its own Host; it gets here
+        // only to read the workflow (`view_refusal` already turned the rest away).
         let local_hosts = [
             context.address.to_string(),
             format!("localhost:{}", context.address.port()),
         ];
-        if !host.as_ref().is_some_and(|h| local_hosts.contains(h))
-            || (origin_header.is_some() && origin.is_none())
+        if access == Access::Full
+            && (!host.as_ref().is_some_and(|h| local_hosts.contains(h))
+                || (origin_header.is_some() && origin.is_none()))
         {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
@@ -2240,9 +2243,12 @@ fn attach_terminal(
             return write_json(&mut stream, 400, &json!({"error": error.to_string()}), None)
         }
     };
-    // A viewer's geometry is ignored: it must not reshape the operator's window.
+    // A viewer fits the window to its screen like an operator does; only its
+    // keystrokes are dropped.
     let attachment = match (access, dimensions) {
-        (Access::View, _) => crate::terminal::Attachment::open_session_read_only(session),
+        (Access::View, dimensions) => {
+            crate::terminal::Attachment::open_session_read_only(session, dimensions)
+        }
         (Access::Full, Some(size)) => {
             crate::terminal::Attachment::open_session_sized(session, Some(size))
         }
@@ -2276,12 +2282,14 @@ fn attach_terminal(
 
 /// Why the view port refuses a request, if it does. Anything that is not a
 /// read, plus reads that hand out more than the view shows: host files and
-/// editors under `/v1/workspaces`, and a run's web-agent panel credentials.
+/// editors under `/v1/workspaces`, operator memory, and a run's web-agent
+/// panel credentials.
 fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
-    (method != "GET" || panel || workspaces || route == "/v1/workflows").then_some("read-only view")
+    (method != "GET" || panel || workspaces || route == "/v1/workflows" || route == "/v1/memory")
+        .then_some("read-only view")
 }
 
 /// Forward one read to a run's diagram server, which binds loopback only, and
@@ -2368,8 +2376,8 @@ fn relay_terminal(
     loop {
         // Keystrokes travelling to the agent.
         match socket.read() {
-            // A viewer's keystrokes and resizes go nowhere.
-            Ok(Message::Binary(_) | Message::Text(_)) if access == Access::View => {}
+            // A viewer's keystrokes go nowhere.
+            Ok(Message::Binary(_)) if access == Access::View => {}
             Ok(Message::Binary(bytes)) => attachment.write(&bytes)?,
             // Text is the control channel: the viewer says what shape it is and
             // the session reflows to match, the way a terminal does when its
@@ -2382,6 +2390,7 @@ fn relay_terminal(
                         json!({"cols": size.cols, "rows": size.client_rows()}).to_string(),
                     ));
                 }
+                Err(_) if access == Access::View => {}
                 Err(_) => attachment.write(text.as_bytes())?,
             },
             Ok(Message::Close(_)) => break,
@@ -8055,7 +8064,13 @@ while True:
             .expect("view port binds");
         assert!(request(server.address(), "GET", "/health", None).contains(r#""access":"full""#));
         assert!(request(view, "GET", "/health", None).contains(r#""access":"view""#));
-        for path in ["/v1/chats", "/v1/chat", "/v1/runs", "/v1/agent"] {
+        for path in [
+            "/v1/chats",
+            "/v1/chat",
+            "/v1/runs",
+            "/v1/agent",
+            "/v1/workflow",
+        ] {
             let response = request(view, "GET", path, None);
             assert!(response.contains(" 200 "), "{path}: {response}");
         }
@@ -8071,6 +8086,8 @@ while True:
             ("GET", "/v1/workspaces"),
             ("GET", "/v1/workspaces/w/preview"),
             ("GET", "/v1/runs/r/panel"),
+            ("POST", "/v1/workflow"),
+            ("GET", "/v1/memory"),
         ] {
             let response = request(view, method, path, Some("{}"));
             assert!(
@@ -8124,7 +8141,7 @@ while True:
     }
 
     #[test]
-    fn a_view_terminal_shows_the_screen_but_takes_no_keystrokes_or_resizes() {
+    fn a_view_terminal_fits_the_viewer_but_takes_no_keystrokes() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
             eprintln!("skipping: tmux is not installed");
             return;
@@ -8164,7 +8181,7 @@ while True:
         let (mut socket, _) = tungstenite::connect(handshake).expect("view terminal connects");
         let size: Value =
             serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(size["cols"], json!(120), "the viewer's geometry is ignored");
+        assert_eq!(size["cols"], json!(93), "the viewer's geometry is used");
 
         socket
             .send(tungstenite::Message::Binary(
@@ -8179,25 +8196,39 @@ while True:
         // The operator's own typing still shows up for the viewer.
         tmux(&["send-keys", "-t", &session, "echo omar-view-shown", "Enter"]);
         let mut seen = String::new();
+        let mut resized = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !seen.contains("omar-view-shown") && std::time::Instant::now() < deadline {
-            if let Ok(tungstenite::Message::Binary(bytes)) = socket.read() {
-                seen.push_str(&String::from_utf8_lossy(&bytes));
+        while !(seen.contains("omar-view-shown") && resized) && std::time::Instant::now() < deadline
+        {
+            match socket.read() {
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes))
+                }
+                Ok(tungstenite::Message::Text(text)) => {
+                    resized |= serde_json::from_str::<Value>(&text).unwrap()["cols"] == json!(50)
+                }
+                _ => {}
             }
         }
         let pane = tmux(&["capture-pane", "-p", "-t", &session]);
-        let window = crate::terminal::window_size(&session);
+        let attached = crate::terminal::window_size(&session).map(|size| size.cols);
+        // Leaving gives the window back its own size.
+        drop(socket);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut left = crate::terminal::window_size(&session).map(|size| size.cols);
+        while left.as_ref().ok() != Some(&120) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            left = crate::terminal::window_size(&session).map(|size| size.cols);
+        }
         tmux(&["kill-session", "-t", &session]);
         assert!(
             seen.contains("omar-view-shown"),
             "pane: {pane}\ngot: {seen}"
         );
         assert!(!pane.contains("omar-view-typed"), "a viewer typed: {pane}");
-        assert_eq!(
-            window.expect("window").cols,
-            120,
-            "a viewer resized the window"
-        );
+        assert!(resized, "the resize was not acknowledged");
+        assert_eq!(attached.expect("window"), 50, "the window fits the viewer");
+        assert_eq!(left.expect("window"), 120, "the window got its size back");
     }
 
     /// A WebSocket handshake for the terminal, with whatever Origin is given.

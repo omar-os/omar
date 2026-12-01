@@ -34,7 +34,7 @@ export function AgentTerminal({
   title?: string;
   /** What the footer says in place of the agent's, when `url` is given. */
   note?: ReactNode;
-  /** A view port drops keystrokes and resizes, so neither is sent. */
+  /** A view port drops keystrokes, so none are sent; it still fits the screen. */
   readOnly?: boolean;
   /** Its session ended, as a sign-in's does when its command finishes. */
   onEnded?: () => void;
@@ -82,7 +82,7 @@ export function AgentTerminal({
     let frame = 0;
 
     const tell = (cols: number, rows: number) => {
-      if (readOnly || socket.readyState !== WebSocket.OPEN) return;
+      if (socket.readyState !== WebSocket.OPEN) return;
       asked = { cols, rows };
       socket.send(JSON.stringify(asked));
     };
