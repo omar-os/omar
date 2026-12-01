@@ -37,9 +37,27 @@ jobs:
         run: |
           git clean -ffdx -e target
           echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+      # The runner's Docker sign-in lapses. With a Docker access token in the
+      # repo secrets (SBX_DOCKER_USERNAME, SBX_DOCKER_TOKEN) this signs in
+      # again by itself; without one it says which check failed and how.
       - name: Check Docker Sandboxes
+        env:
+          DOCKER_USERNAME: ${{ secrets.SBX_DOCKER_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.SBX_DOCKER_TOKEN }}
         run: |
-          sbx diagnose --json | jq -e '[.checks[] | select(.status == "fail")] | length == 0'
+          failing() {
+            sbx diagnose --json | jq -r '.checks[] | select(.status == "fail") | "\(.name): \(.message). \(.hint // "")"'
+          }
+          problems=$(failing)
+          if grep -q '^Authentication:' <<<"$problems" && [ -n "$DOCKER_TOKEN" ]; then
+            echo "Docker sign-in lapsed; signing in with SBX_DOCKER_TOKEN"
+            printf '%s' "$DOCKER_TOKEN" | sbx login --username "$DOCKER_USERNAME" --password-stdin
+            problems=$(failing)
+          fi
+          if [ -n "$problems" ]; then
+            while IFS= read -r problem; do echo "::error title=sbx diagnose::$problem"; done <<<"$problems"
+            exit 1
+          fi
           sbx policy ls | grep -q '^default-deny-all '
       - name: Build
         run: cargo build -p omar

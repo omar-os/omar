@@ -2,7 +2,9 @@
 # Register this machine as the `omar-sandbox` self-hosted runner that
 # .github/workflows/sandbox-live.yml runs on, as a systemd service.
 #
-# Needs: KVM, `sbx login` done as this user, `gh` logged in as a repo admin,
+# Needs: KVM, `sbx login` done as this user (or repo secrets SBX_DOCKER_USERNAME
+# and SBX_DOCKER_TOKEN, a Docker access token, which Sandbox Live signs in with
+# when the sign-in lapses), `gh` logged in as a repo admin,
 # sudo, and sbx's global policy deny-all (it applies to every local sandbox,
 # so this does not change it). Idempotent: an existing registration is left.
 set -euo pipefail
