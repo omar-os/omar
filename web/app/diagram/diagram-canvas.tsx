@@ -105,6 +105,8 @@ const CANVAS_MARGIN = 28;
 const TITLE_BAND = 30;
 /** Least vertical gap between two ports on the same side. */
 const PORT_GAP = 16;
+/** The same, for the triangles on a task card's sides. */
+const CARD_PORT_GAP = 12;
 
 /** How long the view takes to settle when it is fitted. */
 const GLIDE_MS = 320;
@@ -178,6 +180,8 @@ type ReactionView = {
   within: number | null;
   /** Whether a web client answers this reaction rather than a spawned agent. */
   web: boolean;
+  /** Its triangles, one per trigger (left side) and per effect (right side), as heights on the card. */
+  ports: { id: string; side: "in" | "out"; y: number }[];
 };
 
 type EdgeView = {
@@ -648,6 +652,20 @@ function shortSandbox(name: string): string {
   return id.split("-")[0] || id;
 }
 
+/**
+ * A task card's own port for one of its edges: the triangle a trigger arrives
+ * at, or the one an effect leaves from. One per edge, so a task that reads
+ * three ports shows three triangles and each line ends on its own, rather than
+ * every line converging on one dot in the middle of the card.
+ */
+function cardIn(edgeId: string): string {
+  return `card-in::${edgeId}`;
+}
+
+function cardOut(edgeId: string): string {
+  return `card-out::${edgeId}`;
+}
+
 function localName(name: string, instance: string): string {
   const prefix = `${instance}.`;
   return instance && name.startsWith(prefix) ? name.slice(prefix.length) : name;
@@ -720,6 +738,7 @@ async function runElk(
     }
     return deepest;
   };
+  const reactionIds = new Set(snapshot.reactions.map((reaction) => reaction.id));
   const edgesFor = (container: string | null) =>
     snapshot.edges
       .filter(
@@ -729,8 +748,9 @@ async function runElk(
       )
       .map((edge) => ({
         id: edge.id,
-        sources: [edge.source],
-        targets: [edge.target],
+        // An edge at a task card ends on that card's own port for it.
+        sources: [reactionIds.has(edge.source) ? cardOut(edge.id) : edge.source],
+        targets: [reactionIds.has(edge.target) ? cardIn(edge.id) : edge.target],
       }));
 
   // A container's children are its own nodes plus the containers it holds.
@@ -819,14 +839,38 @@ async function runElk(
             width: ACTION_SIZE.width,
             height: ACTION_SIZE.height,
           })),
-          ...reactions.map((reaction) => ({
-            id: reaction.id,
-            width: reactionWidth(
+          ...reactions.map((reaction) => {
+            const width = reactionWidth(
               labels.get(reaction.id) ?? { name: reaction.name, meta: "" },
               reaction.within,
-            ),
-            height: REACTION_SIZE.height,
-          })),
+            );
+            const ins = snapshot.edges.filter((edge) => edge.target === reaction.id);
+            const outs = snapshot.edges.filter((edge) => edge.source === reaction.id);
+            const port = (id: string, side: string) => ({
+              id,
+              width: PORT_SIZE.width,
+              height: PORT_SIZE.height,
+              layoutOptions: { "elk.port.side": side },
+            });
+            return {
+              id: reaction.id,
+              width,
+              height: REACTION_SIZE.height,
+              layoutOptions: {
+                // ELK orders each side's ports to keep lines from crossing.
+                "elk.portConstraints": "FIXED_SIDE",
+                "elk.spacing.portPort": `${CARD_PORT_GAP}`,
+                // A task with many ports grows taller rather than stacking
+                // its triangles past the card's edge.
+                "elk.nodeSize.constraints": "[PORTS, MINIMUM_SIZE]",
+                "elk.nodeSize.minimum": `(${width},${REACTION_SIZE.height})`,
+              },
+              ports: [
+                ...ins.map((edge) => port(cardIn(edge.id), "WEST")),
+                ...outs.map((edge) => port(cardOut(edge.id), "EAST")),
+              ],
+            };
+          }),
           ...childrenOf(container.id),
         ],
         edges: edgesFor(container.id),
@@ -921,6 +965,29 @@ function buildLayout(
     };
   });
 
+  // A card's triangles sit on its border, the way a container's ports sit on
+  // the container's: x snapped onto the side, y where ELK routed the line to.
+  const cardCenters = new Map<string, Point>();
+  const cardPorts = new Map<string, ReactionView["ports"]>();
+  for (const edge of snapshot.edges) {
+    for (const [id, reaction, side] of [
+      [cardIn(edge.id), edge.target, "in"],
+      [cardOut(edge.id), edge.source, "out"],
+    ] as const) {
+      const port = portBoxes.get(id);
+      const card = nodeBoxes.get(reaction);
+      if (!port || !card) continue;
+      const center = {
+        x: side === "in" ? card.x : card.x + card.width,
+        y: port.y + port.height / 2,
+      };
+      cardCenters.set(id, center);
+      const list = cardPorts.get(reaction) ?? [];
+      list.push({ id, side, y: center.y - card.y });
+      cardPorts.set(reaction, list);
+    }
+  }
+
   const labels = reactionLabels(snapshot);
   const web = webAgents(snapshot);
   // Numbered within each team instance, in declaration order: the card says
@@ -949,6 +1016,7 @@ function buildLayout(
       agent: componentName(reaction.agent),
       within: reaction.within,
       web: web.has(reaction.agent),
+      ports: cardPorts.get(reaction.id) ?? [],
     };
   });
 
@@ -967,9 +1035,13 @@ function buildLayout(
    * of its source and arrive at the left of its target, wrapping under the row
    * rather than doubling back through it with a leftward arrowhead.
    */
-  const wrapRoute = (from: Box, to: Box, lane: number): Point[] => {
-    const start = { x: from.x + from.width, y: from.y + from.height / 2 };
-    const end = { x: to.x, y: to.y + to.height / 2 };
+  const wrapRoute = (
+    from: Box,
+    to: Box,
+    lane: number,
+    start: Point = { x: from.x + from.width, y: from.y + from.height / 2 },
+    end: Point = { x: to.x, y: to.y + to.height / 2 },
+  ): Point[] => {
     const exit = start.x + WRAP_STUB;
     const entry = end.x - WRAP_STUB;
     return [
@@ -1044,8 +1116,10 @@ function buildLayout(
     const points = edgePoints.get(edge.id);
     if (!points || points.length < 2) return [];
     let routed = points.map((point) => ({ ...point }));
-    const sourcePort = portCenters.get(edge.source);
-    const targetPort = portCenters.get(edge.target);
+    // Either end may be a container's port or a task card's triangle; both
+    // are points the line has to reach exactly.
+    const sourcePort = portCenters.get(edge.source) ?? cardCenters.get(cardOut(edge.id));
+    const targetPort = portCenters.get(edge.target) ?? cardCenters.get(cardIn(edge.id));
     if (sourcePort) routed[0] = { ...sourcePort };
     if (targetPort) routed[routed.length - 1] = { ...targetPort };
 
@@ -1085,7 +1159,7 @@ function buildLayout(
       if (owner) {
         deepestLane.set(owner, Math.max(deepestLane.get(owner) ?? lane, lane));
       }
-      routed = wrapRoute(from, to, lane);
+      routed = wrapRoute(from, to, lane, sourcePort, targetPort);
     }
 
     const start = sourcePort ? 8 : 0;
@@ -1888,8 +1962,16 @@ export function DiagramCanvas({
                   <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}`}</title>
                   <rect className="omar-reaction-body" width={reaction.box.width} height={reaction.box.height} rx={9} />
                   <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - 9}`} />
-                  <circle className="node-connection" cx={0} cy={reaction.box.height / 2} r={4} />
-                  <circle className="node-connection" cx={reaction.box.width} cy={reaction.box.height / 2} r={4} />
+                  {reaction.ports.map((port) => (
+                    <polygon
+                      key={port.id}
+                      className="omar-port omar-card-port"
+                      points={portTriangle({
+                        x: port.side === "in" ? 0 : reaction.box.width,
+                        y: port.y,
+                      })}
+                    />
+                  ))}
                   <rect
                     className="omar-reaction-badge"
                     x={17}

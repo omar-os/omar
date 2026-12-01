@@ -2131,37 +2131,56 @@ test("a program wider than the panel still fits in it", async ({ page }) => {
   expect(scene.height).toBeLessThanOrEqual(panel.height + 1);
 });
 
-test("an edge into a reaction actually reaches it", async ({ page }) => {
-  // Reserving the title band on the border moved the ports but not the
-  // children ELK routes to, so edges ran past the chevrons at the ports'
-  // height and the chevrons read as unconnected.
+test("every edge at a task card ends on that card's own triangle", async ({ page }) => {
+  // A card used to have one dot per side and every line converged on its
+  // border near it, so three inputs read as one. Now each trigger and each
+  // effect has its own triangle, and its line has to land on it.
   await showFanIn(page);
+  await expect(page.locator(".omar-card-port").first()).toBeVisible();
 
-  const reactions = await page.locator(".omar-reaction").all();
-  expect(reactions.length).toBeGreaterThan(5);
-  // Shapes are placed by a transform that transitions, so a chevron and the
-  // edges into it can be sampled mid-flight and read as a few pixels apart.
-  // Poll until they agree: the transition is 320ms, and a real regression
-  // never converges.
-  const strays = async () => {
-    const found: string[] = [];
-    for (const reaction of reactions) {
-      const id = await reaction.getAttribute("data-component");
-      const box = (await reaction.boundingBox())!;
-      const edges = page.locator(`[data-id$="${id}"]`);
-      if ((await edges.count()) === 0) found.push(`${id}: no edge`);
-      for (const edge of await edges.all()) {
-        const line = (await edge.boundingBox())!;
-        // The edge has to arrive within the chevron's own band, not above or
-        // below it.
-        const above = line.y + line.height < box.y - 2;
-        const below = line.y > box.y + box.height + 2;
-        if (above || below) found.push(`${id}: edge at ${line.y.toFixed(1)} misses band ${box.y.toFixed(1)}..${(box.y + box.height).toFixed(1)}`);
+  // Shapes are placed by a transform that transitions, so a triangle and its
+  // line can be sampled mid-flight and read as a few pixels apart. Poll until
+  // they agree: the transition is 320ms, and a real regression never converges.
+  const strays = () =>
+    page.evaluate(() => {
+      const screen = (element: SVGGraphicsElement, x: number, y: number) => {
+        const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
+        return { x: point.x, y: point.y };
+      };
+      // Each triangle's centre: its back edge is 5 units behind it.
+      const triangles = [...document.querySelectorAll<SVGPolygonElement>(".omar-card-port")].map(
+        (polygon) => {
+          const [a, , c] = [...polygon.points];
+          return screen(polygon, a.x + 5, (a.y + c.y) / 2);
+        },
+      );
+      const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
+      const found: string[] = [];
+      const used = new Map<number, number>();
+      for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
+        const id = path.getAttribute("data-id")!;
+        const trigger = path.classList.contains("trigger");
+        const length = path.getTotalLength();
+        const raw = path.getPointAtLength(trigger ? length : 0);
+        const end = screen(path, raw.x, raw.y);
+        // Ends are pulled back from the glyph by a few units, along the line.
+        const hit = triangles.findIndex(
+          (t) => Math.abs(t.y - end.y) <= 1.5 && Math.abs(t.x - end.x) <= 11 * scale,
+        );
+        if (hit < 0) found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)} on no triangle`);
+        else used.set(hit, (used.get(hit) ?? 0) + 1);
       }
-    }
-    return found;
-  };
+      triangles.forEach((_, index) => {
+        if (used.get(index) !== 1) found.push(`triangle ${index} has ${used.get(index) ?? 0} lines`);
+      });
+      return found;
+    });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
+
+  // One triangle per trigger and per effect: the fan-in's last task reads
+  // several ports, so its card shows several on its left.
+  const triggers = await page.locator(".omar-edge.trigger, .omar-edge.effect").count();
+  await expect(page.locator(".omar-card-port")).toHaveCount(triggers);
 });
 
 test("the timeline projects a program before anything is deployed", async ({
