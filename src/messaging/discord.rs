@@ -32,13 +32,18 @@ fn id(value: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A user's message: a default one (0), or a reply made with Discord's Reply action (19).
+fn is_message(event: &Value) -> bool {
+    matches!(event["type"].as_u64(), Some(0 | 19))
+}
+
 pub(super) fn normalize(
     event: &Value,
     bot: &str,
     channels: &HashMap<String, String>,
 ) -> Option<Incoming> {
     if event.get("guild_id").is_some()
-        || event["type"] != 0
+        || !is_message(event)
         || event["author"]["bot"] == true
         || event.get("webhook_id").is_some()
     {
@@ -574,7 +579,11 @@ pub async fn run(mut config: Config) -> Result<()> {
             api: api.clone(),
             seen: Arc::new(Mutex::new(HashMap::new())),
         });
+    let mut tasks = JoinSet::new();
+    let (ordered, dispatcher) = gateway::ordered_queue();
+    tasks.spawn(dispatcher);
     let identity = Identity {
+        ordered,
         server,
         bot: config.account_id.clone(),
         token: api.token.clone(),
@@ -583,7 +592,6 @@ pub async fn run(mut config: Config) -> Result<()> {
     };
     let gateway = Arc::new(Gateway::new(config, runtime, SharedApi(api)));
     let mut session = Session::default();
-    let mut tasks = JoinSet::new();
     let (mut stop, signal) = super::shutdown_signal();
     let mut delay = 5;
     let result = async {

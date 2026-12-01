@@ -226,11 +226,15 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
                 None => !c.allowed_conversations.contains(&d.conversation_id),
             })
     }
+    /// Read-only commands answer at once, without waiting for a turn.
+    pub fn bypasses_queue(message: &Incoming) -> bool {
+        !message.plain_text && matches!(message.command.as_str(), "list" | "help")
+    }
     pub async fn handle_queued(&self, message: Incoming) {
         if !self.authorized(&message) {
             return;
         }
-        if !message.plain_text && matches!(message.command.as_str(), "list" | "help") {
+        if Self::bypasses_queue(&message) {
             return self.handle(message).await;
         }
         let _turn = self.queue.lock().await;

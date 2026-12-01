@@ -2,10 +2,11 @@
 use super::{acknowledge_interaction, normalize, normalize_interaction, server, DIRECT_MESSAGES};
 use crate::messaging::{Gateway, Messenger};
 use anyhow::{ensure, Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::BoxFuture, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -77,7 +78,49 @@ pub(super) fn close_action(code: u16) -> Reconnect {
     }
 }
 
+/// Events that take turns, admitted in the order Discord sent them.
+const ORDERED_CAPACITY: usize = 64;
+type Job = BoxFuture<'static, ()>;
+
+/// One queue for the whole run, across reconnects: a single worker routes
+/// and runs each job in turn, so a later event (a Run click) never overtakes
+/// an earlier one in the same thread (the message that invalidates it).
+/// Turns are serialized by the Gateway anyway, so this costs no concurrency.
+pub(super) fn ordered_queue() -> (mpsc::Sender<Job>, impl std::future::Future<Output = ()>) {
+    let (sender, mut jobs) = mpsc::channel::<Job>(ORDERED_CAPACITY);
+    (sender, async move {
+        while let Some(job) = jobs.recv().await {
+            job.await;
+        }
+    })
+}
+
+/// Acknowledge an interaction off the socket loop, bounded by the callback's
+/// own timeout. The job awaits the result: nothing runs unacknowledged.
+fn acknowledge(tasks: &mut JoinSet<()>, base: &str, event: &Value) -> oneshot::Receiver<bool> {
+    let (done, acknowledged) = oneshot::channel();
+    let (base, event) = (base.to_owned(), event.clone());
+    tasks.spawn(async move {
+        let _ = done.send(acknowledge_interaction(&base, &event).await.is_ok());
+    });
+    acknowledged
+}
+
+/// Run a message in its turn; read-only commands do not hold up the queue.
+async fn take_turn<R, M>(gateway: Arc<Gateway<R, M>>, message: crate::messaging::Incoming)
+where
+    R: super::super::runtime::Runtime + 'static,
+    M: Messenger + 'static,
+{
+    if Gateway::<R, M>::bypasses_queue(&message) {
+        tokio::spawn(async move { gateway.handle_queued(message).await });
+    } else {
+        gateway.handle_queued(message).await;
+    }
+}
+
 pub(super) struct Identity {
+    pub(super) ordered: mpsc::Sender<Job>,
     pub(super) token: String,
     pub(super) bot: String,
     pub(super) channels: HashMap<String, String>,
@@ -179,28 +222,41 @@ where
                                 Some("INTERACTION_CREATE" | "MESSAGE_CREATE") if event["d"].get("guild_id").is_some() => {
                                     if let Some(router) = &identity.server {
                                         let interaction = event["t"] == "INTERACTION_CREATE";
-                                        if tasks.len() < 64 && router.accepts(&event["d"], interaction) {
-                                            if interaction && acknowledge_interaction(&identity.callback_base, &event["d"]).await.is_err() { continue; }
+                                        if tasks.len() < 64 && identity.ordered.capacity() > 0 && router.accepts(&event["d"], interaction) {
+                                            let acknowledged = interaction.then(|| acknowledge(tasks, &identity.callback_base, &event["d"]));
                                             let router=router.clone(); let event=event["d"].clone();
                                             let gateway=gateway.clone();
-                                            tasks.spawn(async move {
+                                            // Admitted now, in dispatch order; routed and run in turn.
+                                            let _ = identity.ordered.try_send(Box::pin(async move {
+                                                if let Some(acknowledged) = acknowledged {
+                                                    if acknowledged.await != Ok(true) { return; }
+                                                }
                                                 match router.route(&event, interaction).await {
-                                                    Ok(Some(message)) => gateway.handle_queued(message).await,
+                                                    Ok(Some(message)) => take_turn(gateway, message).await,
                                                     Ok(None) => {},
                                                     Err(_) => eprintln!("Discord server routing failed; no request was retried."),
                                                 }
-                                            });
+                                            }));
                                         }
                                     }
                                 },
                                 Some("INTERACTION_CREATE") => if let Some(message) = normalize_interaction(&event["d"], &identity.bot, &identity.channels) {
-                                    if tasks.len()<64 && acknowledge_interaction(&identity.callback_base,&event["d"]).await.is_ok() {
-                                        let gateway=gateway.clone(); let queued=identity.server.is_some(); tasks.spawn(async move { if queued { gateway.handle_queued(message).await; } else { gateway.handle(message).await; } });
+                                    if tasks.len() < 64 && identity.ordered.capacity() > 0 {
+                                        let acknowledged = acknowledge(tasks, &identity.callback_base, &event["d"]);
+                                        let gateway = gateway.clone();
+                                        if identity.server.is_some() {
+                                            let _ = identity.ordered.try_send(Box::pin(async move { if acknowledged.await == Ok(true) { take_turn(gateway, message).await; } }));
+                                        } else {
+                                            tasks.spawn(async move { if acknowledged.await == Ok(true) { gateway.handle(message).await; } });
+                                        }
                                     }
                                 },
                                 Some("MESSAGE_CREATE") => if let Some(message) = normalize(&event["d"], &identity.bot, &identity.channels) {
                                     // Bound task creation; retained gateway state survives reconnects.
-                                    if tasks.len() < 64 { let gateway = gateway.clone(); let queued=identity.server.is_some(); tasks.spawn(async move { if queued { gateway.handle_queued(message).await; } else { gateway.handle(message).await; } }); }
+                                    if tasks.len() < 64 && identity.ordered.capacity() > 0 {
+                                        let gateway = gateway.clone();
+                                        if identity.server.is_some() { let _ = identity.ordered.try_send(Box::pin(take_turn(gateway, message))); } else { tasks.spawn(async move { gateway.handle(message).await; }); }
+                                    }
                                 },
                                 _ => {}
                             },

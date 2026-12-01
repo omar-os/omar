@@ -25,7 +25,7 @@ impl ServerRouter {
             && if interaction {
                 event["application_id"] == self.bot && matches!(event["type"].as_u64(), Some(2 | 3))
             } else {
-                event["type"] == 0
+                is_message(event)
                     && event["content"].as_str().is_some_and(|text| {
                         text.contains(&format!("<@{}>", self.bot))
                             || text.contains(&format!("<@!{}>", self.bot))
@@ -189,6 +189,9 @@ mod tests {
         };
         let mut event = json!({"guild_id":"111","type":0,"channel_id":"456","author":{"id":"123"},"content":"<@999> hello"});
         assert!(router.accepts(&event, false));
+        event["type"] = json!(19);
+        assert!(router.accepts(&event, false), "a reply mentioning the bot");
+        event["type"] = json!(0);
         event["content"] = json!("ordinary discussion");
         assert!(!router.accepts(&event, false));
         event["content"] = json!("<@999> hello");

@@ -2,6 +2,12 @@ use super::*;
 use crate::messaging::tests::{fixture, FakeMessenger, FakeRuntime};
 use std::sync::atomic::Ordering;
 
+fn ordered() -> tokio::sync::mpsc::Sender<futures_util::future::BoxFuture<'static, ()>> {
+    let (ordered, dispatcher) = gateway::ordered_queue();
+    tokio::spawn(dispatcher);
+    ordered
+}
+
 fn channels() -> HashMap<String, String> {
     HashMap::from([("123".into(), "456".into())])
 }
@@ -22,6 +28,13 @@ fn only_verified_one_to_one_dm_messages_are_normalized() {
     let message = normalize(&event("  list \n"), "999", &channels()).unwrap();
     assert_eq!(message.command, "list");
     assert_eq!(message.destination.thread_id.as_deref(), Some("789"));
+    // A reply made with Discord's Reply action is type 19, and is a message too.
+    let mut reply = event("change the plan");
+    reply["type"] = json!(19);
+    assert_eq!(
+        normalize(&reply, "999", &channels()).unwrap().command,
+        "change the plan"
+    );
     for (field, value) in [
         ("guild_id", json!("111")),
         ("guild_id", Value::Null),
@@ -229,6 +242,7 @@ async fn gateway_heartbeats_during_work_and_resumes_without_duplicate_execution(
     ));
     let (callback_base, callback_server) = interaction_fixture(3).await;
     let identity = Identity {
+        ordered: ordered(),
         server: None,
         token: "fixture-token".into(),
         bot: "999".into(),
@@ -343,6 +357,7 @@ async fn missing_heartbeat_ack_and_authentication_close_end_the_session() {
         FakeMessenger::default(),
     ));
     let identity = Identity {
+        ordered: ordered(),
         server: None,
         token: "fixture-token".into(),
         bot: "999".into(),
@@ -574,6 +589,13 @@ fn slash_routes_only_the_verified_owner_and_valid_options() {
             .command,
         "run web-News-1"
     );
+    // A reply made with Discord's Reply action is type 19, and is a message too.
+    let mut reply = event("change the plan");
+    reply["type"] = json!(19);
+    assert_eq!(
+        normalize(&reply, "999", &channels()).unwrap().command,
+        "change the plan"
+    );
     for (field, value) in [
         ("guild_id", json!("111")),
         ("application_id", json!("998")),
@@ -706,6 +728,14 @@ fn run_slash_event() -> Value {
 }
 
 async fn interaction_fixture(count: usize) -> (String, tokio::task::JoinHandle<()>) {
+    slow_interaction_fixture(count, Duration::ZERO).await
+}
+
+/// Discord's callback endpoint, answering each acknowledgement after `delay`.
+async fn slow_interaction_fixture(
+    count: usize,
+    delay: Duration,
+) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -731,6 +761,7 @@ async fn interaction_fixture(count: usize) -> (String, tokio::task::JoinHandle<(
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["type"], 4);
+            tokio::time::sleep(delay).await;
             stream
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
@@ -911,6 +942,7 @@ async fn server_socket_queues_two_users_runs_while_keeping_gateway_responsive() 
     ));
     let (callback_base, callbacks) = interaction_fixture(2).await;
     let identity = Identity {
+        ordered: ordered(),
         token: "fixture".into(),
         bot: "999".into(),
         channels: channels(),
@@ -979,4 +1011,171 @@ async fn server_socket_queues_two_users_runs_while_keeping_gateway_responsive() 
         .iter()
         .all(|(d, _)| d.conversation_id == "789"));
     assert_eq!(gateway.runtime.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn slow_interaction_acknowledgement_never_holds_up_the_heartbeat() {
+    let gateway = Arc::new(Gateway::new(
+        config(),
+        FakeRuntime::default(),
+        FakeMessenger::default(),
+    ));
+    let (callback_base, callbacks) = slow_interaction_fixture(1, Duration::from_millis(1900)).await;
+    let identity = Identity {
+        ordered: ordered(),
+        server: None,
+        token: "fixture-token".into(),
+        bot: "999".into(),
+        channels: channels(),
+        callback_base,
+    };
+    let mut session = Session::default();
+    let mut tasks = JoinSet::new();
+    let (client, mut server) = sockets().await;
+    let peer = async {
+        send_event(
+            &mut server,
+            json!({"op":10,"d":{"heartbeat_interval":1000}}),
+        )
+        .await;
+        assert_eq!(read_event(&mut server).await["op"], 2);
+        send_event(&mut server,json!({"op":0,"s":1,"t":"READY","d":{"user":{"id":"999"},"session_id":"session","resume_gateway_url":"wss://gateway.discord.gg"}})).await;
+        send_event(
+            &mut server,
+            json!({"op":0,"s":2,"t":"INTERACTION_CREATE","d":run_slash_event()}),
+        )
+        .await;
+        // Heartbeats come every second; the callback takes 1.9 seconds.
+        for _ in 0..2 {
+            let heartbeat = timeout(Duration::from_millis(1500), read_event(&mut server))
+                .await
+                .expect("the heartbeat waited on the interaction callback");
+            assert_eq!(heartbeat["op"], 1);
+            send_event(&mut server, json!({"op":11})).await;
+        }
+        timeout(Duration::from_secs(3), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the acknowledged run never started");
+        send_event(&mut server, json!({"op":7})).await;
+    };
+    let (result, _) = tokio::join!(
+        socket_loop(client, &identity, &mut session, gateway.clone(), &mut tasks),
+        peer
+    );
+    assert!(matches!(result.unwrap(), Reconnect::Resume));
+    callbacks.await.unwrap();
+}
+
+#[tokio::test]
+async fn server_events_take_turns_in_dispatch_order_even_when_routing_is_slower() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Discord's API. The earlier event, a top-level mention, needs two calls
+    // (look up the channel, open a thread); the Run click after it needs one.
+    // API calls take turns, so the click's lookup lands between the two.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut api = DiscordApi::new("fixture".into()).unwrap();
+    api.base = format!("http://{}", listener.local_addr().unwrap());
+    let http = tokio::spawn(async move {
+        let mut calls = vec![];
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            calls.push(tokio::spawn(async move {
+                let mut headers = vec![];
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    headers.push(byte[0]);
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                let body = if headers.starts_with("GET /channels/456 ") {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    json!({"id":"456","guild_id":"111","type":0})
+                } else if headers.starts_with("POST /channels/456/messages/1001/threads ") {
+                    json!({"id":"789","guild_id":"111","type":11,"parent_id":"456"})
+                } else {
+                    assert!(headers.starts_with("GET /channels/789 "), "{headers}");
+                    json!({"id":"789","guild_id":"111","type":11,"parent_id":"456"})
+                }
+                .to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }));
+        }
+        for call in calls {
+            call.await.unwrap();
+        }
+    });
+    let router = server_router(api);
+    let mut c = config();
+    c.discord_server = Some(router.config.clone());
+    let gateway = Arc::new(Gateway::new(
+        c,
+        FakeRuntime::default(),
+        FakeMessenger::default(),
+    ));
+    let (callback_base, callbacks) = interaction_fixture(1).await;
+    let identity = Identity {
+        ordered: ordered(),
+        token: "fixture".into(),
+        bot: "999".into(),
+        channels: channels(),
+        callback_base,
+        server: Some(router),
+    };
+    let (client, mut socket) = sockets().await;
+    let mut session = Session::default();
+    let mut tasks = JoinSet::new();
+    let peer = async {
+        send_event(
+            &mut socket,
+            json!({"op":10,"d":{"heartbeat_interval":1000}}),
+        )
+        .await;
+        read_event(&mut socket).await;
+        send_event(&mut socket,json!({"op":0,"s":1,"t":"READY","d":{"user":{"id":"999"},"session_id":"session","resume_gateway_url":"wss://gateway.discord.gg"}})).await;
+        // A request in the channel, then a Run click right after it.
+        let mut message = event("<@999> change the plan");
+        message["id"] = json!("1001");
+        message["guild_id"] = json!("111");
+        send_event(
+            &mut socket,
+            json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":message}),
+        )
+        .await;
+        let mut click = run_slash_event();
+        click["id"] = json!("1002");
+        click["guild_id"] = json!("111");
+        click["channel_id"] = json!("789");
+        click["member"] = json!({"user":{"id":"123"}});
+        click.as_object_mut().unwrap().remove("user");
+        send_event(
+            &mut socket,
+            json!({"op":0,"s":3,"t":"INTERACTION_CREATE","d":click}),
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        send_event(&mut socket, json!({"op":7})).await;
+    };
+    let (result, _) = tokio::join!(
+        socket_loop(client, &identity, &mut session, gateway.clone(), &mut tasks),
+        peer
+    );
+    assert!(matches!(result.unwrap(), Reconnect::Resume));
+    http.await.unwrap();
+    callbacks.await.unwrap();
+    let replies = gateway.messenger.replies.lock().unwrap();
+    assert!(
+        replies.first().unwrap().1.text.ends_with("change the plan"),
+        "the Run click overtook the earlier message: {:?}",
+        replies.iter().map(|(_, r)| &r.text).collect::<Vec<_>>()
+    );
 }
