@@ -30,3 +30,5 @@ junk/
 # breaks the build. Ignored so it cannot be swept in again by `git add -A`.
 
 __pycache__/
+# Local Discord routing contains operator-specific IDs and runtime addresses.
+/integrations/discord/config*.local.json
