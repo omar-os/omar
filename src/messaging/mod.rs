@@ -80,12 +80,14 @@ pub struct Incoming {
     pub plain_text: bool,
     pub destination: Destination,
 }
-/// Filled only after the Discord adapter verifies channel metadata with Discord.
+/// Filled only after the Discord adapter verifies channel metadata and role grants with Discord.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerContext {
     pub guild_id: String,
     pub parent_id: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 impl Incoming {
     fn assistant_scope(&self) -> String {
@@ -212,7 +214,6 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
         !(message.platform != c.platform
             || message.account_id != c.account_id
             || message.event_id.is_empty()
-            || !c.allowed_users.contains(&message.sender_id)
             || d.platform != c.platform
             || d.account_id != c.account_id
             || match &message.server_context {
@@ -221,9 +222,17 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
                         || !c.discord_server.as_ref().is_some_and(|server| {
                             server.guild_id == context.guild_id
                                 && server.channels.contains(&context.parent_id)
+                                && server.allows_member(
+                                    &c.allowed_users,
+                                    &message.sender_id,
+                                    &context.roles,
+                                )
                         })
                 }
-                None => !c.allowed_conversations.contains(&d.conversation_id),
+                None => {
+                    !c.allowed_users.contains(&message.sender_id)
+                        || !c.allowed_conversations.contains(&d.conversation_id)
+                }
             })
     }
     /// Read-only commands answer at once, without waiting for a turn.
@@ -533,7 +542,8 @@ pub enum Command {
     /// Connect approved Discord DMs and optional server channels; manage credentials
     ///
     /// Server access is opt-in in the JSON config: discordServer contains guildId
-    /// and channels (approved text channel IDs). allowedUsers applies to DMs and
+    /// and channels (approved text channel IDs). Optional allowedRoles grants
+    /// server access by role; allowedUsers continues to grant DMs and
     /// server messages. Mention the bot to start a thread or ask a follow-up;
     /// /list, /run, /help and /new-chat also work in servers. The bot needs View
     /// Channel, Send Messages, Create Public Threads, Send Messages in Threads,

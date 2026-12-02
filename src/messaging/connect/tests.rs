@@ -169,7 +169,7 @@ fn discord_setup_value() -> Value {
 #[test]
 fn discord_upgrade_prompts_for_server_and_additional_users_once_then_saves() {
     let mut value = discord_setup_value();
-    let mut answers = ["yes", "111", "456, 457,456", "124,123"].into_iter();
+    let mut answers = ["yes", "111", "456, 457,456", "124,123", "777,777"].into_iter();
     configure_discord(&mut value, |_| {
         Ok(answers.next().expect("unexpected prompt").into())
     })
@@ -177,7 +177,7 @@ fn discord_upgrade_prompts_for_server_and_additional_users_once_then_saves() {
     assert!(answers.next().is_none());
     assert_eq!(
         value["discordServer"],
-        json!({"guildId":"111","channels":["456","457"]})
+        json!({"guildId":"111","channels":["456","457"],"allowedRoles":["777"]})
     );
     assert_eq!(value["allowedUsers"], json!(["123", "124"]));
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +206,7 @@ fn discord_dm_only_choice_is_remembered_and_slack_never_prompts() {
 fn discord_partial_server_setup_only_asks_for_missing_values_and_preserves_ids() {
     let mut value = discord_setup_value();
     value["discordServer"] = json!({"guildId":"111"});
-    let mut answers = ["456", ""].into_iter();
+    let mut answers = ["456", "", ""].into_iter();
     configure_discord(&mut value, |label| {
         assert!(!label.contains("server ID"));
         Ok(answers.next().unwrap().into())
@@ -222,6 +222,8 @@ fn discord_cancelled_or_invalid_setup_never_changes_saved_candidate() {
         vec!["yes", "invalid"],
         vec!["yes", "111", ""],
         vec!["yes", "111", "456", "invalid"],
+        vec!["yes", "111", "456", "", "invalid"],
+        vec!["yes", "111", "456", "", "111"],
     ] {
         let mut value = discord_setup_value();
         let before = value.clone();
@@ -233,4 +235,18 @@ fn discord_cancelled_or_invalid_setup_never_changes_saved_candidate() {
     let before = value.clone();
     assert!(configure_discord(&mut value, |_| anyhow::bail!("cancelled")).is_err());
     assert_eq!(value, before);
+}
+
+#[test]
+fn existing_discord_server_prompts_only_for_roles_once() {
+    let mut value = discord_setup_value();
+    value["discordServer"] = json!({"guildId":"111","channels":["456"]});
+    configure_discord(&mut value, |label| {
+        assert!(label.contains("role IDs"));
+        Ok("777".into())
+    })
+    .unwrap();
+    assert_eq!(value["allowedUsers"], json!(["123"]));
+    assert_eq!(value["discordServer"]["allowedRoles"], json!(["777"]));
+    configure_discord(&mut value, |_| panic!("saved role setup must not prompt")).unwrap();
 }

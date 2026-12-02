@@ -20,7 +20,10 @@ impl ServerRouter {
         event["guild_id"] == self.config.guild_id
             && user["bot"] != true
             && event.get("webhook_id").is_none()
-            && id(&user["id"]).is_some_and(|sender| self.users.iter().any(|u| u == sender))
+            && id(&user["id"]).is_some_and(|sender| {
+                self.config
+                    .allows_member(&self.users, sender, &member_roles(&event["member"]))
+            })
             && id(&event["channel_id"]).is_some()
             && if interaction {
                 event["application_id"] == self.bot && matches!(event["type"].as_u64(), Some(2 | 3))
@@ -57,6 +60,28 @@ impl ServerRouter {
         }
         .context("Missing sender")?
         .to_owned();
+        // Routing runs at the request's turn, not event receipt. Never cache role
+        // grants: an operator may revoke a role while this request is queued.
+        let roles = if self.users.contains(&sender) {
+            Vec::new()
+        } else {
+            let member = self
+                .api
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/guilds/{}/members/{sender}", self.config.guild_id),
+                    None,
+                )
+                .await?;
+            let roles = member_roles(&member);
+            if member["user"]["id"] != sender
+                || member["user"]["bot"] == true
+                || !self.config.allows_member(&self.users, &sender, &roles)
+            {
+                return Ok(None);
+            }
+            roles
+        };
         if !interaction {
             normalized["content"] = json!(event["content"]
                 .as_str()
@@ -121,9 +146,19 @@ impl ServerRouter {
         message.server_context = Some(ServerContext {
             guild_id: self.config.guild_id.clone(),
             parent_id: parent,
+            roles,
         });
         Ok(Some(message))
     }
+}
+
+fn member_roles(member: &Value) -> Vec<String> {
+    member["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|role| id(role).map(str::to_owned))
+        .collect()
 }
 
 fn approved_parent(config: &DiscordServer, channel: &str, metadata: &Value) -> Option<String> {
@@ -149,6 +184,7 @@ mod tests {
         DiscordServer {
             guild_id: "111".into(),
             channels: vec!["456".into()],
+            allowed_roles: Vec::new(),
         }
     }
     #[test]
@@ -204,5 +240,41 @@ mod tests {
         assert!(router.accepts(&event, true));
         event["guild_id"] = json!("222");
         assert!(!router.accepts(&event, true));
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    #[test]
+    fn roles_admit_mentions_slash_and_buttons_but_not_bots_or_other_guilds() {
+        let router = ServerRouter {
+            config: DiscordServer {
+                guild_id: "111".into(),
+                channels: vec!["456".into()],
+                allowed_roles: vec!["777".into()],
+            },
+            users: vec![],
+            bot: "999".into(),
+            api: Arc::new(DiscordApi::new("fixture".into()).unwrap()),
+            seen: Default::default(),
+        };
+        for kind in [0, 2, 3] {
+            let mut event = json!({"guild_id":"111","channel_id":"456","application_id":"999",
+                "type":kind,"content":"<@999> hello","author":{"id":"123"},
+                "member":{"user":{"id":"123"},"roles":["777"]}});
+            assert!(router.accepts(&event, kind != 0));
+            for roles in [json!([]), json!(["778"]), Value::Null, json!([777])] {
+                event["member"]["roles"] = roles;
+                assert!(!router.accepts(&event, kind != 0));
+            }
+            event["member"]["roles"] = json!(["777"]);
+            event["guild_id"] = json!("222");
+            assert!(!router.accepts(&event, kind != 0));
+            event["guild_id"] = json!("111");
+            event["author"]["bot"] = json!(true);
+            event["member"]["user"]["bot"] = json!(true);
+            assert!(!router.accepts(&event, kind != 0));
+        }
     }
 }
