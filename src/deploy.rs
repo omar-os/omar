@@ -115,8 +115,13 @@ pub struct DeploymentRecord {
     /// Confirmed teardown, independent of whether tmux still has a server/socket.
     #[serde(default)]
     pub sessions_cleaned: bool,
-    /// Per-invocation timeout, which bounds a graceful stop.
+    /// Per-invocation termination timeout; 0 is never.
     pub timeout_seconds: u64,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried. Records from before retries had none and stopped at the
+    /// timeout, which was 300s by default.
+    #[serde(default = "default_retry_seconds")]
+    pub retry_seconds: u64,
     pub history: Vec<TransitionEvent>,
     /// The last value of every state variable, kept so a stopped run can be
     /// read back and, once there is a resume, continued.
@@ -150,7 +155,23 @@ fn read_launch_server<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn default_retry_seconds() -> u64 {
+    300
+}
+
 impl DeploymentRecord {
+    /// How long a graceful stop waits for the current tag to close: one
+    /// invocation's time, and some to spare. Without a termination timeout an
+    /// invocation is bounded by nothing, so the wait is one retry period, and
+    /// a stalled one is left for `omar kill`.
+    pub fn stop_wait_seconds(&self) -> u64 {
+        match self.timeout_seconds {
+            0 => self.retry_seconds,
+            timeout => timeout,
+        }
+        .saturating_add(120)
+    }
+
     pub fn create(team: &str, sessions: BTreeMap<String, String>, timeout_seconds: u64) -> Self {
         let now = now_unix();
         let named = std::env::var("OMAR_TMUX_SERVER")
@@ -182,6 +203,7 @@ impl DeploymentRecord {
             sandboxes: BTreeMap::new(),
             sandbox_template: None,
             timeout_seconds,
+            retry_seconds: default_retry_seconds(),
             history: vec![TransitionEvent {
                 state: DeploymentState::Created,
                 at: now,

@@ -3018,7 +3018,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await again.click();
   const dialog = page.getByRole("dialog", { name: /Run ReviewFlow again/ });
   await expect(dialog).toContainText("from the beginning");
-  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("3600");
+  // No limit by default: a stalled step is retried instead.
+  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("0");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(again).toBeFocused();
   const previous = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;
@@ -3027,10 +3028,13 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await expect(feedback).toBeVisible();
   await again.click();
   await dialog.getByLabel("Default step timeout").selectOption("7200");
+  await expect(dialog.getByLabel("Retry unanswered steps after")).toHaveValue("300");
+  await dialog.getByLabel("Retry unanswered steps after").selectOption("900");
   const admission = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/v1/runs"));
   await dialog.getByRole("button", { name: "Confirm deploy" }).click();
   const body = (await admission).postDataJSON();
   expect(body.timeout_seconds).toBe(7200);
+  expect(body.retry_seconds).toBe(900);
   expect(body.inputs["flow.request"]).toBe("Review the release plan");
   await expect(feedback).toBeVisible();
   const restarted = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;

@@ -88,8 +88,14 @@ pub struct StartOptions {
     pub inputs: Vec<String>,
     #[arg(long)]
     pub replace: bool,
-    #[arg(long, default_value_t = 300)]
+    /// Seconds an invocation may take before the run fails, unless the
+    /// program's `within` says otherwise. 0, the default, is never
+    #[arg(long, default_value_t = 0)]
     pub timeout_seconds: u64,
+    /// Seconds an agent may leave an invocation unanswered before it is
+    /// retried: the first time it is told again, after that it is restarted
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    pub retry_seconds: u64,
     #[arg(long)]
     pub fast: bool,
     /// Stay in the foreground until the run ends and print its final record.
@@ -1786,7 +1792,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 true => fs::canonicalize(t).map(|p| p.to_string_lossy().into_owned()),
                 false => Ok(t.clone()),
             }).transpose()?;
-            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"timeout_seconds":options.timeout_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
+            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"timeout_seconds":options.timeout_seconds,"retry_seconds":options.retry_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
             // A session made for a run that was never admitted goes with it.
             let discard = |error: anyhow::Error| {
                 if owned {

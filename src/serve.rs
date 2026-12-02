@@ -191,8 +191,13 @@ struct StartRunRequest {
     /// replaced rather than treated as a conflict.
     #[serde(default = "default_replace")]
     replace: bool,
-    #[serde(default = "default_timeout_seconds")]
+    /// Termination timeout per invocation; 0, the default, is never.
+    #[serde(default)]
     timeout_seconds: u64,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried.
+    #[serde(default = "default_retry_seconds")]
+    retry_seconds: u64,
     /// Run the logical clock as fast as the work allows. Per run rather than
     /// per daemon, so one client asking for a quick run does not change what
     /// a delay means for everyone else's.
@@ -221,7 +226,7 @@ fn default_replace() -> bool {
     true
 }
 
-fn default_timeout_seconds() -> u64 {
+fn default_retry_seconds() -> u64 {
     300
 }
 
@@ -4276,7 +4281,8 @@ fn spawn_run_thread(
     let context = context.clone();
     let run_id = run_id.to_string();
     let replace = request.replace;
-    let timeout = Duration::from_secs(request.timeout_seconds);
+    let timeout = topology::termination_timeout(request.timeout_seconds);
+    let retry = Duration::from_secs(request.retry_seconds.max(1));
     let pace = if request.fast {
         topology::Pace::Fast
     } else {
@@ -4303,6 +4309,7 @@ fn spawn_run_thread(
                 inputs: &inputs,
                 replace,
                 timeout,
+                retry,
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
@@ -5367,7 +5374,9 @@ fn spawn_resume_thread(
                 sandbox_template: None,
                 inputs: &[],
                 replace: true,
-                timeout: Duration::from_secs(default_timeout_seconds()),
+                // The paused run's recorded timeout and retry period win.
+                timeout: topology::NEVER,
+                retry: Duration::from_secs(default_retry_seconds()),
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),

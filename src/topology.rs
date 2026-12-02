@@ -1416,6 +1416,9 @@ struct InvocationRecord {
     /// The key of the worker attempt an agent that resets its conversation was started
     /// for. Only a call carrying it may answer; `None` for every other agent.
     attempt: Option<String>,
+    /// Set while a retry replaces the worker: no call may answer it, so the
+    /// old worker cannot slip an answer in before the new one has it.
+    restarting: bool,
 }
 
 /// One invocation waiting to be answered, as a panel needs to draw it.
@@ -1571,6 +1574,42 @@ impl InvocationRegistry {
         if let Ok(mut entries) = self.entries.lock() {
             entries.remove(task_id);
         }
+    }
+
+    /// A retry replaced the invocation's worker: what the old one buffered
+    /// is dropped, and only the new one's attempt may answer it.
+    /// Decided under the lock, so it is one or the other: an invocation
+    /// already answered keeps its answer and is not restarted (`false`);
+    /// otherwise no call may answer it until `restarted`.
+    fn restarting(&self, task_id: &u64) -> Result<bool> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        let entry = entries
+            .get_mut(task_id)
+            .with_context(|| format!("unknown task_id {task_id}"))?;
+        if entry.record.completed {
+            return Ok(false);
+        }
+        entry.record.restarting = true;
+        entry.record.writes.clear();
+        Ok(true)
+    }
+
+    fn restarted(&self, task_id: &u64, attempt: Option<String>) -> Result<()> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        let entry = entries
+            .get_mut(task_id)
+            .with_context(|| format!("unknown task_id {task_id}"))?;
+        if attempt.is_some() {
+            entry.record.attempt = attempt;
+        }
+        entry.record.restarting = false;
+        Ok(())
     }
 
     /// Whether this invocation has already been answered.
@@ -1981,6 +2020,12 @@ fn validate_invocation_owner(
     if invocation.team != team || invocation.agent != agent {
         bail!("invocation does not belong to this topology agent");
     }
+    if invocation.restarting {
+        bail!(
+            "invocation '{}' is being handed to a new worker",
+            invocation.id
+        );
+    }
     // An earlier worker of an agent with a `per` lifetime has the same name; only the
     // attempt tells it from the worker this invocation was started for.
     // The key is not echoed: the caller that lacks it must not learn it.
@@ -2282,6 +2327,20 @@ trait ReactionExecutor: Sync {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>>;
 }
 
+/// No termination timeout: an invocation may take as long as its agent
+/// needs, retried while it stalls. Far enough off to never arrive, near
+/// enough that adding it to an `Instant` cannot overflow.
+pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// The termination timeout `seconds` asks for, where 0 is never.
+pub fn termination_timeout(seconds: u64) -> Duration {
+    if seconds == 0 {
+        NEVER
+    } else {
+        Duration::from_secs(seconds)
+    }
+}
+
 /// What an expired deadline means, which the effect contract decides.
 ///
 /// A contract that writing nothing already satisfies is one the program said
@@ -2415,6 +2474,7 @@ fn invocation_record(team: &str, invocation: &InvocationSpec) -> Result<Invocati
         writes: BTreeMap::new(),
         completed: false,
         attempt: None,
+        restarting: false,
     })
 }
 
@@ -2423,6 +2483,14 @@ struct AgentReactionExecutor {
     team: String,
     registry: InvocationRegistry,
     timeout: Duration,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried: told again, and after that restarted. A stalled agent is
+    /// retried this often until `timeout`, or the invocation's own `within`.
+    retry: Duration,
+    /// Starts an agent without a lifetime again when a retry restarts it.
+    /// `None` where agents are started elsewhere, which only retells them.
+    launcher: Option<AgentLauncher>,
+    agents: BTreeMap<String, AgentState>,
     /// Agents on the `web` backend. Nothing was spawned for them, so there is
     /// no pane to deliver a prompt to — the registration is the work item, and
     /// a web client picks it up from there.
@@ -2454,12 +2522,14 @@ impl ReactionExecutor for AgentReactionExecutor {
         record.attempt = attempt.map(|attempt| attempt.key.clone());
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
-        let answer = || self.answer(&invocation, &rendered, completion);
+        let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
+            self.answer(&invocation, &rendered, completion, restart)
+        };
         let result = match (windowed, slot.as_mut(), &admitted) {
             (Some(scoped), Some(slot), Some((attempt, fresh))) => {
                 scoped.run(&invocation, attempt, *fresh, slot, answer)
             }
-            _ => answer().map(|(writes, _)| writes),
+            _ => answer(&mut || self.relaunch(&invocation.agent)).map(|(writes, _)| writes),
         };
         self.registry.remove(&task_id);
         result
@@ -2470,37 +2540,132 @@ impl AgentReactionExecutor {
     /// Hand the invocation to its agent and wait for the answer. The flag is
     /// whether the deadline expired, in which case the writes are empty and
     /// the agent may still be working on it.
+    ///
+    /// An agent that leaves it unanswered for the retry period is retried:
+    /// the first time it is told again, in the same conversation, which is
+    /// enough for one that ended its turn without answering; each time after
+    /// that, `restart` replaces its worker, which is what a hung one needs,
+    /// and the new worker is handed the invocation afresh. `restart` returns
+    /// the new worker's attempt key, if it has one.
     fn answer(
         &self,
         invocation: &InvocationSpec,
         rendered: &str,
         completion: mpsc::Receiver<BTreeMap<String, Value>>,
+        restart: &mut dyn FnMut() -> Result<Option<String>>,
     ) -> Result<(BTreeMap<String, Value>, bool)> {
         let task_id = invocation.id;
         // A web agent has no pane to deliver to: nothing was spawned for it,
         // and the registration is the work item a panel asks for. What
         // follows is the same either way — a client answering is a slow agent,
-        // and the registry does not care which kind it is waiting on.
-        if !self.web.contains(&invocation.agent) {
-            let message = invocation_message(invocation, rendered)?;
+        // and the registry does not care which kind it is waiting on. Nor is
+        // it retried: a person answering it is not stalled.
+        let pane = !self.web.contains(&invocation.agent);
+        let message = invocation_message(invocation, rendered)?;
+        let deliver = |text: &str| -> Result<()> {
             let session = self.client.session_for(&invocation.agent);
             self.client
-                .deliver_prompt_until(&session, &message, &DeliveryOptions::default(), &|| {
+                .deliver_prompt_until(&session, text, &DeliveryOptions::default(), &|| {
                     self.registry.answered(&task_id)
                 })
-                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))?;
+                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
+        };
+        if pane {
+            deliver(&message)?;
         }
 
         let deadline = invocation.within.unwrap_or(self.timeout);
-        match completion.recv_timeout(deadline) {
-            Ok(writes) => Ok((writes, false)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                expired(invocation, deadline).map(|writes| (writes, true))
+        let started = Instant::now();
+        let mut retries = 0u32;
+        // Long enough for a restart, readiness wait included: one that would
+        // not fit before the deadline is not begun.
+        let restart_time = Duration::from_secs(90);
+        loop {
+            let left = deadline.saturating_sub(started.elapsed());
+            // A retry can run past the deadline; nothing that arrives after
+            // it counts.
+            if left.is_zero() {
+                return expired(invocation, deadline).map(|writes| (writes, true));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!(
-                "topology invocation service stopped unexpectedly"
-            )),
+            let wait = if pane { left.min(self.retry) } else { left };
+            match completion.recv_timeout(wait) {
+                Ok(writes) => return Ok((writes, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= deadline => {
+                    return expired(invocation, deadline).map(|writes| (writes, true));
+                }
+                // Answered while the wait ran out: the writes are on their way.
+                Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    retries += 1;
+                    let waited = started.elapsed().as_secs();
+                    if retries == 1 {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
+                            invocation.agent
+                        );
+                        match deliver(&format!(
+                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
+                        )) {
+                            Ok(()) => continue,
+                            // A hung worker may not take the reminder either:
+                            // that is what a restart is for, so it comes now.
+                            Err(error) => eprintln!(
+                                "agent '{}' did not take the reminder ({error:#}); restarting it",
+                                invocation.agent
+                            ),
+                        }
+                    }
+                    if deadline.saturating_sub(started.elapsed()) < restart_time {
+                        eprintln!(
+                            "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    if !self.registry.restarting(&task_id)? {
+                        continue;
+                    }
+                    eprintln!(
+                        "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {retries})",
+                        invocation.agent
+                    );
+                    let attempt = restart().with_context(|| {
+                        format!(
+                            "agent '{}' invocation {task_id}: could not restart it after {waited}s unanswered",
+                            invocation.agent
+                        )
+                    })?;
+                    self.registry.restarted(&task_id, attempt)?;
+                    // A new worker that does not take it is retried in turn.
+                    if let Err(error) = deliver(&message) {
+                        eprintln!(
+                            "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
+                            invocation.agent
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow::anyhow!(
+                        "topology invocation service stopped unexpectedly"
+                    ))
+                }
+            }
         }
+    }
+
+    /// Replace the worker of an agent without a lifetime: stop it, process
+    /// tree and all, and start it again as the run started it.
+    fn relaunch(&self, agent: &str) -> Result<Option<String>> {
+        let launcher = self
+            .launcher
+            .as_ref()
+            .context("this run cannot restart its agents")?;
+        let state = self.agents.get(agent).context("unknown agent")?;
+        let session = self.client.session_for(agent);
+        crate::backend::kill_worker(&self.client, &session, true)?;
+        let command = launcher.launch(agent, state, None)?;
+        launcher.wait_ready(agent, state, &command)?;
+        Ok(None)
     }
 }
 
@@ -2705,28 +2870,37 @@ impl ScopedWorkers {
                 )
             })?;
         }
-        let backend = crate::backend::by_name(&self.states[&invocation.agent].backend)
+        Ok((self.attempt(&invocation.agent)?, true))
+    }
+
+    /// A new worker attempt of `agent`, with a conversation of its own.
+    fn attempt(&self, agent: &str) -> Result<manager::TopologyAttempt> {
+        let backend = crate::backend::by_name(&self.states[agent].backend)
             .context("agent with a lifetime has no backend")?;
-        Ok((
-            manager::TopologyAttempt {
-                id: Uuid::new_v4().to_string(),
-                key: Uuid::new_v4().to_string(),
-                native_session: backend.new_conversation_id(),
-            },
-            true,
-        ))
+        Ok(manager::TopologyAttempt {
+            id: Uuid::new_v4().to_string(),
+            key: Uuid::new_v4().to_string(),
+            native_session: backend.new_conversation_id(),
+        })
     }
 
     /// Run `invocation` in its window: start the window's worker when
     /// `fresh`, hand it `answer`, and check the worker still holds the
     /// conversation it started with before the writes are released.
+    ///
+    /// A retry that restarts the worker ends the window: its worker is
+    /// stopped and seen gone, and a new window, with a new attempt and
+    /// conversation, serves the invocation. What the old conversation held is
+    /// gone, as after any reset; the workspace keeps what work needs.
     fn run(
         &self,
         invocation: &InvocationSpec,
         attempt: &manager::TopologyAttempt,
         fresh: bool,
         slot: &mut Option<Window>,
-        answer: impl FnOnce() -> Result<(BTreeMap<String, Value>, bool)>,
+        answer: impl FnOnce(
+            &mut dyn FnMut() -> Result<Option<String>>,
+        ) -> Result<(BTreeMap<String, Value>, bool)>,
     ) -> Result<BTreeMap<String, Value>> {
         let agent = &self.states[&invocation.agent];
         let backend = crate::backend::by_name(&agent.backend)
@@ -2734,20 +2908,38 @@ impl ScopedWorkers {
         if fresh {
             *slot = Some(self.open(invocation, attempt)?);
         }
-        let window = slot.as_mut().context("agent has no open window")?;
+        let mut restarted = false;
         let result = (|| -> Result<(BTreeMap<String, Value>, bool)> {
             if !fresh {
-                self.same_conversation(window, backend)?;
+                self.same_conversation(
+                    slot.as_mut().context("agent has no open window")?,
+                    backend,
+                )?;
             }
-            let (writes, timed_out) = answer()?;
+            let (writes, timed_out) = answer(&mut || {
+                if let Some(window) = slot.as_mut() {
+                    window.failed = true;
+                }
+                self.close(slot)?;
+                let attempt = self.attempt(&invocation.agent)?;
+                *slot = Some(self.open(invocation, &attempt)?);
+                restarted = true;
+                Ok(Some(attempt.key))
+            })?;
             // A worker that ran out of time is busy and about to be stopped,
             // so what it holds is no longer asked.
             if !timed_out {
-                self.same_conversation(window, backend)?;
+                self.same_conversation(
+                    slot.as_mut().context("agent has no open window")?,
+                    backend,
+                )?;
             }
             Ok((writes, timed_out))
         })();
-        if !fresh {
+        let window = slot.as_mut().context("agent has no open window")?;
+        let attempt = &window.attempt.clone();
+        // A restarted window's record already holds the invocation.
+        if !fresh && !restarted {
             window.record["invocations"]
                 .as_array_mut()
                 .context("window record has no invocations")?
@@ -3435,6 +3627,7 @@ pub fn sandbox_worker() -> Result<()> {
         inputs: &[],
         replace: true,
         timeout: init.timeout,
+        retry: init.retry,
         pace: Pace::Fast,
         diagram_address: None,
         diagram_ready: None,
@@ -3474,6 +3667,9 @@ pub fn sandbox_worker() -> Result<()> {
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
                 timeout: init.timeout,
+                retry: init.retry,
+                launcher: Some(launcher.clone()),
+                agents: init.state.agents.clone(),
                 web: BTreeSet::new(),
                 // `launch` refuses a sandboxed run with a `per` agent.
                 scoped: None,
@@ -3510,7 +3706,12 @@ pub struct TopologyRunConfig<'a> {
     pub sandbox_template: Option<&'a str>,
     pub inputs: &'a [String],
     pub replace: bool,
+    /// How long one invocation may take, unless its `within` says otherwise.
+    /// `NEVER` by default: a stalled agent is retried instead, every `retry`.
     pub timeout: Duration,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried: told again, then restarted.
+    pub retry: Duration,
     /// How the run's logical clock is paced against the wall clock.
     pub pace: Pace,
     pub diagram_address: Option<std::net::SocketAddr>,
@@ -4010,6 +4211,8 @@ pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunO
     let config = TopologyRunConfig {
         keep_workspaces: record.keep_workspaces,
         sandbox_template: template.as_deref(),
+        timeout: termination_timeout(record.timeout_seconds),
+        retry: Duration::from_secs(record.retry_seconds),
         ..config
     };
     launch(
@@ -4115,11 +4318,19 @@ fn launch(
         })
         .map(|(name, _)| (name.clone(), client.session_for(name)))
         .collect();
-    let record = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
-        &state.team,
-        planned_sessions,
-        config.timeout.as_secs(),
-    )));
+    let record = Arc::new(Mutex::new({
+        let mut record = deploy::DeploymentRecord::create(
+            &state.team,
+            planned_sessions,
+            if config.timeout == NEVER {
+                0
+            } else {
+                config.timeout.as_secs()
+            },
+        );
+        record.retry_seconds = config.retry.as_secs();
+        record
+    }));
     let (resumed_from, start_state, restored) = match resume {
         Some(plan) => (Some(plan.manifest), Some(plan.state), Some(plan.workspaces)),
         None => (None, None, None),
@@ -4243,6 +4454,7 @@ fn launch(
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
                     timeout: config.timeout,
+                    retry: config.retry,
                     resumed_from: resumed_from.clone(),
                 };
                 worker.request(serde_json::to_value(init)?, Duration::from_secs(180))?;
@@ -4311,6 +4523,9 @@ fn launch(
             team: state.team.clone(),
             registry: invocation_server.registry.clone(),
             timeout: config.timeout,
+            retry: config.retry,
+            launcher: Some(launcher.clone()),
+            agents: state.agents.clone(),
             web,
             scoped: ScopedWorkers::new(
                 &state,
@@ -7648,6 +7863,11 @@ mod tests {
             team: state.team.clone(),
             registry: server.registry.clone(),
             timeout: Duration::from_secs(10),
+            // A person answering is not stalled: far shorter than the
+            // panel takes, and it is still never retried.
+            retry: Duration::from_millis(1),
+            launcher: None,
+            agents: state.agents.clone(),
             web: BTreeSet::from(["panel".to_string()]),
             scoped: None,
         };
@@ -8990,6 +9210,64 @@ mod tests {
             ["a reads [b was here]", "b reads [a was here]"]
         );
         assert_eq!(settled.state_vars["t.notes"], json!("b was here"));
+    }
+
+    /// A retry's restart and an answer are decided under one lock: an
+    /// answered invocation is not restarted, and while one is being handed
+    /// to a new worker no call may answer it, so the old worker's late
+    /// answer and buffered writes never reach the run.
+    #[test]
+    fn a_restart_and_an_answer_cannot_both_win() {
+        let registry = InvocationRegistry::default();
+        let record = |id| InvocationRecord {
+            id,
+            team: "T".into(),
+            agent: "t.a".into(),
+            contract: "t.out".into(),
+            allowed_effects: BTreeMap::from([("t.out".into(), "string".into())]),
+            ..Default::default()
+        };
+        let call = |id, command| registry.execute("T", "t.a", None, command).map(|_| id);
+        let set = |id: u64, value: &str| {
+            call(
+                id,
+                InvocationCommand::SetPort(SetPortArgs {
+                    task_id: id,
+                    port: "t.out".into(),
+                    value: json!(value),
+                }),
+            )
+        };
+        let complete = |id: u64| {
+            call(
+                id,
+                InvocationCommand::Complete(CompleteArgs {
+                    task_id: id,
+                    keep: Vec::new(),
+                }),
+            )
+        };
+
+        let stalled = registry.register(record(1)).unwrap();
+        set(1, "old").unwrap();
+        assert!(registry.restarting(&1).unwrap());
+        let refused = complete(1).unwrap_err().to_string();
+        assert!(
+            refused.contains("being handed to a new worker"),
+            "{refused}"
+        );
+        assert!(set(1, "late").is_err());
+        registry.restarted(&1, None).unwrap();
+        set(1, "new").unwrap();
+        complete(1).unwrap();
+        // The old worker's buffered write was dropped with it.
+        assert_eq!(stalled.recv().unwrap()["t.out"], json!("new"));
+
+        let answered = registry.register(record(2)).unwrap();
+        set(2, "done").unwrap();
+        complete(2).unwrap();
+        assert!(!registry.restarting(&2).unwrap());
+        assert_eq!(answered.recv().unwrap()["t.out"], json!("done"));
     }
 
     /// A task's state write goes through `omar_set_state`, never

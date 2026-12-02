@@ -279,7 +279,10 @@ export type RunRequest = {
   program: string;
   inputs: Record<string, unknown>;
   conversation_id?: string;
+  /** 0, or absent, is no time limit. */
   timeout_seconds?: number;
+  /** Seconds an agent may leave a step unanswered before it is retried; 300 if absent. */
+  retry_seconds?: number;
   /**
    * Files the program imports, by the relative path it imports them under.
    * Staged beside the program; absent, the program imports nothing.
