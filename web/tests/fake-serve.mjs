@@ -17,6 +17,8 @@ import { randomUUID } from "node:crypto";
 
 /** Mirrors the daemon's cap; the names reach the assistant's pane. */
 const MAX_SELECTION = 64;
+const templateStarters = JSON.parse(await readFile(new URL("../../templates/starters.json", import.meta.url), "utf8"));
+
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -77,6 +79,22 @@ export async function startFakeServe({
     if (request.method === "OPTIONS") {
       response.writeHead(204, CORS).end();
       return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/templates/starters") {
+      return json(response, 200, { starters: templateStarters });
+    }
+    if (request.method === "POST" && url.pathname === "/v1/templates/use") {
+      const body = JSON.parse(await readBody(request));
+      const starter = templateStarters.find(entry => entry.id === body.starter_id);
+      if (!starter) return json(response, 400, {error:"Unknown template"});
+      const existing = chats.get(body.request_id);
+      if (existing) return json(response, 200, {conversation:chatSummary(existing),prompt:starter.prompt});
+      const next = newChat();
+      next.id = body.request_id;
+      next.title = starter.title;
+      next.starter = starter.id;
+      chats.set(next.id, next);
+      return json(response, 200, {conversation:chatSummary(next),prompt:starter.prompt});
     }
     if (request.method === "GET" && url.pathname === "/health") {
       return json(response, 200, { status: "ok", protocol_version: 1, access: "full" });
@@ -692,7 +710,7 @@ export async function startFakeServe({
       design: design ?? null,
       selection,
     };
-    if (role === "operator" && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
+    if (role === "operator" && !chat.starter && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
     chat.messages.push(message);
     chat.updated_at = Date.now();
     if (role === "operator") chat.busy = true;
@@ -755,6 +773,12 @@ export async function startFakeServe({
     const asked = chat.messages.some(
       (message) => message.role === "assistant" && !message.progress,
     );
+    if (chat.starter === "research") {
+      setTimeout(() => publish("assistant", asked
+        ? "I'll compare those options against your priorities."
+        : "What decision are you trying to make?"), stepMs);
+      return;
+    }
     // Real assistants narrate while they work; that must not end the wait.
     setTimeout(
       () => publish("assistant", "Reading the ports and reactions…", null, true),

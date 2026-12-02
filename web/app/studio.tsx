@@ -1,9 +1,10 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection, withQuote } from "./quote-selection";
-import { TemplateLibrary } from "./template-library";
+import { TemplateLauncher } from "./template-launcher";
+import { templateDraftKey } from "./lib/template-client";
 import { TemplateResults } from "./template-results";
 import { TemplatePlan } from "./template-plan";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
@@ -265,7 +266,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
   const [backendsOpen, setBackendsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [templatesOpen,setTemplatesOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const sentStarter = useRef("");
+  const [starterDraft, setStarterDraft] = useState<{ chatId: string; text: string } | null>(null);
   const [lastTemplateRun,setLastTemplateRun] = useState<RunRecord|null>(null);
   const [showDeliverables,setShowDeliverables] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -473,7 +476,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   const restoreConversation = useCallback((conversation: ConversationSummary) => {
     setHistoryRevision((current) => current + 1);
-    setConversationTitle(conversation.workflow_name || (conversation.message_count ? conversation.title : "What should the team do?"));
+    const hasTitle = conversation.message_count > 0 || conversation.title !== "New chat";
+    setConversationTitle(conversation.workflow_name || (hasTitle ? conversation.title : "What should the team do?"));
     if (conversationIdRef.current === conversation.id) return;
     conversationIdRef.current = conversation.id;
     proposalSequenceRef.current = 0;
@@ -522,9 +526,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     event.preventDefault();
     const request = prompt.trim();
     if (readOnly || !request || (switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning") return;
-    const selected = selection;
-    const quoted = withQuote(quote, request);
-    setPrompt("");
+    await sendPrompt(withQuote(quote, request), selection);
+  }
+
+  async function sendPrompt(text: string, selected: string[], fromTemplate = false) {
+    if (!fromTemplate) setPrompt("");
     setQuote("");
     const scope = scopeRef.current;
     setError("");
@@ -534,7 +540,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setAssistantBusy(true);
     if (!run || isRunFinished(run.status)) setPhase("drafting");
     try {
-      await agent.send(quoted, selected);
+      await agent.send(text, selected);
+      if (fromTemplate && scope === scopeRef.current) setPrompt(current => current === text ? "" : current);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -542,6 +549,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
     }
   }
+
+  const sendStarter = useEffectEvent((text: string) => {
+    setStarterDraft(null);
+    void sendPrompt(text, [], true);
+  });
+
+  useEffect(() => {
+    if (readOnly || !starterDraft || starterDraft.chatId !== conversationId || switchingChat
+      || prompt !== starterDraft.text || assistantBusy || phase === "spawning") return;
+    if (sentStarter.current === starterDraft.chatId) return;
+    sentStarter.current = starterDraft.chatId;
+    sendStarter(starterDraft.text);
+  }, [readOnly, starterDraft, conversationId, switchingChat, prompt, assistantBusy, phase]);
 
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
@@ -858,6 +878,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           }
           if (saveLoadError) setError(saveLoadError);
           if (liveSnapshot) setSnapshot(liveSnapshot);
+          const draftKey = templateDraftKey(historyUrl, conversation.id);
+          const starter = sessionStorage.getItem(draftKey);
+          if (starter) {
+            sessionStorage.removeItem(draftKey);
+            if (conversation.message_count === 0) {
+              setPrompt(starter);
+              setStarterDraft({ chatId: conversation.id, text: starter });
+            }
+          }
           setHydratedUrl(serveUrl);
           if (serveUrl === historyUrl) onSelect(conversation);
           if (conversation.run) {
@@ -1502,14 +1531,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         <span className="connection" data-phase={phase}>{phase}</span>
       </div>
 
-      {templatesOpen && <TemplateLibrary url={historyUrl} onClose={()=>setTemplatesOpen(false)} onSelect={chat=>{onSelect(chat);setDrawerOpen(false);setTemplatesOpen(false);}} />}
+      {templatesOpen && !readOnly && <TemplateLauncher url={serveUrl} onClose={() => setTemplatesOpen(false)}
+        onUse={(chat, text) => {
+          if (chat.message_count === 0) sessionStorage.setItem(templateDraftKey(historyUrl, chat.id), text);
+          onSelect(chat);
+        }} />}
       <div className="studio-content">
         {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><div><span className="eyebrow">WORKSPACE</span><h2>Workflows</h2></div><span className="workflow-count">1</span></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
             activeId={selectedId ?? conversationId}
-            onTemplates={()=>setTemplatesOpen(true)}
+            onTemplates={() => { if (historyDrawer) setDrawerOpen(false); setTemplatesOpen(true); }}
             onSwitchingChange={setSelectingChat}
             readOnly={readOnly}
             offline={daemon.state === "offline"}

@@ -1,6 +1,9 @@
 use super::*;
 use crate::template_library as library;
 
+mod starters;
+pub(super) use starters::{starters, use_starter};
+
 fn respond(result: Result<Value>) -> (u16, Value) {
     match result {
         Ok(value) => (200, value),
@@ -111,7 +114,7 @@ pub(super) fn prepare(
             .history
             .lock()
             .expect("history poisoned")
-            .reserve_template(&request.request_id, title)?;
+            .reserve_template(&request.request_id, title, None)?;
         let target = workspaces.get(&request.request_id)?;
         let _operation = target
             .chat_operation
@@ -223,6 +226,36 @@ mod tests {
         let mut config = Config::default();
         config.dashboard.session_prefix = format!("template-{}-", Uuid::new_v4());
         Serve::start("127.0.0.1:0".parse().unwrap(), &config, &root, 0).unwrap()
+    }
+    #[test]
+    fn starter_uses_the_selected_backend_and_creates_only_one_empty_chat() {
+        let server = server();
+        let origin = &server.context;
+        *origin.command.lock().unwrap() = "codex --model example".into();
+        let id = Uuid::new_v4().to_string();
+        let launch = |starter: &str| {
+            use_starter(
+                &server.workspaces,
+                origin,
+                &serde_json::to_vec(&json!({"request_id": id, "starter_id": starter})).unwrap(),
+            )
+        };
+        let (status, first) = launch("research");
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["conversation"]["id"], id);
+        assert_eq!(first["conversation"]["title"], "Write a decision brief");
+        assert_eq!(first["conversation"]["message_count"], 0);
+        assert!(first["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Ask a focused follow-up question"));
+        let target = server.workspaces.get(&id).unwrap();
+        assert!(target.runs.lock().unwrap().is_empty());
+        assert_eq!(*target.command.lock().unwrap(), "codex --model example");
+        *origin.command.lock().unwrap() = "claude".into();
+        assert_eq!(launch("research"), (200, first));
+        assert_eq!(*target.command.lock().unwrap(), "codex --model example");
+        assert_eq!(launch("understand").0, 409);
     }
     fn prepare_sample(server: &Serve, id: &str) -> (String, ProposedDesign) {
         let package = library::package(id, None).unwrap();

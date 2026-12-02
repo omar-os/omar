@@ -32,6 +32,9 @@ pub struct Conversation {
     #[serde(default)]
     #[ts(skip)]
     pub defer_assistant_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub(crate) template_starter: Option<String>,
     #[serde(default)]
     pub ea_id: Option<crate::ea::EaId>,
     pub created_at: u64,
@@ -107,6 +110,7 @@ impl Conversation {
             id: Uuid::new_v4().to_string(),
             title: "New chat".into(),
             defer_assistant_start: false,
+            template_starter: None,
             messaging_key: None,
             approved_workflows: BTreeMap::new(),
             consumed_proposals: BTreeSet::new(),
@@ -528,11 +532,14 @@ impl History {
         Ok(())
     }
 
-    pub fn reserve_template(&mut self, id: &str, title: &str) -> Result<()> {
+    pub fn reserve_template(&mut self, id: &str, title: &str, starter: Option<&str>) -> Result<()> {
         Uuid::parse_str(id)?;
         if let Some(chat) = self.conversations.iter().find(|c| c.id == id) {
             anyhow::ensure!(
-                chat.defer_assistant_start && chat.messages.is_empty(),
+                !self.is_removed(id)
+                    && chat.template_starter.as_deref() == starter
+                    && (starter.is_some()
+                        || (chat.defer_assistant_start && chat.messages.is_empty())),
                 "template request conflicts with an existing conversation"
             );
             return Ok(());
@@ -542,6 +549,7 @@ impl History {
         chat.id = id.into();
         chat.title = title.chars().take(80).collect();
         chat.defer_assistant_start = true;
+        chat.template_starter = starter.map(str::to_owned);
         next.conversations.push(chat);
         next.save()?;
         *self = next;
@@ -641,6 +649,7 @@ impl History {
         }
         message.sequence = chat.messages.last().map_or(1, |last| last.sequence + 1);
         if message.role == ChatRole::Operator
+            && chat.template_starter.is_none()
             && !chat.messages.iter().any(|m| m.role == ChatRole::Operator)
         {
             chat.title = message

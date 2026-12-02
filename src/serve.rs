@@ -1475,6 +1475,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     let mut host = None;
     let mut origin = None;
     let mut origin_header = None;
+    let mut json_body = false;
     let mut websocket_key = None;
     loop {
         let mut line = String::new();
@@ -1484,6 +1485,12 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("host:") {
             host = Some(value.trim().to_owned());
+        }
+        if let Some(value) = lower.strip_prefix("content-type:") {
+            json_body = value
+                .split(';')
+                .next()
+                .is_some_and(|t| t.trim() == "application/json");
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
@@ -1603,10 +1610,11 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     // History mutations apply the same origin
     // checks as workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == "/v1/templates/use"
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
@@ -1909,6 +1917,11 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         ("POST", path) if path.starts_with("/v1/templates/") && content_length > MAX_BODY_BYTES => {
             (413, json!({"error":"template request too large"}))
         }
+        ("GET", "/v1/templates/starters") => templates::starters(),
+        ("POST", "/v1/templates/use") if !json_body => {
+            (400, json!({"error":"Expected a JSON template request"}))
+        }
+        ("POST", "/v1/templates/use") => templates::use_starter(&workspaces, &context, &raw_body),
         ("GET", "/v1/templates") => templates::catalog(&context),
         ("POST", "/v1/templates/prepare") => templates::prepare(&workspaces, &context, &raw_body),
         ("POST", "/v1/templates/repository") => templates::repository(&context, &raw_body),

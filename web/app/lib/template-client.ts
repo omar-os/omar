@@ -44,3 +44,20 @@ export function downloadArtifact(artifact:TemplateArtifact) {
   const link=document.createElement("a");link.href=url;link.download=artifact.name;link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+
+export interface TemplateStarter {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  prompt: string;
+}
+
+export const fetchTemplateStarters = (url: string, signal?: AbortSignal) =>
+  request<{ starters: TemplateStarter[] }>(url, "/starters", undefined, signal);
+
+export const createChatFromStarter = (url: string, starter_id: string, request_id: string) =>
+  request<{ conversation: ConversationSummary; prompt: string }>(url, "/use", { starter_id, request_id });
+
+export const templateDraftKey = (url: string, chatId: string) =>
+  `omar-template-draft:${url}:${chatId}`;
