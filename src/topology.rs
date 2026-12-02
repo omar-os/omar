@@ -3478,16 +3478,16 @@ pub fn sandbox_worker() -> Result<()> {
     let result = (|| -> Result<()> {
         let code = crate::reaction::build(&init.state, &generated)?
             .map(|code| code.with_cleanup_directory(local_root.join("reactions")));
-        let launcher = AgentLauncher::new(
+        let mut launcher = AgentLauncher::new(
             &init.state,
             &client,
             &runtime_dir,
             &server,
             &config,
-            init.template_backend.as_deref(),
             (&workspaces, &init.root),
             init.resumed_from.as_ref(),
         );
+        launcher.template_backend = init.template_backend.clone();
         spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
         let executor = DispatchExecutor {
             template: None,
@@ -4256,7 +4256,6 @@ fn launch(
             &runtime_dir,
             &invocation_server,
             &config,
-            config.template.as_ref().map(|t| t.backend.as_str()),
             (&workspaces, config.omar_dir),
             resumed_from.as_ref(),
         );
@@ -4673,7 +4672,6 @@ impl AgentLauncher {
         runtime_dir: &Path,
         invocation_server: &InvocationServer,
         config: &TopologyRunConfig<'_>,
-        template_backend: Option<&str>,
         workspace_access: (&BTreeMap<String, crate::workspace::Workspace>, &Path),
         resumed_from: Option<&checkpoint::Manifest>,
     ) -> Self {
@@ -4693,7 +4691,10 @@ impl AgentLauncher {
             })
             .unwrap_or_default();
         Self {
-            template_backend: template_backend.map(str::to_owned),
+            template_backend: config
+                .template
+                .as_ref()
+                .map(|template| template.backend.clone()),
             client: client.clone(),
             team: state.team.clone(),
             runtime_dir: runtime_dir.to_path_buf(),
