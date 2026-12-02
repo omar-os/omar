@@ -305,7 +305,12 @@ fn evaluate(request: &Value, deadline: Option<Duration>) -> std::result::Result<
     let _ = writer.join();
     let _ = reader.join();
     if exit.ok().and_then(|status| status.code()) == Some(28) {
-        return Err(expired());
+        // Curl's 28 is also its 5s connect timeout: only a spent budget
+        // (measured from before curl started) is the deadline.
+        if started.elapsed() >= budget {
+            return Err(expired());
+        }
+        return Err(Failure::new("transport", "Could not connect to Jev"));
     }
     transport
 }

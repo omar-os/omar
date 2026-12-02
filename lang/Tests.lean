@@ -805,6 +805,19 @@ def testMutation : IO Unit := do
   -- Unchanged: the frame and nothing else.
   let same ← planOf v1 v1
   assertEqual "unchanged plan" same.size 2
+  -- A run paused before `within` moved after the prompt checkpointed the old
+  -- placement; that source still diffs, as the same deadline.
+  let deadline (text : String) :=
+    "team Node[agent : Stub] { input token : int output out : int " ++ text ++
+    " } main Relay { n = Node() }"
+  let legacy ← planOf (deadline "task agent(token) -> out within(5s) \"go\"")
+    (deadline "task agent(token) -> out \"go\" within(5s)")
+  assertEqual "legacy within unchanged" legacy.size 2
+  -- Only the paused run's source: a new program in the old place is refused.
+  match mutationPlan (deadline "task agent(token) -> out \"go\" within(5s)")
+      (deadline "task agent(token) -> out within(5s) \"go\"") with
+  | .ok _ => throw (IO.userError "accepted `within` before the prompt in a new program")
+  | .error _ => pure ()
   -- A prompt edited: both reactions updated in place, nothing else.
   let edited ← planOf v1 (relaySource "2" "go faster")
   assertEqual "edited prompt" (edited.filter (mentions · "update_reaction")).size 2

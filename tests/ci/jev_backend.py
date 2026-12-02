@@ -55,6 +55,9 @@ class JevBackendTests(unittest.TestCase):
             # A `within` longer than the default request limit (20s) is what
             # the request gets.
             ("slow_within", "default", None),
+            # Curl's connect timeout (exit 28, like its --max-time) well
+            # inside `within` is a transport failure the policy covers.
+            ("connect_timeout", "defer", "transport"),
             ("oversize", "defer", "invalid_response"),
             ("missing_key", "defer", "configuration"),
             ("missing_key", "default", "configuration"),
@@ -72,7 +75,7 @@ class JevBackendTests(unittest.TestCase):
                 if mode == "deadline_handler":
                     program = program.replace(prompt, prompt + ' within(750ms) {= eprintln!("Jev was late"); '
                                               'out = Some("defer".to_string()); evidence = Some("late".to_string()); =}')
-                if mode == "slow_within":
+                if mode in ("slow_within", "connect_timeout"):
                     program = program.replace(prompt, prompt + ' within(40s)')
                 (temp / "workflow.omar").write_text(program)
                 response = {"model":"jev-fixture-selected", "answers":{"decision":{"type":"choice",
@@ -98,7 +101,7 @@ class JevBackendTests(unittest.TestCase):
                     "assert request['state']['review.request'].startswith('test request')\n"
                     "assert request['model']=='jev-fixture-selected'\n"
                     "assert set(request['questions']['decision']['criteria'])=={'continue','stop','defer'}\n"
-                    + after + ("sys.exit(7)\n" if mode == "transport" else
+                    + after + ("sys.exit(7)\n" if mode == "transport" else "sys.exit(28)\n" if mode == "connect_timeout" else
                         "sys.stdout.write(" + repr(provider_body + "\n" + str(status)) + ")\n"))
                 curl.chmod(0o700)
                 env = dict(os.environ)

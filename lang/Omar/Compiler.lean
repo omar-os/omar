@@ -1500,9 +1500,28 @@ private partial def parseSchemaImports (acc : Array (String × String)) :
 def schemaImports (source : String) : Except String (Array (String × String)) := do
   pure (← parseSchemaImports #[] (← lex source)).1
 
+/-- `within(...)` moved from before the prompt or body to after it. A run
+    paused before the move keeps the old placement in its checkpointed
+    source, which a mutation must still read: there, the clause is moved to
+    where it goes now. -/
+private partial def moveLegacyWithin : List Token → List Token
+  | Token.sym "->" :: rest => Token.sym "->" :: contract [] [] rest
+  | token :: rest => token :: moveLegacyWithin rest
+  | [] => []
+where
+  contract (acc clause : List Token) : List Token → List Token
+    | Token.word "within" :: Token.sym "(" :: d :: Token.sym ")" :: rest =>
+        contract acc [Token.word "within", Token.sym "(", d, Token.sym ")"] rest
+    | body@(Token.text _) :: rest => acc.reverse ++ body :: clause ++ moveLegacyWithin rest
+    | body@(Token.code _) :: rest => acc.reverse ++ body :: clause ++ moveLegacyWithin rest
+    | token :: rest => contract (token :: acc) clause rest
+    | [] => acc.reverse ++ clause
+
 def elaborateSourceWithSchemas (programName source : String)
-    (schemas : Array (String × String)) : Except String Program := do
-  let (imports, tokens) ← parseSchemaImports #[] (← lex source)
+    (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
+  let tokens ← lex source
+  let tokens := if legacyWithin then moveLegacyWithin tokens else tokens
+  let (imports, tokens) ← parseSchemaImports #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
       | some (_, contents) => pure contents
@@ -1624,7 +1643,9 @@ def compileDiffSourcesWithSchemas
     (oldName oldSource : String) (oldSchemas : Array (String × String))
     (newName newSource : String) (newSchemas : Array (String × String)) :
     Except String String := do
-  let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas).mapError (s!"old program: {·}")
+  -- The old program is a paused run's checkpointed source, possibly from
+  -- before `within` moved after the prompt.
+  let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas (legacyWithin := true)).mapError (s!"old program: {·}")
   compileDiff old (← elaborateSourceWithSchemas newName newSource newSchemas)
 
 end Omar

@@ -2356,6 +2356,10 @@ struct InvocationSpec {
     /// `crate::reaction::EXPIRED` rather than read off the contract.
     #[serde(default)]
     deadline_handler: bool,
+    /// Set by the host when it ran the invocation itself (a Web task) and
+    /// its deadline passed: the team's sandbox runs only the handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expired: Option<Value>,
     /// The tag it runs in, which an agent's `per tag` lifetime counts.
     tag: Tag,
 }
@@ -3479,10 +3483,17 @@ struct DispatchExecutor<'a, E: ReactionExecutor> {
 
 impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+        if let Some(deadline) = &invocation.expired {
+            return self.handle_deadline(&invocation, deadline);
+        }
         let handled = invocation.deadline_handler.then(|| invocation.clone());
         let writes = self.dispatch(invocation)?;
         match (handled, writes.get(crate::reaction::EXPIRED)) {
-            (Some(invocation), Some(deadline)) => self.handle_deadline(&invocation, deadline),
+            // A sandboxed run builds handlers in the team's sandbox, not
+            // here: the expiry goes back to `SandboxExecutor`, which sends it there.
+            (Some(invocation), Some(deadline)) if self.code.is_some() => {
+                self.handle_deadline(&invocation, deadline)
+            }
             _ => Ok(writes),
         }
     }
@@ -3633,7 +3644,13 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
                 .get(&invocation.agent)
                 .is_some_and(|a| is_web_backend(&a.backend))
         {
-            return self.host.invoke(invocation);
+            let writes = self.host.invoke(invocation.clone())?;
+            let Some(deadline) = writes.get(crate::reaction::EXPIRED) else {
+                return Ok(writes);
+            };
+            // Expired on the host; its handler is the team's code, which
+            // runs in the team's sandbox.
+            invocation.expired = Some(deadline.clone());
         }
         let workspace = &self.workspaces[&reaction.instance];
         for (name, value) in &mut invocation.trigger_values {
@@ -3645,11 +3662,17 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
             .workers
             .get(&reaction.instance)
             .context("missing team sandbox")?;
-        let deadline = invocation.within.unwrap_or(NEVER);
-        let response = worker.request(
-            serde_json::to_value(&invocation)?,
-            deadline.saturating_add(Duration::from_secs(20)),
-        )?;
+        // A deadline handler has no deadline of its own, so neither has the
+        // wait for it; the VM still holds the invocation to its `within`.
+        let wait = if invocation.deadline_handler {
+            NEVER
+        } else {
+            invocation
+                .within
+                .unwrap_or(NEVER)
+                .saturating_add(Duration::from_secs(20))
+        };
+        let response = worker.request(serde_json::to_value(&invocation)?, wait)?;
         let writes: BTreeMap<String, Value> = serde_json::from_value(
             response
                 .get("writes")
@@ -3665,11 +3688,16 @@ fn validate_sandbox_writes(
     invocation: &InvocationSpec,
     writes: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let reaction = &state.reactions[&invocation.reaction_id];
+    // Code (a body or a deadline handler) may also write its own state and
+    // ask the run to stop.
+    let code = reaction.body.is_some() || reaction.deadline_handler.is_some();
     let mut effects = BTreeMap::new();
     for (name, value) in writes {
-        if invocation.state_values.contains_key(name)
-            && state.reactions[&invocation.reaction_id].body.is_some()
-        {
+        if code && name == crate::reaction::STOP {
+            continue;
+        }
+        if code && invocation.state_values.contains_key(name) {
             validate_value(&state.state_vars[name].ty, value)?;
         } else {
             let ty = invocation
@@ -6212,6 +6240,7 @@ fn invocation_spec(
         prompt: reaction.prompt.clone(),
         within: reaction.within.map(Duration::from_nanos),
         deadline_handler: reaction.deadline_handler.is_some(),
+        expired: None,
         tag,
     })
 }
@@ -6512,6 +6541,35 @@ mod tests {
         )
         .is_err());
         assert!(validate_sandbox_writes(&state, &invocation, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_sandboxed_deadline_handler_may_stop_the_run_where_its_task_may_not() {
+        let mut state = hr_state();
+        let stop = BTreeMap::from([
+            ("opinion1".into(), json!("ok")),
+            (crate::reaction::STOP.into(), json!(true)),
+        ]);
+        let check = |state: &VmState| {
+            let reaction = state.reactions.get_key_value("reaction.1").unwrap();
+            let invocation = invocation_spec(
+                state,
+                reaction,
+                &BTreeMap::from([("triage".into(), json!("ready"))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            validate_sandbox_writes(state, &invocation, &stop)
+        };
+        // An agent's answer cannot ask for a stop.
+        assert!(check(&state).is_err());
+        state
+            .reactions
+            .get_mut("reaction.1")
+            .unwrap()
+            .deadline_handler = Some("request_stop();".into());
+        check(&state).unwrap();
     }
 
     #[test]
@@ -7084,6 +7142,7 @@ mod tests {
             prompt: "Decide.".into(),
             within: None,
             deadline_handler: Default::default(),
+            expired: None,
             tag: Tag::default(),
         };
         let message = invocation_message(&spec, "Decide.").unwrap();
@@ -9501,6 +9560,7 @@ mod tests {
             prompt: "Notes: $(t.notes)".into(),
             within: None,
             deadline_handler: Default::default(),
+            expired: None,
             tag: Tag::default(),
         };
         let record = invocation_record("Shared", &spec).unwrap();
