@@ -146,6 +146,9 @@ pub enum Instruction {
         /// Absent, it has no deadline.
         #[serde(default)]
         within: Option<u64>,
+        /// A Rust body run in the invocation's place once `within` passes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
     },
     CommitPlan,
     /// Opens a mutation plan: what turns the running program into a new one.
@@ -196,6 +199,8 @@ pub enum Instruction {
         instance: String,
         #[serde(default)]
         within: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +255,11 @@ impl std::fmt::Display for Lifetime {
 /// absent and keep the conversation; the version is what makes them refuse it
 /// instead.
 pub const LIFETIME_BYTECODE: u32 = 2;
+
+/// The bytecode version a program with a deadline handler carries, for the
+/// same reason: an older runtime would drop the handler and fail or skip a
+/// tag the program said to handle.
+pub const HANDLER_BYTECODE: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
@@ -371,6 +381,10 @@ pub struct ReactionState {
     /// Nanoseconds one invocation may take. `None` is no deadline.
     #[serde(default)]
     pub within: Option<u64>,
+    /// Run in the invocation's place once `within` passes, with the same
+    /// names bound as a body; without one, expiry is read off the contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_handler: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,7 +712,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if bytecode.version != 1 && bytecode.version != LIFETIME_BYTECODE {
+    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -1067,9 +1081,20 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 body,
                 instance,
                 within,
+                deadline_handler,
             } => {
                 let order = state.reactions.len();
                 check_instance(&state, "reaction", id, instance)?;
+                if deadline_handler.is_some() {
+                    if within.is_none() {
+                        bail!("reaction '{id}' has a deadline handler but no `within` deadline");
+                    }
+                    if bytecode.version < HANDLER_BYTECODE {
+                        bail!(
+                            "reaction '{id}' has a deadline handler, which needs bytecode version {HANDLER_BYTECODE}"
+                        );
+                    }
+                }
                 // A body and an agent are exclusive: whichever the source
                 // gave, the other is empty.
                 if body.is_some() {
@@ -1120,6 +1145,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             description: description.clone(),
                             body: body.clone(),
                             within: *within,
+                            deadline_handler: deadline_handler.clone(),
                         },
                     )
                     .is_some()
@@ -1173,9 +1199,14 @@ fn reject_shared_names(state: &VmState) -> Result<()> {
 fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
     let timer_int = "int".to_string();
     for (id, reaction) in &state.reactions {
-        if reaction.body.is_none() {
+        // A deadline handler is generated as a body is, binding the same names.
+        let what = if reaction.body.is_some() {
+            "has a body"
+        } else if reaction.deadline_handler.is_some() {
+            "has a deadline handler"
+        } else {
             continue;
-        }
+        };
         let mine = |instance: &str| instance == reaction.instance;
         let bound = reaction
             .triggers
@@ -1209,7 +1240,9 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         // A body may read a refined string: what arrives was already checked
         // against the refinement when it was written. It may not write one,
         // because the Rust `String` it would write through admits anything.
-        for effect in &reaction.effects {
+        // A handler's writes are checked against their types when it answers,
+        // so it may: a fallback decision is what one is for.
+        for effect in reaction.effects.iter().filter(|_| reaction.body.is_some()) {
             if let Some(ty) = state.ports.get(effect).map(|port| &port.ty) {
                 if is_refined(ty) {
                     bail!(
@@ -1224,20 +1257,20 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         for (name, ty) in bound {
             if !crate::reaction::supports_type(ty) {
                 bail!(
-                    "reaction '{id}' has a body and reaches '{name}', which is \
+                    "reaction '{id}' {what} and reaches '{name}', which is \
                      {ty}; a body carries int, float, bool, string, path or bytes"
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}', which is \
+                    "reaction '{id}' {what} and names '{name}', which is \
                      {reason}; a body could not bind it"
                 );
             }
             let local = name.rsplit('.').next().unwrap_or(name);
             if local == "_" {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}'; '_' discards \
+                    "reaction '{id}' {what} and names '{name}'; '_' discards \
                      a value rather than naming one, so a body cannot read or write it"
                 );
             }
@@ -2319,6 +2352,10 @@ struct InvocationSpec {
     /// What the program allows this invocation. `None` means the program
     /// said nothing: no deadline, and a stalled agent is retried until it answers.
     within: Option<Duration>,
+    /// The program handles this invocation's expiry, so it is reported as
+    /// `crate::reaction::EXPIRED` rather than read off the contract.
+    #[serde(default)]
+    deadline_handler: bool,
     /// The tag it runs in, which an agent's `per tag` lifetime counts.
     tag: Tag,
 }
@@ -2330,7 +2367,7 @@ trait ReactionExecutor: Sync {
 /// The deadline of an invocation without `within`: it may take as long as
 /// its agent needs, retried while it stalls. Far enough off to never arrive,
 /// near enough that adding it to an `Instant` cannot overflow.
-const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// What an expired deadline means, which the effect contract decides.
 ///
@@ -2339,7 +2376,16 @@ const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 /// ports feed simply does not fire. A contract that requires an effect has not
 /// been honoured and there is no value to invent, so the run stops rather than
 /// carrying on from a decision nobody made.
+///
+/// A reaction with a deadline handler leaves the decision to it: its expiry
+/// is reported, and `DispatchExecutor` runs the handler in its place.
 fn expired(invocation: &InvocationSpec, deadline: Duration) -> Result<BTreeMap<String, Value>> {
+    if invocation.deadline_handler {
+        return Ok(BTreeMap::from([(
+            crate::reaction::EXPIRED.to_string(),
+            json!(format!("{deadline:?}")),
+        )]));
+    }
     match validate_contract(&invocation.contract, &BTreeMap::new()) {
         Ok(()) => Ok(BTreeMap::new()),
         Err(_) => bail!(
@@ -3433,6 +3479,75 @@ struct DispatchExecutor<'a, E: ReactionExecutor> {
 
 impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+        let handled = invocation.deadline_handler.then(|| invocation.clone());
+        let writes = self.dispatch(invocation)?;
+        match (handled, writes.get(crate::reaction::EXPIRED)) {
+            (Some(invocation), Some(deadline)) => self.handle_deadline(&invocation, deadline),
+            _ => Ok(writes),
+        }
+    }
+}
+
+impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
+    /// The program's deadline handler, run in an expired invocation's place
+    /// with the names the invocation had: its writes are what the invocation
+    /// answers, checked against the same contract. Warning and writing a
+    /// fallback carry on; `request_stop()` stops the run, and a handler that
+    /// fails (`panic!`, an `Err`) fails it.
+    fn handle_deadline(
+        &self,
+        invocation: &InvocationSpec,
+        deadline: &Value,
+    ) -> Result<BTreeMap<String, Value>> {
+        let reaction = &self.state.reactions[&invocation.reaction_id];
+        eprintln!(
+            "reaction '{}' invocation '{}' passed its {} deadline; running its deadline handler",
+            invocation.reaction_id,
+            invocation.id,
+            deadline.as_str().unwrap_or_default()
+        );
+        let code = self
+            .code
+            .as_ref()
+            .context("deadline handlers were not built")?;
+        let writes = code
+            .handle_deadline(
+                self.state,
+                &invocation.reaction_id,
+                &invocation.trigger_values,
+                &invocation.state_values,
+                self.workspace_dirs.get(&reaction.instance),
+            )
+            .with_context(|| {
+                format!(
+                    "deadline handler of reaction '{}' invocation '{}'",
+                    invocation.reaction_id, invocation.id
+                )
+            })?;
+        state_writes_stay_in_instance(self.state, invocation, &writes)?;
+        let effects: BTreeMap<_, _> = writes
+            .iter()
+            .filter(|(name, _)| {
+                !self.state.state_vars.contains_key(*name) && name.as_str() != crate::reaction::STOP
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        // A handler may write an enum port, which its Rust `String` does not
+        // enforce, so each value is checked here.
+        for (port, value) in &effects {
+            validate_value(&self.state.ports[port].ty, value)
+                .with_context(|| format!("deadline handler wrote '{port}'"))?;
+        }
+        validate_contract(&invocation.contract, &effects).with_context(|| {
+            format!(
+                "deadline handler of reaction '{}' did not honour contract '{}'",
+                invocation.reaction_id, invocation.contract
+            )
+        })?;
+        Ok(writes)
+    }
+
+    fn dispatch(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
         if let Some(backend) = self
             .state
             .agents
@@ -6089,6 +6204,7 @@ fn invocation_spec(
         contract: reaction.contract.clone(),
         prompt: reaction.prompt.clone(),
         within: reaction.within.map(Duration::from_nanos),
+        deadline_handler: reaction.deadline_handler.is_some(),
         tag,
     })
 }
@@ -6960,6 +7076,7 @@ mod tests {
             contract: "out".into(),
             prompt: "Decide.".into(),
             within: None,
+            deadline_handler: Default::default(),
             tag: Tag::default(),
         };
         let message = invocation_message(&spec, "Decide.").unwrap();
@@ -7308,6 +7425,7 @@ mod tests {
                     description: None,
                     body: None,
                     within: None,
+                    deadline_handler: Default::default(),
                 },
             );
         }
@@ -7606,6 +7724,43 @@ mod tests {
         assert!(error.contains("memo"), "{error}");
         assert!(error.contains("reaction.0"), "{error}");
         assert!(error.contains(&spec.id.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_deadline_handler_decides_instead_of_the_contract() {
+        // The contract requires an effect, so without a handler this fails
+        // the run; with one, expiry is reported for the handler to decide.
+        let mut spec = deadline_spec("memo", Some(1));
+        spec.deadline_handler = true;
+        let writes = expired(&spec, Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            writes.keys().collect::<Vec<_>>(),
+            [crate::reaction::EXPIRED]
+        );
+    }
+
+    #[test]
+    fn a_deadline_handler_needs_a_deadline_and_bytecode_version_3() {
+        let program = |version: u32, within: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"Desk","instructions":[
+                    {{"op":"begin_plan","team":"Desk"}},
+                    {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
+                    {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
+                    {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
+                    {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
+                     "triggers":["topic"],"effects":["memo"],"contract":"memo","prompt":"p",
+                     "deadline_handler":"memo = Some(String::new());"{within}}},
+                    {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        assert!(program(3, r#","within":1"#).is_ok());
+        let error = program(3, "").unwrap_err().to_string();
+        assert!(error.contains("no `within` deadline"), "{error}");
+        // An older runtime would drop the handler; the version makes it refuse.
+        let error = program(2, r#","within":1"#).unwrap_err().to_string();
+        assert!(error.contains("needs bytecode version 3"), "{error}");
+        assert!(program(4, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -9338,6 +9493,7 @@ mod tests {
             contract: String::new(),
             prompt: "Notes: $(t.notes)".into(),
             within: None,
+            deadline_handler: Default::default(),
             tag: Tag::default(),
         };
         let record = invocation_record("Shared", &spec).unwrap();
@@ -10717,6 +10873,71 @@ mod tests {
         .unwrap()
     }
 
+    /// What a deadline handler decides when a body overruns `within`: a
+    /// fallback write carries on, `request_stop()` stops the run, a failing
+    /// handler fails it, and the contract still holds the handler's writes.
+    #[test]
+    #[ignore = "shells out to cargo; run with --ignored"]
+    fn a_deadline_handler_runs_in_an_expired_body_s_place() {
+        struct Unused;
+        impl ReactionExecutor for Unused {
+            fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+                panic!("the reaction has a body, so no agent is asked");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |contract: &str, handler: &str| {
+            let mut bytecode = slow_bytecode(contract);
+            bytecode.version = HANDLER_BYTECODE;
+            for instruction in &mut bytecode.instructions {
+                if let Instruction::InstallReaction {
+                    deadline_handler, ..
+                } = instruction
+                {
+                    *deadline_handler = Some(handler.to_string());
+                }
+            }
+            let state = verify(&bytecode).unwrap();
+            let code = crate::reaction::build(&state, dir.path()).unwrap().unwrap();
+            let spec = invocation_spec(
+                &state,
+                state.reactions.get_key_value("s.reaction.0").unwrap(),
+                &BTreeMap::from([("s.tick".to_string(), json!(1))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let outcome = DispatchExecutor {
+                workspace_dirs: BTreeMap::new(),
+                state: &state,
+                code: Some(code),
+                agents: Unused,
+            }
+            .invoke(spec);
+            // The body sleeps 30s: it was cut at its 200ms deadline.
+            assert!(started.elapsed() < Duration::from_secs(10));
+            outcome
+        };
+
+        // Warn and write a fallback: the tag completes with it.
+        let writes = run(
+            "s.out",
+            "eprintln!(\"late\"); out = Some(tick.unwrap_or(0) + 6);",
+        )
+        .unwrap();
+        assert_eq!(writes, BTreeMap::from([("s.out".to_string(), json!(7))]));
+        // Terminate gracefully.
+        let writes = run("s.out ?", "request_stop();").unwrap();
+        assert_eq!(writes.get(crate::reaction::STOP), Some(&json!(true)));
+        // Terminate with an error.
+        let error = format!("{:#}", run("s.out", "panic!(\"gave up\");").unwrap_err());
+        assert!(error.contains("gave up"), "{error}");
+        // A handler is held to the contract like the body it replaces.
+        let error = format!("{:#}", run("s.out", "").unwrap_err());
+        assert!(error.contains("did not honour contract"), "{error}");
+    }
+
     /// The smoke-test shape: a body records what it saw and asks to stop, and
     /// a `shutdown` body checks the record. A failed check fails the run.
     #[test]
@@ -11082,7 +11303,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(3, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
