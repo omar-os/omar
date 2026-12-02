@@ -5,8 +5,6 @@ import { fetchBackends } from "./lib/runtime-client";
 
 /** What the operator chose for the run, beyond the program itself. */
 export type DeployOptions = {
-  /** Default per-step time limit, for steps without a deadline of their own; 0 is never. */
-  timeoutSeconds: number;
   /** How long an agent may leave a step unanswered before it is reminded, then restarted. */
   retrySeconds: number;
   keepWorkspaces: boolean;
@@ -36,20 +34,18 @@ export function customSpec(clock: Clock, parts: Parts): string | null {
   return clock === "logical" ? `logical:${text}` : text;
 }
 
-export function DeployConfirmation({ serveUrl, team, disabled, retry = false, manual = false, initialTimeoutSeconds = 0, onCancel, onConfirm }: {
+export function DeployConfirmation({ serveUrl, team, disabled, retry = false, manual = false, onCancel, onConfirm }: {
   /** Where to read the runtime's sandbox default from. */
   serveUrl: string;
   team: string;
   disabled: boolean;
   retry?: boolean;
   manual?: boolean;
-  initialTimeoutSeconds?: number;
   onCancel: () => void;
   onConfirm: (options: DeployOptions) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const [timeoutSeconds, setTimeoutSeconds] = useState(initialTimeoutSeconds);
   const [retrySeconds, setRetrySeconds] = useState(300);
   const [keepWorkspaces, setKeepWorkspaces] = useState(false);
   // Off unless asked for: a checkpoint is a snapshot of every instance's
@@ -119,16 +115,6 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
         <p>Reopen Mission Control to reconnect to the runtime and pick up your saved chat.</p>
       </div>
       <label className="deploy-timeout">
-        Default step timeout
-        <select value={timeoutSeconds} onChange={(event) => setTimeoutSeconds(Number(event.target.value))}>
-          <option value={0}>Never</option>
-          <option value={1800}>30 minutes</option>
-          <option value={3600}>1 hour</option>
-          <option value={7200}>2 hours</option>
-        </select>
-      </label>
-      <p>Applies to steps without a deadline in the workflow.</p>
-      <label className="deploy-timeout">
         Retry unanswered steps after
         <select value={retrySeconds} onChange={(event) => setRetrySeconds(Number(event.target.value))}>
           <option value={60}>1 minute</option>
@@ -137,7 +123,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
           <option value={1800}>30 minutes</option>
         </select>
       </label>
-      <p>An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or the time limit is reached.</p>
+      <p>An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or its deadline in the workflow passes.</p>
       {manual ? <p>This workflow includes manual Web steps. They wait for you to submit a result in the response panel; OMAR does not contact ChatGPT automatically.</p> : null}
       <fieldset className="deploy-options">
         <legend>Workspaces</legend>
@@ -207,7 +193,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
           type="button"
           className="primary-button"
           disabled={disabled || invalidCustom}
-          onClick={() => { if (checkpointPeriod) onConfirm({ timeoutSeconds, retrySeconds, keepWorkspaces, checkpointPeriod, sandbox: sandboxed }); }}
+          onClick={() => { if (checkpointPeriod) onConfirm({ retrySeconds, keepWorkspaces, checkpointPeriod, sandbox: sandboxed }); }}
         >
           Confirm deploy
         </button>

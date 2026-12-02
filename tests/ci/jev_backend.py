@@ -97,7 +97,7 @@ class JevBackendTests(unittest.TestCase):
                 env["OMAR_HOME"] = str(temp / "home")
                 message = "test request" + ("x" * 65536 if mode == "blocked_input" else "")
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "review.request=" + message, "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "review.request=" + message, "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=60)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -160,7 +160,7 @@ main JevConfigurationTest { review = Review() }
                 env["OMAR_JEV_ON_ERROR"] = "bad" if mode == "bad_policy" else "defer"
                 if mode == "empty_model": env["OMAR_JEV_MODEL"] = " "
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "review.request=test", "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "review.request=test", "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=60)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -235,7 +235,7 @@ main JevConfigurationTest { review = Review() }
                 if mode == "deterministic_oversize": message = "x" * (16 * 1024 + 1)
                 deterministic_failure = mode.startswith("deterministic_")
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "checks.request=" + message, "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "checks.request=" + message, "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=90)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -313,7 +313,7 @@ main JevScoped { review = Review() }
             env["OMARC_BIN"] = str(REPO / "lang/.lake/build/bin/omarc")
             env["OMAR_HOME"] = str(temp / "home")
             result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                "--input", "review.request=alpha", "--timeout-seconds", "30", "--fast", "--fg"],
+                "--input", "review.request=alpha", "--fast", "--fg"],
                 env=env, text=True, capture_output=True, timeout=60)
             session = re.search(r"Started session ([\w-]+)", result.stderr)
             if session:

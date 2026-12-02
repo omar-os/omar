@@ -97,5 +97,4 @@ impl Config {
 pub struct Selected<'a> {
     pub request: &'a Value,
     pub output_port: &'a str,
-    pub timeout_seconds: u64,
 }

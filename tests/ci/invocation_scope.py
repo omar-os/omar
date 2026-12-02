@@ -509,7 +509,7 @@ def run(root, coder='Claude per task', env=None, program_text=PROGRAM,
     assert up.returncode == 0 or "already exists" in up.stderr, up.stdout + up.stderr
     result = subprocess.run(
         [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
-         '--timeout-seconds', '60', '--replace', '--fg'],
+         '--replace', '--fg'],
         env=environment, capture_output=True, text=True, timeout=300)
     # Records only: a scenario may have spoiled the log on purpose.
     attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')

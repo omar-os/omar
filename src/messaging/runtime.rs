@@ -27,7 +27,6 @@ pub struct ApprovedWorkflow {
     pub name: String,
     pub request: Value,
     pub output_port: String,
-    pub timeout_seconds: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -65,8 +64,7 @@ pub trait Runtime: Send + Sync {
         async { bail!("Conversation is unavailable") }
     }
     fn start(&self, request: &Value) -> impl std::future::Future<Output = Result<Run>> + Send;
-    fn wait(&self, run: Run, timeout: u64)
-        -> impl std::future::Future<Output = Result<Run>> + Send;
+    fn wait(&self, run: Run) -> impl std::future::Future<Output = Result<Run>> + Send;
 }
 
 pub fn client() -> Result<reqwest::Client> {
@@ -269,17 +267,15 @@ impl Runtime for OmarRuntime {
         anyhow::ensure!(!run.run_id.is_empty(), "Missing run ID");
         Ok(run)
     }
-    async fn wait(&self, mut run: Run, timeout: u64) -> Result<Run> {
+    /// Until the run ends: a step without `within` has no deadline, so
+    /// neither does the run.
+    async fn wait(&self, mut run: Run) -> Result<Run> {
         let conversation = run.conversation_id.clone();
         let target = self.target(conversation.as_deref())?;
-        let deadline = Instant::now() + Duration::from_secs(timeout + 15);
         while matches!(
             run.status.as_str(),
             "starting" | "running" | "stopping" | "pausing"
         ) {
-            if Instant::now() >= deadline {
-                bail!("Monitoring deadline reached");
-            }
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut url = reqwest::Url::parse(&format!("{}/v1/runs/", target.base))?;
             url.path_segments_mut()

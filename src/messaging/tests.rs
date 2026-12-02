@@ -40,19 +40,16 @@ fn approved_fixture() -> Vec<runtime::ApprovedWorkflow> {
             name: "demo".into(),
             request: json!({"program":"fixed source","raw_inputs":["run.request=fixed"]}),
             output_port: "run.result".into(),
-            timeout_seconds: 60,
         },
         runtime::ApprovedWorkflow {
             name: "first".into(),
             request: json!({"program":"FIRST","raw_inputs":["in=one"],"files":{"schema.json":"first schema"}}),
             output_port: "first.result".into(),
-            timeout_seconds: 10,
         },
         runtime::ApprovedWorkflow {
             name: "second".into(),
             request: json!({"program":"SECOND","inputs":{"count":2},"files":{"schema.json":"second schema"}}),
             output_port: "second.result".into(),
-            timeout_seconds: 20,
         },
     ]
 }
@@ -89,7 +86,7 @@ impl Runtime for FakeRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, mut run: Run, _: u64) -> Result<Run> {
+    async fn wait(&self, mut run: Run) -> Result<Run> {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
@@ -396,7 +393,6 @@ fn cli_preserves_config_argument_and_supports_login_logout() {
 #[derive(Default)]
 struct RegistryRuntime {
     requests: Mutex<Vec<Value>>,
-    timeouts: Mutex<Vec<u64>>,
 }
 impl Runtime for RegistryRuntime {
     async fn approved(&self) -> Result<Vec<runtime::ApprovedWorkflow>> {
@@ -412,8 +408,7 @@ impl Runtime for RegistryRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, mut run: Run, timeout: u64) -> Result<Run> {
-        self.timeouts.lock().unwrap().push(timeout);
+    async fn wait(&self, mut run: Run) -> Result<Run> {
         run.status = "completed".into();
         run.outputs
             .insert("first.result".into(), json!("first output"));
@@ -423,7 +418,7 @@ impl Runtime for RegistryRuntime {
     }
 }
 #[tokio::test]
-async fn registry_runs_different_workflows_sequentially_with_own_inputs_outputs_and_timeouts() {
+async fn registry_runs_different_workflows_sequentially_with_own_inputs_and_outputs() {
     let config = fixture();
     let g = Gateway::new(
         config.clone(),
@@ -454,7 +449,6 @@ async fn registry_runs_different_workflows_sequentially_with_own_inputs_outputs_
             json!({"program":"SECOND","inputs":{"count":2},"files":{"schema.json":"second schema"}})
         ]
     );
-    assert_eq!(*g.runtime.timeouts.lock().unwrap(), vec![10, 20]);
 }
 #[tokio::test]
 async fn registry_list_is_authorized_deterministic_and_does_not_start_work() {
@@ -625,8 +619,8 @@ impl Runtime for ApprovedRuntime {
     async fn start(&self, request: &Value) -> Result<Run> {
         self.workflow.start(request).await
     }
-    async fn wait(&self, run: Run, timeout: u64) -> Result<Run> {
-        self.workflow.wait(run, timeout).await
+    async fn wait(&self, run: Run) -> Result<Run> {
+        self.workflow.wait(run).await
     }
 }
 
@@ -657,7 +651,6 @@ async fn web_approval_becomes_listable_and_runnable_without_restarting_the_gatew
             name: "web-News-1".into(),
             request: bundle.clone(),
             output_port: String::new(),
-            timeout_seconds: 90,
         });
     m.event_id = "second".into();
     g.handle(m.clone()).await;
@@ -670,7 +663,6 @@ async fn web_approval_becomes_listable_and_runnable_without_restarting_the_gatew
     g.handle(m.clone()).await;
     g.handle(m).await;
     assert_eq!(*g.runtime.workflow.requests.lock().unwrap(), vec![bundle]);
-    assert_eq!(*g.runtime.workflow.timeouts.lock().unwrap(), vec![90]);
     let replies = g.messenger.replies.lock().unwrap();
     assert!(replies
         .last()
@@ -712,7 +704,7 @@ impl Runtime for ReviewRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, run: Run, _: u64) -> Result<Run> {
+    async fn wait(&self, run: Run) -> Result<Run> {
         Ok(run)
     }
 }
