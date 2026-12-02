@@ -38,8 +38,25 @@ impl Backend for Claude {
                 return None;
             }
             let lines: Vec<_> = screen.lines().map(str::trim).collect();
-            let yes = lines.iter().position(|line| line.ends_with(yes))?;
-            let no = lines.iter().position(|line| line.ends_with("No, exit"))?;
+            // An option's label, without its selection marker or "1." number.
+            // Matched by prefix, so a known label with words added after it
+            // still matches. Known wordings:
+            // - "Yes, I trust this folder": the versions this gate was first
+            //   written against (#270).
+            // - "Yes, I trust this folder and its repository": v2.1.334.
+            let label = |line: &str| {
+                let line = line.trim_start_matches(['❯', '›', '>']).trim_start();
+                let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                match unnumbered.strip_prefix('.') {
+                    Some(rest) if unnumbered.len() < line.len() => rest.trim_start(),
+                    _ => line,
+                }
+                .to_owned()
+            };
+            let yes = lines.iter().position(|line| label(line).starts_with(yes))?;
+            let no = lines
+                .iter()
+                .position(|line| label(line).starts_with("No, exit"))?;
             let selected = |line: &str| line.starts_with(['❯', '›', '>']);
             if selected(lines[yes]) {
                 Some(&["Enter"])
@@ -633,6 +650,20 @@ mod tests {
                 vec!["Enter"],
             ),
             ("  No, exit\n  Yes, I trust this folder", vec![]),
+            (
+                "❯ No, exit\n  Yes, I trust this folder and its repository",
+                vec!["Down"],
+            ),
+            (
+                "  No, exit\n❯ Yes, I trust this folder and its repository",
+                vec!["Enter"],
+            ),
+            (
+                "› 2. Yes, I trust this folder and its repository\n  1. No, exit",
+                vec!["Enter"],
+            ),
+            // Prose naming the option is not the option.
+            ("Pick Yes, I trust this folder to go on\n❯ No, exit", vec![]),
         ] {
             let screen = format!("Accessing workspace:\n/tmp/team/worktree\n{options}\nEnter to confirm · Esc to cancel");
             assert_eq!(super::Claude.startup_gate(&screen).unwrap().keys, expected);
