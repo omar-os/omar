@@ -578,7 +578,7 @@ h2 {
   border-radius: 5px;
   background: var(--code-bg);
   color: var(--code-text);
-  font: 14px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 0.9em ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .message-body pre {

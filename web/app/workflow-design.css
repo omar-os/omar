@@ -41,7 +41,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .history-actions .new-workflow { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 11px; border-radius: 10px; font-size: 0.9375rem; font-weight: 600; }
 .new-icon { display: grid; width: 23px; height: 23px; place-items: center; border-radius: 6px; background: var(--purple); }
 .workflow-search { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; }
-.history-actions .workflow-search input { width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 0; outline: none; background: transparent; font-size: 0.875rem; }
+.history-actions .workflow-search input { width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 0; outline: none; background: transparent; font-size: 1rem; }
 .workflow-search:focus-within { border-color: var(--purple); }
 .history-label { display: flex; align-items: center; justify-content: space-between; margin: 23px 8px 10px; min-height: 20px; font-size: 0.75rem; font-weight: 700; letter-spacing: .11em; }
 .workflow-sort { position: relative; flex-shrink: 0; letter-spacing: normal; }
@@ -56,22 +56,22 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .chat-history li + li { margin-top: 5px; }
 .chat-history li button { min-width: 0; grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 7px; border-radius: 10px; }
 .chat-history li [aria-current="true"] { box-shadow: inset 3px 0 var(--purple); }
-.chat-history li .workflow-name { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.875rem; font-weight: 650; line-height: 1.45; }
+.chat-history li .workflow-name { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 1rem; font-weight: 650; line-height: 1.45; }
 .workflow-name svg { flex-shrink: 0; }
-.chat-history li .workflow-description { overflow: hidden; font-size: 0.78125rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.chat-history li .workflow-description { overflow: hidden; font-size: 0.875rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .chat-history li .workflow-meta { display: flex; align-items: center; gap: 8px; }
 .chat-history .workflow-status { display: flex; align-items: center; gap: 5px; font-size: 0.75rem; font-weight: 650; }
 .workflow-status i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .workflow-meta time { font-size: 0.75rem; padding-left: 8px; }
 .builder-panel { background: var(--panel-2); border: 0; padding-top: 0; }
 .conversation-header { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 12px; min-height: 68px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
-.conversation-crumb { display: flex; min-width: 0; align-items: center; gap: 8px; font-size: 0.8125rem; }
+.conversation-crumb { display: flex; min-width: 0; align-items: center; gap: 8px; font-size: 0.875rem; }
 .conversation-crumb svg { flex-shrink: 0; }
 .conversation-crumb > span { white-space: nowrap; }
 .conversation-crumb i { font-style: normal; }
-.conversation-crumb strong { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8125rem; font-weight: 600; }
+.conversation-crumb strong { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 0.875rem; font-weight: 600; }
 .conversation-actions { display: flex; flex-shrink: 0; align-items: center; gap: 7px; }
-.files-button { padding: 0 10px; font-size: 0.75rem; white-space: nowrap; }
+.files-button { padding: 0 10px; font-size: 0.875rem; white-space: nowrap; }
 .conversation-fold { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid var(--line); border-radius: 9px; }
 .conversation-fold svg { transform: rotate(180deg); }
 .messages { width: 100%; min-height: 0; align-self: center; padding: 24px 30px 12px; overscroll-behavior: contain; }
@@ -79,13 +79,13 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .date-divider::before, .date-divider::after { height: 1px; flex: 1; content: ""; }
 .message { grid-template-columns: 29px minmax(0,1fr); gap: 13px; margin-bottom: 29px; }
 .message > span { display: grid; width: 29px; height: 29px; margin-top: 1px; padding: 0; place-items: center; border: 0; border-radius: 8px; font-size: 0.75rem; font-weight: 700; }
-.message-author { margin-bottom: 7px; font-size: 0.8125rem; font-weight: 650; }
+.message-author { margin-bottom: 7px; font-size: 0.875rem; font-weight: 650; }
 .message p, .message-body { font-size: 0.9375rem; line-height: 1.75; }
 .message.progress .message-author { color: var(--muted); }
 .prompt-box { flex: 0 0 auto; margin: 12px 18px 0; padding: 15px 10px 10px; border-color: var(--line); border-radius: 14px; background: var(--panel); }
 .prompt-box textarea { min-height: 64px; max-height: 180px; padding: 0 6px; font-size: 0.875rem; line-height: 1.6; }
 .prompt-box > div { padding-top: 8px; }
-.terminal-button { height: 30px; border-radius: 6px; padding: 0 8px; font-size: 0.75rem; }
+.terminal-button { height: 30px; border-radius: 6px; padding: 0 8px; font-size: 0.875rem; }
 .send-button { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 10px; background: var(--purple); }
 .composer-footnote { flex-shrink: 0; margin: 8px 12px 18px; text-align: center; font-size: 0.75rem; line-height: 1.4; }
 .builder-panel.opening { position: relative; }
@@ -341,7 +341,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   button { transition: none; }
 }
 
-.message.progress .message-body, .message.progress p { font-size: 0.8125rem; color: #9991a3; }
+.message.progress .message-body, .message.progress p { font-size: 1rem; color: #9991a3; }
 .builder-panel.opening .prompt-box textarea { height: 50px; font-size: 1rem; }
 .builder-panel.opening .prompt-box > div { padding-top: 0; }
 .diagram-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
@@ -355,7 +355,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   .step-inspector { position: absolute; top: 8px; right: 8px; bottom: 54px; width: min(290px, calc(100% - 16px)); margin: 0; }
 }
 
-.backend-trigger { height: 34px; font-size: 0.8125rem; border-radius: 7px; }
+.backend-trigger { height: 34px; font-size: 0.875rem; border-radius: 7px; }
 /* Preserve the newer runtime's worktree browser and version actions. */
 .artifacts-dialog { inset: 0; width: min(1168px, calc(100vw - 68px)); height: min(650px, calc(100dvh - 68px)); max-height: none; padding: 28px; border-radius: 17px; }
 .artifacts-dialog::backdrop { backdrop-filter: blur(2px); }
@@ -437,8 +437,8 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 }
 
 /* Readable text needs room to wrap at small panel and viewport widths. */
-.message p, .message-body { font-size: 1rem; }
-.prompt-box textarea, .builder-panel.opening .prompt-box textarea { font-size: 1rem; }
+.message p, .message-body { font-size: 1.125rem; }
+.prompt-box textarea, .builder-panel.opening .prompt-box textarea { font-size: 1.125rem; }
 .conversation-header { flex-wrap: wrap; }
 .conversation-crumb { flex: 1 1 120px; }
 .conversation-actions { margin-left: auto; }
