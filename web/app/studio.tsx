@@ -1,8 +1,12 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection, withQuote } from "./quote-selection";
+import { TemplateLauncher } from "./template-launcher";
+import { templateDraftKey } from "./lib/template-client";
+import { TemplateResults } from "./template-results";
+import { TemplatePlan } from "./template-plan";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -262,6 +266,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
   const [backendsOpen, setBackendsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const sentStarter = useRef("");
+  const [starterDraft, setStarterDraft] = useState<{ chatId: string; text: string } | null>(null);
+  const [lastTemplateRun,setLastTemplateRun] = useState<RunRecord|null>(null);
+  const [showDeliverables,setShowDeliverables] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [filesOpen, setFilesOpen] = useState(false);
@@ -467,7 +476,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   const restoreConversation = useCallback((conversation: ConversationSummary) => {
     setHistoryRevision((current) => current + 1);
-    setConversationTitle(conversation.workflow_name || (conversation.message_count ? conversation.title : "What should the team do?"));
+    const hasTitle = conversation.message_count > 0 || conversation.title !== "New chat";
+    setConversationTitle(conversation.workflow_name || (hasTitle ? conversation.title : "What should the team do?"));
     if (conversationIdRef.current === conversation.id) return;
     conversationIdRef.current = conversation.id;
     proposalSequenceRef.current = 0;
@@ -478,6 +488,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     runRef.current = null;
     setMessages([]);
     setRun(null);
+    setLastTemplateRun(null);
+    setShowDeliverables(true);
     setAnswering(false);
     setChecking(false);
     setEvents([]);
@@ -514,9 +526,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     event.preventDefault();
     const request = prompt.trim();
     if (readOnly || !request || (switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning") return;
-    const selected = selection;
-    const quoted = withQuote(quote, request);
-    setPrompt("");
+    await sendPrompt(withQuote(quote, request), selection);
+  }
+
+  async function sendPrompt(text: string, selected: string[], fromTemplate = false) {
+    if (!fromTemplate) setPrompt("");
     setQuote("");
     const scope = scopeRef.current;
     setError("");
@@ -526,7 +540,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setAssistantBusy(true);
     if (!run || isRunFinished(run.status)) setPhase("drafting");
     try {
-      await agent.send(quoted, selected);
+      await agent.send(text, selected);
+      if (fromTemplate && scope === scopeRef.current) setPrompt(current => current === text ? "" : current);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -534,6 +549,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
     }
   }
+
+  const sendStarter = useEffectEvent((text: string) => {
+    setStarterDraft(null);
+    void sendPrompt(text, [], true);
+  });
+
+  useEffect(() => {
+    if (readOnly || !starterDraft || starterDraft.chatId !== conversationId || switchingChat
+      || prompt !== starterDraft.text || assistantBusy || phase === "spawning") return;
+    if (sentStarter.current === starterDraft.chatId) return;
+    sentStarter.current = starterDraft.chatId;
+    sendStarter(starterDraft.text);
+  }, [readOnly, starterDraft, conversationId, switchingChat, prompt, assistantBusy, phase]);
 
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
@@ -838,6 +866,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           restoreConversation(conversation);
           runRef.current = conversation.run ?? null;
           setRun(conversation.run ?? null);
+          setLastTemplateRun(conversation.run ?? null);
           replaying = true;
           replayedProposal = false;
           for (const message of replay) applyMessage(message);
@@ -849,6 +878,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           }
           if (saveLoadError) setError(saveLoadError);
           if (liveSnapshot) setSnapshot(liveSnapshot);
+          const draftKey = templateDraftKey(historyUrl, conversation.id);
+          const starter = sessionStorage.getItem(draftKey);
+          if (starter) {
+            sessionStorage.removeItem(draftKey);
+            if (conversation.message_count === 0) {
+              setPrompt(starter);
+              setStarterDraft({ chatId: conversation.id, text: starter });
+            }
+          }
           setHydratedUrl(serveUrl);
           if (serveUrl === historyUrl) onSelect(conversation);
           if (conversation.run) {
@@ -1212,7 +1250,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       cancelled = true;
     };
   }, [canRun, readOnly, isDemo, serveUrl]);
-  const retrying = run !== null && isRunFinished(run.status);
+  const retrying = (run !== null && isRunFinished(run.status)) || (source.startsWith("// OMAR_TEMPLATE ") && lastTemplateRun !== null && isRunFinished(lastTemplateRun.status));
   const canConfirm = !readOnly && design !== null && ["review", "finished", "failed"].includes(phase);
   const failedRun = run?.status === "failed";
   const failureDetails = failedRun ? (run.error || error || "The run failed.") : "";
@@ -1479,6 +1517,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     requestAnimationFrame(() => composerRef.current?.focus());
   }
 
+  const isTemplate = source.startsWith("// OMAR_TEMPLATE ");
+  const templateRun = isTemplate ? (run ?? lastTemplateRun) : null;
+  const deliverableReady = templateRun && isRunFinished(templateRun.status);
+  const showingDeliverables = !!deliverableReady && showDeliverables;
+  const templateDesign = [...messages].reverse().find(message=>message.design?.program === source)?.design;
   return (
     <main className="studio-shell">
       <div className="visually-hidden" aria-live="polite">
@@ -1488,12 +1531,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         <span className="connection" data-phase={phase}>{phase}</span>
       </div>
 
+      {templatesOpen && !readOnly && <TemplateLauncher url={serveUrl} onClose={() => setTemplatesOpen(false)}
+        onUse={(chat, text) => {
+          if (chat.message_count === 0) sessionStorage.setItem(templateDraftKey(historyUrl, chat.id), text);
+          onSelect(chat);
+        }} />}
       <div className="studio-content">
         {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><div><span className="eyebrow">WORKSPACE</span><h2>Workflows</h2></div><span className="workflow-count">1</span></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
             activeId={selectedId ?? conversationId}
+            onTemplates={() => { if (historyDrawer) setDrawerOpen(false); setTemplatesOpen(true); }}
             onSwitchingChange={setSelectingChat}
             readOnly={readOnly}
             offline={daemon.state === "offline"}
@@ -1540,6 +1589,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             .filter(Boolean)
             .join(" ")}
         >
+          {!readOnly && !isDemo && !historyOpen && !historyDrawer ? <button type="button" className="secondary-button" onClick={()=>setTemplatesOpen(true)}>Browse templates</button> : null}
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
@@ -1706,12 +1756,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {/* The panel draws a proposal before a run and the run after it,
                   so it has to say which one is on screen. */}
               <span className="eyebrow">
-                {snapshot.status === "ready" ? "PROPOSED TOPOLOGY" : "WORKFLOW TOPOLOGY"}
+                {showingDeliverables ? "SAVED DELIVERABLES" : snapshot.status === "ready" ? "PROPOSED TOPOLOGY" : "WORKFLOW TOPOLOGY"}
               </span>
               <h2>{snapshot?.team}</h2>
             </div>
             <div className="run-stats">
-              <span><small>{phase === "review" && failedRun ? "LAST RUN" : "STATUS"}</small>{waiting.length ? "Needs your response" : run?.status ?? snapshot?.status}</span>
+              <span><small>{phase === "review" && (failedRun || templateRun) ? "LAST RUN" : "STATUS"}</small>{waiting.length ? "Needs your response" : run?.status ?? templateRun?.status ?? snapshot?.status}</span>
               <span><small>TAG</small>{tag}</span>
               <span><small>LAG</small>{lag}</span>
             </div>
@@ -1753,7 +1803,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus}
             {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>Retry save</button><button onClick={() => void restoreSavedDraft()}>Use saved version</button></> : null}
           </div> : null}
-          <div className="topology-body">
+          {isTemplate && templateDesign && !showingDeliverables ? <TemplatePlan url={serveUrl} program={source} inputs={templateDesign.inputs} /> : null}
+          {deliverableReady ? <div className="template-result-navigation"><strong>{conversationTitle}</strong><button type="button" className="secondary-button" onClick={()=>setShowDeliverables(value=>!value)}>{showingDeliverables?"View workflow":"View deliverables"}</button></div> : null}
+          {showingDeliverables && templateRun ? <TemplateResults key={templateRun.run_id} url={serveUrl} runId={templateRun.run_id} status={templateRun.status} primary /> : null}
+          <div className="topology-body" style={showingDeliverables?{display:"none"}:undefined}>
           <DiagramCanvas
             snapshot={snapshot}
             selection={selection}

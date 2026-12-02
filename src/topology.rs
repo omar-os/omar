@@ -3249,6 +3249,7 @@ struct DispatchExecutor<'a, E: ReactionExecutor> {
     timeout: Duration,
     agents: E,
     workspace_dirs: BTreeMap<String, (PathBuf, PathBuf)>,
+    template: Option<(&'a crate::template_library::runtime::Run, &'a Path)>,
 }
 
 impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
@@ -3309,12 +3310,27 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
                 return Ok(writes);
             }
         }
-        self.agents.invoke(invocation)
+        let reaction = invocation.reaction_id.clone();
+        let id = invocation.id;
+        let timeout = invocation.within.unwrap_or(self.timeout);
+        let started = Instant::now();
+        let writes = self.agents.invoke(invocation)?;
+        match self.template {
+            Some((template, directory)) => template.check(
+                &reaction,
+                id,
+                writes,
+                directory,
+                timeout.saturating_sub(started.elapsed()),
+            ),
+            None => Ok(writes),
+        }
     }
 }
 
 /// The host trusts only typed, contract-checked invocation results from the VM.
 struct SandboxExecutor<'a, E> {
+    template: Option<(&'a crate::template_library::runtime::Run, &'a Path)>,
     state: &'a VmState,
     workers: BTreeMap<String, crate::sandbox::Worker>,
     workspaces: &'a BTreeMap<String, crate::workspace::Workspace>,
@@ -3345,6 +3361,7 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
             .get(&reaction.instance)
             .context("missing team sandbox")?;
         let deadline = invocation.within.unwrap_or(self.timeout);
+        let started = Instant::now();
         let response = worker.request(
             serde_json::to_value(&invocation)?,
             deadline.saturating_add(Duration::from_secs(20)),
@@ -3356,6 +3373,15 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
                 .clone(),
         )?;
         validate_sandbox_writes(self.state, &invocation, &writes)?;
+        if let Some((template, directory)) = self.template {
+            return template.check(
+                &invocation.reaction_id,
+                invocation.id,
+                writes,
+                directory,
+                deadline.saturating_sub(started.elapsed()),
+            );
+        }
         Ok(writes)
     }
 }
@@ -3426,6 +3452,7 @@ pub fn sandbox_worker() -> Result<()> {
     let runtime_dir = local_root.join("runtime");
     let worktree = init.workspace.worktree(&init.root);
     let config = TopologyRunConfig {
+        template: None,
         ea_id: 0,
         omar_dir: &local_root,
         generated: &generated,
@@ -3451,7 +3478,7 @@ pub fn sandbox_worker() -> Result<()> {
     let result = (|| -> Result<()> {
         let code = crate::reaction::build(&init.state, &generated)?
             .map(|code| code.with_cleanup_directory(local_root.join("reactions")));
-        let launcher = AgentLauncher::new(
+        let mut launcher = AgentLauncher::new(
             &init.state,
             &client,
             &runtime_dir,
@@ -3460,8 +3487,10 @@ pub fn sandbox_worker() -> Result<()> {
             (&workspaces, &init.root),
             init.resumed_from.as_ref(),
         );
+        launcher.template_backend = init.template_backend.clone();
         spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
         let executor = DispatchExecutor {
+            template: None,
             state: &init.state,
             code,
             timeout: init.timeout,
@@ -3501,6 +3530,7 @@ pub fn sandbox_worker() -> Result<()> {
 }
 
 pub struct TopologyRunConfig<'a> {
+    pub template: Option<crate::template_library::runtime::Run>,
     pub ea_id: crate::ea::EaId,
     pub omar_dir: &'a Path,
     /// Where this program's generated artifacts go, from `generated_dir`.
@@ -3924,8 +3954,14 @@ struct ResumePlan {
     workspaces: BTreeMap<String, crate::workspace::Workspace>,
 }
 
-pub fn run_topology(bytecode: &Bytecode, config: TopologyRunConfig<'_>) -> Result<RunOutcome> {
+pub fn run_topology(bytecode: &Bytecode, mut config: TopologyRunConfig<'_>) -> Result<RunOutcome> {
     let state = verify(bytecode)?;
+    if let Some(path) = config.program_path {
+        let source = fs::read_to_string(path)?;
+        let inputs = parse_inputs(&state, config.inputs)?;
+        config.template =
+            crate::template_library::runtime::admit(&source, &inputs, config.omar_dir)?;
+    }
     if let Some(template) = config.sandbox_template {
         crate::sandbox::validate_template(template)?;
     }
@@ -3936,7 +3972,7 @@ pub fn run_topology(bytecode: &Bytecode, config: TopologyRunConfig<'_>) -> Resul
 /// else its latest checkpoint. Files come back as new workspaces restored
 /// from the captured versions; agents start fresh conversations and are
 /// told so; the clock continues where the checkpoint left it.
-pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunOutcome> {
+pub fn resume_topology(mut config: TopologyRunConfig<'_>, team: &str) -> Result<RunOutcome> {
     let runtime_dir = deploy::dir_for(config.omar_dir, config.ea_id, team);
     let record = deploy::DeploymentRecord::load(&runtime_dir)?
         .with_context(|| format!("no deployment '{team}'"))?;
@@ -3954,6 +3990,13 @@ pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunO
         "deployment '{team}' is {}; only a paused run can resume",
         record.state
     );
+    let template_path = runtime_dir.join("template-run.json");
+    if template_path.exists() {
+        let template: crate::template_library::runtime::Run =
+            serde_json::from_slice(&fs::read(template_path)?)?;
+        template.validate()?;
+        config.template = Some(template);
+    }
     let store = checkpoint::Store::new(&runtime_dir);
     let point = store
         .resume_point()?
@@ -4084,6 +4127,12 @@ fn launch(
         } else if existing.is_active() {
             bail!("deployment '{}' has an unconfirmed crashed run; use --replace to clean it up first", state.team);
         }
+    }
+    let template_path = runtime_dir.join("template-run.json");
+    if let Some(template) = &config.template {
+        write_json_atomic(&template_path, template)?;
+    } else if template_path.exists() {
+        fs::remove_file(template_path)?;
     }
     // A stop left over from an earlier run must not end this one.
     deploy::clear_stop(&runtime_dir)?;
@@ -4239,6 +4288,10 @@ fn launch(
                 )?;
                 let init = crate::sandbox::Init {
                     protocol: crate::sandbox::PROTOCOL,
+                    template_backend: config
+                        .template
+                        .as_ref()
+                        .map(|template| template.backend.clone()),
                     state: sandbox_state(&state, instance),
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
@@ -4294,6 +4347,10 @@ fn launch(
         }
     }
     let executor = DispatchExecutor {
+        template: config
+            .template
+            .as_ref()
+            .map(|template| (template, runtime_dir.as_path())),
         workspace_dirs: workspaces
             .iter()
             .map(|(name, ws)| {
@@ -4321,6 +4378,7 @@ fn launch(
         },
     };
     let executor = SandboxExecutor {
+        template: executor.template,
         state: &state,
         workspaces: &workspaces,
         root: config.omar_dir,
@@ -4591,6 +4649,7 @@ const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR I
 /// window.
 #[derive(Clone)]
 struct AgentLauncher {
+    template_backend: Option<String>,
     client: TmuxClient,
     team: String,
     runtime_dir: PathBuf,
@@ -4632,6 +4691,10 @@ impl AgentLauncher {
             })
             .unwrap_or_default();
         Self {
+            template_backend: config
+                .template
+                .as_ref()
+                .map(|template| template.backend.clone()),
             client: client.clone(),
             team: state.team.clone(),
             runtime_dir: runtime_dir.to_path_buf(),
@@ -4681,11 +4744,20 @@ impl AgentLauncher {
             ),
             _ => String::new(),
         };
-        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
+        let protocol = if self.template_backend.is_some() {
+            "You are an OMAR template agent. Only act on OMAR INVOCATION messages. Use only the supplied immutable evidence and declared port data. Do not access files, shell, web, or messaging. Write only the invocation’s allowed output ports with omar_set_port, then call omar_complete. Port writes are buffered; repeated writes use last-writer-wins semantics."
+        } else {
+            AGENT_PROTOCOL
+        };
+        fs::write(&prompt_file, format!("{protocol}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
         let backend = canonical_backend(&agent.backend);
-        let base_command = crate::backend::resolve(backend)
-            .map(|backend| backend.default_command().to_string())
-            .map_err(anyhow::Error::msg)?;
+        let base_command = match self.template_backend.as_deref() {
+            Some(expected) => crate::template_library::runtime::Run::command(expected, backend)?,
+            None => crate::backend::resolve(backend)
+                .map_err(anyhow::Error::msg)?
+                .default_command()
+                .to_string(),
+        };
         let context = McpLaunchContext {
             omar_dir: self.omar_dir.clone(),
             ea_id: self.ea_id,
@@ -10510,6 +10582,7 @@ mod tests {
             let state = verify(&bytecode).unwrap();
             let code = crate::reaction::build(&state, dir.path()).unwrap().unwrap();
             let executor = DispatchExecutor {
+                template: None,
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
@@ -10659,6 +10732,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let outcome = DispatchExecutor {
+            template: None,
             workspace_dirs: BTreeMap::new(),
             state: &state,
             code: Some(code),
@@ -10702,6 +10776,7 @@ mod tests {
             )
             .unwrap();
             DispatchExecutor {
+                template: None,
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
@@ -10888,6 +10963,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            template_backend: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),
             runtime_dir: dir.path().to_owned(),

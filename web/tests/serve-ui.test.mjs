@@ -155,6 +155,21 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
       assert.ok(!body.includes("Demo topology"), "launched in demo mode");
       // Rendered only after `/v1/agent` answered, so this is the round trip.
       await page.locator(".backend-trigger").first().waitFor({ timeout: 10_000 });
+      // A fresh HOME has no authenticated backend and opens onboarding.
+      const onboarding = page.getByRole("dialog", { name: "Backends", exact: true });
+      if (await onboarding.isVisible()) await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+      await page.getByRole("button", { name: "Browse templates", exact: true }).click();
+      const picker = page.getByRole("dialog", { name: "Browse templates" });
+      await picker.getByRole("button", { name: "Start in chat — Write a decision brief" }).waitFor();
+      assert.equal(await picker.getByRole("button", { name: /^Start in chat/ }).count(), 15);
+      await picker.getByLabel("Find a template").fill("launch campaign");
+      await picker.getByText("View prompt").click();
+      assert.match(await picker.locator("details[open]").innerText(), /campaign/i);
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok(await page.getByRole("dialog").isVisible());
+      const dialogBox = await page.getByRole("dialog").boundingBox();
+      assert.ok(dialogBox.x >= 0 && dialogBox.x + dialogBox.width <= 390);
+      await page.getByRole("button", { name: "Close", exact: true }).click();
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

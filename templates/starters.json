@@ -1,0 +1,107 @@
+[
+  {
+    "id": "understand",
+    "title": "Understand this repository",
+    "category": "Development",
+    "description": "Find the entry points, important files, and tests.",
+    "prompt": "Help me understand this repository. If the current workspace is the intended repo, inspect its README, manifests, main entry points, and nearby tests. Explain what it does, trace one representative request or command through the code, and give me a short reading order with file references. If several repositories or entry points are plausible, ask which one I care about."
+  },
+  {
+    "id": "review",
+    "title": "Review a code change",
+    "category": "Development",
+    "description": "Find regressions and missing coverage in a diff.",
+    "prompt": "Review my code change before I merge it. Use the current diff if the scope is clear. Otherwise ask me for the branch, commit, or diff to review. Prioritize behavior regressions, compatibility breaks, and missing coverage. For each finding, give the file and line, the trigger, the impact, and a useful regression check. Mention any review limits and tell me if you found no material issues."
+  },
+  {
+    "id": "test",
+    "title": "Fix a failing test",
+    "category": "Development",
+    "description": "Reproduce a failure and make a focused repair.",
+    "prompt": "Help me fix a failing test. Start from the failure output or current workspace if available. If the failing command is unclear, ask for it and the observed failure. Reproduce the problem, identify the root cause, make the smallest repair that preserves intended behavior, and rerun the relevant checks. Report which commands ran and what happened."
+  },
+  {
+    "id": "issue",
+    "title": "Implement a small issue",
+    "category": "Development",
+    "description": "Turn a clear requirement into a tested change.",
+    "prompt": "Help me implement a small issue in the current project. Ask me for the issue or desired behavior if it is missing. Trace the normal entry point, agree on concrete acceptance criteria where needed, then implement the change and run relevant tests. Tell me what changed and what I can verify."
+  },
+  {
+    "id": "docs",
+    "title": "Write or update documentation",
+    "category": "Development",
+    "description": "Produce documentation grounded in the code.",
+    "prompt": "Help me write or update this project's documentation. Ask which audience or action matters if the goal is unclear. Verify the commands, paths, examples, and requirements against the source. Draft the smallest complete guide, including a working example and the common failure a reader can recover from."
+  },
+  {
+    "id": "upgrade",
+    "title": "Upgrade a dependency",
+    "category": "Development",
+    "description": "Check compatibility and verify the upgrade.",
+    "prompt": "Help me upgrade one project dependency. Ask which package and any version constraint if I have not supplied them. Find where it is declared and used, check authoritative release notes for breaking changes, update the manifest and lockfile, and run the checks that exercise its integration. Explain the compatibility impact and remaining gaps."
+  },
+  {
+    "id": "release",
+    "title": "Prepare release notes",
+    "category": "Development",
+    "description": "Summarize what shipped and what users need to do.",
+    "prompt": "Draft release notes from this project's changes. Ask which tags, branch, or commit range to compare if it is unclear. Group user-visible changes, identify breaking changes and migration steps, and link claims to the source changes. Include a short release checklist for anything that still needs verification."
+  },
+  {
+    "id": "research",
+    "title": "Write a decision brief",
+    "category": "Business",
+    "description": "Compare options and recommend a next step.",
+    "prompt": "Help me make a decision. Ask what I am deciding if it is unclear, and find out which options, criteria, or sources matter if they would change the recommendation. Compare the options against those criteria, cite the evidence behind key claims, and give a recommendation with its tradeoffs and what would change it."
+  },
+  {
+    "id": "proposal",
+    "title": "Draft a customer proposal",
+    "category": "Business",
+    "description": "Turn discovery notes into a scope and proposal draft.",
+    "prompt": "Draft a customer proposal from my discovery notes. Ask for the intended audience, promised outcome, or approved pricing inputs when missing and material. Lay out the problem, deliverables, boundaries, timeline, assumptions, and a next step. Use approved pricing where available and mark unresolved terms for review."
+  },
+  {
+    "id": "discovery",
+    "title": "Turn a call into a follow-up plan",
+    "category": "Business",
+    "description": "Extract needs, open decisions, and next actions.",
+    "prompt": "Turn my call notes or transcript into a follow-up plan. Ask for the notes if they are missing. Summarize confirmed needs and commitments, separate suggestions and open questions, and list actionable next steps with owners or dates only where established. Draft a short follow-up I can review."
+  },
+  {
+    "id": "launch",
+    "title": "Plan a launch campaign",
+    "category": "Business",
+    "description": "Define a launch sequence and draft the core message.",
+    "prompt": "Help me plan a launch campaign. Ask for the product or offer, audience, and timing if needed. Define the main customer problem and message, choose a practical channel sequence, and draft the first piece of launch copy. State the assumptions behind the plan and the simplest way to measure whether it worked."
+  },
+  {
+    "id": "weekly-review",
+    "title": "Prepare a weekly business review",
+    "category": "Operations",
+    "description": "Explain what changed and what needs attention.",
+    "prompt": "Help me prepare a weekly business review. Use the selected metrics or ask for the current and comparison periods if they are missing. Highlight meaningful changes, show the underlying numbers, distinguish possible causes from established evidence, and identify decisions or owners for the next week."
+  },
+  {
+    "id": "feedback",
+    "title": "Turn feedback into product priorities",
+    "category": "Operations",
+    "description": "Group feedback into themes and propose what to investigate.",
+    "prompt": "Analyze the customer feedback I provide. Ask for the feedback and the decision it should inform if needed. Group issues by user problem, show representative evidence and disagreements, and propose the top opportunities with the assumptions behind their priority. Flag places where the sample is too small or skewed."
+  },
+  {
+    "id": "compare",
+    "title": "Compare documents",
+    "category": "Operations",
+    "description": "Find agreements, contradictions, and gaps across sources.",
+    "prompt": "Compare the documents I provide. Ask which documents and questions matter if they are missing. Produce a concise comparison against the agreed criteria, cite the passages that support each material difference, and call out conflicting definitions or missing evidence."
+  },
+  {
+    "id": "support",
+    "title": "Triage support requests",
+    "category": "Operations",
+    "description": "Group incoming issues and draft next actions.",
+    "prompt": "Help me triage these support requests. Ask for the tickets and any priority rules if missing. Group duplicates, identify the user impact and urgency, route each issue to an appropriate owner when known, and draft replies for review. Flag cases where the evidence is insufficient to assign a priority."
+  }
+]
