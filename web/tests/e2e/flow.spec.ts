@@ -196,7 +196,7 @@ test("a reaction's deadline is drawn as a stopwatch on its chevron", async ({
   await expect(page.locator(".omar-reaction")).toHaveCount(3);
 
   // One reaction in the captured topology declares `within(5min)`; the other
-  // two are bounded only by the run and carry nothing.
+  // two have no deadline and carry nothing.
   const deadlines = page.locator(".omar-within");
   await expect(deadlines).toHaveCount(1);
   await expect(deadlines.locator(".omar-within-face")).toBeVisible();

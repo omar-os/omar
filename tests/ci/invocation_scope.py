@@ -858,7 +858,7 @@ HANG = '''team Pipe[coder : {coder}] {{
     action mid : string
     action kmid : string
 
-    task coder(start) -> {first} within(2s) "Hang."
+    task coder(start) -> {first} "Hang." within(2s)
     task coder(start) -> kmid "Keeper one $(start)"
 }}
 

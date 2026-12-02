@@ -311,6 +311,10 @@ jobs:
         run: |
           cargo build --bin omar
           python3 tests/ci/agent_retry.py
+      - name: Verify a deadline handler decides what an expired within means
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/deadline_handler.py
       - name: Verify a per-lifetime agent gets a fresh worker per window
         run: |
           cargo build --bin omar

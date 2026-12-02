@@ -59,7 +59,7 @@ class JevBackendTests(unittest.TestCase):
                 (temp / "schemas/decision.json").write_text(json.dumps({"type":"string", "enum":["continue","stop","defer"]}))
                 program = PROGRAM
                 if mode in ("timeout", "blocked_input"):
-                    program = program.replace('-> out, evidence "', '-> out, evidence within(750ms) "')
+                    program = program.replace('"Choose continue, stop, or defer."', '"Choose continue, stop, or defer." within(750ms)')
                 (temp / "workflow.omar").write_text(program)
                 response = {"model":"jev-fixture-selected", "answers":{"decision":{"type":"choice",
                     "choice":"not_in_schema" if mode == "invalid" else "continue", "confidence":.97,

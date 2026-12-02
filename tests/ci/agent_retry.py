@@ -58,7 +58,7 @@ NEVER = '''
 team Silent[agent : Stub] {
     input q : int
     output a : int
-    task agent(q) -> a within(4s) "stub-ignore: 1000 answer $(q)"
+    task agent(q) -> a "stub-ignore: 1000 answer $(q)" within(4s)
 }
 main Hung {
     silent = Silent()

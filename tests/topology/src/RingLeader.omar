@@ -14,14 +14,14 @@ team RingLeader {
 
     // State rides on `self`. Its last value outlives the run: the deployment
     // record keeps it. `within` bounds the body the way it bounds an agent.
-    reaction(token) -> (fwd | done) within(5s) {=
+    reaction(token) -> (fwd | done) {=
         if self.round < 10 {
             self.round += 1;
             fwd = token;
         } else {
             done = Some(true);
         }
-    =}
+    =} within(5s)
 }
 
 main {
