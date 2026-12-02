@@ -326,7 +326,6 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
             .map(|workflow| config::Selected {
                 request: &workflow.request,
                 output_port: &workflow.output_port,
-                timeout_seconds: workflow.timeout_seconds,
             });
         let response = {
             let mut state = self.state.lock().unwrap();
@@ -435,7 +434,7 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
         let id = record.run_id.clone();
         self.reply(d, format!("Started OMAR run {id}."), Some(id.clone()))
             .await;
-        let record = match self.runtime.wait(record, selected.timeout_seconds).await {
+        let record = match self.runtime.wait(record).await {
             Ok(record) => record,
             Err(_) => {
                 self.state.lock().unwrap().uncertain = true;

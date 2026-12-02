@@ -196,7 +196,7 @@ test("a reaction's deadline is drawn as a stopwatch on its chevron", async ({
   await expect(page.locator(".omar-reaction")).toHaveCount(3);
 
   // One reaction in the captured topology declares `within(5min)`; the other
-  // two are bounded only by the run and carry nothing.
+  // two have no deadline and carry nothing.
   const deadlines = page.locator(".omar-within");
   await expect(deadlines).toHaveCount(1);
   await expect(deadlines.locator(".omar-within-face")).toBeVisible();
@@ -3018,8 +3018,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await again.click();
   const dialog = page.getByRole("dialog", { name: /Run ReviewFlow again/ });
   await expect(dialog).toContainText("from the beginning");
-  // No limit by default: a stalled step is retried instead.
-  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("0");
+  // No run-wide step limit: a step's deadline is the workflow's `within`.
+  await expect(dialog.getByLabel("Default step timeout")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(again).toBeFocused();
   const previous = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;
@@ -3027,13 +3027,12 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await page.reload();
   await expect(feedback).toBeVisible();
   await again.click();
-  await dialog.getByLabel("Default step timeout").selectOption("7200");
   await expect(dialog.getByLabel("Retry unanswered steps after")).toHaveValue("300");
   await dialog.getByLabel("Retry unanswered steps after").selectOption("900");
   const admission = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/v1/runs"));
   await dialog.getByRole("button", { name: "Confirm deploy" }).click();
   const body = (await admission).postDataJSON();
-  expect(body.timeout_seconds).toBe(7200);
+  expect(body.timeout_seconds).toBeUndefined();
   expect(body.retry_seconds).toBe(900);
   expect(body.inputs["flow.request"]).toBe("Review the release plan");
   await expect(feedback).toBeVisible();

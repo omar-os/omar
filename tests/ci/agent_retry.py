@@ -3,7 +3,7 @@
 
 Three stub agents leave their invocation unanswered, the way Codex and Cursor
 sometimes stall mid-run (`stub-ignore: N` in a prompt ignores the first N
-deliveries of it). With a 2s retry period and no termination timeout:
+deliveries of it). With a 2s retry period and no `within`:
 
 - one that ignores the first delivery answers when it is told again, in the
   same worker: no restart;
@@ -12,9 +12,10 @@ deliveries of it). With a 2s retry period and no termination timeout:
 - the same for an agent with a lifetime (`per task`): the restart is a new
   worker attempt.
 
-The run completes with every answer. A termination timeout still ends a run
-whose agent never answers, with the error it always gave, and a restart that
-would not fit before it is not begun.
+The run completes with every answer: without `within` a step has no
+deadline. A step's `within` still ends a run whose agent never answers, with
+the error it always gave, and a restart that would not fit before it is not
+begun. There is no run-wide step timeout: `--timeout-seconds` is refused.
 
 The real compiler, runtime and stub backend; no model.
 """
@@ -57,7 +58,7 @@ NEVER = '''
 team Silent[agent : Stub] {
     input q : int
     output a : int
-    task agent(q) -> a "stub-ignore: 1000 answer $(q)"
+    task agent(q) -> a "stub-ignore: 1000 answer $(q)" within(4s)
 }
 main Hung {
     silent = Silent()
@@ -109,17 +110,20 @@ def main():
             # Two periods, a restart and a margin: retried, not left to stall.
             assert time.monotonic() - started < 60
 
-            hung = omar("run", str(source / "hung.omar"), "--retry-seconds", "1", "--timeout-seconds", "4",
+            refused = omar("run", str(source / "hung.omar"), "--timeout-seconds", "4", "--fg")
+            assert refused.returncode != 0 and "--timeout-seconds" in refused.stderr, refused.stderr
+
+            hung = omar("run", str(source / "hung.omar"), "--retry-seconds", "1",
                         "--fg", "--input", "silent.q=1")
             print(hung.stdout[-2000:], hung.stderr[-2000:])
-            assert hung.returncode != 0, "a termination timeout did not end the run"
+            assert hung.returncode != 0, "an expired `within` did not end the run"
             assert "did not answer within 4s" in hung.stdout + hung.stderr
-            # A restart (readiness wait included) would not fit in 4s, so
-            # none is begun: the deadline is not overrun.
+            # A restart (readiness wait included) would not fit in the 4s
+            # `within` allows, so none is begun: the deadline is not overrun.
             assert retries("silent.agent") == (1, 0), retries("silent.agent")
             assert "too little time is left before invocation" in log.read_text()
             print("PASS: a stalled agent is told again, then restarted, and its run completes; "
-                  "a per-task agent restarts as a new worker attempt; a termination timeout still ends the run")
+                  "a per-task agent restarts as a new worker attempt; `within` still ends the run")
         except Exception:
             if log.exists():
                 print("---- runtime.log ----\n" + log.read_text()[-8000:])

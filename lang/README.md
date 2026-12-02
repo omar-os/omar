@@ -48,7 +48,7 @@ omar serve --port 7340
 ```
 
 ```
-POST   /v1/runs      { program, inputs, replace?, timeout_seconds? }
+POST   /v1/runs      { program, inputs, replace?, retry_seconds? }
                      -> 201 { run_id, team, status, diagram_address, ... }
 GET    /v1/runs      -> { runs: [ ... ] }
 GET    /v1/runs/{id} -> one record, or 404

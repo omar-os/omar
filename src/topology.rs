@@ -143,9 +143,12 @@ pub enum Instruction {
         #[serde(default)]
         instance: String,
         /// Nanoseconds one invocation may take before it is given up on.
-        /// Absent leaves it to the run-wide timeout.
+        /// Absent, it has no deadline.
         #[serde(default)]
         within: Option<u64>,
+        /// A Rust body run in the invocation's place once `within` passes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
     },
     CommitPlan,
     /// Opens a mutation plan: what turns the running program into a new one.
@@ -196,6 +199,8 @@ pub enum Instruction {
         instance: String,
         #[serde(default)]
         within: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +255,11 @@ impl std::fmt::Display for Lifetime {
 /// absent and keep the conversation; the version is what makes them refuse it
 /// instead.
 pub const LIFETIME_BYTECODE: u32 = 2;
+
+/// The bytecode version a program with a deadline handler carries, for the
+/// same reason: an older runtime would drop the handler and fail or skip a
+/// tag the program said to handle.
+pub const HANDLER_BYTECODE: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
@@ -368,9 +378,13 @@ pub struct ReactionState {
     /// A Rust body, when the reaction is code rather than a prompt.
     #[serde(default)]
     pub body: Option<String>,
-    /// Nanoseconds one invocation may take. `None` uses the run-wide timeout.
+    /// Nanoseconds one invocation may take. `None` is no deadline.
     #[serde(default)]
     pub within: Option<u64>,
+    /// Run in the invocation's place once `within` passes, with the same
+    /// names bound as a body; without one, expiry is read off the contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_handler: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,7 +712,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if bytecode.version != 1 && bytecode.version != LIFETIME_BYTECODE {
+    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -1067,9 +1081,20 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 body,
                 instance,
                 within,
+                deadline_handler,
             } => {
                 let order = state.reactions.len();
                 check_instance(&state, "reaction", id, instance)?;
+                if deadline_handler.is_some() {
+                    if within.is_none() {
+                        bail!("reaction '{id}' has a deadline handler but no `within` deadline");
+                    }
+                    if bytecode.version < HANDLER_BYTECODE {
+                        bail!(
+                            "reaction '{id}' has a deadline handler, which needs bytecode version {HANDLER_BYTECODE}"
+                        );
+                    }
+                }
                 // A body and an agent are exclusive: whichever the source
                 // gave, the other is empty.
                 if body.is_some() {
@@ -1120,6 +1145,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             description: description.clone(),
                             body: body.clone(),
                             within: *within,
+                            deadline_handler: deadline_handler.clone(),
                         },
                     )
                     .is_some()
@@ -1173,9 +1199,14 @@ fn reject_shared_names(state: &VmState) -> Result<()> {
 fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
     let timer_int = "int".to_string();
     for (id, reaction) in &state.reactions {
-        if reaction.body.is_none() {
+        // A deadline handler is generated as a body is, binding the same names.
+        let what = if reaction.body.is_some() {
+            "has a body"
+        } else if reaction.deadline_handler.is_some() {
+            "has a deadline handler"
+        } else {
             continue;
-        }
+        };
         let mine = |instance: &str| instance == reaction.instance;
         let bound = reaction
             .triggers
@@ -1209,7 +1240,9 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         // A body may read a refined string: what arrives was already checked
         // against the refinement when it was written. It may not write one,
         // because the Rust `String` it would write through admits anything.
-        for effect in &reaction.effects {
+        // A handler's writes are checked against their types when it answers,
+        // so it may: a fallback decision is what one is for.
+        for effect in reaction.effects.iter().filter(|_| reaction.body.is_some()) {
             if let Some(ty) = state.ports.get(effect).map(|port| &port.ty) {
                 if is_refined(ty) {
                     bail!(
@@ -1224,20 +1257,20 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         for (name, ty) in bound {
             if !crate::reaction::supports_type(ty) {
                 bail!(
-                    "reaction '{id}' has a body and reaches '{name}', which is \
+                    "reaction '{id}' {what} and reaches '{name}', which is \
                      {ty}; a body carries int, float, bool, string, path or bytes"
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}', which is \
+                    "reaction '{id}' {what} and names '{name}', which is \
                      {reason}; a body could not bind it"
                 );
             }
             let local = name.rsplit('.').next().unwrap_or(name);
             if local == "_" {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}'; '_' discards \
+                    "reaction '{id}' {what} and names '{name}'; '_' discards \
                      a value rather than naming one, so a body cannot read or write it"
                 );
             }
@@ -2316,9 +2349,17 @@ struct InvocationSpec {
     context_names: BTreeSet<String>,
     contract: String,
     prompt: String,
-    /// What the program allows this invocation, overriding the run-wide
-    /// timeout. `None` means the program said nothing and the run's applies.
+    /// What the program allows this invocation. `None` means the program
+    /// said nothing: no deadline, and a stalled agent is retried until it answers.
     within: Option<Duration>,
+    /// The program handles this invocation's expiry, so it is reported as
+    /// `crate::reaction::EXPIRED` rather than read off the contract.
+    #[serde(default)]
+    deadline_handler: bool,
+    /// Set by the host when it ran the invocation itself (a Web task) and
+    /// its deadline passed: the team's sandbox runs only the handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expired: Option<Value>,
     /// The tag it runs in, which an agent's `per tag` lifetime counts.
     tag: Tag,
 }
@@ -2327,19 +2368,10 @@ trait ReactionExecutor: Sync {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>>;
 }
 
-/// No termination timeout: an invocation may take as long as its agent
-/// needs, retried while it stalls. Far enough off to never arrive, near
-/// enough that adding it to an `Instant` cannot overflow.
+/// The deadline of an invocation without `within`: it may take as long as
+/// its agent needs, retried while it stalls. Far enough off to never arrive,
+/// near enough that adding it to an `Instant` cannot overflow.
 pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
-
-/// The termination timeout `seconds` asks for, where 0 is never.
-pub fn termination_timeout(seconds: u64) -> Duration {
-    if seconds == 0 {
-        NEVER
-    } else {
-        Duration::from_secs(seconds)
-    }
-}
 
 /// What an expired deadline means, which the effect contract decides.
 ///
@@ -2348,7 +2380,16 @@ pub fn termination_timeout(seconds: u64) -> Duration {
 /// ports feed simply does not fire. A contract that requires an effect has not
 /// been honoured and there is no value to invent, so the run stops rather than
 /// carrying on from a decision nobody made.
+///
+/// A reaction with a deadline handler leaves the decision to it: its expiry
+/// is reported, and `DispatchExecutor` runs the handler in its place.
 fn expired(invocation: &InvocationSpec, deadline: Duration) -> Result<BTreeMap<String, Value>> {
+    if invocation.deadline_handler {
+        return Ok(BTreeMap::from([(
+            crate::reaction::EXPIRED.to_string(),
+            json!(format!("{deadline:?}")),
+        )]));
+    }
     match validate_contract(&invocation.contract, &BTreeMap::new()) {
         Ok(()) => Ok(BTreeMap::new()),
         Err(_) => bail!(
@@ -2482,10 +2523,9 @@ struct AgentReactionExecutor {
     client: TmuxClient,
     team: String,
     registry: InvocationRegistry,
-    timeout: Duration,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried: told again, and after that restarted. A stalled agent is
-    /// retried this often until `timeout`, or the invocation's own `within`.
+    /// retried this often until its invocation's `within`, if it has one.
     retry: Duration,
     /// Starts an agent without a lifetime again when a retry restarts it.
     /// `None` where agents are started elsewhere, which only retells them.
@@ -2574,7 +2614,7 @@ impl AgentReactionExecutor {
             deliver(&message)?;
         }
 
-        let deadline = invocation.within.unwrap_or(self.timeout);
+        let deadline = invocation.within.unwrap_or(NEVER);
         let started = Instant::now();
         let mut retries = 0u32;
         // Long enough for a restart, readiness wait included: one that would
@@ -3437,14 +3477,88 @@ fn state_writes_stay_in_instance(
 struct DispatchExecutor<'a, E: ReactionExecutor> {
     state: &'a VmState,
     code: Option<crate::reaction::Reactions>,
-    /// The run-wide timeout, which bounds a body that set no deadline.
-    timeout: Duration,
     agents: E,
     workspace_dirs: BTreeMap<String, (PathBuf, PathBuf)>,
 }
 
 impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+        if let Some(deadline) = &invocation.expired {
+            return self.handle_deadline(&invocation, deadline);
+        }
+        let handled = invocation.deadline_handler.then(|| invocation.clone());
+        let writes = self.dispatch(invocation)?;
+        match (handled, writes.get(crate::reaction::EXPIRED)) {
+            // A sandboxed run builds handlers in the team's sandbox, not
+            // here: the expiry goes back to `SandboxExecutor`, which sends it there.
+            (Some(invocation), Some(deadline)) if self.code.is_some() => {
+                self.handle_deadline(&invocation, deadline)
+            }
+            _ => Ok(writes),
+        }
+    }
+}
+
+impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
+    /// The program's deadline handler, run in an expired invocation's place
+    /// with the names the invocation had: its writes are what the invocation
+    /// answers, checked against the same contract. Warning and writing a
+    /// fallback carry on; `request_stop()` stops the run, and a handler that
+    /// fails (`panic!`, an `Err`) fails it.
+    fn handle_deadline(
+        &self,
+        invocation: &InvocationSpec,
+        deadline: &Value,
+    ) -> Result<BTreeMap<String, Value>> {
+        let reaction = &self.state.reactions[&invocation.reaction_id];
+        eprintln!(
+            "reaction '{}' invocation '{}' passed its {} deadline; running its deadline handler",
+            invocation.reaction_id,
+            invocation.id,
+            deadline.as_str().unwrap_or_default()
+        );
+        let code = self
+            .code
+            .as_ref()
+            .context("deadline handlers were not built")?;
+        let writes = code
+            .handle_deadline(
+                self.state,
+                &invocation.reaction_id,
+                &invocation.trigger_values,
+                &invocation.state_values,
+                self.workspace_dirs.get(&reaction.instance),
+            )
+            .with_context(|| {
+                format!(
+                    "deadline handler of reaction '{}' invocation '{}'",
+                    invocation.reaction_id, invocation.id
+                )
+            })?;
+        state_writes_stay_in_instance(self.state, invocation, &writes)?;
+        let effects: BTreeMap<_, _> = writes
+            .iter()
+            .filter(|(name, _)| {
+                !self.state.state_vars.contains_key(*name) && name.as_str() != crate::reaction::STOP
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        // A handler may write an enum port, which its Rust `String` does not
+        // enforce, so each value is checked here.
+        for (port, value) in &effects {
+            validate_value(&self.state.ports[port].ty, value)
+                .with_context(|| format!("deadline handler wrote '{port}'"))?;
+        }
+        validate_contract(&invocation.contract, &effects).with_context(|| {
+            format!(
+                "deadline handler of reaction '{}' did not honour contract '{}'",
+                invocation.reaction_id, invocation.contract
+            )
+        })?;
+        Ok(writes)
+    }
+
+    fn dispatch(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
         if let Some(backend) = self
             .state
             .agents
@@ -3453,12 +3567,19 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
             .filter(|backend| backend.topology_only())
         {
             let rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
-            let writes = backend.invoke_topology(&crate::backend::TopologyInvocation {
+            let answer = backend.invoke_topology(&crate::backend::TopologyInvocation {
                 effects: &invocation.allowed_effects,
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
-                timeout: invocation.within.unwrap_or(self.timeout),
-            })?;
+                deadline: invocation.within,
+            });
+            // Bounded by `within` like any agent, so its expiry means the same.
+            let writes = match answer {
+                Err(error) if error.is::<crate::backend::DeadlineExpired>() => {
+                    return expired(&invocation, invocation.within.unwrap_or(NEVER));
+                }
+                answer => answer?,
+            };
             validate_contract(&invocation.contract, &writes)?;
             for (port, value) in &writes {
                 let port_type = self
@@ -3472,7 +3593,7 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
         }
         if let Some(code) = &self.code {
             if code.handles(&invocation.reaction_id) {
-                let deadline = invocation.within.unwrap_or(self.timeout);
+                let deadline = invocation.within.unwrap_or(NEVER);
                 let Some(writes) = code.invoke_in(
                     self.state,
                     &invocation.reaction_id,
@@ -3511,7 +3632,6 @@ struct SandboxExecutor<'a, E> {
     workers: BTreeMap<String, crate::sandbox::Worker>,
     workspaces: &'a BTreeMap<String, crate::workspace::Workspace>,
     root: &'a Path,
-    timeout: Duration,
     host: E,
 }
 impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
@@ -3524,7 +3644,13 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
                 .get(&invocation.agent)
                 .is_some_and(|a| is_web_backend(&a.backend))
         {
-            return self.host.invoke(invocation);
+            let writes = self.host.invoke(invocation.clone())?;
+            let Some(deadline) = writes.get(crate::reaction::EXPIRED) else {
+                return Ok(writes);
+            };
+            // Expired on the host; its handler is the team's code, which
+            // runs in the team's sandbox.
+            invocation.expired = Some(deadline.clone());
         }
         let workspace = &self.workspaces[&reaction.instance];
         for (name, value) in &mut invocation.trigger_values {
@@ -3536,11 +3662,17 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
             .workers
             .get(&reaction.instance)
             .context("missing team sandbox")?;
-        let deadline = invocation.within.unwrap_or(self.timeout);
-        let response = worker.request(
-            serde_json::to_value(&invocation)?,
-            deadline.saturating_add(Duration::from_secs(20)),
-        )?;
+        // A deadline handler has no deadline of its own, so neither has the
+        // wait for it; the VM still holds the invocation to its `within`.
+        let wait = if invocation.deadline_handler {
+            NEVER
+        } else {
+            invocation
+                .within
+                .unwrap_or(NEVER)
+                .saturating_add(Duration::from_secs(20))
+        };
+        let response = worker.request(serde_json::to_value(&invocation)?, wait)?;
         let writes: BTreeMap<String, Value> = serde_json::from_value(
             response
                 .get("writes")
@@ -3556,11 +3688,16 @@ fn validate_sandbox_writes(
     invocation: &InvocationSpec,
     writes: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let reaction = &state.reactions[&invocation.reaction_id];
+    // Code (a body or a deadline handler) may also write its own state and
+    // ask the run to stop.
+    let code = reaction.body.is_some() || reaction.deadline_handler.is_some();
     let mut effects = BTreeMap::new();
     for (name, value) in writes {
-        if invocation.state_values.contains_key(name)
-            && state.reactions[&invocation.reaction_id].body.is_some()
-        {
+        if code && name == crate::reaction::STOP {
+            continue;
+        }
+        if code && invocation.state_values.contains_key(name) {
             validate_value(&state.state_vars[name].ty, value)?;
         } else {
             let ty = invocation
@@ -3626,7 +3763,6 @@ pub fn sandbox_worker() -> Result<()> {
         sandbox_template: None,
         inputs: &[],
         replace: true,
-        timeout: init.timeout,
         retry: init.retry,
         pace: Pace::Fast,
         diagram_address: None,
@@ -3657,7 +3793,6 @@ pub fn sandbox_worker() -> Result<()> {
         let executor = DispatchExecutor {
             state: &init.state,
             code,
-            timeout: init.timeout,
             workspace_dirs: BTreeMap::from([(
                 init.workspace.instance.clone(),
                 (worktree.clone(), init.workspace.temp(&init.root)),
@@ -3666,7 +3801,6 @@ pub fn sandbox_worker() -> Result<()> {
                 client: client.clone(),
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
-                timeout: init.timeout,
                 retry: init.retry,
                 launcher: Some(launcher.clone()),
                 agents: init.state.agents.clone(),
@@ -3706,9 +3840,6 @@ pub struct TopologyRunConfig<'a> {
     pub sandbox_template: Option<&'a str>,
     pub inputs: &'a [String],
     pub replace: bool,
-    /// How long one invocation may take, unless its `within` says otherwise.
-    /// `NEVER` by default: a stalled agent is retried instead, every `retry`.
-    pub timeout: Duration,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried: told again, then restarted.
     pub retry: Duration,
@@ -4211,7 +4342,6 @@ pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunO
     let config = TopologyRunConfig {
         keep_workspaces: record.keep_workspaces,
         sandbox_template: template.as_deref(),
-        timeout: termination_timeout(record.timeout_seconds),
         retry: Duration::from_secs(record.retry_seconds),
         ..config
     };
@@ -4319,15 +4449,7 @@ fn launch(
         .map(|(name, _)| (name.clone(), client.session_for(name)))
         .collect();
     let record = Arc::new(Mutex::new({
-        let mut record = deploy::DeploymentRecord::create(
-            &state.team,
-            planned_sessions,
-            if config.timeout == NEVER {
-                0
-            } else {
-                config.timeout.as_secs()
-            },
-        );
+        let mut record = deploy::DeploymentRecord::create(&state.team, planned_sessions);
         record.retry_seconds = config.retry.as_secs();
         record
     }));
@@ -4453,7 +4575,6 @@ fn launch(
                     state: sandbox_state(&state, instance),
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
-                    timeout: config.timeout,
                     retry: config.retry,
                     resumed_from: resumed_from.clone(),
                 };
@@ -4517,12 +4638,10 @@ fn launch(
             .collect(),
         state: &state,
         code: reactions,
-        timeout: config.timeout,
         agents: AgentReactionExecutor {
             client,
             team: state.team.clone(),
             registry: invocation_server.registry.clone(),
-            timeout: config.timeout,
             retry: config.retry,
             launcher: Some(launcher.clone()),
             agents: state.agents.clone(),
@@ -4540,7 +4659,6 @@ fn launch(
         workspaces: &workspaces,
         root: config.omar_dir,
         workers,
-        timeout: config.timeout,
         host: executor,
     };
     let checkpointer = match RunCheckpointer::new(
@@ -6121,6 +6239,8 @@ fn invocation_spec(
         contract: reaction.contract.clone(),
         prompt: reaction.prompt.clone(),
         within: reaction.within.map(Duration::from_nanos),
+        deadline_handler: reaction.deadline_handler.is_some(),
+        expired: None,
         tag,
     })
 }
@@ -6424,6 +6544,35 @@ mod tests {
     }
 
     #[test]
+    fn a_sandboxed_deadline_handler_may_stop_the_run_where_its_task_may_not() {
+        let mut state = hr_state();
+        let stop = BTreeMap::from([
+            ("opinion1".into(), json!("ok")),
+            (crate::reaction::STOP.into(), json!(true)),
+        ]);
+        let check = |state: &VmState| {
+            let reaction = state.reactions.get_key_value("reaction.1").unwrap();
+            let invocation = invocation_spec(
+                state,
+                reaction,
+                &BTreeMap::from([("triage".into(), json!("ready"))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            validate_sandbox_writes(state, &invocation, &stop)
+        };
+        // An agent's answer cannot ask for a stop.
+        assert!(check(&state).is_err());
+        state
+            .reactions
+            .get_mut("reaction.1")
+            .unwrap()
+            .deadline_handler = Some("request_stop();".into());
+        check(&state).unwrap();
+    }
+
+    #[test]
     fn sandbox_initialization_does_not_disclose_other_teams_values() {
         let mut state = hr_state();
         state.state_vars.insert(
@@ -6469,7 +6618,7 @@ mod tests {
 
     #[test]
     fn cleanup_refuses_unknown_recorded_tmux_identity() {
-        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default(), 10);
+        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default());
         record.tmux_server = None;
         let record = std::sync::Arc::new(std::sync::Mutex::new(record));
         let sessions = std::collections::BTreeMap::from([("worker".into(), "session".into())]);
@@ -6992,6 +7141,8 @@ mod tests {
             contract: "out".into(),
             prompt: "Decide.".into(),
             within: None,
+            deadline_handler: Default::default(),
+            expired: None,
             tag: Tag::default(),
         };
         let message = invocation_message(&spec, "Decide.").unwrap();
@@ -7340,6 +7491,7 @@ mod tests {
                     description: None,
                     body: None,
                     within: None,
+                    deadline_handler: Default::default(),
                 },
             );
         }
@@ -7612,8 +7764,7 @@ mod tests {
             deadline_spec("memo", Some(30_000_000_000)).within,
             Some(Duration::from_secs(30))
         );
-        // Saying nothing leaves the run-wide timeout in charge rather than
-        // inventing a deadline the program never asked for.
+        // Saying nothing is no deadline, not one the program never asked for.
         assert_eq!(deadline_spec("memo", None).within, None);
     }
 
@@ -7639,6 +7790,43 @@ mod tests {
         assert!(error.contains("memo"), "{error}");
         assert!(error.contains("reaction.0"), "{error}");
         assert!(error.contains(&spec.id.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_deadline_handler_decides_instead_of_the_contract() {
+        // The contract requires an effect, so without a handler this fails
+        // the run; with one, expiry is reported for the handler to decide.
+        let mut spec = deadline_spec("memo", Some(1));
+        spec.deadline_handler = true;
+        let writes = expired(&spec, Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            writes.keys().collect::<Vec<_>>(),
+            [crate::reaction::EXPIRED]
+        );
+    }
+
+    #[test]
+    fn a_deadline_handler_needs_a_deadline_and_bytecode_version_3() {
+        let program = |version: u32, within: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"Desk","instructions":[
+                    {{"op":"begin_plan","team":"Desk"}},
+                    {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
+                    {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
+                    {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
+                    {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
+                     "triggers":["topic"],"effects":["memo"],"contract":"memo","prompt":"p",
+                     "deadline_handler":"memo = Some(String::new());"{within}}},
+                    {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        assert!(program(3, r#","within":1"#).is_ok());
+        let error = program(3, "").unwrap_err().to_string();
+        assert!(error.contains("no `within` deadline"), "{error}");
+        // An older runtime would drop the handler; the version makes it refuse.
+        let error = program(2, r#","within":1"#).unwrap_err().to_string();
+        assert!(error.contains("needs bytecode version 3"), "{error}");
+        assert!(program(4, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -7862,7 +8050,6 @@ mod tests {
             client: TmuxClient::new("omar-test"),
             team: state.team.clone(),
             registry: server.registry.clone(),
-            timeout: Duration::from_secs(10),
             // A person answering is not stalled: far shorter than the
             // panel takes, and it is still never retried.
             retry: Duration::from_millis(1),
@@ -9372,6 +9559,8 @@ mod tests {
             contract: String::new(),
             prompt: "Notes: $(t.notes)".into(),
             within: None,
+            deadline_handler: Default::default(),
+            expired: None,
             tag: Tag::default(),
         };
         let record = invocation_record("Shared", &spec).unwrap();
@@ -10751,6 +10940,71 @@ mod tests {
         .unwrap()
     }
 
+    /// What a deadline handler decides when a body overruns `within`: a
+    /// fallback write carries on, `request_stop()` stops the run, a failing
+    /// handler fails it, and the contract still holds the handler's writes.
+    #[test]
+    #[ignore = "shells out to cargo; run with --ignored"]
+    fn a_deadline_handler_runs_in_an_expired_body_s_place() {
+        struct Unused;
+        impl ReactionExecutor for Unused {
+            fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+                panic!("the reaction has a body, so no agent is asked");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |contract: &str, handler: &str| {
+            let mut bytecode = slow_bytecode(contract);
+            bytecode.version = HANDLER_BYTECODE;
+            for instruction in &mut bytecode.instructions {
+                if let Instruction::InstallReaction {
+                    deadline_handler, ..
+                } = instruction
+                {
+                    *deadline_handler = Some(handler.to_string());
+                }
+            }
+            let state = verify(&bytecode).unwrap();
+            let code = crate::reaction::build(&state, dir.path()).unwrap().unwrap();
+            let spec = invocation_spec(
+                &state,
+                state.reactions.get_key_value("s.reaction.0").unwrap(),
+                &BTreeMap::from([("s.tick".to_string(), json!(1))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let outcome = DispatchExecutor {
+                workspace_dirs: BTreeMap::new(),
+                state: &state,
+                code: Some(code),
+                agents: Unused,
+            }
+            .invoke(spec);
+            // The body sleeps 30s: it was cut at its 200ms deadline.
+            assert!(started.elapsed() < Duration::from_secs(10));
+            outcome
+        };
+
+        // Warn and write a fallback: the tag completes with it.
+        let writes = run(
+            "s.out",
+            "eprintln!(\"late\"); out = Some(tick.unwrap_or(0) + 6);",
+        )
+        .unwrap();
+        assert_eq!(writes, BTreeMap::from([("s.out".to_string(), json!(7))]));
+        // Terminate gracefully.
+        let writes = run("s.out ?", "request_stop();").unwrap();
+        assert_eq!(writes.get(crate::reaction::STOP), Some(&json!(true)));
+        // Terminate with an error.
+        let error = format!("{:#}", run("s.out", "panic!(\"gave up\");").unwrap_err());
+        assert!(error.contains("gave up"), "{error}");
+        // A handler is held to the contract like the body it replaces.
+        let error = format!("{:#}", run("s.out", "").unwrap_err());
+        assert!(error.contains("did not honour contract"), "{error}");
+    }
+
     /// The smoke-test shape: a body records what it saw and asks to stop, and
     /// a `shutdown` body checks the record. A failed check fails the run.
     #[test]
@@ -10791,7 +11045,6 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
                 agents: Unused,
             };
             run_event_loop(&state, BTreeMap::new(), &executor)
@@ -10940,7 +11193,6 @@ mod tests {
             workspace_dirs: BTreeMap::new(),
             state: &state,
             code: Some(code),
-            timeout: Duration::from_secs(30),
             agents: Unused,
         }
         .invoke(spec);
@@ -10983,7 +11235,6 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
                 agents: Unused,
             }
             .invoke(spec)
@@ -11119,7 +11370,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(3, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
@@ -11181,7 +11432,6 @@ mod tests {
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
             &state.team,
             BTreeMap::new(),
-            60,
         )));
         let workers = ScopedWorkers::new(&state, launcher, deployment, None)
             .unwrap()
