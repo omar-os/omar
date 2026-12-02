@@ -3018,7 +3018,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await again.click();
   const dialog = page.getByRole("dialog", { name: /Run ReviewFlow again/ });
   await expect(dialog).toContainText("from the beginning");
-  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("3600");
+  // No limit by default: a stalled step is retried instead.
+  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("0");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(again).toBeFocused();
   const previous = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;

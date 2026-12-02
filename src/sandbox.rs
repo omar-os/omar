@@ -1145,8 +1145,14 @@ pub struct Init {
     pub workspace: crate::workspace::Workspace,
     pub root: PathBuf,
     pub timeout: Duration,
+    #[serde(default = "default_retry")]
+    pub retry: Duration,
     /// Set when the run resumed, so agents are told their conversation is new.
     pub resumed_from: Option<crate::checkpoint::Manifest>,
+}
+
+fn default_retry() -> Duration {
+    Duration::from_secs(300)
 }
 
 #[cfg(test)]

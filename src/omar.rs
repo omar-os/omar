@@ -1198,8 +1198,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     }
     deploy::request_stop(&dir)?;
     println!("Stop requested; waiting for the current tag to close");
-    let deadline =
-        std::time::Instant::now() + Duration::from_secs(record.timeout_seconds.saturating_add(120));
+    let deadline = std::time::Instant::now() + Duration::from_secs(record.stop_wait_seconds());
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
         let Some(current) = deploy::DeploymentRecord::load(&dir)? else {
@@ -1220,7 +1219,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     anyhow::bail!(
         "deployment '{}' did not stop within {}s; 'omar kill {}' forces it",
         team,
-        record.timeout_seconds.saturating_add(120),
+        record.stop_wait_seconds(),
         team
     )
 }
@@ -1316,8 +1315,8 @@ fn checkpoint_command(
             if !wait {
                 return Ok(());
             }
-            let deadline = std::time::Instant::now()
-                + Duration::from_secs(before.timeout_seconds.saturating_add(120));
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(before.stop_wait_seconds());
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(500));
                 let Some(current) = deploy::DeploymentRecord::load(&dir)? else {

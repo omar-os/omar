@@ -15,7 +15,7 @@ import test from "node:test";
 
 import { startFakeServe, INVALID_MARKER } from "./fake-serve.mjs";
 import { RUN_STATUSES, applyDiagramEvent, assertRunRecord, isRunFinished, parseInputValue, assertChatMessage } from "../app/lib/protocol.ts";
-import { defaultRunTimeout, describeRunFailure } from "../app/lib/run-feedback.ts";
+import { describeRunFailure } from "../app/lib/run-feedback.ts";
 
 const golden = JSON.parse(
   await readFile(new URL("./fixtures/diagram-snapshot.v1.json", import.meta.url), "utf8"),
@@ -337,11 +337,6 @@ test("automated and unknown failures do not ask for a manual handoff", () => {
   assert.match(unknown.guidance, /investigate and try to repair/);
 });
 
-test("manual workflows have time for a handoff without changing automated defaults", () => {
-  assert.equal(defaultRunTimeout([]), 300);
-  assert.equal(defaultRunTimeout([{ backend: "ClaudeCode" }]), 300);
-  assert.equal(defaultRunTimeout([{ backend: "Codex" }, { backend: "web" }]), 3600);
-});
 
 test("builder schema bundles survive chat normalization and old proposals default to no files", () => {
   const message = { sequence: 1, role: "assistant", text: "Schema workflow", progress: false,

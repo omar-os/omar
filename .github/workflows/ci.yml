@@ -307,6 +307,10 @@ jobs:
           sudo apt-get update && sudo apt-get install -y tmux
           cargo build --bin omar
           python3 tests/ci/team_mutation.py
+      - name: Verify a stalled agent is retried, not failed
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/agent_retry.py
       - name: Verify a per-lifetime agent gets a fresh worker per window
         run: |
           cargo build --bin omar
