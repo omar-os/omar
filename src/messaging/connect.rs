@@ -197,7 +197,7 @@ fn configure_discord(value: &mut Value, mut ask: impl FnMut(&str) -> Result<Stri
     }
     if candidate["discordServer"].get("allowedRoles").is_none() {
         let roles = parse_ids(&ask(
-            "Approved server role IDs (comma-separated; Enter keeps access by user ID only)",
+            "Required server role IDs (comma-separated; Enter keeps access by user ID only)",
         )?)?;
         candidate["discordServer"]["allowedRoles"] = json!(roles);
     }

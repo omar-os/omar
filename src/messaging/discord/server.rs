@@ -62,7 +62,7 @@ impl ServerRouter {
         .to_owned();
         // Routing runs at the request's turn, not event receipt. Never cache role
         // grants: an operator may revoke a role while this request is queued.
-        let roles = if self.users.contains(&sender) {
+        let roles = if self.config.allowed_roles.is_empty() {
             Vec::new()
         } else {
             let member = self

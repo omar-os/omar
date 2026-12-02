@@ -1070,3 +1070,34 @@ async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_chan
     }
     assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
 }
+
+#[tokio::test]
+async fn required_server_roles_cannot_be_bypassed_by_dm_user_grants() {
+    let mut c = server_config();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let mut g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    g.handle(server_message("dan", "789", "no-role", "hello"))
+        .await;
+    assert!(g.messenger.replies.lock().unwrap().is_empty());
+
+    let mut m = server_message("dan", "789", "with-role", "hello");
+    m.server_context.as_mut().unwrap().roles = vec!["777".into()];
+    g.handle(m).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 1);
+
+    let mut dm = server_message("dan", "room", "dm", "hello");
+    dm.server_context = None;
+    g.handle(dm).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 2);
+
+    // Legacy ID-only server profiles retain their existing behavior.
+    g.config
+        .discord_server
+        .as_mut()
+        .unwrap()
+        .allowed_roles
+        .clear();
+    g.handle(server_message("dan", "789", "legacy", "hello"))
+        .await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 3);
+}

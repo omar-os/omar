@@ -28,14 +28,17 @@ pub struct Config {
 pub struct DiscordServer {
     pub guild_id: String,
     pub channels: Vec<String>,
-    /// Server-only grants; DMs still require allowedUsers.
+    /// Required for server access when nonempty; otherwise allowedUsers applies.
     #[serde(default)]
     pub allowed_roles: Vec<String>,
 }
 impl DiscordServer {
     pub fn allows_member(&self, users: &[String], sender: &str, roles: &[String]) -> bool {
-        users.iter().any(|user| user == sender)
-            || self.allowed_roles.iter().any(|role| roles.contains(role))
+        if self.allowed_roles.is_empty() {
+            users.iter().any(|user| user == sender)
+        } else {
+            self.allowed_roles.iter().any(|role| roles.contains(role))
+        }
     }
 }
 fn is_false(value: &bool) -> bool {

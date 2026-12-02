@@ -1225,7 +1225,8 @@ async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons(
                 }
             });
             let mut router = server_router(api);
-            router.users.clear();
+            // Even an ID-approved DM user must retain the required server role.
+            assert!(router.users.contains(&"123".into()));
             router.config.allowed_roles = vec!["777".into()];
             let mut e = match kind {
                 0 => event("<@999> hello"),
