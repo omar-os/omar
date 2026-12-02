@@ -13,7 +13,8 @@ deliveries of it). With a 2s retry period and no termination timeout:
   worker attempt.
 
 The run completes with every answer. A termination timeout still ends a run
-whose agent never answers, with the error it always gave.
+whose agent never answers, with the error it always gave, and a restart that
+would not fit before it is not begun.
 
 The real compiler, runtime and stub backend; no model.
 """
@@ -113,8 +114,10 @@ def main():
             print(hung.stdout[-2000:], hung.stderr[-2000:])
             assert hung.returncode != 0, "a termination timeout did not end the run"
             assert "did not answer within 4s" in hung.stdout + hung.stderr
-            told, restarted = retries("silent.agent")
-            assert told == 1 and restarted >= 1, (told, restarted)
+            # A restart (readiness wait included) would not fit in 4s, so
+            # none is begun: the deadline is not overrun.
+            assert retries("silent.agent") == (1, 0), retries("silent.agent")
+            assert "too little time is left before invocation" in log.read_text()
             print("PASS: a stalled agent is told again, then restarted, and its run completes; "
                   "a per-task agent restarts as a new worker attempt; a termination timeout still ends the run")
         except Exception:

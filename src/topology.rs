@@ -1416,6 +1416,9 @@ struct InvocationRecord {
     /// The key of the worker attempt an agent that resets its conversation was started
     /// for. Only a call carrying it may answer; `None` for every other agent.
     attempt: Option<String>,
+    /// Set while a retry replaces the worker: no call may answer it, so the
+    /// old worker cannot slip an answer in before the new one has it.
+    restarting: bool,
 }
 
 /// One invocation waiting to be answered, as a panel needs to draw it.
@@ -1575,6 +1578,25 @@ impl InvocationRegistry {
 
     /// A retry replaced the invocation's worker: what the old one buffered
     /// is dropped, and only the new one's attempt may answer it.
+    /// Decided under the lock, so it is one or the other: an invocation
+    /// already answered keeps its answer and is not restarted (`false`);
+    /// otherwise no call may answer it until `restarted`.
+    fn restarting(&self, task_id: &u64) -> Result<bool> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        let entry = entries
+            .get_mut(task_id)
+            .with_context(|| format!("unknown task_id {task_id}"))?;
+        if entry.record.completed {
+            return Ok(false);
+        }
+        entry.record.restarting = true;
+        entry.record.writes.clear();
+        Ok(true)
+    }
+
     fn restarted(&self, task_id: &u64, attempt: Option<String>) -> Result<()> {
         let mut entries = self
             .entries
@@ -1583,10 +1605,10 @@ impl InvocationRegistry {
         let entry = entries
             .get_mut(task_id)
             .with_context(|| format!("unknown task_id {task_id}"))?;
-        entry.record.writes.clear();
         if attempt.is_some() {
             entry.record.attempt = attempt;
         }
+        entry.record.restarting = false;
         Ok(())
     }
 
@@ -1997,6 +2019,12 @@ fn validate_invocation_owner(
 ) -> Result<()> {
     if invocation.team != team || invocation.agent != agent {
         bail!("invocation does not belong to this topology agent");
+    }
+    if invocation.restarting {
+        bail!(
+            "invocation '{}' is being handed to a new worker",
+            invocation.id
+        );
     }
     // An earlier worker of an agent with a `per` lifetime has the same name; only the
     // attempt tells it from the worker this invocation was started for.
@@ -2446,6 +2474,7 @@ fn invocation_record(team: &str, invocation: &InvocationSpec) -> Result<Invocati
         writes: BTreeMap::new(),
         completed: false,
         attempt: None,
+        restarting: false,
     })
 }
 
@@ -2548,8 +2577,16 @@ impl AgentReactionExecutor {
         let deadline = invocation.within.unwrap_or(self.timeout);
         let started = Instant::now();
         let mut retries = 0u32;
+        // Long enough for a restart, readiness wait included: one that would
+        // not fit before the deadline is not begun.
+        let restart_time = Duration::from_secs(90);
         loop {
             let left = deadline.saturating_sub(started.elapsed());
+            // A retry can run past the deadline; nothing that arrives after
+            // it counts.
+            if left.is_zero() {
+                return expired(invocation, deadline).map(|writes| (writes, true));
+            }
             let wait = if pane { left.min(self.retry) } else { left };
             match completion.recv_timeout(wait) {
                 Ok(writes) => return Ok((writes, false)),
@@ -2566,22 +2603,45 @@ impl AgentReactionExecutor {
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
                             invocation.agent
                         );
-                        deliver(&format!(
+                        match deliver(&format!(
                             "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
-                        ))?;
-                    } else {
+                        )) {
+                            Ok(()) => continue,
+                            // A hung worker may not take the reminder either:
+                            // that is what a restart is for, so it comes now.
+                            Err(error) => eprintln!(
+                                "agent '{}' did not take the reminder ({error:#}); restarting it",
+                                invocation.agent
+                            ),
+                        }
+                    }
+                    if deadline.saturating_sub(started.elapsed()) < restart_time {
                         eprintln!(
-                            "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {retries})",
+                            "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
                             invocation.agent
                         );
-                        let attempt = restart().with_context(|| {
-                            format!(
-                                "agent '{}' invocation {task_id}: could not restart it after {waited}s unanswered",
-                                invocation.agent
-                            )
-                        })?;
-                        self.registry.restarted(&task_id, attempt)?;
-                        deliver(&message)?;
+                        continue;
+                    }
+                    if !self.registry.restarting(&task_id)? {
+                        continue;
+                    }
+                    eprintln!(
+                        "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {retries})",
+                        invocation.agent
+                    );
+                    let attempt = restart().with_context(|| {
+                        format!(
+                            "agent '{}' invocation {task_id}: could not restart it after {waited}s unanswered",
+                            invocation.agent
+                        )
+                    })?;
+                    self.registry.restarted(&task_id, attempt)?;
+                    // A new worker that does not take it is retried in turn.
+                    if let Err(error) = deliver(&message) {
+                        eprintln!(
+                            "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
+                            invocation.agent
+                        );
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -9150,6 +9210,64 @@ mod tests {
             ["a reads [b was here]", "b reads [a was here]"]
         );
         assert_eq!(settled.state_vars["t.notes"], json!("b was here"));
+    }
+
+    /// A retry's restart and an answer are decided under one lock: an
+    /// answered invocation is not restarted, and while one is being handed
+    /// to a new worker no call may answer it, so the old worker's late
+    /// answer and buffered writes never reach the run.
+    #[test]
+    fn a_restart_and_an_answer_cannot_both_win() {
+        let registry = InvocationRegistry::default();
+        let record = |id| InvocationRecord {
+            id,
+            team: "T".into(),
+            agent: "t.a".into(),
+            contract: "t.out".into(),
+            allowed_effects: BTreeMap::from([("t.out".into(), "string".into())]),
+            ..Default::default()
+        };
+        let call = |id, command| registry.execute("T", "t.a", None, command).map(|_| id);
+        let set = |id: u64, value: &str| {
+            call(
+                id,
+                InvocationCommand::SetPort(SetPortArgs {
+                    task_id: id,
+                    port: "t.out".into(),
+                    value: json!(value),
+                }),
+            )
+        };
+        let complete = |id: u64| {
+            call(
+                id,
+                InvocationCommand::Complete(CompleteArgs {
+                    task_id: id,
+                    keep: Vec::new(),
+                }),
+            )
+        };
+
+        let stalled = registry.register(record(1)).unwrap();
+        set(1, "old").unwrap();
+        assert!(registry.restarting(&1).unwrap());
+        let refused = complete(1).unwrap_err().to_string();
+        assert!(
+            refused.contains("being handed to a new worker"),
+            "{refused}"
+        );
+        assert!(set(1, "late").is_err());
+        registry.restarted(&1, None).unwrap();
+        set(1, "new").unwrap();
+        complete(1).unwrap();
+        // The old worker's buffered write was dropped with it.
+        assert_eq!(stalled.recv().unwrap()["t.out"], json!("new"));
+
+        let answered = registry.register(record(2)).unwrap();
+        set(2, "done").unwrap();
+        complete(2).unwrap();
+        assert!(!registry.restarting(&2).unwrap());
+        assert_eq!(answered.recv().unwrap()["t.out"], json!("done"));
     }
 
     /// A task's state write goes through `omar_set_state`, never
