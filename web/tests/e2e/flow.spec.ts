@@ -841,7 +841,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   // window size, with room for the larger chat text.
   expect(opening.width).toBe(500);
   expect(opening.height).toBeLessThan(130);
-  await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
+  await expect(composer.locator("textarea")).toHaveCSS("font-size", "18px");
 
   await composer.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.keyboard.press("Enter");
@@ -849,8 +849,8 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   // Once there is a conversation it belongs at the bottom, under the thread.
   await expect(page.locator(".messages")).toContainText("Review the release plan");
   await expect(page.locator(".builder-panel")).not.toHaveClass(/opening/);
-  await expect(page.locator(".message.operator .message-body p").first()).toHaveCSS("font-size", "16px");
-  await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
+  await expect(page.locator(".message.operator .message-body p").first()).toHaveCSS("font-size", "18px");
+  await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "18px");
   const threaded = (await composer.boundingBox())!;
   expect(threaded.y).toBeGreaterThan(opening.y + 100);
   // The compact size belongs to the opening screen only; in a thread the box
