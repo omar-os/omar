@@ -115,11 +115,9 @@ pub struct DeploymentRecord {
     /// Confirmed teardown, independent of whether tmux still has a server/socket.
     #[serde(default)]
     pub sessions_cleaned: bool,
-    /// Per-invocation termination timeout; 0 is never.
-    pub timeout_seconds: u64,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried. Records from before retries had none and stopped at the
-    /// timeout, which was 300s by default.
+    /// run-wide timeout, which was 300s by default.
     #[serde(default = "default_retry_seconds")]
     pub retry_seconds: u64,
     pub history: Vec<TransitionEvent>,
@@ -160,19 +158,14 @@ fn default_retry_seconds() -> u64 {
 }
 
 impl DeploymentRecord {
-    /// How long a graceful stop waits for the current tag to close: one
-    /// invocation's time, and some to spare. Without a termination timeout an
-    /// invocation is bounded by nothing, so the wait is one retry period, and
-    /// a stalled one is left for `omar kill`.
+    /// How long a graceful stop waits for the current tag to close. An
+    /// invocation without `within` is bounded by nothing, so the wait is one
+    /// retry period and some to spare, and a stalled one is left for `omar kill`.
     pub fn stop_wait_seconds(&self) -> u64 {
-        match self.timeout_seconds {
-            0 => self.retry_seconds,
-            timeout => timeout,
-        }
-        .saturating_add(120)
+        self.retry_seconds.saturating_add(120)
     }
 
-    pub fn create(team: &str, sessions: BTreeMap<String, String>, timeout_seconds: u64) -> Self {
+    pub fn create(team: &str, sessions: BTreeMap<String, String>) -> Self {
         let now = now_unix();
         let named = std::env::var("OMAR_TMUX_SERVER")
             .ok()
@@ -202,7 +195,6 @@ impl DeploymentRecord {
             sessions_cleaned: false,
             sandboxes: BTreeMap::new(),
             sandbox_template: None,
-            timeout_seconds,
             retry_seconds: default_retry_seconds(),
             history: vec![TransitionEvent {
                 state: DeploymentState::Created,
@@ -576,7 +568,7 @@ mod tests {
 
     #[test]
     fn advance_refuses_illegal_and_records_history() {
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 300);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         assert!(record.advance(DeploymentState::Running, None).is_err());
         record.advance(DeploymentState::Deploying, None).unwrap();
         record.advance(DeploymentState::Running, None).unwrap();
@@ -592,7 +584,7 @@ mod tests {
 
     #[test]
     fn legacy_missing_server_is_not_an_explicit_default() {
-        let record = DeploymentRecord::create("Demo", BTreeMap::new(), 42);
+        let record = DeploymentRecord::create("Demo", BTreeMap::new());
         let mut json = serde_json::to_value(record).unwrap();
         json.as_object_mut().unwrap().remove("tmux_server");
         let legacy: DeploymentRecord = serde_json::from_value(json.clone()).unwrap();
@@ -613,14 +605,13 @@ mod tests {
     #[test]
     fn record_round_trips_and_stop_control_toggles() {
         let dir = tempfile::tempdir().unwrap();
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 42);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         record.advance(DeploymentState::Deploying, None).unwrap();
         record.save(dir.path()).unwrap();
 
         let loaded = DeploymentRecord::load(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.state, DeploymentState::Deploying);
         assert_eq!(loaded.team, "Demo");
-        assert_eq!(loaded.timeout_seconds, 42);
         assert!(loaded.is_active());
 
         assert!(!stop_requested(dir.path()));
@@ -662,7 +653,7 @@ mod tests {
 
     #[test]
     fn dead_pid_is_not_alive() {
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 300);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         assert!(record.runner_alive());
         record.pid = u32::MAX - 1;
         assert!(!record.runner_alive());

@@ -910,7 +910,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         program: source,
         files: design.files,
         inputs: design.inputs,
-        timeout_seconds: options.timeoutSeconds,
         retry_seconds: options.retrySeconds,
         conversation_id: conversationIdRef.current ?? undefined,
         keep_workspaces: options.keepWorkspaces,

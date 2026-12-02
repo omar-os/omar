@@ -435,7 +435,8 @@ merge them in a reaction. Values must match their port types.
 ### 2.4 Deadlines
 
 `within(30s)` bounds how long one invocation may take, measured from when that
-invocation starts. Without it the run-wide timeout applies.
+invocation starts. Without it an invocation has no deadline: an agent that
+stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 

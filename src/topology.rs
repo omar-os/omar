@@ -143,7 +143,7 @@ pub enum Instruction {
         #[serde(default)]
         instance: String,
         /// Nanoseconds one invocation may take before it is given up on.
-        /// Absent leaves it to the run-wide timeout.
+        /// Absent, it has no deadline.
         #[serde(default)]
         within: Option<u64>,
     },
@@ -368,7 +368,7 @@ pub struct ReactionState {
     /// A Rust body, when the reaction is code rather than a prompt.
     #[serde(default)]
     pub body: Option<String>,
-    /// Nanoseconds one invocation may take. `None` uses the run-wide timeout.
+    /// Nanoseconds one invocation may take. `None` is no deadline.
     #[serde(default)]
     pub within: Option<u64>,
 }
@@ -2316,8 +2316,8 @@ struct InvocationSpec {
     context_names: BTreeSet<String>,
     contract: String,
     prompt: String,
-    /// What the program allows this invocation, overriding the run-wide
-    /// timeout. `None` means the program said nothing and the run's applies.
+    /// What the program allows this invocation. `None` means the program
+    /// said nothing: no deadline, and a stalled agent is retried until it answers.
     within: Option<Duration>,
     /// The tag it runs in, which an agent's `per tag` lifetime counts.
     tag: Tag,
@@ -2327,19 +2327,10 @@ trait ReactionExecutor: Sync {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>>;
 }
 
-/// No termination timeout: an invocation may take as long as its agent
-/// needs, retried while it stalls. Far enough off to never arrive, near
-/// enough that adding it to an `Instant` cannot overflow.
-pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
-
-/// The termination timeout `seconds` asks for, where 0 is never.
-pub fn termination_timeout(seconds: u64) -> Duration {
-    if seconds == 0 {
-        NEVER
-    } else {
-        Duration::from_secs(seconds)
-    }
-}
+/// The deadline of an invocation without `within`: it may take as long as
+/// its agent needs, retried while it stalls. Far enough off to never arrive,
+/// near enough that adding it to an `Instant` cannot overflow.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// What an expired deadline means, which the effect contract decides.
 ///
@@ -2482,10 +2473,9 @@ struct AgentReactionExecutor {
     client: TmuxClient,
     team: String,
     registry: InvocationRegistry,
-    timeout: Duration,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried: told again, and after that restarted. A stalled agent is
-    /// retried this often until `timeout`, or the invocation's own `within`.
+    /// retried this often until its invocation's `within`, if it has one.
     retry: Duration,
     /// Starts an agent without a lifetime again when a retry restarts it.
     /// `None` where agents are started elsewhere, which only retells them.
@@ -2574,7 +2564,7 @@ impl AgentReactionExecutor {
             deliver(&message)?;
         }
 
-        let deadline = invocation.within.unwrap_or(self.timeout);
+        let deadline = invocation.within.unwrap_or(NEVER);
         let started = Instant::now();
         let mut retries = 0u32;
         // Long enough for a restart, readiness wait included: one that would
@@ -3437,8 +3427,6 @@ fn state_writes_stay_in_instance(
 struct DispatchExecutor<'a, E: ReactionExecutor> {
     state: &'a VmState,
     code: Option<crate::reaction::Reactions>,
-    /// The run-wide timeout, which bounds a body that set no deadline.
-    timeout: Duration,
     agents: E,
     workspace_dirs: BTreeMap<String, (PathBuf, PathBuf)>,
 }
@@ -3457,7 +3445,7 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
                 effects: &invocation.allowed_effects,
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
-                timeout: invocation.within.unwrap_or(self.timeout),
+                timeout: invocation.within.unwrap_or(NEVER),
             })?;
             validate_contract(&invocation.contract, &writes)?;
             for (port, value) in &writes {
@@ -3472,7 +3460,7 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
         }
         if let Some(code) = &self.code {
             if code.handles(&invocation.reaction_id) {
-                let deadline = invocation.within.unwrap_or(self.timeout);
+                let deadline = invocation.within.unwrap_or(NEVER);
                 let Some(writes) = code.invoke_in(
                     self.state,
                     &invocation.reaction_id,
@@ -3511,7 +3499,6 @@ struct SandboxExecutor<'a, E> {
     workers: BTreeMap<String, crate::sandbox::Worker>,
     workspaces: &'a BTreeMap<String, crate::workspace::Workspace>,
     root: &'a Path,
-    timeout: Duration,
     host: E,
 }
 impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
@@ -3536,7 +3523,7 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
             .workers
             .get(&reaction.instance)
             .context("missing team sandbox")?;
-        let deadline = invocation.within.unwrap_or(self.timeout);
+        let deadline = invocation.within.unwrap_or(NEVER);
         let response = worker.request(
             serde_json::to_value(&invocation)?,
             deadline.saturating_add(Duration::from_secs(20)),
@@ -3626,7 +3613,6 @@ pub fn sandbox_worker() -> Result<()> {
         sandbox_template: None,
         inputs: &[],
         replace: true,
-        timeout: init.timeout,
         retry: init.retry,
         pace: Pace::Fast,
         diagram_address: None,
@@ -3657,7 +3643,6 @@ pub fn sandbox_worker() -> Result<()> {
         let executor = DispatchExecutor {
             state: &init.state,
             code,
-            timeout: init.timeout,
             workspace_dirs: BTreeMap::from([(
                 init.workspace.instance.clone(),
                 (worktree.clone(), init.workspace.temp(&init.root)),
@@ -3666,7 +3651,6 @@ pub fn sandbox_worker() -> Result<()> {
                 client: client.clone(),
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
-                timeout: init.timeout,
                 retry: init.retry,
                 launcher: Some(launcher.clone()),
                 agents: init.state.agents.clone(),
@@ -3706,9 +3690,6 @@ pub struct TopologyRunConfig<'a> {
     pub sandbox_template: Option<&'a str>,
     pub inputs: &'a [String],
     pub replace: bool,
-    /// How long one invocation may take, unless its `within` says otherwise.
-    /// `NEVER` by default: a stalled agent is retried instead, every `retry`.
-    pub timeout: Duration,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried: told again, then restarted.
     pub retry: Duration,
@@ -4211,7 +4192,6 @@ pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunO
     let config = TopologyRunConfig {
         keep_workspaces: record.keep_workspaces,
         sandbox_template: template.as_deref(),
-        timeout: termination_timeout(record.timeout_seconds),
         retry: Duration::from_secs(record.retry_seconds),
         ..config
     };
@@ -4319,15 +4299,7 @@ fn launch(
         .map(|(name, _)| (name.clone(), client.session_for(name)))
         .collect();
     let record = Arc::new(Mutex::new({
-        let mut record = deploy::DeploymentRecord::create(
-            &state.team,
-            planned_sessions,
-            if config.timeout == NEVER {
-                0
-            } else {
-                config.timeout.as_secs()
-            },
-        );
+        let mut record = deploy::DeploymentRecord::create(&state.team, planned_sessions);
         record.retry_seconds = config.retry.as_secs();
         record
     }));
@@ -4453,7 +4425,6 @@ fn launch(
                     state: sandbox_state(&state, instance),
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
-                    timeout: config.timeout,
                     retry: config.retry,
                     resumed_from: resumed_from.clone(),
                 };
@@ -4517,12 +4488,10 @@ fn launch(
             .collect(),
         state: &state,
         code: reactions,
-        timeout: config.timeout,
         agents: AgentReactionExecutor {
             client,
             team: state.team.clone(),
             registry: invocation_server.registry.clone(),
-            timeout: config.timeout,
             retry: config.retry,
             launcher: Some(launcher.clone()),
             agents: state.agents.clone(),
@@ -4540,7 +4509,6 @@ fn launch(
         workspaces: &workspaces,
         root: config.omar_dir,
         workers,
-        timeout: config.timeout,
         host: executor,
     };
     let checkpointer = match RunCheckpointer::new(
@@ -6469,7 +6437,7 @@ mod tests {
 
     #[test]
     fn cleanup_refuses_unknown_recorded_tmux_identity() {
-        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default(), 10);
+        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default());
         record.tmux_server = None;
         let record = std::sync::Arc::new(std::sync::Mutex::new(record));
         let sessions = std::collections::BTreeMap::from([("worker".into(), "session".into())]);
@@ -7612,8 +7580,7 @@ mod tests {
             deadline_spec("memo", Some(30_000_000_000)).within,
             Some(Duration::from_secs(30))
         );
-        // Saying nothing leaves the run-wide timeout in charge rather than
-        // inventing a deadline the program never asked for.
+        // Saying nothing is no deadline, not one the program never asked for.
         assert_eq!(deadline_spec("memo", None).within, None);
     }
 
@@ -7862,7 +7829,6 @@ mod tests {
             client: TmuxClient::new("omar-test"),
             team: state.team.clone(),
             registry: server.registry.clone(),
-            timeout: Duration::from_secs(10),
             // A person answering is not stalled: far shorter than the
             // panel takes, and it is still never retried.
             retry: Duration::from_millis(1),
@@ -10791,7 +10757,6 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
                 agents: Unused,
             };
             run_event_loop(&state, BTreeMap::new(), &executor)
@@ -10940,7 +10905,6 @@ mod tests {
             workspace_dirs: BTreeMap::new(),
             state: &state,
             code: Some(code),
-            timeout: Duration::from_secs(30),
             agents: Unused,
         }
         .invoke(spec);
@@ -10983,7 +10947,6 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
                 agents: Unused,
             }
             .invoke(spec)
@@ -11181,7 +11144,6 @@ mod tests {
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
             &state.team,
             BTreeMap::new(),
-            60,
         )));
         let workers = ScopedWorkers::new(&state, launcher, deployment, None)
             .unwrap()

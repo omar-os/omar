@@ -354,8 +354,8 @@ structure Reaction where
   /-- A Rust body, when the reaction is code rather than a prompt. The two are
       exclusive: whichever the source gave, the other is empty. -/
   body : Option String := none
-  /-- How long one invocation may take, in nanoseconds. `none` leaves it to the
-      run-wide timeout. -/
+  /-- How long one invocation may take, in nanoseconds. `none` is no
+      deadline. -/
   within : Option Nat := none
   instance_ : String := ""
   deriving Repr

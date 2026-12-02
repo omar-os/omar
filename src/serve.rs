@@ -191,9 +191,6 @@ struct StartRunRequest {
     /// replaced rather than treated as a conflict.
     #[serde(default = "default_replace")]
     replace: bool,
-    /// Termination timeout per invocation; 0, the default, is never.
-    #[serde(default)]
-    timeout_seconds: u64,
     /// How long an agent may leave an invocation unanswered before it is
     /// retried.
     #[serde(default = "default_retry_seconds")]
@@ -3112,7 +3109,6 @@ fn approved_workflows(workspaces: &Arc<Workspaces>) -> Value {
             entries.push(json!({
                 "name":format!("web-{team}-{ea}"),
                 "request":request,
-                "timeoutSeconds":request["timeout_seconds"],
                 "outputPort":""
             }));
         }
@@ -4281,7 +4277,6 @@ fn spawn_run_thread(
     let context = context.clone();
     let run_id = run_id.to_string();
     let replace = request.replace;
-    let timeout = topology::termination_timeout(request.timeout_seconds);
     let retry = Duration::from_secs(request.retry_seconds.max(1));
     let pace = if request.fast {
         topology::Pace::Fast
@@ -4308,7 +4303,6 @@ fn spawn_run_thread(
                 sandbox_template: sandbox_template.as_deref(),
                 inputs: &inputs,
                 replace,
-                timeout,
                 retry,
                 pace,
                 diagram_address: Some(diagram_address),
@@ -5374,8 +5368,7 @@ fn spawn_resume_thread(
                 sandbox_template: None,
                 inputs: &[],
                 replace: true,
-                // The paused run's recorded timeout and retry period win.
-                timeout: topology::NEVER,
+                // The paused run's recorded retry period wins.
                 retry: Duration::from_secs(default_retry_seconds()),
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
@@ -5553,14 +5546,14 @@ mod tests {
         ))
         .unwrap();
         assert!(runtime.approved().await.unwrap().is_empty());
-        let body = json!({"program":source,"files":files,"inputs":{"run.request":"approved"},"timeout_seconds":30});
+        let body = json!({"program":source,"files":files,"inputs":{"run.request":"approved"} });
         let mut invalid = body.clone();
         invalid["inputs"]["run.request"] = json!("not-allowed");
         assert!(runtime.start(&invalid).await.is_err());
         assert!(runtime.approved().await.unwrap().is_empty());
         let first = runtime.start(&body).await.unwrap();
         assert_eq!(
-            runtime.wait(first, 30).await.unwrap().outputs["run.result"],
+            runtime.wait(first).await.unwrap().outputs["run.result"],
             "approved"
         );
         let entries = runtime.approved().await.unwrap();
@@ -5596,7 +5589,7 @@ mod tests {
         );
         server.context.runs.lock().unwrap().remove(&held_id);
         let second = connector.start(&entries[0].request).await.unwrap();
-        let finished = connector.wait(second, 30).await.unwrap();
+        let finished = connector.wait(second).await.unwrap();
         assert_eq!(finished.outputs["run.result"], "approved");
         assert!(server
             .workspaces
@@ -5630,7 +5623,7 @@ mod tests {
             json!({"conversation_id":server.context.conversation_id,"proposal_sequence":sequence});
         let run = connector.start(&approval).await.unwrap();
         assert_eq!(
-            connector.wait(run, 30).await.unwrap().outputs["run.result"],
+            connector.wait(run).await.unwrap().outputs["run.result"],
             "approved"
         );
         assert_eq!(
@@ -5707,7 +5700,7 @@ mod tests {
         assert_ne!(prepared["conversation_id"], server.context.conversation_id);
         let run = slack.start(&prepared).await.unwrap();
         assert_eq!(
-            slack.wait(run, 30).await.unwrap().outputs["run.result"],
+            slack.wait(run).await.unwrap().outputs["run.result"],
             "approved"
         );
         let restarted = OmarRuntime::new(format!("http://{}", server.address()))
@@ -5744,7 +5737,7 @@ mod tests {
             .unwrap();
         assert_eq!(approved_workflows(&server.workspaces), json!([]));
         message.text = "still a draft".into();
-        let bundle = json!({"program":"approved source", "files":{"schema.json":"schema"}, "inputs":{"run.request":"fixed"},"timeout_seconds":90});
+        let bundle = json!({"program":"approved source", "files":{"schema.json":"schema"}, "inputs":{"run.request":"fixed"} });
         server
             .context
             .history
@@ -5756,7 +5749,6 @@ mod tests {
         assert_eq!(entries[0]["request"]["conversation_id"], id);
         assert_eq!(entries[0]["request"]["inputs"]["run.request"], "fixed");
         assert_eq!(entries[0]["request"]["files"]["schema.json"], "schema");
-        assert_eq!(entries[0]["timeoutSeconds"], 90);
         let response = request(server.address(), "GET", "/v1/workflows", None);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("web-News-"));
@@ -6784,7 +6776,7 @@ mod tests {
         mid.run_id = "mid-pause".to_string();
         mid.started_at = 2;
         persist_run(&server.context, &mid);
-        let mut deployment = crate::deploy::DeploymentRecord::create("Mid", BTreeMap::new(), 1);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Mid", BTreeMap::new());
         for state in [
             crate::deploy::DeploymentState::Deploying,
             crate::deploy::DeploymentState::Running,
@@ -6826,7 +6818,7 @@ mod tests {
         let _earlier = crate::workspace::Workspace::create(root, 0, "d0", "leader", None).unwrap();
         let snapshot = mine.snapshot(root, "v").unwrap();
         let copy = mine.restore(root, &snapshot.id).unwrap();
-        let mut deployment = crate::deploy::DeploymentRecord::create("Cadence", BTreeMap::new(), 1);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cadence", BTreeMap::new());
         deployment
             .workspaces
             .insert("leader".into(), mine.id.clone());

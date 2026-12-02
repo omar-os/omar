@@ -258,7 +258,7 @@ def testWithin : IO Unit := do
         assertEqual s!"contract unpolluted by {written}"
           (program.reactions.any (·.contract == "d.res ?")) true
     | .error message => throw (IO.userError s!"within {written}: {message}")
-  -- No deadline is not a zero deadline: the run-wide timeout still applies.
+  -- No deadline is not a zero deadline: the invocation has none at all.
   let plain := "team Desk[a : Codex] { input req : string output res : string
                 task a(req) -> res \"go\" } main { d = Desk() }"
   match lex plain >>= parse "Desk" with
