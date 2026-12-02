@@ -3556,12 +3556,19 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
             .filter(|backend| backend.topology_only())
         {
             let rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
-            let writes = backend.invoke_topology(&crate::backend::TopologyInvocation {
+            let answer = backend.invoke_topology(&crate::backend::TopologyInvocation {
                 effects: &invocation.allowed_effects,
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
-                timeout: invocation.within.unwrap_or(NEVER),
-            })?;
+                deadline: invocation.within,
+            });
+            // Bounded by `within` like any agent, so its expiry means the same.
+            let writes = match answer {
+                Err(error) if error.is::<crate::backend::DeadlineExpired>() => {
+                    return expired(&invocation, invocation.within.unwrap_or(NEVER));
+                }
+                answer => answer?,
+            };
             validate_contract(&invocation.contract, &writes)?;
             for (port, value) in &writes {
                 let port_type = self

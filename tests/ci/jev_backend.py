@@ -45,8 +45,16 @@ class JevBackendTests(unittest.TestCase):
             ("service", "defer", "service"),
             ("http", "defer", "http"),
             ("transport", "defer", "transport"),
-            ("timeout", "defer", "timeout"),
-            ("blocked_input", "defer", "timeout"),
+            # Past the program's `within`: the program decides, whatever the
+            # error policy says. No handler and a required output fail the run.
+            ("timeout", "defer", "deadline"),
+            ("timeout", "default", "deadline"),
+            ("blocked_input", "defer", "deadline"),
+            # A handler decides instead: it defers.
+            ("deadline_handler", "default", "handled"),
+            # A `within` longer than the default request limit (20s) is what
+            # the request gets.
+            ("slow_within", "default", None),
             ("oversize", "defer", "invalid_response"),
             ("missing_key", "defer", "configuration"),
             ("missing_key", "default", "configuration"),
@@ -58,8 +66,14 @@ class JevBackendTests(unittest.TestCase):
                 (temp / "schemas").mkdir()
                 (temp / "schemas/decision.json").write_text(json.dumps({"type":"string", "enum":["continue","stop","defer"]}))
                 program = PROGRAM
+                prompt = '"Choose continue, stop, or defer."'
                 if mode in ("timeout", "blocked_input"):
-                    program = program.replace('"Choose continue, stop, or defer."', '"Choose continue, stop, or defer." within(750ms)')
+                    program = program.replace(prompt, prompt + ' within(750ms)')
+                if mode == "deadline_handler":
+                    program = program.replace(prompt, prompt + ' within(750ms) {= eprintln!("Jev was late"); '
+                                              'out = Some("defer".to_string()); evidence = Some("late".to_string()); =}')
+                if mode == "slow_within":
+                    program = program.replace(prompt, prompt + ' within(40s)')
                 (temp / "workflow.omar").write_text(program)
                 response = {"model":"jev-fixture-selected", "answers":{"decision":{"type":"choice",
                     "choice":"not_in_schema" if mode == "invalid" else "continue", "confidence":.97,
@@ -72,7 +86,8 @@ class JevBackendTests(unittest.TestCase):
                 if mode == "oversize": provider_body = "x" * (1024 * 1024 + 128)
                 curl = temp / "curl"
                 before = "time.sleep(2)\n" if mode == "blocked_input" else ""
-                after = "time.sleep(2)\n" if mode == "timeout" else ""
+                after = {"timeout": "time.sleep(2)\n", "deadline_handler": "time.sleep(2)\n",
+                         "slow_within": "time.sleep(21)\n"}.get(mode, "")
                 curl.write_text("#!/usr/bin/env python3\nimport json,sys,time,os\nfrom pathlib import Path\n"
                     + "Path(" + repr(str(temp / "pid")) + ").write_text(str(os.getpid()))\n" + before
                     + "config=sys.stdin.read()\n"
@@ -107,11 +122,23 @@ class JevBackendTests(unittest.TestCase):
                 self.assertNotIn("fixture-not-a-real-key", combined)
                 self.assertNotIn("sensitive-provider-body", combined)
                 if mode == "missing_key": self.assertFalse((temp / "pid").exists())
-                if mode in ("timeout", "blocked_input"):
+                if mode in ("timeout", "blocked_input", "deadline_handler"):
                     self.assertTrue((temp / "pid").exists(), combined[-4000:])
                     pid = int((temp / "pid").read_text())
                     with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
-                if policy == "default":
+                if kind == "deadline":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("'review.reviewer' did not answer within 750ms", combined)
+                    self.assertNotIn("Jev deferred", combined)
+                    self.assertNotIn("Output followup.note", result.stdout)
+                    continue
+                if kind == "handled":
+                    self.assertEqual(result.returncode, 0, combined[-4000:])
+                    self.assertIn('Output review.out = "defer"', result.stdout)
+                    self.assertIn('Output review.evidence = "late"', result.stdout)
+                    self.assertIn('Output followup.note = "stub"', result.stdout)
+                    continue
+                if policy == "default" and kind is not None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Jev " + kind, combined)
                     self.assertNotIn("Output followup.note", result.stdout)
