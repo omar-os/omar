@@ -4056,10 +4056,7 @@ pub fn sandbox_worker() -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
     let init: crate::sandbox::Init =
         serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
-    anyhow::ensure!(
-        init.protocol == crate::sandbox::PROTOCOL,
-        "sandbox protocol mismatch"
-    );
+    crate::sandbox::ensure_protocol(Some(init.protocol as u64))?;
     let local_root = dirs::home_dir()
         .context("sandbox home")?
         .join(".omar-sandbox");
