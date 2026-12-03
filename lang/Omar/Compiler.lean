@@ -858,13 +858,8 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `within(30s)` follows the prompt, as a Lingua Franca deadline follows
-      -- its reaction body, so a handler can follow it in turn. Without one,
-      -- expiry is read off the contract.
-      let ((within, handler), rest) ← deadlineClause rest
-      -- `check {=bash ... =}` comes last, after the deadline and its handler.
-      -- `check -> x` is still a connection from a port of that name, so only
-      -- a block makes it a clause.
+      -- `check {=bash ... =}` follows the prompt. `check -> x` is still a
+      -- connection from a port of that name, so only a block makes it a clause.
       let (check, rest) ← match rest with
         | Token.word "check" :: Token.shell script :: tail =>
             if script.trimAscii.isEmpty then
@@ -876,6 +871,13 @@ private partial def parseDeclarations
         | Token.word "check" :: Token.text _ :: _ =>
             throw "a check is a bash block, not a string: write `check {=bash ... =}`"
         | _ => pure (none, rest)
+      -- `within(30s)` comes last, as a Lingua Franca deadline follows its
+      -- reaction's body and other clauses, so a handler can follow it in turn.
+      -- It bounds the check too. Without a handler, expiry is read off the
+      -- contract.
+      let ((within, handler), rest) ← deadlineClause rest
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
+        throw "`check {=bash ... =}` goes before `within(...)`: the deadline bounds the check"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {

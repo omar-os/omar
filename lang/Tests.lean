@@ -566,12 +566,13 @@ def testRejection (label : String) (source : String) (expected : String) : IO Un
       if mentions message expected then IO.println s!"{label} rejected as expected"
       else throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
 
-/-- A task's check is the bash block `omar_complete` runs before accepting, and
-    it reaches the bytecode after the deadline, in its own field. -/
+/-- A task's check is the bash block `omar_complete` runs before accepting. It
+    follows the prompt, before the deadline that bounds it, and reaches the
+    bytecode in its own field. -/
 def testCheck : IO Unit := do
   let team (clauses : String) : String :=
     "team Desk[a : Codex] { input req : string output res : string
-       task a(req) -> res \"do it\" within(2h) " ++ clauses ++ " }
+       task a(req) -> res \"do it\" " ++ clauses ++ " within(2h) }
      main { d = Desk() }"
   match lex (team "check {=bash bash ok.sh =}") >>= parse "Desk" with
   | .ok program => do
@@ -627,7 +628,22 @@ def testCheck : IO Unit := do
   testRejection "bash reaction body"
     "team T { input a : int output b : int reaction(a) -> b {=bash true =} }
      main { t = T() }" "a reaction body is Rust"
-  testRejection "bash deadline handler" (team "{=bash true =}") "a deadline handler is Rust"
+  testRejection "bash deadline handler"
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" within(2h) {=bash true =} } main { d = Desk() }"
+    "a deadline handler is Rust"
+  testRejection "check after the deadline"
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" within(2h) check {=bash true =} } main { d = Desk() }"
+    "goes before `within(...)`"
+  -- A check, then the deadline and its handler: all three kept.
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" check {=bash true =} within(1h) {= res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "check, deadline and handler"
+        (program.reactions.any fun r => r.check == some "true " && r.within.isSome && r.handler.isSome) true
+  | .error message => throw (IO.userError s!"check with handler: {message}")
   IO.println "check tests passed"
 
 /-- `{=rust` names the language a bare `{=` already means: the same body, so

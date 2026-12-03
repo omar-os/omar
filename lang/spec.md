@@ -48,7 +48,7 @@ endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, string, [ deadline ], [ check ] ;
+              "->", effects, string, [ check ], [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
 code-body   = "{=", [ "rust" ], rust, "=}" ;
@@ -449,8 +449,9 @@ stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-`within` follows the prompt or body, and a deadline handler may follow it, as
-in Lingua Franca:
+`within` follows the prompt or body (and a task's `check`), and a deadline
+handler may follow it, as in Lingua Franca, where the deadline is a reaction's
+last clause:
 
 ```
 task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
@@ -484,16 +485,19 @@ Without a handler, what expiry does is read off the effect contract:
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
 
-A task may end with `check {=bash … =}`, after its prompt and deadline: a bash
-script its completion must pass (§4.2). A script must not be empty, and a code
-reaction has no completion to check, so it takes none. `check` stays an
-ordinary port name; only a block after it makes the clause.
+A task may have `check {=bash … =}` after its prompt, before any `within`: a
+bash script its completion must pass (§4.2), bounded by that deadline. A script
+must not be empty, and a code reaction has no completion to check, so it takes
+none. `check` stays an ordinary port name; only a block after it makes the
+clause.
 
 ```
-task coder(job) -> impl "Implement the job." within(2h) check {=bash
-    npm ci
-    cargo test --quiet
-=}
+task coder(job) -> impl "Implement the job."
+    check {=bash
+        npm ci
+        cargo test --quiet
+    =}
+    within(2h)
 ```
 
 ### 2.5 Durations
