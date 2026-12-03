@@ -916,7 +916,7 @@ def testSetup : IO Unit := do
   match compileSource "S" (source "setup {=bash sh install.sh --agent codex . =}") with
   | .ok bytecode =>
       assertEqual "setup on every instance"
-        ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex . \"").length - 1) 2
+        ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex .\"").length - 1) 2
   | .error message => throw (IO.userError s!"setup: {message}")
   match compileSource "S" (source "") with
   | .ok bytecode => assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
@@ -924,8 +924,8 @@ def testSetup : IO Unit := do
   -- A nested instance runs its own team's setup, not its parent's.
   match compileSource "S" ("team Inner { setup {=bash inner =} } team Outer { setup {=bash outer =} i = Inner() } main { o = Outer() }") with
   | .ok bytecode => do
-      assertEqual "outer setup" (mentions bytecode "\"team\": \"Outer\", \"setup\": \"outer \"") true
-      assertEqual "inner setup" (mentions bytecode "\"team\": \"Inner\", \"setup\": \"inner \"") true
+      assertEqual "outer setup" (mentions bytecode "\"team\": \"Outer\", \"setup\": \"outer\"") true
+      assertEqual "inner setup" (mentions bytecode "\"team\": \"Inner\", \"setup\": \"inner\"") true
   | .error message => throw (IO.userError s!"nested setup: {message}")
   -- A multi-line script loses its shared indentation and is read verbatim: `//`
   -- in a URL starts no comment.
@@ -939,7 +939,7 @@ def testSetup : IO Unit := do
   | .error message => throw (IO.userError s!"multi-line setup: {message}")
   let before := source "setup {=bash one =}"
   let changed ← planOf before (source "setup {=bash two =}")
-  for expected in ["kill_agent", "remove_instance", "declare_instance", "\"setup\":\"two \""] do
+  for expected in ["kill_agent", "remove_instance", "declare_instance", "\"setup\":\"two\""] do
     unless changed.any (mentions · expected) do
       throw (IO.userError s!"changed setup: {expected} missing from {changed}")
   IO.println "setup tests passed"

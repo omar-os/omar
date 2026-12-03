@@ -92,8 +92,8 @@ def main():
 
             # An empty setup, a quoted one and a Rust one do not compile.
             for declaration, message in (('setup {=bash =}', "setup script is empty"),
-                                    ('setup "true"', "a setup is a bash block"),
-                                    ('setup {= true =}', "a setup runs bash")):
+                                         ('setup "true"', "a setup is a bash block"),
+                                         ('setup {= true =}', "a setup runs bash")):
                 rejected = run(declaration)
                 assert rejected.returncode != 0 and message in rejected.stdout + rejected.stderr, rejected.stdout + rejected.stderr
                 assert launches.read_text() == ""

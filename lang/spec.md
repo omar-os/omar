@@ -86,8 +86,9 @@ a space or line break, as a Markdown fence names its language. `rust` is the
 default; those two are the only names, and anything else after `{=` is Rust
 code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
 `setup` is bash, so a misspelled tag on one is rejected there. A bash block is
-read verbatim up to the first `=}`, and loses the indentation its lines share as
-a `"""` string does.
+read verbatim up to the first `=}`, so a script cannot contain one (write
+`${x:-}`, not `${x:=}`). It loses the indentation its lines share, as a `"""`
+string does, and its trailing whitespace.
 
 ### 2.1 Teams, agents and main
 
