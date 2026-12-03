@@ -712,22 +712,28 @@ check.
 
 A task with a `check` has one more step. After the contract holds,
 `omar_complete` runs the script with `bash -euo pipefail -c`, so a failing line
-fails it, in the instance workspace the agent works in. A check runs with the worker's environment plus `OMAR_*`
-(`OMAR_WORKTREE`, `OMAR_TEMP`, `OMAR_TASK_ID`, `OMAR_REACTION` and `OMAR_EFFECTS`,
-the path of a JSON file mapping each port written so far to its value). Stdin is empty. Exit 0 accepts the completion and
-releases the writes as above. Any other exit refuses it: `omar_complete` returns
-an error holding the script's stdout and stderr (the last 16 KiB), the
-invocation stays open, and the writes stay private and may be changed. The agent
-fixes the cause and calls `omar_complete` again, which runs the check again, in
-the same turn. While the check runs, `omar_set_port` is rejected. The check has
-write access to the worktree and is not sandboxed: what it writes (`node_modules`
-from `npm ci`, build output) stays in the workspace whether it passes or
+fails it, in the instance workspace the agent works in. A check runs with the
+worker's environment plus `OMAR_*` (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`,
+`OMAR_TASK_ID`, `OMAR_REACTION` and `OMAR_EFFECTS`, the path of a JSON file
+mapping each port written so far to its value; state is not a port). Stdin is
+empty. Exit 0 accepts the completion and releases the writes as above. Any
+other exit refuses it: `omar_complete` returns an error holding the script's
+stdout and stderr (the last 16 KiB), the invocation stays open, and the writes
+stay private and may be changed. The agent fixes the cause and calls
+`omar_complete` again, which runs the check again, in the same turn. While the
+check runs, `omar_set_port` is rejected, and the agent counts as having
+answered: it gets no reminder and is not restarted. The writes released are the
+ones the check judged.
+
+A check runs in the agent's workspace, not a copy: what it writes
+(`node_modules` from `npm ci`, build output) stays there whether it passes or
 refuses, is visible to later reactions, and is captured by workspace snapshots.
 
-The check is bounded by the task's deadline (§2.4). One still running then is
-killed and refuses, and the invocation expires like any other. The command's
-whole process group is killed however it ends. Each run's start, end, exit code
-and output are recorded in the run's `checks.jsonl` and published on the
+The check is bounded by the task's deadline (§2.4), measured from where the
+task's own wait starts. One still running then is killed and refuses, saying
+the task expired, and the invocation expires like any other. The script's whole
+process group is killed however it ends. Each run's start, end, exit code,
+output and tag are recorded in the run's `checks.jsonl` and published on the
 diagram stream. The check refines when a completion is accepted and never what
 it releases to ports, so §8 is unchanged. An agent that answers without calling
 `omar_complete` (a direct backend) cannot have a check, and the VM rejects one.
