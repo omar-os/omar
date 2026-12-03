@@ -451,6 +451,7 @@ pub trait TopologyObserver: Send + Sync {
         &self,
         _reaction: &str,
         _invocation_id: &str,
+        _tag: (u64, u64),
         _run: &crate::check::CheckRun,
     ) {
     }
@@ -666,7 +667,13 @@ impl TopologyObserver for DiagramPublisher {
         );
     }
 
-    fn check_completed(&self, reaction: &str, invocation_id: &str, run: &crate::check::CheckRun) {
+    fn check_completed(
+        &self,
+        reaction: &str,
+        invocation_id: &str,
+        tag: (u64, u64),
+        run: &crate::check::CheckRun,
+    ) {
         let latest = DiagramCheck {
             passed: run.passed(),
             exit_code: run.exit_code,
@@ -676,7 +683,10 @@ impl TopologyObserver for DiagramPublisher {
         payload["invocation_id"] = json!(invocation_id);
         self.publish_with(
             DiagramEventKind::CheckCompleted,
-            None,
+            Some(DiagramTag {
+                timestamp: tag.0,
+                microstep: tag.1,
+            }),
             payload,
             |snapshot| {
                 if let Some(item) = snapshot
@@ -1241,6 +1251,34 @@ mod tests {
             Some(DiagramTag {
                 timestamp: 30,
                 microstep: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_check_run_is_stamped_with_the_tag_its_task_runs_in() {
+        let (events, received) = mpsc::sync_channel(4);
+        let publisher = DiagramPublisher {
+            snapshot: Arc::new(RwLock::new(DiagramSnapshot::from_vm_state(&sample_state()))),
+            subscribers: Arc::new(Mutex::new(vec![events])),
+            sequence: Arc::new(AtomicU64::new(0)),
+        };
+        let run = crate::check::CheckRun {
+            started_ms: 1,
+            ended_ms: 2,
+            outcome: crate::check::CheckOutcome::Passed,
+            exit_code: Some(0),
+            output: String::new(),
+            truncated: false,
+        };
+        publisher.check_completed("respond", "5", (12, 2), &run);
+        let event = received.try_recv().expect("the run was published");
+        assert!(matches!(event.kind, DiagramEventKind::CheckCompleted));
+        assert_eq!(
+            event.tag,
+            Some(DiagramTag {
+                timestamp: 12,
+                microstep: 2
             })
         );
     }

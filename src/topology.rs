@@ -1503,12 +1503,17 @@ struct CheckPlan {
     /// The instance workspace: the check's cwd, as it is the worker's.
     worktree: PathBuf,
     temp: PathBuf,
-    /// The invocation's deadline, which bounds the check too.
-    deadline: Instant,
+    /// The invocation's deadline, which bounds the check too. Set once, by the
+    /// wait for the answer, from the instant that wait measures `within` from,
+    /// so the check and the task share one end. Until then a check runs
+    /// unbounded: the wait's expiry cancels it just the same.
+    deadline: Option<Instant>,
+    /// The tag the task runs in, which its check runs are logged under.
+    tag: (u64, u64),
 }
 
-/// Told of each check run: the reaction, the task id and the run.
-type CheckSink = Box<dyn Fn(&str, u64, &crate::check::CheckRun) + Send + Sync>;
+/// Told of each check run: the reaction, the task id, its tag and the run.
+type CheckSink = Box<dyn Fn(&str, u64, (u64, u64), &crate::check::CheckRun) + Send + Sync>;
 
 /// One invocation waiting to be answered, as a panel needs to draw it.
 ///
@@ -1674,9 +1679,15 @@ impl InvocationRegistry {
 
     /// Report a check that ran in a team's sandbox: its worker sends the runs
     /// back with the invocation's result.
-    fn report_check(&self, reaction: &str, task_id: u64, run: &crate::check::CheckRun) {
+    fn report_check(
+        &self,
+        reaction: &str,
+        task_id: u64,
+        tag: (u64, u64),
+        run: &crate::check::CheckRun,
+    ) {
         if let Some(sink) = self.on_check.get() {
-            sink(reaction, task_id, run);
+            sink(reaction, task_id, tag, run);
         }
     }
 
@@ -1709,7 +1720,9 @@ impl InvocationRegistry {
         let entry = entries
             .get_mut(task_id)
             .with_context(|| format!("unknown task_id {task_id}"))?;
-        if entry.record.completed {
+        // A check judging the writes is an agent that answered: replacing its
+        // worker would clear what the check is judging.
+        if entry.record.completed || entry.checking.load(Ordering::Acquire) {
             return Ok(false);
         }
         entry.record.restarting = true;
@@ -1732,12 +1745,6 @@ impl InvocationRegistry {
         Ok(())
     }
 
-    /// Whether this invocation has already been answered.
-    ///
-    /// Delivery needs this because an agent that reads its pane a line at a
-    /// time answers before the submit, leaving the terminal with no change to
-    /// show for it. An entry that has gone counts as answered: there is
-    /// nothing left to deliver to either way.
     /// Bound a task's check by `deadline`, when the wait for its answer ends.
     fn set_check_deadline(&self, task_id: &u64, deadline: Instant) {
         if let Ok(mut entries) = self.entries.lock() {
@@ -1745,16 +1752,23 @@ impl InvocationRegistry {
                 .get_mut(task_id)
                 .and_then(|entry| entry.record.check.as_mut())
             {
-                check.deadline = deadline;
+                check.deadline = Some(deadline);
             }
         }
     }
 
+    /// Whether this invocation has already been answered.
+    ///
+    /// Delivery needs this because an agent that reads its pane a line at a
+    /// time answers before the submit, leaving the terminal with no change to
+    /// show for it. An entry that has gone counts as answered: there is
+    /// nothing left to deliver to either way. So does one whose check is
+    /// running: its agent is blocked in `omar_complete`, not stalled.
     fn answered(&self, task_id: &u64) -> bool {
         match self.entries.lock() {
-            Ok(entries) => entries
-                .get(task_id)
-                .is_none_or(|entry| entry.record.completed),
+            Ok(entries) => entries.get(task_id).is_none_or(|entry| {
+                entry.record.completed || entry.checking.load(Ordering::Acquire)
+            }),
             // A poisoned lock is not evidence of an answer, and claiming one
             // would turn a lost delivery into a silent hang.
             Err(_) => false,
@@ -1882,30 +1896,29 @@ impl InvocationRegistry {
                         invocation.record.reaction, invocation.record.id
                     )
                 })?;
+                let writes = invocation.record.writes.clone();
                 let Some(plan) = invocation.record.check.clone() else {
-                    return release(invocation);
+                    return release(invocation, writes);
                 };
                 if invocation.checking.swap(true, Ordering::AcqRel) {
                     bail!("the completion check is already running");
                 }
                 let task_id = invocation.record.id;
                 let reaction = invocation.record.reaction.clone();
-                let writes = invocation.record.writes.clone();
                 let cancel = invocation.cancel.clone();
                 let checking = invocation.checking.clone();
                 // The check can take as long as the task's deadline, so it
                 // runs without the registry: other invocations keep answering.
                 drop(entries);
-                let run = run_check(&plan, task_id, &reaction, &writes, &cancel);
-                if let Some(sink) = self.on_check.get() {
-                    sink(&reaction, task_id, &run);
-                }
+                let run = run_check(&plan, task_id, &reaction, &effects, &cancel);
+                self.report_check(&reaction, task_id, plan.tag, &run);
                 let mut entries = self
                     .entries
                     .lock()
                     .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
                 let result = match entries.get_mut(&task_id) {
-                    Some(invocation) if run.passed() => release(invocation),
+                    // What the check judged, not what the record holds now.
+                    Some(invocation) if run.passed() => release(invocation, writes),
                     Some(_) => Err(anyhow::anyhow!("{}", refusal(&run))),
                     None => Err(anyhow::anyhow!("invocation is no longer active")),
                 };
@@ -1919,9 +1932,8 @@ impl InvocationRegistry {
 }
 
 /// Accept a completion: its writes are released to the run.
-fn release(invocation: &mut InvocationEntry) -> Result<Value> {
+fn release(invocation: &mut InvocationEntry, writes: BTreeMap<String, Value>) -> Result<Value> {
     invocation.record.completed = true;
-    let writes = invocation.record.writes.clone();
     let completion = invocation
         .completion
         .take()
@@ -1934,8 +1946,8 @@ fn release(invocation: &mut InvocationEntry) -> Result<Value> {
 
 /// Run a task's check with the worker's environment (OMAR's own, as the worker
 /// inherits it, with the same `OMAR_WORKTREE`, `OMAR_TEMP` and `TMPDIR`) plus the
-/// task and what it has written so far. The writes go in a JSON file, `OMAR_EFFECTS`, rather
-/// than variables: a value can be larger than the environment allows.
+/// task and the ports it has written so far (not its state). They go in a JSON file,
+/// `OMAR_EFFECTS`, rather than variables: a value can be larger than the environment allows.
 fn run_check(
     plan: &CheckPlan,
     task_id: u64,
@@ -1958,7 +1970,10 @@ fn run_check(
     let written = fs::create_dir_all(&plan.temp)
         .and_then(|_| fs::write(&effects, serde_json::to_vec(writes).unwrap_or_default()));
     let run = match written {
-        Ok(()) => crate::check::run(&plan.command, &plan.worktree, &env, plan.deadline, cancel),
+        Ok(()) => {
+            let deadline = plan.deadline.unwrap_or_else(|| Instant::now() + NEVER);
+            crate::check::run(&plan.command, &plan.worktree, &env, deadline, cancel)
+        }
         Err(error) => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1981,14 +1996,23 @@ fn run_check(
 /// and that its writes stand, so it can fix the cause and call again.
 fn refusal(run: &crate::check::CheckRun) -> String {
     use crate::check::CheckOutcome;
-    let headline = match (run.outcome, run.exit_code) {
-        (CheckOutcome::TimedOut, _) => {
-            "completion refused: the check was still running at the task's deadline and was killed"
-                .to_string()
-        }
-        (CheckOutcome::Cancelled, _) => "completion refused: the invocation ended".to_string(),
-        (_, Some(code)) => format!("completion refused: the check failed (exit {code})"),
-        (_, None) => "completion refused: the check failed".to_string(),
+    let (headline, next) = match (run.outcome, run.exit_code) {
+        // The task is over: nothing the agent does now is kept.
+        (CheckOutcome::TimedOut, _) => (
+            "completion refused: the check was still running at the task's deadline and was killed".to_string(),
+            "The task has expired; any further work on it is discarded.",
+        ),
+        (CheckOutcome::Cancelled, _) => (
+            "completion refused: the invocation ended".to_string(),
+            "The task has ended; any further work on it is discarded.",
+        ),
+        (_, code) => (
+            code.map_or_else(
+                || "completion refused: the check failed".to_string(),
+                |code| format!("completion refused: the check failed (exit {code})"),
+            ),
+            "The task is still open and your writes are kept; fix the cause, change any writes, then call omar_complete again, which re-runs the check.",
+        ),
     };
     let truncated = if run.truncated {
         format!(" [only the last {} bytes]", crate::check::OUTPUT_LIMIT)
@@ -1996,7 +2020,7 @@ fn refusal(run: &crate::check::CheckRun) -> String {
         String::new()
     };
     format!(
-        "{headline}. The task is still open and your writes are kept; fix the cause, change any writes, then call omar_complete again, which re-runs the check.\n--- check output{truncated} ---\n{}",
+        "{headline}. {next}\n--- check output{truncated} ---\n{}",
         run.output
     )
 }
@@ -2107,13 +2131,14 @@ fn send_invocation_command(
 ) -> Result<Value> {
     let mut stream = TcpStream::connect(&context.endpoint)
         .with_context(|| format!("topology runtime '{}' is unavailable", context.endpoint))?;
-    // A completion waits on the task's check, which the service bounds by the
-    // task's deadline; everything else answers at once.
+    // A completion may wait on the task's check, which the service bounds by
+    // the task's deadline; 24h is the Codex tool_timeout_sec. Everything else
+    // answers at once.
     let read_timeout = match command {
-        InvocationCommand::Complete(_) => None,
-        _ => Some(Duration::from_secs(5)),
+        InvocationCommand::Complete(_) => Duration::from_secs(86400),
+        _ => Duration::from_secs(5),
     };
-    stream.set_read_timeout(read_timeout)?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = InvocationRequest {
         token: context.token.clone(),
@@ -2769,15 +2794,15 @@ struct AgentReactionExecutor {
 impl ReactionExecutor for AgentReactionExecutor {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
         let task_id = invocation.id;
-        // Until the agent is handed the task: `answer` then bounds the check
-        // by the end of the wait for its answer.
-        let expires = Instant::now() + invocation.within.unwrap_or(NEVER);
+        // Its deadline is set by `answer`, from where the wait for the answer
+        // starts, so the check ends when the wait does.
         let check = match (&invocation.check, &invocation.workspace) {
             (Some(command), Some((worktree, temp))) => Some(CheckPlan {
                 command: command.clone(),
                 worktree: worktree.clone(),
                 temp: temp.clone(),
-                deadline: expires,
+                deadline: None,
+                tag: (invocation.tag.timestamp, invocation.tag.microstep),
             }),
             (Some(_), None) => bail!(
                 "reaction '{}' has a check but its instance has no workspace to run it in",
@@ -3951,8 +3976,12 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
                 run.output.drain(..start);
                 run.truncated = true;
             }
-            self.checks
-                .report_check(&invocation.reaction_id, invocation.id, &run);
+            self.checks.report_check(
+                &invocation.reaction_id,
+                invocation.id,
+                (invocation.tag.timestamp, invocation.tag.microstep),
+                &run,
+            );
         }
         if let Some(error) = response.get("error") {
             bail!("sandbox worker: {error}");
@@ -4064,7 +4093,7 @@ pub fn sandbox_worker() -> Result<()> {
     let sink = checks.clone();
     server
         .registry
-        .set_check_sink(Box::new(move |reaction, task_id, run| {
+        .set_check_sink(Box::new(move |reaction, task_id, _tag, run| {
             if let Ok(mut runs) = sink.lock() {
                 runs.push(json!({"reaction": reaction, "task_id": task_id, "run": run}));
             }
@@ -4863,10 +4892,14 @@ fn launch(
         let writing = Mutex::new(());
         invocation_server
             .registry
-            .set_check_sink(Box::new(move |reaction, task_id, run| {
+            .set_check_sink(Box::new(move |reaction, task_id, tag, run| {
                 let mut line = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
                 line["task_id"] = json!(task_id);
                 line["reaction"] = json!(reaction);
+                line["tag"] = json!(crate::diagram::DiagramTag {
+                    timestamp: tag.0,
+                    microstep: tag.1
+                });
                 let line = format!("{line}\n");
                 if let (Ok(_writing), Ok(mut file)) = (
                     writing.lock(),
@@ -4878,7 +4911,7 @@ fn launch(
                     let _ = file.write_all(line.as_bytes());
                 }
                 if let Some(publisher) = &publisher {
-                    publisher.check_completed(reaction, &task_id.to_string(), run);
+                    publisher.check_completed(reaction, &task_id.to_string(), tag, run);
                 }
             }));
         let launcher = AgentLauncher::new(
@@ -11617,8 +11650,8 @@ mod tests {
     ) -> (Completion, Arc<Mutex<Vec<crate::check::CheckRun>>>) {
         let runs = Arc::new(Mutex::new(Vec::new()));
         let seen = runs.clone();
-        registry.set_check_sink(Box::new(move |reaction, task_id, run| {
-            assert_eq!((reaction, task_id), ("reaction.0", 21));
+        registry.set_check_sink(Box::new(move |reaction, task_id, tag, run| {
+            assert_eq!((reaction, task_id, tag), ("reaction.0", 21, (7, 3)));
             seen.lock().unwrap().push(run.clone());
         }));
         let completion = registry
@@ -11629,6 +11662,7 @@ mod tests {
                 reaction: "reaction.0".into(),
                 contract: "answer".into(),
                 allowed_effects: BTreeMap::from([("answer".into(), "string".into())]),
+                state_types: BTreeMap::from([("notes".into(), "string".into())]),
                 trigger_values: BTreeMap::new(),
                 prompt: "answer".into(),
                 writes: BTreeMap::new(),
@@ -11637,7 +11671,8 @@ mod tests {
                     command: command.into(),
                     worktree: dir.to_path_buf(),
                     temp: dir.join("temp"),
-                    deadline: Instant::now() + within,
+                    deadline: Some(Instant::now() + within),
+                    tag: (7, 3),
                 }),
                 ..Default::default()
             })
@@ -11787,7 +11822,7 @@ mod tests {
             ..Default::default()
         };
         let poison = registry.entries.clone();
-        registry.set_check_sink(Box::new(move |_, _, _| {
+        registry.set_check_sink(Box::new(move |_, _, _, _| {
             let poison = poison.clone();
             assert!(thread::spawn(move || {
                 let _guard = poison.lock().unwrap();
@@ -11821,6 +11856,9 @@ mod tests {
             refusal.contains("still running at the task's deadline"),
             "{refusal}"
         );
+        // The task is over: the agent is not told to try again.
+        assert!(refusal.contains("The task has expired"), "{refusal}");
+        assert!(!refusal.contains("call omar_complete again"), "{refusal}");
         assert!(completion.try_recv().is_err());
         let runs = runs.lock().unwrap();
         assert_eq!(runs[0].outcome, crate::check::CheckOutcome::TimedOut);
@@ -11832,6 +11870,123 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "the check's child {pid} outlived the deadline");
+    }
+
+    #[test]
+    fn a_check_running_longer_than_the_retry_period_is_not_a_stalled_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        // Holds until `go`, and fails if a state write reached `OMAR_EFFECTS`.
+        let (completion, _runs) = checked(
+            &registry,
+            "echo started > running; if grep -q notes \"$OMAR_EFFECTS\"; then exit 9; fi; while [ ! -e go ]; do sleep 0.01; done",
+            dir.path(),
+            Duration::from_secs(30),
+        );
+        set_answer(&registry, "judged").unwrap();
+        registry
+            .execute(
+                "Desk",
+                "panel",
+                None,
+                InvocationCommand::SetState(SetStateArgs {
+                    task_id: 21,
+                    name: "notes".into(),
+                    value: json!("kept"),
+                }),
+            )
+            .unwrap();
+        // Idle, an unanswered invocation is what the answer loop retries.
+        assert!(!registry.answered(&21));
+        let background = registry.clone();
+        let waiting = thread::spawn(move || complete(&background));
+        while !dir.path().join("running").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The retry period passes with the check running: no reminder (it is
+        // answered) and no restart, which would clear what the check judges.
+        assert!(registry.answered(&21));
+        assert!(!registry.restarting(&21).unwrap());
+        // Whatever clears the record meanwhile, the judged writes are released.
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .record
+            .writes
+            .clear();
+        fs::write(dir.path().join("go"), "").unwrap();
+        assert!(waiting.join().unwrap().is_ok());
+        assert_eq!(
+            completion.try_recv().unwrap(),
+            BTreeMap::from([
+                ("answer".to_string(), json!("judged")),
+                ("notes".to_string(), json!("kept"))
+            ])
+        );
+    }
+
+    #[test]
+    fn only_a_failed_check_leaves_the_task_open_in_its_refusal() {
+        let run = |outcome| crate::check::CheckRun {
+            started_ms: 0,
+            ended_ms: 0,
+            outcome,
+            exit_code: None,
+            output: "out".into(),
+            truncated: false,
+        };
+        use crate::check::CheckOutcome::*;
+        let failed = refusal(&run(Failed));
+        assert!(failed.contains("call omar_complete again"), "{failed}");
+        let cancelled = refusal(&run(Cancelled));
+        assert!(cancelled.contains("The task has ended"), "{cancelled}");
+        assert!(
+            !cancelled.contains("call omar_complete again"),
+            "{cancelled}"
+        );
+        let timed_out = refusal(&run(TimedOut));
+        assert!(timed_out.contains("The task has expired"), "{timed_out}");
+        assert!(!timed_out.contains("writes are kept"), "{timed_out}");
+    }
+
+    #[test]
+    fn a_check_ends_at_the_deadline_the_wait_for_the_answer_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (completion, runs) = checked(&registry, "true", dir.path(), Duration::from_secs(30));
+        set_answer(&registry, "v").unwrap();
+        // Before the wait sets it a check is unbounded, not already expired.
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .record
+            .check
+            .as_mut()
+            .unwrap()
+            .deadline = None;
+        assert!(complete(&registry).is_ok());
+        assert!(completion.try_recv().is_ok());
+
+        // The wait's end bounds a check that starts after it is set.
+        let registry = InvocationRegistry::default();
+        let (completion, runs_late) =
+            checked(&registry, "sleep 60", dir.path(), Duration::from_secs(60));
+        set_answer(&registry, "v").unwrap();
+        registry.set_check_deadline(&21, Instant::now() + Duration::from_millis(300));
+        let refusal = complete(&registry).unwrap_err().to_string();
+        assert!(refusal.contains("The task has expired"), "{refusal}");
+        assert!(completion.try_recv().is_err());
+        assert_eq!(
+            runs_late.lock().unwrap()[0].outcome,
+            crate::check::CheckOutcome::TimedOut
+        );
+        assert_eq!(runs.lock().unwrap().len(), 1);
     }
 
     #[test]
