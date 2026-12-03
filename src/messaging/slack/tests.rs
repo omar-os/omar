@@ -217,15 +217,12 @@ async fn runtime_unknown_status_and_missing_run_id_are_errors() {
     assert!(runtime.start(&json!({})).await.is_err());
     server.await.unwrap();
     assert!(runtime
-        .wait(
-            crate::messaging::runtime::Run {
-                run_id: "id".into(),
-                status: "mystery".into(),
-                outputs: Default::default(),
-                conversation_id: None,
-            },
-            1
-        )
+        .wait(crate::messaging::runtime::Run {
+            run_id: "id".into(),
+            status: "mystery".into(),
+            outputs: Default::default(),
+            conversation_id: None,
+        })
         .await
         .is_err());
 }

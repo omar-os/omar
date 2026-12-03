@@ -1025,6 +1025,7 @@ mod tests {
                     description: None,
                     body: None,
                     within: None,
+                    deadline_handler: Default::default(),
                 },
             )]),
         }
@@ -1101,6 +1102,7 @@ mod tests {
                     description: None,
                     body: None,
                     within: None,
+                    deadline_handler: Default::default(),
                 },
             )]),
         }

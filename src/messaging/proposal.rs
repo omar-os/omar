@@ -174,7 +174,7 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
             "approve"=>{
                 let _busy=super::Busy(&self.state);
                 let request=serde_json::json!({"conversation_id":pending.proposal.conversation_id,"proposal_sequence":pending.proposal.sequence});
-                self.execute(d,Selected {request:&request,output_port:"",timeout_seconds:300}).await;
+                self.execute(d,Selected {request:&request,output_port:""}).await;
             }
             "revise"=>self.reply(d,"Tell me what you want changed. I will show a new proposal for your approval; nothing has run.".into(),None).await,
             _=>self.reply(d,"Proposal cancelled. No workflow was started.".into(),None).await,

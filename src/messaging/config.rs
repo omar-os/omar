@@ -7,6 +7,10 @@ use std::path::Path;
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub runtime_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_server: Option<DiscordServer>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discord_server_setup_complete: bool,
     #[serde(default)]
     pub auto_chat: bool,
     #[serde(default = "slack")]
@@ -17,6 +21,33 @@ pub struct Config {
     #[serde(alias = "allowedChannels")]
     #[serde(default)]
     pub allowed_conversations: Vec<String>,
+}
+/// Opt-in server access. Channel IDs name text channels, not categories.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordServer {
+    pub guild_id: String,
+    pub channels: Vec<String>,
+    /// Required in restricted mode when nonempty; otherwise allowedUsers applies.
+    #[serde(default)]
+    pub allowed_roles: Vec<String>,
+    /// Admit human server members in approved channels; never grants DM access.
+    #[serde(default)]
+    pub allow_all_members: bool,
+}
+impl DiscordServer {
+    pub fn allows_member(&self, users: &[String], sender: &str, roles: &[String]) -> bool {
+        if self.allow_all_members {
+            true
+        } else if self.allowed_roles.is_empty() {
+            users.iter().any(|user| user == sender)
+        } else {
+            self.allowed_roles.iter().any(|role| roles.contains(role))
+        }
+    }
+}
+fn is_false(value: &bool) -> bool {
+    !value
 }
 fn slack() -> String {
     "slack".into()
@@ -55,7 +86,13 @@ impl Config {
             "Missing messaging identity"
         );
         ensure!(
-            !self.allowed_users.is_empty() && self.allowed_users.iter().all(|id| !id.is_empty()),
+            self.allowed_users.iter().all(|id| !id.is_empty())
+                && (!self.allowed_users.is_empty()
+                    || (self.platform == "discord"
+                        && self
+                            .discord_server
+                            .as_ref()
+                            .is_some_and(|s| s.allow_all_members || !s.allowed_roles.is_empty()))),
             "Allowlists must contain IDs"
         );
         ensure!(
@@ -64,6 +101,18 @@ impl Config {
             else { !self.allowed_conversations.is_empty() && self.allowed_conversations.iter().all(|id| !id.is_empty()) },
             "Discord DM channels are resolved from allowedUsers; Slack channel IDs must be nonempty when supplied; other platforms require allowedConversations"
         );
+        if let Some(server) = &self.discord_server {
+            let numeric =
+                |v: &str| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit());
+            ensure!(
+                self.platform == "discord"
+                    && numeric(&server.guild_id)
+                    && !server.channels.is_empty()
+                    && server.channels.iter().all(|v| numeric(v))
+                    && server.allowed_roles.iter().all(|v| numeric(v) && v != &server.guild_id),
+                "discordServer requires a numeric guildId, approved text channel IDs, and numeric allowedRoles excluding @everyone"
+            );
+        }
         self.runtime_url = url.as_str().trim_end_matches('/').to_string();
         Ok(())
     }
@@ -72,5 +121,4 @@ impl Config {
 pub struct Selected<'a> {
     pub request: &'a Value,
     pub output_port: &'a str,
-    pub timeout_seconds: u64,
 }
