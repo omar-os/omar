@@ -62,7 +62,7 @@ impl ServerRouter {
         .to_owned();
         // Routing runs at the request's turn, not event receipt. Never cache role
         // grants: an operator may revoke a role while this request is queued.
-        let roles = if self.config.allowed_roles.is_empty() {
+        let roles = if self.config.allow_all_members || self.config.allowed_roles.is_empty() {
             Vec::new()
         } else {
             let member = self
@@ -185,6 +185,7 @@ mod tests {
             guild_id: "111".into(),
             channels: vec!["456".into()],
             allowed_roles: Vec::new(),
+            allow_all_members: false,
         }
     }
     #[test]
@@ -253,6 +254,7 @@ mod role_tests {
                 guild_id: "111".into(),
                 channels: vec!["456".into()],
                 allowed_roles: vec!["777".into()],
+                allow_all_members: false,
             },
             users: vec![],
             bot: "999".into(),

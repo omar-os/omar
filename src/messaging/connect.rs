@@ -119,7 +119,9 @@ fn configure_discord(value: &mut Value, mut ask: impl FnMut(&str) -> Result<Stri
         && server["channels"].as_array().is_some_and(|ids| {
             !ids.is_empty() && ids.iter().all(|v| v.as_str().is_some_and(numeric))
         });
-    if (complete && server.get("allowedRoles").is_some())
+    if (complete
+        && server.get("allowAllMembers").is_some()
+        && (server["allowAllMembers"] == true || server.get("allowedRoles").is_some()))
         || (server.is_null() && candidate["discordServerSetupComplete"] == true)
     {
         return Ok(());
@@ -195,7 +197,20 @@ fn configure_discord(value: &mut Value, mut ask: impl FnMut(&str) -> Result<Stri
         }
         candidate["allowedUsers"] = json!(users);
     }
-    if candidate["discordServer"].get("allowedRoles").is_none() {
+    if candidate["discordServer"].get("allowAllMembers").is_none() {
+        let answer = ask(
+            "Allow all members of this Discord server to use OMAR in approved channels? [y/N]",
+        )?;
+        candidate["discordServer"]["allowAllMembers"] =
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => json!(true),
+                "" | "n" | "no" => json!(false),
+                _ => anyhow::bail!("Answer yes or no; setup was not saved"),
+            };
+    }
+    if candidate["discordServer"]["allowAllMembers"] != true
+        && candidate["discordServer"].get("allowedRoles").is_none()
+    {
         let roles = parse_ids(&ask(
             "Required server role IDs (comma-separated; Enter keeps access by user ID only)",
         )?)?;
