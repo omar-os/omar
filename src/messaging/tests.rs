@@ -40,19 +40,16 @@ fn approved_fixture() -> Vec<runtime::ApprovedWorkflow> {
             name: "demo".into(),
             request: json!({"program":"fixed source","raw_inputs":["run.request=fixed"]}),
             output_port: "run.result".into(),
-            timeout_seconds: 60,
         },
         runtime::ApprovedWorkflow {
             name: "first".into(),
             request: json!({"program":"FIRST","raw_inputs":["in=one"],"files":{"schema.json":"first schema"}}),
             output_port: "first.result".into(),
-            timeout_seconds: 10,
         },
         runtime::ApprovedWorkflow {
             name: "second".into(),
             request: json!({"program":"SECOND","inputs":{"count":2},"files":{"schema.json":"second schema"}}),
             output_port: "second.result".into(),
-            timeout_seconds: 20,
         },
     ]
 }
@@ -89,7 +86,7 @@ impl Runtime for FakeRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, mut run: Run, _: u64) -> Result<Run> {
+    async fn wait(&self, mut run: Run) -> Result<Run> {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
@@ -377,7 +374,7 @@ fn config_rejects_empty_user_and_channel_allowlists() {
 #[test]
 fn cli_preserves_config_argument_and_supports_login_logout() {
     use clap::Parser;
-    for platform in ["slack"] {
+    for platform in ["slack", "discord"] {
         for action in ["config.json", "login", "logout", "connect"] {
             assert!(crate::Cli::try_parse_from(["omar", "messaging", platform, action]).is_ok());
         }
@@ -396,7 +393,6 @@ fn cli_preserves_config_argument_and_supports_login_logout() {
 #[derive(Default)]
 struct RegistryRuntime {
     requests: Mutex<Vec<Value>>,
-    timeouts: Mutex<Vec<u64>>,
 }
 impl Runtime for RegistryRuntime {
     async fn approved(&self) -> Result<Vec<runtime::ApprovedWorkflow>> {
@@ -412,8 +408,7 @@ impl Runtime for RegistryRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, mut run: Run, timeout: u64) -> Result<Run> {
-        self.timeouts.lock().unwrap().push(timeout);
+    async fn wait(&self, mut run: Run) -> Result<Run> {
         run.status = "completed".into();
         run.outputs
             .insert("first.result".into(), json!("first output"));
@@ -423,7 +418,7 @@ impl Runtime for RegistryRuntime {
     }
 }
 #[tokio::test]
-async fn registry_runs_different_workflows_sequentially_with_own_inputs_outputs_and_timeouts() {
+async fn registry_runs_different_workflows_sequentially_with_own_inputs_and_outputs() {
     let config = fixture();
     let g = Gateway::new(
         config.clone(),
@@ -454,7 +449,6 @@ async fn registry_runs_different_workflows_sequentially_with_own_inputs_outputs_
             json!({"program":"SECOND","inputs":{"count":2},"files":{"schema.json":"second schema"}})
         ]
     );
-    assert_eq!(*g.runtime.timeouts.lock().unwrap(), vec![10, 20]);
 }
 #[tokio::test]
 async fn registry_list_is_authorized_deterministic_and_does_not_start_work() {
@@ -625,8 +619,8 @@ impl Runtime for ApprovedRuntime {
     async fn start(&self, request: &Value) -> Result<Run> {
         self.workflow.start(request).await
     }
-    async fn wait(&self, run: Run, timeout: u64) -> Result<Run> {
-        self.workflow.wait(run, timeout).await
+    async fn wait(&self, run: Run) -> Result<Run> {
+        self.workflow.wait(run).await
     }
 }
 
@@ -657,7 +651,6 @@ async fn web_approval_becomes_listable_and_runnable_without_restarting_the_gatew
             name: "web-News-1".into(),
             request: bundle.clone(),
             output_port: String::new(),
-            timeout_seconds: 90,
         });
     m.event_id = "second".into();
     g.handle(m.clone()).await;
@@ -670,7 +663,6 @@ async fn web_approval_becomes_listable_and_runnable_without_restarting_the_gatew
     g.handle(m.clone()).await;
     g.handle(m).await;
     assert_eq!(*g.runtime.workflow.requests.lock().unwrap(), vec![bundle]);
-    assert_eq!(*g.runtime.workflow.timeouts.lock().unwrap(), vec![90]);
     let replies = g.messenger.replies.lock().unwrap();
     assert!(replies
         .last()
@@ -712,7 +704,7 @@ impl Runtime for ReviewRuntime {
             conversation_id: None,
         })
     }
-    async fn wait(&self, run: Run, _: u64) -> Result<Run> {
+    async fn wait(&self, run: Run) -> Result<Run> {
         Ok(run)
     }
 }
@@ -809,6 +801,145 @@ async fn discord_cancel_revision_expiry_and_new_messages_never_execute_old_propo
     }
 }
 
+fn server_message(sender: &str, channel: &str, event: &str, text: &str) -> Incoming {
+    serde_json::from_value(json!({"platform":"discord","accountId":"account","senderId":sender,
+        "eventId":event,"command":text,"plainText":true,"serverContext":{"guildId":"111","parentId":"456"},
+        "destination":{"platform":"discord","accountId":"account","conversationId":channel}})).unwrap()
+}
+fn server_config() -> Config {
+    let mut c = fixture();
+    c.platform = "discord".into();
+    c.allowed_users = vec!["dan".into(), "ferit".into()];
+    c.discord_server = Some(config::DiscordServer {
+        guild_id: "111".into(),
+        channels: vec!["456".into()],
+        allowed_roles: Vec::new(),
+        allow_all_members: false,
+    });
+    c
+}
+#[tokio::test]
+async fn server_thread_shares_context_across_people_but_not_other_threads_or_dms() {
+    let g = Gateway::new(
+        server_config(),
+        FakeRuntime::default(),
+        FakeMessenger::default(),
+    );
+    g.handle(server_message("dan", "789", "1", "Remember this result"))
+        .await;
+    g.handle(server_message("ferit", "789", "2", "Explain Dan's result"))
+        .await;
+    g.handle(server_message("ferit", "790", "3", "Other topic"))
+        .await;
+    let replies = g.messenger.replies.lock().unwrap().clone();
+    assert!(replies[0]
+        .1
+        .text
+        .contains("Answer to guild-111-channel-789:"));
+    assert!(replies[1]
+        .1
+        .text
+        .contains("Answer to guild-111-channel-789:"));
+    assert!(replies[1].1.text.contains("Discord sender ID: ferit"));
+    assert!(replies[2]
+        .1
+        .text
+        .contains("Answer to guild-111-channel-790:"));
+    assert_eq!(replies[1].0.conversation_id, "789");
+    for mut m in [
+        server_message("outsider", "789", "4", "hello"),
+        server_message("dan", "789", "5", "hello"),
+    ] {
+        if m.sender_id == "dan" {
+            m.server_context.as_mut().unwrap().guild_id = "222".into();
+        }
+        g.handle(m).await;
+    }
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 3);
+}
+#[tokio::test]
+async fn shared_thread_only_requester_can_approve_and_any_new_turn_invalidates_old_review() {
+    for all_members in [false, true] {
+        check_requester_approval(all_members).await;
+    }
+}
+
+async fn check_requester_approval(all_members: bool) {
+    let mut config = server_config();
+    config.discord_server.as_mut().unwrap().allow_all_members = all_members;
+    config.allowed_users.clear();
+    config.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let with_role = |mut message: Incoming| {
+        if !all_members {
+            message.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        }
+        message
+    };
+    let g = Gateway::new(
+        config,
+        ReviewRuntime {
+            starts: Mutex::new(vec![]),
+        },
+        FakeMessenger::default(),
+    );
+    let m = with_role(server_message("dan", "789", "1", "Propose a workflow"));
+    g.handle(m).await;
+    let token = g
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let mut action = with_role(server_message(
+        "ferit",
+        "789",
+        "2",
+        &format!("approve {token}"),
+    ));
+    action.plain_text = false;
+    g.handle(action).await;
+    assert!(g.runtime.starts.lock().unwrap().is_empty());
+    assert!(g.state.lock().unwrap().pending.contains_key(&token));
+    g.handle(with_role(server_message(
+        "ferit",
+        "789",
+        "3",
+        "Change the input",
+    )))
+    .await;
+    assert!(!g.state.lock().unwrap().pending.contains_key(&token));
+    let mut old = with_role(server_message(
+        "dan",
+        "789",
+        "4",
+        &format!("approve {token}"),
+    ));
+    old.plain_text = false;
+    g.handle(old).await;
+    assert!(g.runtime.starts.lock().unwrap().is_empty());
+    let fresh = g
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let mut approved = with_role(server_message(
+        "ferit",
+        "789",
+        "5",
+        &format!("approve {fresh}"),
+    ));
+    approved.plain_text = false;
+    g.handle(approved).await;
+    assert_eq!(g.runtime.starts.lock().unwrap().len(), 1);
+}
+
 fn slack_message(sender: &str, thread: &str, event: &str, text: &str, plain: bool) -> Incoming {
     serde_json::from_value(json!({"platform":"slack","accountId":"account","senderId":sender,"eventId":event,"command":text,"plainText":plain,
         "destination":{"platform":"slack","accountId":"account","conversationId":"room","threadId":thread}})).unwrap()
@@ -893,4 +1024,129 @@ async fn slack_shared_threads_and_approval_policy_reuse_the_same_gateway() {
         ))
         .await;
     assert_eq!(gateway.runtime.starts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn role_only_discord_config_validates_and_rejects_unsafe_role_ids() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.allowed_conversations.clear();
+    c.auto_chat = true;
+    c.runtime_url = "http://127.0.0.1:45073".into();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    assert!(c.validate().is_ok());
+    for roles in [vec![], vec!["invalid".into()], vec!["111".into()]] {
+        c.discord_server.as_mut().unwrap().allowed_roles = roles;
+        assert!(c.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_channels() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    for (index, text) in ["hello", "list", "run demo", "new chat"].iter().enumerate() {
+        let mut m = server_message("role-user", "789", &index.to_string(), text);
+        m.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        m.plain_text = index == 0;
+        g.handle(m).await;
+    }
+    assert_eq!(g.runtime.starts.load(Ordering::SeqCst), 1);
+    let count = g.messenger.replies.lock().unwrap().len();
+    assert!(count >= 4);
+    for case in [
+        "missing-role",
+        "wrong-role",
+        "wrong-channel",
+        "wrong-guild",
+        "dm",
+    ] {
+        let mut m = server_message("role-user", "789", case, "hello");
+        let context = m.server_context.as_mut().unwrap();
+        context.roles = vec!["777".into()];
+        match case {
+            "missing-role" => context.roles.clear(),
+            "wrong-role" => context.roles = vec!["778".into()],
+            "wrong-channel" => context.parent_id = "000".into(),
+            "wrong-guild" => context.guild_id = "222".into(),
+            _ => {
+                m.server_context = None;
+                m.destination.conversation_id = "room".into();
+            }
+        }
+        g.handle(m).await;
+    }
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+}
+
+#[tokio::test]
+async fn required_server_roles_cannot_be_bypassed_by_dm_user_grants() {
+    let mut c = server_config();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let mut g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    g.handle(server_message("dan", "789", "no-role", "hello"))
+        .await;
+    assert!(g.messenger.replies.lock().unwrap().is_empty());
+
+    let mut m = server_message("dan", "789", "with-role", "hello");
+    m.server_context.as_mut().unwrap().roles = vec!["777".into()];
+    g.handle(m).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 1);
+
+    let mut dm = server_message("dan", "room", "dm", "hello");
+    dm.server_context = None;
+    g.handle(dm).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 2);
+
+    // Legacy ID-only server profiles retain their existing behavior.
+    g.config
+        .discord_server
+        .as_mut()
+        .unwrap()
+        .allowed_roles
+        .clear();
+    g.handle(server_message("dan", "789", "legacy", "hello"))
+        .await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn all_members_is_server_only_and_switching_it_off_restores_role_rules() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.allowed_conversations.clear();
+    c.auto_chat = true;
+    c.runtime_url = "http://127.0.0.1:45073".into();
+    c.discord_server.as_mut().unwrap().allow_all_members = true;
+    assert!(c.validate().is_ok());
+    let mut g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    for (index, text) in ["hello", "list", "run demo", "new chat"].iter().enumerate() {
+        let mut m = server_message("new-member", "789", &index.to_string(), text);
+        m.plain_text = index == 0;
+        g.handle(m).await;
+    }
+    assert_eq!(g.runtime.starts.load(Ordering::SeqCst), 1);
+    let count = g.messenger.replies.lock().unwrap().len();
+    for (index, case) in ["dm", "channel", "guild"].iter().enumerate() {
+        let mut m = server_message("new-member", "789", &format!("denied-{index}"), "hello");
+        match *case {
+            "dm" => {
+                m.server_context = None;
+                m.destination.conversation_id = "room".into();
+                g.config.allowed_conversations = vec!["room".into()];
+            }
+            "channel" => m.server_context.as_mut().unwrap().parent_id = "000".into(),
+            _ => m.server_context.as_mut().unwrap().guild_id = "222".into(),
+        }
+        g.handle(m).await;
+    }
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+    let s = g.config.discord_server.as_mut().unwrap();
+    s.allow_all_members = false;
+    s.allowed_roles = vec!["777".into()];
+    g.handle(server_message("new-member", "789", "restricted", "hello"))
+        .await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
 }

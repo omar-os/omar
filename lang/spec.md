@@ -48,11 +48,11 @@ endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, [ deadline ], string, [ check ] ;
+              "->", effects, string, [ deadline ], [ check ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
-              [ deadline ], code-body ;
+              code-body, [ deadline ] ;
 code-body   = "{=", rust, "=}" ;
-deadline    = "within", "(", duration, ")" ;
+deadline    = "within", "(", duration, ")", [ code-body ] ;
 check       = "check", string ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
@@ -436,12 +436,36 @@ merge them in a reaction. Values must match their port types.
 ### 2.4 Deadlines
 
 `within(30s)` bounds how long one invocation may take, measured from when that
-invocation starts. Without it the run-wide timeout applies.
+invocation starts. Without it an invocation has no deadline: an agent that
+stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-What expiry does is read off the effect contract, so a deadline needs no
-second clause saying what to fall back to:
+`within` follows the prompt or body, and a deadline handler may follow it, as
+in Lingua Franca:
+
+```
+task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
+    eprintln!("reviewer missed its deadline; deferring");
+    verdict = Some("defer".to_string());
+=}
+```
+
+Once the deadline passes, the invocation is abandoned and its handler runs in
+its place: a Rust body with the same names bound as a code reaction over the
+same triggers, effects and state (§3), whatever the deadline bounded. Its
+writes are what the invocation answers, held to the same contract, so the
+handler decides what expiry means:
+
+- write a fallback (and warn on stderr, which goes to the run's log): the tag
+  completes with what it wrote;
+- `request_stop()`: the run stops at the end of the tag;
+- fail, with `panic!` or by leaving a required effect unwritten: the run fails.
+
+A handler may write an enum port; its value is checked against the enum. It
+has no deadline of its own.
+
+Without a handler, what expiry does is read off the effect contract:
 
 - a contract that writing nothing already satisfies — `a?`, or no effects at
   all — completes the tag with no writes. The ports it would have written are
@@ -450,7 +474,7 @@ second clause saying what to fall back to:
   There is no value to invent, so the run fails.
 
 A body that expires is killed with nothing written, so its instance keeps the
-state it held before the invocation.
+state it held before the invocation; its handler sees that state.
 
 A task may end with `check "command"`, after its prompt: a shell command its
 completion must pass (§4.2). A command must not be empty, and a code reaction
@@ -803,7 +827,7 @@ DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
 DECLARE_PARAM name type value
 CONNECT_PORTS source target [delay]
-INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [check]
+INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 
 COMMIT_PLAN
 ```
@@ -825,7 +849,7 @@ KILL_AGENT name
 REMOVE_INSTANCE name
 REMOVE_TYPE name
 
-UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [check]
+UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 ```
 
 Removals run in the reverse of declaration order. A changed declaration other
@@ -856,8 +880,11 @@ The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
 
-A program with an agent lifetime is bytecode version 2; every other program,
-and every plan that produces one, stays version 1, byte for byte. A version 1
+A program with a deadline handler is bytecode version 3, for the same reason
+as below: an older runtime would drop the handler and fail or skip a tag the
+program said to handle. Otherwise, a program with an agent lifetime is
+bytecode version 2; every other program, and every plan that produces one,
+stays version 1, byte for byte. A version 1
 runtime does not know `lifetime` and would read it as absent, keeping the
 conversation the program said to reset; the version is what makes it refuse
 the program instead, whether it arrives compiled or in a checkpoint, whose
@@ -866,12 +893,14 @@ rejected for the same reason.
 Reaction fields are ordered:
 
 ```text
-op, id, agent, triggers, effects, contract, prompt, body, within, check
+op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler, check
 ```
 
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
-declares no deadline. `check` is the task's check command, and is omitted
+declares no deadline. `deadline_handler` is the handler's Rust, omitted when
+there is none; a reaction with one also has a `within`.
+`check` is the task's check command, and is omitted
 when it has none, so a program without checks compiles to the same bytes as
 before.
 

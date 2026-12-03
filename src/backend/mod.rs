@@ -243,8 +243,22 @@ pub struct TopologyInvocation<'a> {
     pub effects: &'a BTreeMap<String, String>,
     pub triggers: &'a BTreeMap<String, Value>,
     pub instructions: &'a str,
-    pub timeout: Duration,
+    /// The program's `within`. A backend that runs past it answers
+    /// `DeadlineExpired`, and the program's handler or contract decides.
+    pub deadline: Option<Duration>,
 }
+
+/// A topology-only backend's answer when the invocation's `within` passed:
+/// what that means is the program's to decide, not the backend's.
+#[derive(Debug)]
+pub struct DeadlineExpired;
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the invocation's deadline passed")
+    }
+}
+impl std::error::Error for DeadlineExpired {}
 
 pub trait Backend: Send + Sync {
     /// This backend evaluates topology prompts directly and cannot run a chat assistant.

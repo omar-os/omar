@@ -149,6 +149,7 @@ jobs:
           python3 tests/ci/team_sandboxes.py
           python3 tests/ci/team_checkpoints.py
           python3 tests/ci/session_upgrade.py
+          python3 tests/ci/omar_upgrade.py
           python3 tests/ci/session_view_port.py
           python3 tests/ci/claude_resume_delivery.py
           python3 tests/ci/legacy_supervision.py
@@ -306,6 +307,14 @@ jobs:
           sudo apt-get update && sudo apt-get install -y tmux
           cargo build --bin omar
           python3 tests/ci/team_mutation.py
+      - name: Verify a stalled agent is retried, not failed
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/agent_retry.py
+      - name: Verify a deadline handler decides what an expired within means
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/deadline_handler.py
       - name: Verify a per-lifetime agent gets a fresh worker per window
         run: |
           cargo build --bin omar
@@ -383,7 +392,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/ci/side_channel_stub.omar --input run.request=go \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
 
@@ -417,7 +426,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaEnum.omar --input review.request=hello \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output review.decision = "continue"' <<<"$output"
           grep -Fq 'Output review.priority = "high"' <<<"$output"
@@ -432,7 +441,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaNested.omar --input triage.request=hello \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output triage.decisions = ["continue"]' <<<"$output"
           grep -Fq 'Output triage.priority = null' <<<"$output"
@@ -447,7 +456,7 @@ jobs:
         run: |
           if output=$(cargo run --quiet --bin omar -- run \
               tests/topology/src/SchemaInput.omar --input gate.decision=maybe \
-              --timeout-seconds 15 --replace --fg 2>&1); then
+              --replace --fg 2>&1); then
             echo "$output"
             echo "a value outside the enum was accepted"
             exit 1
@@ -461,7 +470,7 @@ jobs:
           grep -Fq 'maybe' <<<"$refusal"
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaInput.omar --input gate.decision=stop \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output gate.route = "routed stop"' <<<"$output"
           grep -Fq 'Output gate.note = "stub"' <<<"$output"

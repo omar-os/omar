@@ -354,9 +354,13 @@ structure Reaction where
   /-- A Rust body, when the reaction is code rather than a prompt. The two are
       exclusive: whichever the source gave, the other is empty. -/
   body : Option String := none
-  /-- How long one invocation may take, in nanoseconds. `none` leaves it to the
-      run-wide timeout. -/
+  /-- How long one invocation may take, in nanoseconds. `none` is no
+      deadline. -/
   within : Option Nat := none
+  /-- A Rust body run in the invocation's place once `within` passes, as a
+      Lingua Franca deadline handler is. Without one, expiry is read off the
+      contract. -/
+  handler : Option String := none
   /-- A shell command a task's completion must pass: `omar_complete` runs it and
       accepts the completion only on exit 0. `none` accepts as soon as the
       contract holds. Tasks only; a code reaction has no completion to refuse. -/
@@ -663,13 +667,27 @@ private def delayValue : Parser Nat
   | Token.nat 0 :: rest => pure (0, rest)
   | tokens => duration tokens
 
-/-- Everything between `->` and `within`, the prompt string, or a code body. -/
+/-- Everything between `->` and the prompt string or code body. -/
 private partial def takeContract (acc : List Token) : List Token -> Except String (List Token × List Token)
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
-  | tokens@(Token.word "within" :: _) => pure (acc.reverse, tokens)
+  | Token.word "within" :: _ =>
+      throw "`within(...)` follows the prompt or code body: \
+        `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
   | token :: rest => takeContract (token :: acc) rest
+
+/-- `within(30s)`, and the deadline handler that may follow it, after a
+    task's prompt or a reaction's body. -/
+private def deadlineClause : Parser (Option Nat × Option String)
+  | Token.word "within" :: tail => do
+      let (_, tail) ← expectSym "(" tail
+      let (value, tail) ← duration tail
+      let (_, tail) ← expectSym ")" tail
+      match tail with
+      | Token.code handler :: rest => pure ((some value, some handler), rest)
+      | _ => pure ((some value, none), tail)
+  | tokens => pure ((none, none), tokens)
 
 /-- `port`, or `instance.port` written as one dotted name. -/
 private def qualifiedTail (head : String) : Parser String
@@ -812,22 +830,16 @@ private partial def parseDeclarations
       let (triggers, rest) ← parseDependencies #[] rest
       let (_, rest) ← expectSym "->" rest
       let (contractTokens, rest) ← takeContract [] rest
-      -- `within(30s)` sits between the contract and the prompt because what
-      -- expiry does is read off the contract: silence completes the tag when
-      -- the contract permits no writes, and raises when it requires one.
-      let (within, rest) ← match rest with
-        | Token.word "within" :: tail => do
-            let (_, tail) ← expectSym "(" tail
-            let (value, tail) ← duration tail
-            let (_, tail) ← expectSym ")" tail
-            pure (some value, tail)
-        | _ => pure (none, rest)
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `check "cmd"` follows the prompt, which closes every other clause: two
-      -- strings side by side would read as one prompt. `check -> x` is still a
-      -- connection from a port of that name, so only a string makes it a clause.
+      -- `within(30s)` follows the prompt, as a Lingua Franca deadline follows
+      -- its reaction body, so a handler can follow it in turn. Without one,
+      -- expiry is read off the contract.
+      let ((within, handler), rest) ← deadlineClause rest
+      -- `check "cmd"` comes last, after the deadline and its handler. `check ->
+      -- x` is still a connection from a port of that name, so only a string
+      -- makes it a clause.
       let (check, rest) ← match rest with
         | Token.word "check" :: Token.text command :: tail =>
             if command.trimAscii.isEmpty then
@@ -839,7 +851,7 @@ private partial def parseDeclarations
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
         id := s!"reaction.{reactionIndex}"
-        agent, triggers, effects, contract, prompt, within, check, title, description
+        agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
       parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
@@ -848,18 +860,12 @@ private partial def parseDeclarations
       let (triggers, rest) ← parseDependencies #[] rest
       let (_, rest) ← expectSym "->" rest
       let (contractTokens, rest) ← takeContract [] rest
-      -- `within(30s)` bounds a body the way it bounds an agent: an expired
-      -- body is killed unwritten, and expiry is read off the contract.
-      let (within, rest) ← match rest with
-        | Token.word "within" :: tail => do
-            let (_, tail) ← expectSym "(" tail
-            let (value, tail) ← duration tail
-            let (_, tail) ← expectSym ")" tail
-            pure (some value, tail)
-        | _ => pure (none, rest)
       let (body, rest) ← match rest with
         | Token.code body :: tail => pure (body, tail)
         | _ => throw "expected code block after production contract"
+      -- `within(30s)` bounds a body the way it bounds an agent: an expired
+      -- body is killed unwritten, and its handler, or the contract, decides.
+      let ((within, handler), rest) ← deadlineClause rest
       -- A body completes by returning; there is no `omar_complete` to check.
       if let Token.word "check" :: Token.text _ :: _ := rest then
         throw "a check applies to a task, not a code reaction: a body completes by returning"
@@ -868,7 +874,7 @@ private partial def parseDeclarations
       let reaction := {
         id := s!"reaction.{reactionIndex}"
         agent := "", triggers, effects, contract, prompt := "", body := some body, within,
-        title, description
+        handler, title, description
       }
       parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
   | Token.word first :: rest => do
@@ -1090,13 +1096,18 @@ private def validate (program : Program) : Except String Program := do
     -- writes through admits anything. And it carries scalars only, so a
     -- `list` or `option` port is out of its reach either way -- said here,
     -- where the source is, rather than by the verifier against the bytecode.
-    if reaction.body.isSome then
+    -- A deadline handler is a body too, and binds the same names. Its writes
+    -- are checked against the port types when it answers, so it may write an
+    -- enum: a fallback decision is what one is for.
+    if reaction.body.isSome || reaction.handler.isSome then
       for port in program.ports do
         if containsName reaction.triggers port.name || containsName reaction.effects port.name then
           if port.type.startsWith "list<" || port.type.startsWith "option<" then
-            throw s!"code reaction '{reaction.id}' cannot use port '{port.name}' of type \
+            let what := if reaction.body.isSome then s!"code reaction '{reaction.id}'"
+              else s!"the deadline handler of '{reaction.id}'"
+            throw s!"{what} cannot use port '{port.name}' of type \
               {port.declared.getD port.type}; a body carries int, float, bool, string, path or bytes"
-        if containsName reaction.effects port.name &&
+        if reaction.body.isSome && containsName reaction.effects port.name &&
             (port.type.splitOn "string in ").length > 1 then
           throw s!"code reaction '{reaction.id}' cannot write enum port '{port.name}'; \
             generated Rust strings do not enforce enum membership; write it from an agent prompt instead"
@@ -1424,6 +1435,8 @@ def instructionTexts (program : Program) : Array String :=
       | some body => [("body", toJson body)]
       | none => []) ++ (match reaction.within with
       | some within => [("within", toJson within)]
+      | none => []) ++ (match reaction.handler with
+      | some handler => [("deadline_handler", toJson handler)]
       | none => []) ++ match reaction.check with
       | some check => [("check", toJson check)]
       | none => []
@@ -1436,9 +1449,11 @@ def instructionTexts (program : Program) : Array String :=
     at 1, byte for byte, so every runtime that ran it still does; a program
     with one is refused by a runtime that would otherwise drop the `lifetime`
     it does not know and keep the conversation the program said to throw
-    away. -/
+    away. Version 3 adds deadline handlers, on the same terms: a runtime that
+    dropped one would fail or skip a tag the program said to handle. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.agents.any (·.lifetime.isSome) then 2 else 1
+  if program.reactions.any (·.handler.isSome) then 3
+  else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
 private def renderBytecode (version : Nat) (team : String) (instructions : Array String) : String :=
   let rendered := String.intercalate ",\n    " instructions.toList
@@ -1504,9 +1519,28 @@ private partial def parseSchemaImports (acc : Array (String × String)) :
 def schemaImports (source : String) : Except String (Array (String × String)) := do
   pure (← parseSchemaImports #[] (← lex source)).1
 
+/-- `within(...)` moved from before the prompt or body to after it. A run
+    paused before the move keeps the old placement in its checkpointed
+    source, which a mutation must still read: there, the clause is moved to
+    where it goes now. -/
+private partial def moveLegacyWithin : List Token → List Token
+  | Token.sym "->" :: rest => Token.sym "->" :: contract [] [] rest
+  | token :: rest => token :: moveLegacyWithin rest
+  | [] => []
+where
+  contract (acc clause : List Token) : List Token → List Token
+    | Token.word "within" :: Token.sym "(" :: d :: Token.sym ")" :: rest =>
+        contract acc [Token.word "within", Token.sym "(", d, Token.sym ")"] rest
+    | body@(Token.text _) :: rest => acc.reverse ++ body :: clause ++ moveLegacyWithin rest
+    | body@(Token.code _) :: rest => acc.reverse ++ body :: clause ++ moveLegacyWithin rest
+    | token :: rest => contract (token :: acc) clause rest
+    | [] => acc.reverse ++ clause
+
 def elaborateSourceWithSchemas (programName source : String)
-    (schemas : Array (String × String)) : Except String Program := do
-  let (imports, tokens) ← parseSchemaImports #[] (← lex source)
+    (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
+  let tokens ← lex source
+  let tokens := if legacyWithin then moveLegacyWithin tokens else tokens
+  let (imports, tokens) ← parseSchemaImports #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
       | some (_, contents) => pure contents
@@ -1628,7 +1662,9 @@ def compileDiffSourcesWithSchemas
     (oldName oldSource : String) (oldSchemas : Array (String × String))
     (newName newSource : String) (newSchemas : Array (String × String)) :
     Except String String := do
-  let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas).mapError (s!"old program: {·}")
+  -- The old program is a paused run's checkpointed source, possibly from
+  -- before `within` moved after the prompt.
+  let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas (legacyWithin := true)).mapError (s!"old program: {·}")
   compileDiff old (← elaborateSourceWithSchemas newName newSource newSchemas)
 
 end Omar

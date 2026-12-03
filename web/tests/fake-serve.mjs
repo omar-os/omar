@@ -556,8 +556,8 @@ export async function startFakeServe({
     if (refused) return json(response, 403, { error: "read-only view" });
     return handle(request, response);
   });
-  /** Frames a client sent up a view port's terminal, which it should not. */
-  let viewTerminalFrames = 0;
+  /** Keystrokes a client sent up a view port's terminal, which it should not. */
+  let viewKeystrokes = 0;
 
   // A stand-in for the agent's tmux session: it announces a size the way the
   // daemon does, then echoes what is typed so a test can prove keystrokes
@@ -602,9 +602,9 @@ export async function startFakeServe({
       if (!terminalReflow) client.send(Buffer.from(`${agent} $ `));
       let typed = "";
       client.on("message", (data, isBinary) => {
-        // A view port discards keystrokes and resizes alike.
-        if (view) {
-          viewTerminalFrames += 1;
+        // A view port discards keystrokes; a resize it honours.
+        if (view && isBinary) {
+          viewKeystrokes += 1;
           return;
         }
         // Text is a resize control frame, binary is keystrokes. The daemon
@@ -1171,8 +1171,8 @@ export async function startFakeServe({
   return {
     url: `http://${host}:${server.address().port}`,
     viewUrl: viewServer ? `http://${host}:${viewServer.address().port}` : null,
-    get viewTerminalFrames() {
-      return viewTerminalFrames;
+    get viewKeystrokes() {
+      return viewKeystrokes;
     },
     agentToken,
     publishRuntime(text) {

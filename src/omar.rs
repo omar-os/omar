@@ -43,6 +43,7 @@ mod test_tmux;
 mod tmux;
 mod topology;
 mod ui;
+mod upgrade;
 mod web_assets;
 mod workspace;
 
@@ -145,6 +146,19 @@ enum Commands {
     Open {
         #[arg(long)]
         print_url: bool,
+    },
+    /// Install another omar and carry every session over to it: running
+    /// workflows pause at their next tag boundary, the build is installed
+    /// where this omar is, and each session restarts at the same URL with its
+    /// chats, resuming what was running
+    Upgrade {
+        /// A release such as 0.4.5, or `dev` to build main from source with
+        /// `make install` (needs git, cargo, Node and elan; the checkout is
+        /// kept in ~/.omar/src/omar). Default: the latest release
+        version: Option<String>,
+        /// Seconds to wait for each session's workflows to pause
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
     },
     /// Create a new independent background runtime, or restart a stopped one by name on this build
     Up(sessions::UpOptions),
@@ -620,6 +634,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             Commands::Messaging { .. }
             | Commands::Open { .. }
             | Commands::Up(_)
+            | Commands::Upgrade { .. }
             | Commands::Ls
             | Commands::Info
             | Commands::Attach { .. }
@@ -1184,8 +1199,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     }
     deploy::request_stop(&dir)?;
     println!("Stop requested; waiting for the current tag to close");
-    let deadline =
-        std::time::Instant::now() + Duration::from_secs(record.timeout_seconds.saturating_add(120));
+    let deadline = std::time::Instant::now() + Duration::from_secs(record.stop_wait_seconds());
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
         let Some(current) = deploy::DeploymentRecord::load(&dir)? else {
@@ -1206,7 +1220,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     anyhow::bail!(
         "deployment '{}' did not stop within {}s; 'omar kill {}' forces it",
         team,
-        record.timeout_seconds.saturating_add(120),
+        record.stop_wait_seconds(),
         team
     )
 }
@@ -1302,8 +1316,8 @@ fn checkpoint_command(
             if !wait {
                 return Ok(());
             }
-            let deadline = std::time::Instant::now()
-                + Duration::from_secs(before.timeout_seconds.saturating_add(120));
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(before.stop_wait_seconds());
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(500));
                 let Some(current) = deploy::DeploymentRecord::load(&dir)? else {

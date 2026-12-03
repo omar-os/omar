@@ -88,8 +88,10 @@ pub struct StartOptions {
     pub inputs: Vec<String>,
     #[arg(long)]
     pub replace: bool,
-    #[arg(long, default_value_t = 300)]
-    pub timeout_seconds: u64,
+    /// Seconds an agent may leave an invocation unanswered before it is
+    /// retried: the first time it is told again, after that it is restarted
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    pub retry_seconds: u64,
     #[arg(long)]
     pub fast: bool,
     /// Stay in the foreground until the run ends and print its final record.
@@ -1427,7 +1429,7 @@ fn daemon_running(pid: u32) -> bool {
     }
 }
 
-fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
+pub(crate) fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
     let deadline = Instant::now() + timeout;
     loop {
         let saved: Session = match fs::read(registry().join(format!("{}.json", session.name))) {
@@ -1710,6 +1712,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             }
             Ok(())
         }),
+        Some(Commands::Upgrade { version, timeout }) => crate::upgrade::run(version.as_deref(), *timeout).await,
         Some(Commands::Ls) => discover().and_then(|sessions| {
             let listed: Vec<(Session, Vec<Value>)> = sessions.into_iter().map(|s| { let runs = session_runs(&s); (s, runs) }).collect();
             if cli.json {
@@ -1785,7 +1788,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 true => fs::canonicalize(t).map(|p| p.to_string_lossy().into_owned()),
                 false => Ok(t.clone()),
             }).transpose()?;
-            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"timeout_seconds":options.timeout_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
+            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"retry_seconds":options.retry_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
             // A session made for a run that was never admitted goes with it.
             let discard = |error: anyhow::Error| {
                 if owned {

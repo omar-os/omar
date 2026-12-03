@@ -66,9 +66,15 @@ def main():
                    "OPENCODE_CONFIG_DIR": str(root / "config"), "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
                    "OPENCODE_DISABLE_MODELS_FETCH": "1", "XDG_DATA_HOME": str(root / "data"),
                    "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "xdg-config"),
-                   "XDG_CACHE_HOME": str(root / "cache")}
+                   "XDG_CACHE_HOME": str(root / "cache"),
+                   # OpenCode npm-installs @opencode-ai/plugin into its config
+                   # dir before loading any plugin, and that install's audit
+                   # request can hang with a cold npm cache (#463). The audit
+                   # checks nothing this test needs.
+                   "npm_config_audit": "false"}
             with (root / "server.log").open("w+") as log:
-                process = subprocess.Popen([cli, "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                process = subprocess.Popen([cli, "serve", "--hostname", "127.0.0.1", "--port", str(port),
+                                            "--print-logs", "--log-level", "DEBUG"],
                                            cwd=root, env=env, stdout=log, stderr=log)
 
                 def request(path, body=None):
@@ -89,24 +95,30 @@ def main():
                             log.seek(0)
                             raise AssertionError(log.read()[-3000:])
                         time.sleep(0.1)
-                session = request("/session", {})[1]["id"]
-                request(f"/session/{session}/message", {"noReply": True,
-                        "model": {"providerID": "omar_mock", "modelID": "mock"},
-                        "parts": [{"type": "text", "text": "Context only", "synthetic": True}]})
-                assert not inference.wait(1), "noReply unexpectedly started inference"
-                code, _ = request(f"/session/{session}/prompt_async", {
-                        "parts": [{"type": "text", "text": "Act on this event", "synthetic": True}]})
-                assert code == 204
-                if not inference.wait(20):
+                try:
+                    session = request("/session", {})[1]["id"]
+                    request(f"/session/{session}/message", {"noReply": True,
+                            "model": {"providerID": "omar_mock", "modelID": "mock"},
+                            "parts": [{"type": "text", "text": "Context only", "synthetic": True}]})
+                    assert not inference.wait(1), "noReply unexpectedly started inference"
+                    code, _ = request(f"/session/{session}/prompt_async", {
+                            "parts": [{"type": "text", "text": "Act on this event", "synthetic": True}]})
+                    assert code == 204
+                    if not inference.wait(20):
+                        log.seek(0)
+                        raise AssertionError("prompt_async never started inference: " + log.read()[-3000:])
+                    assert "OMAR_NATIVE_CONTEXT_PROOF" in json.dumps(requests), "native system transform did not inject context"
+                    offered = sorted({t["function"]["name"] for r in requests for t in r.get("tools", [])
+                                      if t.get("type") == "function" and "omar" in t["function"]["name"]})
+                    assert offered == ["omar_complete", "omar_pending", "omar_set_port", "omar_set_state"], \
+                        f"OpenCode offered OMAR's tools as {offered}; prompts say omar_set_port"
+                    print("PASS: native plugin injects system context; installed OpenCode noReply stays idle; prompt_async returns 204 and starts local inference; "
+                          f"MCP tools offered as {offered}", flush=True)
+                except BaseException:
+                    # What OpenCode was doing when a step failed or timed out.
                     log.seek(0)
-                    raise AssertionError("prompt_async never started inference: " + log.read()[-3000:])
-                assert "OMAR_NATIVE_CONTEXT_PROOF" in json.dumps(requests), "native system transform did not inject context"
-                offered = sorted({t["function"]["name"] for r in requests for t in r.get("tools", [])
-                                  if t.get("type") == "function" and "omar" in t["function"]["name"]})
-                assert offered == ["omar_complete", "omar_pending", "omar_set_port", "omar_set_state"], \
-                    f"OpenCode offered OMAR's tools as {offered}; prompts say omar_set_port"
-                print("PASS: native plugin injects system context; installed OpenCode noReply stays idle; prompt_async returns 204 and starts local inference; "
-                      f"MCP tools offered as {offered}", flush=True)
+                    print("---- opencode server.log (tail) ----\n" + log.read()[-20000:], flush=True)
+                    raise
     finally:
         if process is not None:
             process.terminate()

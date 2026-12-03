@@ -242,12 +242,13 @@ def deadlineTeam (deadline : String) : String :=
   "team Desk[a : Codex] {
      input req : string
      output res : string
-     task a(req) -> res? within(" ++ deadline ++ ") \"do it\"
+     task a(req) -> res? \"do it\" within(" ++ deadline ++ ")
    }
    main { d = Desk() }"
 
 /-- A deadline is nanoseconds, and it is not part of the contract the runtime
-    checks writes against — `within` sits between the two on the page. -/
+    checks writes against. `within` follows the prompt or body, and a
+    deadline handler may follow it in turn. -/
 def testWithin : IO Unit := do
   for (written, nanos) in [("30s", 30000000000), ("100ms", 100000000),
                            ("2min", 120000000000), ("1hr", 3600000000000)] do
@@ -258,13 +259,52 @@ def testWithin : IO Unit := do
         assertEqual s!"contract unpolluted by {written}"
           (program.reactions.any (·.contract == "d.res ?")) true
     | .error message => throw (IO.userError s!"within {written}: {message}")
-  -- No deadline is not a zero deadline: the run-wide timeout still applies.
+  -- No deadline is not a zero deadline: the invocation has none at all.
   let plain := "team Desk[a : Codex] { input req : string output res : string
                 task a(req) -> res \"go\" } main { d = Desk() }"
   match lex plain >>= parse "Desk" with
   | .ok program =>
       assertEqual "no deadline" (program.reactions.all (·.within == none)) true
+      assertEqual "no deadline, version 1" (bytecodeVersion program) 1
   | .error message => throw (IO.userError s!"no deadline: {message}")
+  -- A handler after the deadline, on a task and on a reaction.
+  let handled := "team Desk[a : Codex] { input req : string output res : string
+                  output note : string
+                  task a(req) -> res \"go\" within(5s) {= res = Some(\"late\".into()); =}
+                  reaction(req) -> note {= note = req; =} within(1s) {= request_stop(); =}
+                } main { d = Desk() }"
+  match lex handled >>= parse "Desk" with
+  | .ok program =>
+      let has (text : Option String) (part : String) := ((text.getD "").splitOn part).length != 1
+      match program.reactions.toList with
+      | [task, reaction] =>
+          assertEqual "task handler" (has task.handler "\"late\"") true
+          assertEqual "task deadline" task.within (some 5000000000)
+          assertEqual "task prompt" task.prompt "go"
+          assertEqual "reaction handler" (has reaction.handler "request_stop();") true
+          assertEqual "reaction body" (has reaction.body "note = req;") true
+          assertEqual "reaction body has no handler" (has reaction.body "request_stop") false
+      | _ => throw (IO.userError "expected two reactions")
+      -- An older runtime would drop the handler, so it is refused by version.
+      assertEqual "handler version" (bytecodeVersion program) 3
+      assertEqual "handler emitted" ((compile program).splitOn "\"deadline_handler\"").length 3
+  | .error message => throw (IO.userError s!"handlers: {message}")
+  -- The deadline moved after the prompt; the old place says where it went.
+  let old := "team Desk[a : Codex] { input req : string output res : string
+              task a(req) -> res within(5s) \"go\" } main { d = Desk() }"
+  match lex old >>= parse "Desk" with
+  | .ok _ => throw (IO.userError "accepted `within` before the prompt")
+  | .error message =>
+      assertEqual s!"old place explained: {message}"
+        ((message.splitOn "follows the prompt").length != 1) true
+  -- A handler is a body: a type no body can carry is refused at compile time.
+  let listy := "team Desk[a : Codex] { input req : string output res : list<string>
+                task a(req) -> res \"go\" within(5s) {= =} } main { d = Desk() }"
+  match compileSource "Desk" listy with
+  | .ok _ => throw (IO.userError "accepted a handler over a list port")
+  | .error message =>
+      assertEqual s!"list handler refused: {message}"
+        ((message.splitOn "deadline handler").length != 1) true
   IO.println "within tests passed"
 
 /-- A team with two ports and whatever declarations the caller writes between
@@ -741,8 +781,8 @@ def testTaskMetadata : IO Unit := do
     output result : string
     // @title Draft campaign script
     // @desc Turn the brief into a script for review.
-    task writer(request) -> draft within(30s)
-      \"Draft $(request)\"
+    task writer(request) -> draft
+      \"Draft $(request)\" within(30s)
     // @title Save approved script
     // @desc Copy the script to the output.
     reaction(draft) -> result
@@ -807,6 +847,19 @@ def testMutation : IO Unit := do
   -- Unchanged: the frame and nothing else.
   let same ← planOf v1 v1
   assertEqual "unchanged plan" same.size 2
+  -- A run paused before `within` moved after the prompt checkpointed the old
+  -- placement; that source still diffs, as the same deadline.
+  let deadline (text : String) :=
+    "team Node[agent : Stub] { input token : int output out : int " ++ text ++
+    " } main Relay { n = Node() }"
+  let legacy ← planOf (deadline "task agent(token) -> out within(5s) \"go\"")
+    (deadline "task agent(token) -> out \"go\" within(5s)")
+  assertEqual "legacy within unchanged" legacy.size 2
+  -- Only the paused run's source: a new program in the old place is refused.
+  match mutationPlan (deadline "task agent(token) -> out \"go\" within(5s)")
+      (deadline "task agent(token) -> out within(5s) \"go\"") with
+  | .ok _ => throw (IO.userError "accepted `within` before the prompt in a new program")
+  | .error _ => pure ()
   -- A prompt edited: both reactions updated in place, nothing else.
   let edited ← planOf v1 (relaySource "2" "go faster")
   assertEqual "edited prompt" (edited.filter (mentions · "update_reaction")).size 2
