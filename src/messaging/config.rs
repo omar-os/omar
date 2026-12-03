@@ -28,13 +28,18 @@ pub struct Config {
 pub struct DiscordServer {
     pub guild_id: String,
     pub channels: Vec<String>,
-    /// Required for server access when nonempty; otherwise allowedUsers applies.
+    /// Required in restricted mode when nonempty; otherwise allowedUsers applies.
     #[serde(default)]
     pub allowed_roles: Vec<String>,
+    /// Admit human server members in approved channels; never grants DM access.
+    #[serde(default)]
+    pub allow_all_members: bool,
 }
 impl DiscordServer {
     pub fn allows_member(&self, users: &[String], sender: &str, roles: &[String]) -> bool {
-        if self.allowed_roles.is_empty() {
+        if self.allow_all_members {
+            true
+        } else if self.allowed_roles.is_empty() {
             users.iter().any(|user| user == sender)
         } else {
             self.allowed_roles.iter().any(|role| roles.contains(role))
@@ -87,7 +92,7 @@ impl Config {
                         && self
                             .discord_server
                             .as_ref()
-                            .is_some_and(|s| !s.allowed_roles.is_empty()))),
+                            .is_some_and(|s| s.allow_all_members || !s.allowed_roles.is_empty()))),
             "Allowlists must contain IDs"
         );
         ensure!(

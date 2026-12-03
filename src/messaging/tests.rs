@@ -814,6 +814,7 @@ fn server_config() -> Config {
         guild_id: "111".into(),
         channels: vec!["456".into()],
         allowed_roles: Vec::new(),
+        allow_all_members: false,
     });
     c
 }
@@ -1100,4 +1101,82 @@ async fn required_server_roles_cannot_be_bypassed_by_dm_user_grants() {
     g.handle(server_message("dan", "789", "legacy", "hello"))
         .await;
     assert_eq!(g.messenger.replies.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn all_members_is_server_only_and_switching_it_off_restores_role_rules() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.allowed_conversations.clear();
+    c.auto_chat = true;
+    c.runtime_url = "http://127.0.0.1:45073".into();
+    c.discord_server.as_mut().unwrap().allow_all_members = true;
+    assert!(c.validate().is_ok());
+    let mut g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    for (index, text) in ["hello", "list", "run demo", "new chat"].iter().enumerate() {
+        let mut m = server_message("new-member", "789", &index.to_string(), text);
+        m.plain_text = index == 0;
+        g.handle(m).await;
+    }
+    assert_eq!(g.runtime.starts.load(Ordering::SeqCst), 1);
+    let count = g.messenger.replies.lock().unwrap().len();
+    for (index, case) in ["dm", "channel", "guild"].iter().enumerate() {
+        let mut m = server_message("new-member", "789", &format!("denied-{index}"), "hello");
+        match *case {
+            "dm" => {
+                m.server_context = None;
+                m.destination.conversation_id = "room".into();
+                g.config.allowed_conversations = vec!["room".into()];
+            }
+            "channel" => m.server_context.as_mut().unwrap().parent_id = "000".into(),
+            _ => m.server_context.as_mut().unwrap().guild_id = "222".into(),
+        }
+        g.handle(m).await;
+    }
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+    let s = g.config.discord_server.as_mut().unwrap();
+    s.allow_all_members = false;
+    s.allowed_roles = vec!["777".into()];
+    g.handle(server_message("new-member", "789", "restricted", "hello"))
+        .await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+}
+
+#[tokio::test]
+async fn all_members_still_only_allows_the_requester_to_approve() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.discord_server.as_mut().unwrap().allow_all_members = true;
+    let g = Gateway::new(
+        c,
+        ReviewRuntime {
+            starts: Mutex::new(vec![]),
+        },
+        FakeMessenger::default(),
+    );
+    g.handle(server_message(
+        "requester",
+        "789",
+        "proposal",
+        "Propose a workflow",
+    ))
+    .await;
+    let token = g
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    for (sender, event) in [("other-member", "denied"), ("requester", "accepted")] {
+        let mut action = server_message(sender, "789", event, &format!("approve {token}"));
+        action.plain_text = false;
+        g.handle(action).await;
+        assert_eq!(
+            g.runtime.starts.lock().unwrap().len(),
+            usize::from(sender == "requester")
+        );
+    }
 }

@@ -800,6 +800,7 @@ fn server_router(api: DiscordApi) -> server::ServerRouter {
             guild_id: "111".into(),
             channels: vec!["456".into()],
             allowed_roles: Vec::new(),
+            allow_all_members: false,
         },
         users: vec!["123".into(), "124".into()],
         bot: "999".into(),
@@ -1276,4 +1277,63 @@ async fn a_role_does_not_bypass_channel_permissions_or_require_an_extra_lookup_f
     .await;
     assert!(server_router(api).route(&e, false).await.unwrap().is_some());
     http.await.unwrap();
+}
+
+#[test]
+fn all_members_admits_humans_but_keeps_guild_mentions_and_bot_checks() {
+    let mut router = server_router(DiscordApi::new("fixture".into()).unwrap());
+    router.users.clear();
+    router.config.allowed_roles = vec!["777".into()];
+    for kind in [0, 2, 3] {
+        let mut e = json!({"guild_id":"111","channel_id":"456","application_id":"999","type":kind,
+            "author":{"id":"125"},"member":{"user":{"id":"125"},"roles":[]},"content":"<@999> hello"});
+        assert!(!router.accepts(&e, kind != 0));
+        router.config.allow_all_members = true;
+        assert!(router.accepts(&e, kind != 0));
+        for field in ["guild", "bot", "webhook", "sender"] {
+            let mut bad = e.clone();
+            match field {
+                "guild" => bad["guild_id"] = json!("222"),
+                "bot" => {
+                    bad["author"]["bot"] = json!(true);
+                    bad["member"]["user"]["bot"] = json!(true);
+                }
+                "webhook" => bad["webhook_id"] = json!("1"),
+                _ => {
+                    bad["author"]["id"] = json!("");
+                    bad["member"]["user"]["id"] = json!("");
+                }
+            }
+            assert!(!router.accepts(&bad, kind != 0));
+        }
+        if kind == 0 {
+            e["content"] = json!("ordinary discussion");
+            assert!(!router.accepts(&e, false));
+        }
+        router.config.allow_all_members = false;
+    }
+}
+
+#[tokio::test]
+async fn all_members_uses_approved_channel_without_a_role_lookup() {
+    for parent in ["456", "000"] {
+        let (api, http) = fixture_http(
+            "200 OK",
+            json!({"id":"789","guild_id":"111","parent_id":parent,"type":11}),
+        )
+        .await;
+        let mut router = server_router(api);
+        router.users.clear();
+        router.config.allow_all_members = true;
+        router.config.allowed_roles = vec!["777".into()];
+        let mut e = event("<@999> hello");
+        e["guild_id"] = json!("111");
+        e["channel_id"] = json!("789");
+        e["author"]["id"] = json!("125");
+        assert_eq!(
+            router.route(&e, false).await.unwrap().is_some(),
+            parent == "456"
+        );
+        http.await.unwrap();
+    }
 }
