@@ -429,8 +429,9 @@ export function applyDiagramEvent(
         // check result belongs to the invocation that is now history.
         reactions: snapshot.reactions.map((reaction) => {
           if (reaction.status === "idle" && !reaction.check) return reaction;
-          const { check: _check, ...rest } = reaction;
-          return { ...rest, status: "idle", invocation_id: null };
+          const next = { ...reaction, status: "idle" as const, invocation_id: null };
+          delete next.check;
+          return next;
         }),
         timers: snapshot.timers.map((timer) =>
           timer.name in fired ? { ...timer, last_tag: event.tag } : timer,

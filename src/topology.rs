@@ -1952,7 +1952,7 @@ fn run_check(
     plan: &CheckPlan,
     task_id: u64,
     reaction: &str,
-    writes: &BTreeMap<String, Value>,
+    ports: &BTreeMap<String, Value>,
     cancel: &AtomicBool,
 ) -> crate::check::CheckRun {
     let effects = plan.temp.join(format!("omar-effects-{task_id}.json"));
@@ -1968,7 +1968,7 @@ fn run_check(
         ("OMAR_EFFECTS".to_string(), effects.display().to_string()),
     ];
     let written = fs::create_dir_all(&plan.temp)
-        .and_then(|_| fs::write(&effects, serde_json::to_vec(writes).unwrap_or_default()));
+        .and_then(|_| fs::write(&effects, serde_json::to_vec(ports).unwrap_or_default()));
     let run = match written {
         Ok(()) => {
             let deadline = plan.deadline.unwrap_or_else(|| Instant::now() + NEVER);
@@ -2135,7 +2135,9 @@ fn send_invocation_command(
     // the task's deadline; 24h is the Codex tool_timeout_sec. Everything else
     // answers at once.
     let read_timeout = match command {
-        InvocationCommand::Complete(_) => Duration::from_secs(86400),
+        InvocationCommand::Complete(_) => {
+            Duration::from_secs(crate::backend::MCP_TOOL_TIMEOUT_SEC.into())
+        }
         _ => Duration::from_secs(5),
     };
     stream.set_read_timeout(Some(read_timeout))?;
@@ -11897,7 +11899,12 @@ mod tests {
         assert!(!registry.answered(&21));
         let background = registry.clone();
         let waiting = thread::spawn(move || complete(&background));
+        let started = Instant::now();
         while !dir.path().join("running").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the check never started"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         // The retry period passes with the check running: no reminder (it is

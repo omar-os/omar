@@ -576,12 +576,12 @@ def testCheck : IO Unit := do
      main { d = Desk() }"
   match lex (team "check {=bash bash ok.sh =}") >>= parse "Desk" with
   | .ok program => do
-      assertEqual "check kept" (program.reactions.any (·.check == some "bash ok.sh ")) true
+      assertEqual "check kept" (program.reactions.any (·.check == some "bash ok.sh")) true
       assertEqual "deadline kept beside it" (program.reactions.any (·.within == some 7200000000000)) true
       assertEqual "prompt kept beside it" (program.reactions.any (·.prompt == "do it")) true
       let bytecode := compile program
       assertEqual "check in the bytecode after the deadline"
-        (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh \"") true
+        (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh\"") true
       -- A runtime that dropped the check would accept what it should refuse.
       assertEqual "check version" (bytecodeVersion program) 4
   | .error message => throw (IO.userError s!"check: {message}")
@@ -605,7 +605,7 @@ def testCheck : IO Unit := do
   -- Without a deadline the clause follows the prompt.
   match lex "team Desk[a : Codex] { input req : string output res : string
       task a(req) -> res \"go\" check {=bash true =} } main { d = Desk() }" >>= parse "Desk" with
-  | .ok program => assertEqual "check without deadline" (program.reactions.any (·.check == some "true ")) true
+  | .ok program => assertEqual "check without deadline" (program.reactions.any (·.check == some "true")) true
   | .error message => throw (IO.userError s!"check without deadline: {message}")
   -- `check` stays an ordinary port name: only a block after it makes a clause.
   match lex "team Desk[a : Codex] { input check : string output res : string
@@ -653,7 +653,7 @@ def testCheck : IO Unit := do
       main { d = Desk() }" >>= parse "Desk" with
   | .ok program =>
       assertEqual "check, deadline and handler"
-        (program.reactions.any fun r => r.check == some "true " && r.within.isSome && r.handler.isSome) true
+        (program.reactions.any fun r => r.check == some "true" && r.within.isSome && r.handler.isSome) true
   | .error message => throw (IO.userError s!"check with handler: {message}")
   IO.println "check tests passed"
 

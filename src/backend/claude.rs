@@ -403,9 +403,8 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 "type": "stdio",
                 "command": server_exe,
                 "args": ["mcp-server", "--context-file", context_file],
-                // Per-server tool-call timeout in ms. Claude's default is
-                // MCP_TOOL_TIMEOUT (the operator's env may shorten it) and a
-                // stdio call also idles out after 30 min; this lifts both.
+                // Per-server tool-call timeout in ms; overrides
+                // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
                 "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
             }
         }

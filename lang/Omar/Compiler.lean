@@ -259,7 +259,7 @@ private partial def lexChars : List Char -> Except String (List Token)
         | [] => false
       if tagged && String.ofList name == "bash" then
         let (raw, tail) ← readShell [] afterName
-        pure (Token.shell (dedent raw) :: (← lexChars tail))
+        pure (Token.shell (dedent raw).trimAsciiEnd.toString :: (← lexChars tail))
       else
         let (raw, tail) ← readCode [] (if tagged then afterName else rest)
         pure (Token.code raw :: (← lexChars tail))
