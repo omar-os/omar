@@ -366,7 +366,7 @@ pub fn apply(omar_dir: &Path, ea_id: u32, to: &Bytecode, source: &Path) -> Resul
         &plan,
         &to_state,
         &runtime_dir,
-        std::time::Duration::from_secs(record.timeout_seconds),
+        crate::setup::TIMEOUT,
         record.sandbox_template.is_some(),
     )?;
     let result = (|| -> Result<String> {

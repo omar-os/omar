@@ -17,6 +17,9 @@ inductive Token where
   /-- A `{= ... =}` body, captured as raw source. Rust is lexed by rustc, not
       here, so nothing inside is interpreted. -/
   | code : String -> Token
+  /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
+      indentation its lines share. Only a team's `setup` takes one. -/
+  | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
   deriving Repr, BEq
@@ -144,6 +147,13 @@ private partial def readCode (acc : List Char) :
       | none => readCode ('r' :: acc) rest
   | c :: rest => readCode (c :: acc) rest
 
+/-- A shell block, read verbatim up to the first `=}`: shell has no Rust
+    strings or comments, and `//` in a URL starts none. -/
+private partial def readShell (acc : List Char) : List Char -> Except String (String × List Char)
+  | [] => throw "unterminated code block"
+  | '=' :: '}' :: rest => pure (String.ofList acc.reverse, rest)
+  | c :: rest => readShell (c :: acc) rest
+
 private partial def readLineComment (acc : List Char) :
     List Char -> Except String (String × List Char)
   | [] => throw "unterminated code block"
@@ -237,9 +247,22 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
+  -- `bash` or `rust` may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Anything else after `{=` is
+  -- Rust code (`{=let x = 1; =}`), so it stays untagged. A misspelled tag on a
+  -- check is Rust and fails there, since a check needs bash.
   | '{' :: '=' :: rest => do
-      let (raw, tail) ← readCode [] rest
-      pure (Token.code raw :: (← lexChars tail))
+      let (name, afterName) := takeWhile isWordRest rest
+      let tagged := ["bash", "rust"].contains (String.ofList name) &&
+        match afterName with
+        | next :: _ => next.isWhitespace
+        | [] => false
+      if tagged && String.ofList name == "bash" then
+        let (raw, tail) ← readShell [] afterName
+        pure (Token.shell (dedent raw) :: (← lexChars tail))
+      else
+        let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+        pure (Token.code raw :: (← lexChars tail))
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))
@@ -433,8 +456,8 @@ structure TeamDecl where
       inside another nests the template rather than sharing it: `b.a.out` is
       not `c.a.out`. -/
   instances : Array Instance := #[]
-  /-- `setup "cmd"`: a shell command run in each instance's workspace before any
-      of its agents launch. At most one per team, and it is never empty. -/
+  /-- `setup {=bash ... =}`: a bash script run in each instance's workspace
+      before any of its agents launch. At most one per team, never empty. -/
   setup : Option String := none
   deriving Repr
 
@@ -463,8 +486,8 @@ structure InstanceDecl where
   team : String
   /-- The instance that declared it, or empty for one `main` declared. -/
   parent : String := ""
-  /-- The team's `setup` command, run once in this instance's workspace before
-      any of its agents launch. Carried on the instance, so a changed command
+  /-- The team's `setup` script, run once in this instance's workspace before
+      any of its agents launch. Carried on the instance, so a changed script
       replaces the instance like a changed team does. -/
   setup : Option String := none
   deriving Repr
@@ -640,6 +663,7 @@ private def tokenSource : Token -> String
   | .sym value => value
   | .text _ => "<prompt>"
   | .code _ => "<code>"
+  | .shell _ => "<code>"
 
 private def productionTargets (tokens : List Token) : Array String :=
   -- Keep only words which occur at the start of an atom. Literals always
@@ -675,6 +699,7 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
@@ -689,6 +714,7 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a team's `setup` runs bash"
       | _ => pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
@@ -811,13 +837,17 @@ private partial def parseDeclarations
       let (initial, rest) ← literal rest
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
         (states.push { name, type, initial }) setup rest
-  -- `setup "cmd"`: run once in each instance's workspace before its agents
-  -- launch. One per team, and a command that says nothing is a mistake.
-  | Token.word "setup" :: Token.text command :: rest => do
-      if setup.isSome then throw "team declares more than one setup; combine the commands in one"
-      if command.trimAscii.isEmpty then throw "setup command is empty"
+  -- `setup {=bash ... =}`: run once in each instance's workspace before its
+  -- agents launch. One per team, and a script that says nothing is a mistake.
+  | Token.word "setup" :: Token.shell script :: rest => do
+      if setup.isSome then throw "team declares more than one setup; combine the scripts in one"
+      if script.trimAscii.isEmpty then throw "setup script is empty"
       parseDeclarations aliases reactionIndex ports timers connections reactions instances states
-        (some command) rest
+        (some script) rest
+  | Token.word "setup" :: Token.code _ :: _ =>
+      throw "a setup runs bash: write `setup {=bash ... =}`"
+  | Token.word "setup" :: Token.text _ :: _ =>
+      throw "a setup is a bash block, not a string: write `setup {=bash ... =}`"
   -- `context notes(planner, coder) "…"`: state the listed agents' tasks are
   -- handed before they run and asked to update after. Matched with the name
   -- and `(` after it, so a port named `context` still connects.

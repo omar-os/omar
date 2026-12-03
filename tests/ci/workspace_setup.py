@@ -67,7 +67,7 @@ def main():
 
         try:
             # Success: the files are there when the agent's session is created.
-            ok = run('setup "echo seeded > seed.txt; echo \\"$OMAR_WORKTREE\\" > where.txt"')
+            ok = run('setup {=bash echo seeded > seed.txt; echo "$OMAR_WORKTREE" > where.txt =}')
             assert ok.returncode == 0, ok.stdout + ok.stderr
             started = [json.loads(line) for line in launches.read_text().splitlines()]
             assert len(started) == 1 and started[0]["seeded"], started
@@ -77,18 +77,26 @@ def main():
             record = json.loads(next(state.glob("**/setup/s.json")).read_text())
             assert record["exit_code"] == 0 and not record["timed_out"], record
 
-            # Failure: the run fails with the command's output, before any launch.
-            bad = run('setup "echo nope >&2; exit 3"')
+            # Failure: the run fails with the script's output, before any launch.
+            bad = run('setup {=bash echo nope >&2; exit 3 =}')
             assert bad.returncode != 0, bad.stdout
             assert "exited 3" in bad.stdout + bad.stderr and "nope" in bad.stdout + bad.stderr, bad.stdout + bad.stderr
             assert launches.read_text() == "", "an agent launched after a failed setup"
             record = json.loads(next(state.glob("**/setup/s.json")).read_text())
             assert record["exit_code"] == 3 and "nope" in record["output_tail"], record
 
-            # An empty setup does not compile.
-            empty = run('setup ""')
-            assert empty.returncode != 0 and "setup command is empty" in empty.stdout + empty.stderr, empty.stdout + empty.stderr
+            # A failing line of a multi-line script fails it (`bash -euo pipefail`).
+            piped = run('setup {=bash\n        false | cat\n        echo unreachable > after.txt\n    =}')
+            assert piped.returncode != 0 and "exited 1" in piped.stdout + piped.stderr, piped.stdout + piped.stderr
             assert launches.read_text() == ""
+
+            # An empty setup, a quoted one and a Rust one do not compile.
+            for declaration, message in (('setup {=bash =}', "setup script is empty"),
+                                    ('setup "true"', "a setup is a bash block"),
+                                    ('setup {= true =}', "a setup runs bash")):
+                rejected = run(declaration)
+                assert rejected.returncode != 0 and message in rejected.stdout + rejected.stderr, rejected.stdout + rejected.stderr
+                assert launches.read_text() == ""
             print("workspace setup: ok")
         finally:
             subprocess.run([str(BIN), "-s", "setup", "rm", "--force"], cwd=source, env=env,

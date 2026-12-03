@@ -3761,7 +3761,11 @@ fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
             .instances
             .values()
             .any(|instance| instance.setup.is_some());
-    Duration::from_secs(180).saturating_add(if setup { init.timeout } else { Duration::ZERO })
+    Duration::from_secs(180).saturating_add(if setup {
+        crate::setup::TIMEOUT
+    } else {
+        Duration::ZERO
+    })
 }
 
 /// Internal VM-side service. No host paths other than the two mounts are used.
@@ -3813,7 +3817,7 @@ pub fn sandbox_worker() -> Result<()> {
                 &init.state,
                 &workspaces,
                 &init.root,
-                init.timeout,
+                crate::setup::TIMEOUT,
                 &runtime_dir,
             )?;
         }
@@ -4598,7 +4602,7 @@ fn launch(
                 &state,
                 &workspaces,
                 config.omar_dir,
-                config.timeout,
+                crate::setup::TIMEOUT,
                 &runtime_dir,
             )?;
         }
@@ -10379,10 +10383,13 @@ mod tests {
             state,
             workspace: workspaces.remove("a").unwrap(),
             root: root.path().into(),
-            timeout: Duration::from_secs(300),
+            retry: Duration::from_secs(300),
             resumed_from: None,
         };
-        assert_eq!(sandbox_init_timeout(&init), Duration::from_secs(480));
+        assert_eq!(
+            sandbox_init_timeout(&init),
+            Duration::from_secs(180) + crate::setup::TIMEOUT
+        );
         init.state.instances.get_mut("a").unwrap().setup = None;
         assert_eq!(sandbox_init_timeout(&init), Duration::from_secs(180));
     }

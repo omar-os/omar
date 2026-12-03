@@ -1,4 +1,4 @@
-//! A team's `setup` command: runs once in an instance's workspace, before any
+//! A team's `setup` script: runs once in an instance's workspace, before any
 //! agent of the run launches, so what it writes (an agent's hooks, skills,
 //! config) is there when the agent starts. Outside the reactor: it precedes
 //! the first tag, reads no port and writes none.
@@ -11,10 +11,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How long a setup may run before it is killed. A run has no timeout of its
+/// own to bound it, and a setup that hangs would hold every agent back.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// How much of the output's end is quoted in an error and in the record.
 const TAIL: u64 = 4096;
 
-/// Run `command` with `sh -c` in `worktree`, in its own process group, with the
+/// Run `command` with `bash -euo pipefail -c` in `worktree`, in its own process group, with the
 /// environment a worker gets. Success is exit 0. The full combined output is
 /// `<record_dir>/<instance>.log` and a summary `<instance>.json`; a failure or
 /// a run past `timeout` is an error that carries the output's tail.
@@ -29,8 +33,9 @@ pub(crate) fn run(
     fs::create_dir_all(record_dir)?;
     let log_path = record_dir.join(format!("{instance}.log"));
     let log = fs::File::create(&log_path)?;
-    let mut child = Command::new("sh")
-        .arg("-c")
+    // `-euo pipefail`: a failing line of a multi-line script fails it.
+    let mut child = Command::new("bash")
+        .args(["-euo", "pipefail", "-c"])
         .arg(command)
         .current_dir(worktree)
         .env("OMAR_WORKTREE", worktree)
@@ -41,7 +46,7 @@ pub(crate) fn run(
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()
-        .with_context(|| format!("setup for instance '{instance}': cannot run sh"))?;
+        .with_context(|| format!("setup for instance '{instance}': cannot run bash"))?;
     let started = Instant::now();
     // Observed without reaping, so the group id cannot be recycled before the
     // group is killed below.
@@ -54,7 +59,7 @@ pub(crate) fn run(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // The group, not just `sh`: a setup that left a descendant running must not
+    // The group, not just `bash`: a setup that left a descendant running must not
     // outlive its step. On a timeout this is also what stops it.
     unsafe {
         libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
@@ -167,6 +172,24 @@ mod tests {
         let summary: serde_json::Value =
             serde_json::from_slice(&fs::read(record.join("n1.json")).unwrap()).unwrap();
         assert_eq!(summary["exit_code"], 7);
+    }
+
+    #[test]
+    fn a_failing_line_fails_a_multi_line_setup() {
+        let (root, worktree, temp) = dirs();
+        let record = root.path().join("setup");
+        let error = run(
+            "n1",
+            "false | true\ntouch after",
+            &worktree,
+            &temp,
+            Duration::from_secs(10),
+            &record,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("exited 1"), "{error}");
+        assert!(!worktree.join("after").exists());
     }
 
     #[test]

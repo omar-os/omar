@@ -47,12 +47,13 @@ connection  = endpoint, "->", endpoint, [ "after", delay ] ;
 endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
-setup       = "setup", string ;
+setup       = "setup", bash-block ;
 task        = "task", identifier, "(", [ triggers ], ")",
               "->", effects, string, [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
-code-body   = "{=", rust, "=}" ;
+code-body   = "{=", [ "rust" ], rust, "=}" ;
+bash-block  = "{=bash", bash, "=}" ;
 deadline    = "within", "(", duration, ")", [ code-body ] ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
@@ -79,6 +80,14 @@ with the code around it, and means the text without that indentation: a line
 break straight after the opening quotes and a blank last line before the
 closing ones are dropped, and so is the leading whitespace every non-blank
 line shares. It goes wherever a string does, a prompt included.
+
+A code block is `{= … =}`. `rust` or `bash` may follow `{=` with no space, then
+a space or line break, as a Markdown fence names its language. `rust` is the
+default; those two are the only names, and anything else after `{=` is Rust
+code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
+`setup` is bash, so a misspelled tag on one is rejected there. A bash block is
+read verbatim up to the first `=}`, and loses the indentation its lines share as
+a `"""` string does.
 
 ### 2.1 Teams, agents and main
 
@@ -352,15 +361,16 @@ invocation, its interpolation expands to `<absent>`.
   crate and the bytecode are written to `src-gen/<program>/` beside the
   program — next to `src/` when the program is in one — and an unchanged
   program is not rebuilt.
-- `setup "cmd"` is a shell command run in each instance's workspace before any
-  agent of the run launches, so what it writes (an agent's hooks, skills,
+- `setup {=bash … =}` is a bash script run in each instance's workspace before
+  any agent of the run launches, so what it writes (an agent's hooks, skills,
   config) is there when the agent starts. It runs once per instance per run,
-  with `sh -c` in the instance's worktree, in the environment a worker gets
-  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), bounded by the run's timeout and
-  killed with its descendants when it ends. Exit 0 continues; anything else, or
-  the timeout, fails the run before any agent launches, with the command's
-  output tail. Its output and exit are kept in the run directory's `setup/`.
-  A team has at most one, and it is not empty; combine commands with `&&`. A
+  with `bash -euo pipefail -c`, so a failing line fails it, in the instance's
+  worktree, in the environment a worker gets
+  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), bounded by one hour and killed with
+  its descendants when it ends. Exit 0 continues; anything else, or the
+  timeout, fails the run before any agent launches, with the script's output
+  tail. Its output and exit are kept in the run directory's `setup/`. A team
+  has at most one, and it is not empty; put every step in the one script. A
   resumed run does not rerun it, since its files are restored; an instance a
   mutation adds or replaces does run it. For a Codex agent in such an instance
   OMAR also trusts the workspace and its hooks, so `.codex/hooks.json` loads.
@@ -881,7 +891,7 @@ op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handl
 ```
 
 `declare_instance` is `op, name, parent, team, setup`; `setup` is the team's
-command and is omitted when it declares none.
+bash script, dedented, and is omitted when it declares none.
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
 declares no deadline. `deadline_handler` is the handler's Rust, omitted when
