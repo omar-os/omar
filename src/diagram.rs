@@ -582,10 +582,12 @@ impl TopologyObserver for DiagramPublisher {
                 snapshot.current_tag = Some(tag);
                 snapshot.lag = Some(lag);
                 // A new tag: what ran at the last one is history. A task
-                // reads idle until it fires again.
+                // reads idle until it fires again, with its check result
+                // cleared: that belonged to the invocation now in the past.
                 for reaction in &mut snapshot.reactions {
                     reaction.status = ReactionStatus::Idle;
                     reaction.invocation_id = None;
+                    reaction.check = None;
                 }
                 for (name, value) in ports {
                     if let Some(port) = snapshot.ports.iter_mut().find(|port| port.name == *name) {
@@ -1281,6 +1283,34 @@ mod tests {
                 microstep: 2
             })
         );
+    }
+
+    #[test]
+    fn a_new_tag_clears_the_last_check_result() {
+        // The check belongs to the invocation that ran at an earlier tag; the
+        // web reducer clears it on tag_advanced, so the snapshot must too.
+        let publisher = DiagramPublisher {
+            snapshot: Arc::new(RwLock::new(DiagramSnapshot::from_vm_state(&sample_state()))),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            sequence: Arc::new(AtomicU64::new(0)),
+        };
+        let name = publisher.snapshot.read().unwrap().reactions[0].name.clone();
+        let run = crate::check::CheckRun {
+            started_ms: 0,
+            ended_ms: 1,
+            outcome: crate::check::CheckOutcome::Failed,
+            exit_code: Some(2),
+            output: String::new(),
+            truncated: false,
+        };
+        publisher.check_completed(&name, "inv", (0, 0), &run);
+        assert!(publisher.snapshot.read().unwrap().reactions[0]
+            .check
+            .is_some());
+        publisher.tag_advanced(1, 0, 0, &BTreeMap::new());
+        assert!(publisher.snapshot.read().unwrap().reactions[0]
+            .check
+            .is_none());
     }
 
     #[test]
