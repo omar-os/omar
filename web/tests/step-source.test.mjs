@@ -65,6 +65,13 @@ test('a check_completed event sets the latest check on its reaction', () => {
  assert.deepEqual(passed.reactions[1].check, { passed: true, exit_code: 0 });
 });
 
+test('a new tag clears each reaction check along with its status', () => {
+ const checked = applyDiagramEvent(snapshot, { kind: 'check_completed', tag: null, payload: { reaction: snapshot.reactions[1].id, outcome: 'failed', exit_code: 2 } });
+ assert.equal(checked.reactions[1].status, 'idle');
+ const next = applyDiagramEvent({ ...checked, timers: [] }, { kind: 'tag_advanced', tag: { timestamp: 1, microstep: 0 }, payload: { ports: {}, lag: 0 } });
+ assert.equal('check' in next.reactions[1], false);
+});
+
 test('an agent lifetime is kept when its step backend is edited', () => {
  const timed = program.replace('planner:Codex', 'planner:Claude per 5 tasks');
  const step = locateStep(timed, snapshot, snapshot.reactions[0]);
