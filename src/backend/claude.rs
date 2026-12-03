@@ -364,12 +364,14 @@ fn omar_agent_flag(context: &McpLaunchContext) -> Option<String> {
 /// Keep caller-supplied settings intact. The durable scheduler and MCP
 /// projections still supervise sessions whose custom settings own their hooks.
 pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext) -> String {
-    if context.topology.is_some()
-        || command
-            .split_whitespace()
-            .any(|t| t == "--settings" || t.starts_with("--settings="))
+    if command
+        .split_whitespace()
+        .any(|t| t == "--settings" || t.starts_with("--settings="))
     {
         return command.to_owned();
+    }
+    if context.topology.is_some() {
+        return with_completion_hook(command);
     }
     let Some(context_file) = materialize_mcp_context_file(context) else {
         return command.to_owned();
@@ -387,6 +389,27 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
         "PreToolUse":[{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]
+    }});
+    format!(
+        "{command} --settings {}",
+        shell_single_quote(&settings.to_string())
+    )
+}
+
+/// A topology agent's task is over once OMAR accepts its completion, so its
+/// turn ends there. Left to run on, the model is called once more, to write a
+/// closing line nobody reads. Claude Code runs PostToolUse only after a call
+/// that succeeded: a refused completion leaves the turn open to correct it.
+fn with_completion_hook(command: &str) -> String {
+    let Some(exe) = omar_server_exe() else {
+        return command.to_owned();
+    };
+    let end = format!(
+        "{} claude-hook task-complete",
+        shell_single_quote(&exe.display().to_string())
+    );
+    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
     }});
     format!(
         "{command} --settings {}",
@@ -890,7 +913,19 @@ mod tests {
             token: "t".into(),
             attempt: None,
         });
-        assert_eq!(with_coordination_hooks("claude", &topology), "claude");
+        assert_eq!(with_coordination_hooks(custom, &topology), custom);
+        let task = with_coordination_hooks("claude", &topology);
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            assert!(!task.contains(event), "{task}");
+        }
+        // What a topology agent gets instead ends its turn at an accepted completion.
+        assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
+        assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
+        assert!(
+            task.contains(r#""matcher":"mcp__omar__omar_complete""#),
+            "{task}"
+        );
+        assert!(task.contains("claude-hook task-complete"), "{task}");
     }
 
     #[test]

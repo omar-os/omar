@@ -325,7 +325,7 @@ enum Commands {
         event: Option<String>,
     },
 
-    /// Claude Code hooks, wired into every Claude EA's launch settings by Omar.
+    /// Claude Code hooks, wired into Claude launch settings by Omar.
     ClaudeHook {
         #[command(subcommand)]
         hook: ClaudeHookKind,
@@ -444,6 +444,9 @@ enum ClaudeHookKind {
     /// The reason it prints is the helper to route every agent() through;
     /// `// omar:allow-native` opts a script out.
     WorkflowGuard,
+    /// PostToolUse on an accepted omar_complete: end the turn. The task is
+    /// over, and whatever the model wrote next would go unread.
+    TaskComplete,
 }
 
 #[derive(Subcommand)]
@@ -825,6 +828,15 @@ async fn async_main(mut cli: Cli) -> Result<()> {
                     "hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
                 );
             }
+            Ok(())
+        }
+        Some(Commands::ClaudeHook {
+            hook: ClaudeHookKind::TaskComplete,
+        }) => {
+            println!(
+                "{}",
+                serde_json::json!({"continue":false,"stopReason":"OMAR task complete"})
+            );
             Ok(())
         }
         Some(Commands::McpServer {
