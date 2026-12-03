@@ -80,8 +80,8 @@ impl Tail {
     }
 }
 
-/// Run `command` with `sh -c` in `dir` until it exits, `deadline` passes or
-/// `cancel` is set. `env` is added to this process's environment; stdin is
+/// Run `command` with `bash -euo pipefail -c` in `dir` until it exits,
+/// `deadline` passes or `cancel` is set. `env` is added to this process's environment; stdin is
 /// empty.
 pub fn run(
     command: &str,
@@ -106,9 +106,10 @@ pub fn run(
         Ok(pipe) => pipe,
         Err(error) => return failed(format!("failed to run check: {error}")),
     };
-    let mut process = Command::new("sh");
+    // `-euo pipefail`: a failing line of a multi-line script fails it.
+    let mut process = Command::new("bash");
     process
-        .arg("-c")
+        .args(["-euo", "pipefail", "-c"])
         .arg(command)
         .current_dir(dir)
         .envs(env.iter().map(|(name, value)| (name, value)))
@@ -247,10 +248,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_line_or_pipe_stage_fails_the_whole_check() {
+        let dir = tempfile::tempdir().unwrap();
+        for script in ["false\necho reached", "false | true; echo reached"] {
+            let run = run_in(script, dir.path(), Duration::from_secs(10));
+            assert_eq!(run.outcome, CheckOutcome::Failed, "{script}: {run:?}");
+            assert!(!run.output.contains("reached"), "{script}: {run:?}");
+        }
+        let run = run_in("echo $UNSET_IN_CHECK", dir.path(), Duration::from_secs(10));
+        assert_eq!(
+            run.outcome,
+            CheckOutcome::Failed,
+            "an unset variable: {run:?}"
+        );
+    }
+
+    #[test]
     fn only_the_end_of_long_output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let run = run_in(
-            "yes 0123456789 | head -c 100000; echo; echo LAST; exit 1",
+            "head -c 100000 </dev/zero | tr '\\0' 0; echo; echo LAST; exit 1",
             dir.path(),
             Duration::from_secs(10),
         );

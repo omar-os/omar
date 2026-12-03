@@ -7,7 +7,13 @@ team CompletionCheck[worker : Stub]
 
     task worker(request) -> result
     "Answer the invocation."
-    check "test -e retried || { touch retried; echo 'not yet' >&2; exit 1; }"
+    check {=bash
+        if [ ! -e retried ]; then
+            touch retried
+            echo 'not yet' >&2
+            exit 1
+        fi
+    =}
 }
 
 main {

@@ -269,6 +269,10 @@ pub const LIFETIME_BYTECODE: u32 = 2;
 /// tag the program said to handle.
 pub const HANDLER_BYTECODE: u32 = 3;
 
+/// The bytecode version a program with a completion check carries: an older
+/// runtime would drop the check and accept a completion the program refuses.
+pub const CHECK_BYTECODE: u32 = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
     pub backend: String,
@@ -723,7 +727,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
+    if !(1..=CHECK_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -1115,6 +1119,11 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     }
                 } else if !state.agents.contains_key(agent) {
                     bail!("reaction '{id}' references unknown agent '{agent}'");
+                }
+                if check.is_some() && bytecode.version < CHECK_BYTECODE {
+                    bail!(
+                        "reaction '{id}' has a check, which needs bytecode version {CHECK_BYTECODE}"
+                    );
                 }
                 if let Some(command) = check {
                     // A body completes by returning, and a direct backend
@@ -11870,9 +11879,9 @@ mod tests {
 
     #[test]
     fn a_check_is_a_task_clause_the_vm_verifies() {
-        let task = |agent: &str, backend: &str, body: &str, check: &str| {
+        let versioned = |version: u32, agent: &str, backend: &str, body: &str, check: &str| {
             serde_json::from_str::<Bytecode>(&format!(
-                r#"{{"version":1,"team":"Desk","instructions":[
+                r#"{{"version":{version},"team":"Desk","instructions":[
                   {{"op":"begin_plan","team":"Desk"}},
                   {{"op":"spawn_agent","name":"panel","backend":"{backend}"}},
                   {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
@@ -11884,6 +11893,14 @@ mod tests {
             ))
             .unwrap()
         };
+        let task = |agent: &str, backend: &str, body: &str, check: &str| {
+            versioned(CHECK_BYTECODE, agent, backend, body, check)
+        };
+        // An older runtime would drop the check, so older bytecode may not carry one.
+        let error = verify(&versioned(3, "panel", "Web", r#""prompt":"p""#, "true"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs bytecode version 4"), "{error}");
         let state = verify(&task("panel", "Web", r#""prompt":"p""#, "true")).unwrap();
         assert_eq!(state.reactions["reaction.0"].check.as_deref(), Some("true"));
         // An invalid runtime root proves refusal happens before launch can

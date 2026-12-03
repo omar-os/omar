@@ -46,11 +46,13 @@ test('unsupported or ambiguous source remains for the source editor', () => {
 });
 
 test('a completion check after the prompt is neither the prompt nor lost by an edit', () => {
- const checked = program.replace('"Inspect $(plan)."', '"Inspect $(plan)." check "bash ok.sh"');
+ // `//` and quotes inside the block are bash, not comments or prompts.
+ const block = '{=bash\n    curl -fsS http://localhost/ok | grep -q "ok"\n=}';
+ const checked = program.replace('"Inspect $(plan)."', `"Inspect $(plan)." check ${block}`);
  const step = locateStep(checked, snapshot, snapshot.reactions[1]);
  assert.equal(step.prompt, 'Inspect $(plan).');
  const changed = replaceStep(checked, step, { backend:'Codex', prompt:'Look again', triggers:['plan'], contract:'critique' });
- assert.match(changed, /"Look again" check "bash ok\.sh"/);
+ assert.ok(changed.includes(`"Look again" check ${block}`), changed);
 });
 
 test('a check_completed event sets the latest check on its reaction', () => {

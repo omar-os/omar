@@ -51,9 +51,10 @@ task        = "task", identifier, "(", [ triggers ], ")",
               "->", effects, string, [ deadline ], [ check ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
-code-body   = "{=", rust, "=}" ;
+code-body   = "{=", [ "rust" ], rust, "=}" ;
+bash-block  = "{=bash", bash, "=}" ;
 deadline    = "within", "(", duration, ")", [ code-body ] ;
-check       = "check", string ;
+check       = "check", bash-block ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
@@ -79,6 +80,13 @@ with the code around it, and means the text without that indentation: a line
 break straight after the opening quotes and a blank last line before the
 closing ones are dropped, and so is the leading whitespace every non-blank
 line shares. It goes wherever a string does, a prompt included.
+
+A code block is `{= … =}`. A language name may follow `{=` with no space, then
+a space or line break, as a Markdown fence names its language: `rust`, the
+default, or `bash`. Any other name is a compile error, so a typo cannot run as
+Rust. Reaction bodies and deadline handlers are Rust; a `check` is bash. A bash
+block is read verbatim up to the first `=}`, and loses the indentation its lines
+share as a `"""` string does.
 
 ### 2.1 Teams, agents and main
 
@@ -476,13 +484,16 @@ Without a handler, what expiry does is read off the effect contract:
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
 
-A task may end with `check "command"`, after its prompt: a shell command its
-completion must pass (§4.2). A command must not be empty, and a code reaction
-has no completion to check, so it takes none. `check` stays an ordinary port
-name; only a string after it makes the clause.
+A task may end with `check {=bash … =}`, after its prompt and deadline: a bash
+script its completion must pass (§4.2). A script must not be empty, and a code
+reaction has no completion to check, so it takes none. `check` stays an
+ordinary port name; only a block after it makes the clause.
 
 ```
-task coder(job) -> impl within(2h) "Implement the job." check "bash delivery_check.sh"
+task coder(job) -> impl "Implement the job." within(2h) check {=bash
+    npm ci
+    cargo test --quiet
+=}
 ```
 
 ### 2.5 Durations
@@ -695,12 +706,12 @@ what it missed. A panel answering for a `web` agent completes through the same
 check.
 
 A task with a `check` has one more step. After the contract holds,
-`omar_complete` runs the command with `sh -c`, in the instance workspace the
-agent works in. A check runs with the worker's environment plus `OMAR_*`
+`omar_complete` runs the script with `bash -euo pipefail -c`, so a failing line
+fails it, in the instance workspace the agent works in. A check runs with the worker's environment plus `OMAR_*`
 (`OMAR_WORKTREE`, `OMAR_TEMP`, `OMAR_TASK_ID`, `OMAR_REACTION` and `OMAR_EFFECTS`,
 the path of a JSON file mapping each port written so far to its value). Stdin is empty. Exit 0 accepts the completion and
 releases the writes as above. Any other exit refuses it: `omar_complete` returns
-an error holding the command's stdout and stderr (the last 16 KiB), the
+an error holding the script's stdout and stderr (the last 16 KiB), the
 invocation stays open, and the writes stay private and may be changed. The agent
 fixes the cause and calls `omar_complete` again, which runs the check again, in
 the same turn. While the check runs, `omar_set_port` is rejected.
@@ -880,9 +891,10 @@ The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
 
-A program with a deadline handler is bytecode version 3, for the same reason
-as below: an older runtime would drop the handler and fail or skip a tag the
-program said to handle. Otherwise, a program with an agent lifetime is
+A program with a completion check is bytecode version 4, and otherwise one
+with a deadline handler is version 3, for the same reason as below: an older
+runtime would drop the check and accept a completion the program refuses, or
+drop the handler and fail or skip a tag the program said to handle. Otherwise, a program with an agent lifetime is
 bytecode version 2; every other program, and every plan that produces one,
 stays version 1, byte for byte. A version 1
 runtime does not know `lifetime` and would read it as absent, keeping the
@@ -899,10 +911,8 @@ op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handl
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
 declares no deadline. `deadline_handler` is the handler's Rust, omitted when
-there is none; a reaction with one also has a `within`.
-`check` is the task's check command, and is omitted
-when it has none, so a program without checks compiles to the same bytes as
-before.
+there is none; a reaction with one also has a `within`. `check` is the task's
+bash script, dedented, omitted when it has none.
 
 The VM verifies the complete plan before performing effects. Unknown
 instructions, invalid references, invalid types, or inconsistent contracts are

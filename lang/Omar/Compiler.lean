@@ -17,6 +17,9 @@ inductive Token where
   /-- A `{= ... =}` body, captured as raw source. Rust is lexed by rustc, not
       here, so nothing inside is interpreted. -/
   | code : String -> Token
+  /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
+      indentation its lines share. Only a task's `check` takes one. -/
+  | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
   deriving Repr, BEq
@@ -144,6 +147,13 @@ private partial def readCode (acc : List Char) :
       | none => readCode ('r' :: acc) rest
   | c :: rest => readCode (c :: acc) rest
 
+/-- A shell block, read verbatim up to the first `=}`: shell has no Rust
+    strings or comments, and `//` in a URL starts none. -/
+private partial def readShell (acc : List Char) : List Char -> Except String (String × List Char)
+  | [] => throw "unterminated code block"
+  | '=' :: '}' :: rest => pure (String.ofList acc.reverse, rest)
+  | c :: rest => readShell (c :: acc) rest
+
 private partial def readLineComment (acc : List Char) :
     List Char -> Except String (String × List Char)
   | [] => throw "unterminated code block"
@@ -237,9 +247,21 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
+  -- A language name may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Untagged is Rust.
   | '{' :: '=' :: rest => do
-      let (raw, tail) ← readCode [] rest
-      pure (Token.code raw :: (← lexChars tail))
+      let (name, afterName) := takeWhile isWordRest rest
+      let tagged := match name, afterName with
+        | c :: _, next :: _ => isWordStart c && next.isWhitespace
+        | _, _ => false
+      match (if tagged then some (String.ofList name) else none) with
+      | some "bash" =>
+          let (raw, tail) ← readShell [] afterName
+          pure (Token.shell (dedent raw) :: (← lexChars tail))
+      | some "rust" | none =>
+          let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+          pure (Token.code raw :: (← lexChars tail))
+      | some other => throw s!"unknown code language '{other}'; expected bash or rust"
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))
@@ -637,6 +659,7 @@ private def tokenSource : Token -> String
   | .sym value => value
   | .text _ => "<prompt>"
   | .code _ => "<code>"
+  | .shell _ => "<code>"
 
 private def productionTargets (tokens : List Token) : Array String :=
   -- Keep only words which occur at the start of an atom. Literals always
@@ -672,6 +695,7 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
@@ -686,6 +710,7 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` runs bash"
       | _ => pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
@@ -837,15 +862,19 @@ private partial def parseDeclarations
       -- its reaction body, so a handler can follow it in turn. Without one,
       -- expiry is read off the contract.
       let ((within, handler), rest) ← deadlineClause rest
-      -- `check "cmd"` comes last, after the deadline and its handler. `check ->
-      -- x` is still a connection from a port of that name, so only a string
-      -- makes it a clause.
+      -- `check {=bash ... =}` comes last, after the deadline and its handler.
+      -- `check -> x` is still a connection from a port of that name, so only
+      -- a block makes it a clause.
       let (check, rest) ← match rest with
-        | Token.word "check" :: Token.text command :: tail =>
-            if command.trimAscii.isEmpty then
-              throw "the task's check command is empty"
+        | Token.word "check" :: Token.shell script :: tail =>
+            if script.trimAscii.isEmpty then
+              throw "the task's check is empty"
             else
-              pure (some command, tail)
+              pure (some script, tail)
+        | Token.word "check" :: Token.code _ :: _ =>
+            throw "a check runs bash: write `check {=bash ... =}`"
+        | Token.word "check" :: Token.text _ :: _ =>
+            throw "a check is a bash block, not a string: write `check {=bash ... =}`"
         | _ => pure (none, rest)
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
@@ -867,7 +896,7 @@ private partial def parseDeclarations
       -- body is killed unwritten, and its handler, or the contract, decides.
       let ((within, handler), rest) ← deadlineClause rest
       -- A body completes by returning; there is no `omar_complete` to check.
-      if let Token.word "check" :: Token.text _ :: _ := rest then
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
         throw "a check applies to a task, not a code reaction: a body completes by returning"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
@@ -1450,9 +1479,12 @@ def instructionTexts (program : Program) : Array String :=
     with one is refused by a runtime that would otherwise drop the `lifetime`
     it does not know and keep the conversation the program said to throw
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
-    dropped one would fail or skip a tag the program said to handle. -/
+    dropped one would fail or skip a tag the program said to handle. Version 4
+    adds completion checks: a runtime that dropped one would accept a
+    completion the program said to refuse. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.reactions.any (·.handler.isSome) then 3
+  if program.reactions.any (·.check.isSome) then 4
+  else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
 private def renderBytecode (version : Nat) (team : String) (instructions : Array String) : String :=

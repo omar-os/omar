@@ -402,7 +402,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/ci/completion_check_stub.omar --input run.request=go \
-            --timeout-seconds 30 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
 
