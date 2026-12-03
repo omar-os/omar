@@ -81,12 +81,13 @@ break straight after the opening quotes and a blank last line before the
 closing ones are dropped, and so is the leading whitespace every non-blank
 line shares. It goes wherever a string does, a prompt included.
 
-A code block is `{= … =}`. A language name may follow `{=` with no space, then
-a space or line break, as a Markdown fence names its language: `rust`, the
-default, or `bash`. Any other name is a compile error, so a typo cannot run as
-Rust. Reaction bodies and deadline handlers are Rust; a `check` is bash. A bash
-block is read verbatim up to the first `=}`, and loses the indentation its lines
-share as a `"""` string does.
+A code block is `{= … =}`. `rust` or `bash` may follow `{=` with no space, then
+a space or line break, as a Markdown fence names its language. `rust` is the
+default; those two are the only names, and anything else after `{=` is Rust
+code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
+`check` is bash, so a misspelled tag on one is rejected there. A bash block is
+read verbatim up to the first `=}`, and loses the indentation its lines share as
+a `"""` string does.
 
 ### 2.1 Teams, agents and main
 
@@ -718,14 +719,17 @@ releases the writes as above. Any other exit refuses it: `omar_complete` returns
 an error holding the script's stdout and stderr (the last 16 KiB), the
 invocation stays open, and the writes stay private and may be changed. The agent
 fixes the cause and calls `omar_complete` again, which runs the check again, in
-the same turn. While the check runs, `omar_set_port` is rejected.
+the same turn. While the check runs, `omar_set_port` is rejected. The check has
+write access to the worktree and is not sandboxed: what it writes (`node_modules`
+from `npm ci`, build output) stays in the workspace whether it passes or
+refuses, is visible to later reactions, and is captured by workspace snapshots.
 
 The check is bounded by the task's deadline (§2.4). One still running then is
 killed and refuses, and the invocation expires like any other. The command's
 whole process group is killed however it ends. Each run's start, end, exit code
 and output are recorded in the run's `checks.jsonl` and published on the
 diagram stream. The check refines when a completion is accepted and never what
-it releases, so §8 is unchanged. An agent that answers without calling
+it releases to ports, so §8 is unchanged. An agent that answers without calling
 `omar_complete` (a direct backend) cannot have a check, and the VM rejects one.
 
 The topology runner owns invocation records in memory. Topology-scoped MCP

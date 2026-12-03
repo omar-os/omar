@@ -247,21 +247,22 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
-  -- A language name may follow `{=` with no space, then a space or line
-  -- break, as a Markdown fence names its language. Untagged is Rust.
+  -- `bash` or `rust` may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Anything else after `{=` is
+  -- Rust code (`{=let x = 1; =}`), so it stays untagged. A misspelled tag on a
+  -- check is Rust and fails there, since a check needs bash.
   | '{' :: '=' :: rest => do
       let (name, afterName) := takeWhile isWordRest rest
-      let tagged := match name, afterName with
-        | c :: _, next :: _ => isWordStart c && next.isWhitespace
-        | _, _ => false
-      match (if tagged then some (String.ofList name) else none) with
-      | some "bash" =>
-          let (raw, tail) ← readShell [] afterName
-          pure (Token.shell (dedent raw) :: (← lexChars tail))
-      | some "rust" | none =>
-          let (raw, tail) ← readCode [] (if tagged then afterName else rest)
-          pure (Token.code raw :: (← lexChars tail))
-      | some other => throw s!"unknown code language '{other}'; expected bash or rust"
+      let tagged := ["bash", "rust"].contains (String.ofList name) &&
+        match afterName with
+        | next :: _ => next.isWhitespace
+        | [] => false
+      if tagged && String.ofList name == "bash" then
+        let (raw, tail) ← readShell [] afterName
+        pure (Token.shell (dedent raw) :: (← lexChars tail))
+      else
+        let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+        pure (Token.code raw :: (← lexChars tail))
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))

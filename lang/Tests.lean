@@ -620,8 +620,19 @@ def testCheck : IO Unit := do
   testRejection "quoted check" (team "check \"true\"") "not a string"
   testRejection "Rust check" (team "check {= true =}") "a check runs bash"
   testRejection "tagged Rust check" (team "check {=rust true =}") "a check runs bash"
-  testRejection "unknown language" (team "check {=python print(1) =}")
-    "unknown code language 'python'; expected bash or rust"
+  -- Only `bash` and `rust` are tags: any other word after `{=` is Rust code.
+  testRejection "misspelled check tag" (team "check {=bsah true =}") "a check runs bash"
+  testRejection "python check" (team "check {=python print(1) =}") "a check runs bash"
+  match lex "team T { input a : int output b : int
+      reaction(a) -> b {=let x = 1; out.b = Some(x); =} } main { t = T() }" >>= parse "T" with
+  | .ok program => assertEqual "Rust body led by let" program.reactions.size 1
+  | .error message => throw (IO.userError s!"Rust body led by let: {message}")
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" within(2h) {=res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "handler led by an identifier" (program.reactions.any (·.handler.isSome)) true
+  | .error message => throw (IO.userError s!"handler led by an identifier: {message}")
   testRejection "check on a code reaction"
     "team T { input a : int output b : int reaction(a) -> b {= out.b = 1; =} check {=bash true =} }
      main { t = T() }" "a check applies to a task"
