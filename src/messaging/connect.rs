@@ -119,7 +119,9 @@ fn configure_discord(value: &mut Value, mut ask: impl FnMut(&str) -> Result<Stri
         && server["channels"].as_array().is_some_and(|ids| {
             !ids.is_empty() && ids.iter().all(|v| v.as_str().is_some_and(numeric))
         });
-    if complete || (server.is_null() && candidate["discordServerSetupComplete"] == true) {
+    if (complete && server.get("allowedRoles").is_some())
+        || (server.is_null() && candidate["discordServerSetupComplete"] == true)
+    {
         return Ok(());
     }
     if server.is_null() {
@@ -171,26 +173,34 @@ fn configure_discord(value: &mut Value, mut ask: impl FnMut(&str) -> Result<Stri
         );
         candidate["discordServer"]["channels"] = json!(channels);
     }
-    let mut users = candidate["allowedUsers"]
-        .as_array()
-        .context("Missing approved users")?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .context("Invalid approved user ID")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let extra = parse_ids(&ask(&format!(
-        "Additional approved user IDs (comma-separated; Enter keeps {})",
-        users.join(", ")
-    ))?)?;
-    for user in extra {
-        if !users.contains(&user) {
-            users.push(user);
+    if !complete {
+        let mut users = candidate["allowedUsers"]
+            .as_array()
+            .context("Missing approved users")?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .context("Invalid approved user ID")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let extra = parse_ids(&ask(&format!(
+            "Additional approved user IDs (comma-separated; Enter keeps {})",
+            users.join(", ")
+        ))?)?;
+        for user in extra {
+            if !users.contains(&user) {
+                users.push(user);
+            }
         }
+        candidate["allowedUsers"] = json!(users);
     }
-    candidate["allowedUsers"] = json!(users);
+    if candidate["discordServer"].get("allowedRoles").is_none() {
+        let roles = parse_ids(&ask(
+            "Required server role IDs (comma-separated; Enter keeps access by user ID only)",
+        )?)?;
+        candidate["discordServer"]["allowedRoles"] = json!(roles);
+    }
     candidate["discordServerSetupComplete"] = json!(true);
     let mut config: Config = serde_json::from_value(candidate.clone())?;
     config.validate()?;

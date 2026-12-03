@@ -799,6 +799,7 @@ fn server_router(api: DiscordApi) -> server::ServerRouter {
         config: crate::messaging::config::DiscordServer {
             guild_id: "111".into(),
             channels: vec!["456".into()],
+            allowed_roles: Vec::new(),
         },
         users: vec!["123".into(), "124".into()],
         bot: "999".into(),
@@ -1178,4 +1179,101 @@ async fn server_events_take_turns_in_dispatch_order_even_when_routing_is_slower(
         "the Run click overtook the earlier message: {:?}",
         replies.iter().map(|(_, r)| &r.text).collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for kind in [0, 2, 3] {
+        for (status, member, allowed) in [
+            ("200 OK", json!({"user":{"id":"123"},"roles":["777"]}), true),
+            // The event still has the role, but it was removed before its turn.
+            ("200 OK", json!({"user":{"id":"123"},"roles":[]}), false),
+            (
+                "200 OK",
+                json!({"user":{"id":"124"},"roles":["777"]}),
+                false,
+            ),
+            ("403 Forbidden", json!({"message":"denied"}), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut api = DiscordApi::new("fixture".into()).unwrap();
+            api.base = format!("http://{}", listener.local_addr().unwrap());
+            let http = tokio::spawn(async move {
+                for (path, status, body) in [
+                    (
+                        "/channels/789",
+                        "200 OK",
+                        json!({"id":"789","guild_id":"111","parent_id":"456","type":11}),
+                    ),
+                    ("/guilds/111/members/123", status, member),
+                ] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                    loop {
+                        line.clear();
+                        stream.read_line(&mut line).await.unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let body = body.to_string();
+                    stream.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let mut router = server_router(api);
+            // Even an ID-approved DM user must retain the required server role.
+            assert!(router.users.contains(&"123".into()));
+            router.config.allowed_roles = vec!["777".into()];
+            let mut e = match kind {
+                0 => event("<@999> hello"),
+                2 => slash_event("list"),
+                _ => {
+                    json!({"id":"1003","type":3,"application_id":"999","data":{"component_type":2,"custom_id":format!("omar:approve:{}",uuid::Uuid::new_v4())},"message":{"id":"1001","author":{"id":"999"}}})
+                }
+            };
+            e["guild_id"] = json!("111");
+            e["channel_id"] = json!("789");
+            e["member"] = json!({"user":{"id":"123"},"roles":["777"]});
+            let result = router.route(&e, kind != 0).await;
+            if allowed {
+                let m = result.unwrap().unwrap();
+                assert_eq!(m.server_context.unwrap().roles, vec!["777"]);
+            } else if status == "200 OK" {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err());
+            }
+            http.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_role_does_not_bypass_channel_permissions_or_require_an_extra_lookup_for_id_grants() {
+    let (api, http) = fixture_http(
+        "200 OK",
+        json!({"id":"789","guild_id":"111","parent_id":"000","type":11}),
+    )
+    .await;
+    let mut router = server_router(api);
+    router.users.clear();
+    router.config.allowed_roles = vec!["777".into()];
+    let mut e = event("<@999> hello");
+    e["guild_id"] = json!("111");
+    e["channel_id"] = json!("789");
+    e["member"] = json!({"roles":["777"]});
+    assert!(router.route(&e, false).await.unwrap().is_none());
+    http.await.unwrap();
+    // Existing ID grants still work when no roles are supplied (legacy setup).
+    let (api, http) = fixture_http(
+        "200 OK",
+        json!({"id":"789","guild_id":"111","parent_id":"456","type":11}),
+    )
+    .await;
+    assert!(server_router(api).route(&e, false).await.unwrap().is_some());
+    http.await.unwrap();
 }

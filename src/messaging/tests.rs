@@ -813,6 +813,7 @@ fn server_config() -> Config {
     c.discord_server = Some(config::DiscordServer {
         guild_id: "111".into(),
         channels: vec!["456".into()],
+        allowed_roles: Vec::new(),
     });
     c
 }
@@ -857,14 +858,21 @@ async fn server_thread_shares_context_across_people_but_not_other_threads_or_dms
 }
 #[tokio::test]
 async fn shared_thread_only_requester_can_approve_and_any_new_turn_invalidates_old_review() {
+    let mut config = server_config();
+    config.allowed_users.clear();
+    config.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let with_role = |mut message: Incoming| {
+        message.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        message
+    };
     let g = Gateway::new(
-        server_config(),
+        config,
         ReviewRuntime {
             starts: Mutex::new(vec![]),
         },
         FakeMessenger::default(),
     );
-    let m = server_message("dan", "789", "1", "Propose a workflow");
+    let m = with_role(server_message("dan", "789", "1", "Propose a workflow"));
     g.handle(m).await;
     let token = g
         .state
@@ -875,15 +883,30 @@ async fn shared_thread_only_requester_can_approve_and_any_new_turn_invalidates_o
         .next()
         .unwrap()
         .clone();
-    let mut action = server_message("ferit", "789", "2", &format!("approve {token}"));
+    let mut action = with_role(server_message(
+        "ferit",
+        "789",
+        "2",
+        &format!("approve {token}"),
+    ));
     action.plain_text = false;
     g.handle(action).await;
     assert!(g.runtime.starts.lock().unwrap().is_empty());
     assert!(g.state.lock().unwrap().pending.contains_key(&token));
-    g.handle(server_message("ferit", "789", "3", "Change the input"))
-        .await;
+    g.handle(with_role(server_message(
+        "ferit",
+        "789",
+        "3",
+        "Change the input",
+    )))
+    .await;
     assert!(!g.state.lock().unwrap().pending.contains_key(&token));
-    let mut old = server_message("dan", "789", "4", &format!("approve {token}"));
+    let mut old = with_role(server_message(
+        "dan",
+        "789",
+        "4",
+        &format!("approve {token}"),
+    ));
     old.plain_text = false;
     g.handle(old).await;
     assert!(g.runtime.starts.lock().unwrap().is_empty());
@@ -896,7 +919,12 @@ async fn shared_thread_only_requester_can_approve_and_any_new_turn_invalidates_o
         .next()
         .unwrap()
         .clone();
-    let mut approved = server_message("ferit", "789", "5", &format!("approve {fresh}"));
+    let mut approved = with_role(server_message(
+        "ferit",
+        "789",
+        "5",
+        &format!("approve {fresh}"),
+    ));
     approved.plain_text = false;
     g.handle(approved).await;
     assert_eq!(g.runtime.starts.lock().unwrap().len(), 1);
@@ -986,4 +1014,90 @@ async fn slack_shared_threads_and_approval_policy_reuse_the_same_gateway() {
         ))
         .await;
     assert_eq!(gateway.runtime.starts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn role_only_discord_config_validates_and_rejects_unsafe_role_ids() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.allowed_conversations.clear();
+    c.auto_chat = true;
+    c.runtime_url = "http://127.0.0.1:45073".into();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    assert!(c.validate().is_ok());
+    for roles in [vec![], vec!["invalid".into()], vec!["111".into()]] {
+        c.discord_server.as_mut().unwrap().allowed_roles = roles;
+        assert!(c.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_channels() {
+    let mut c = server_config();
+    c.allowed_users.clear();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    for (index, text) in ["hello", "list", "run demo", "new chat"].iter().enumerate() {
+        let mut m = server_message("role-user", "789", &index.to_string(), text);
+        m.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        m.plain_text = index == 0;
+        g.handle(m).await;
+    }
+    assert_eq!(g.runtime.starts.load(Ordering::SeqCst), 1);
+    let count = g.messenger.replies.lock().unwrap().len();
+    assert!(count >= 4);
+    for case in [
+        "missing-role",
+        "wrong-role",
+        "wrong-channel",
+        "wrong-guild",
+        "dm",
+    ] {
+        let mut m = server_message("role-user", "789", case, "hello");
+        let context = m.server_context.as_mut().unwrap();
+        context.roles = vec!["777".into()];
+        match case {
+            "missing-role" => context.roles.clear(),
+            "wrong-role" => context.roles = vec!["778".into()],
+            "wrong-channel" => context.parent_id = "000".into(),
+            "wrong-guild" => context.guild_id = "222".into(),
+            _ => {
+                m.server_context = None;
+                m.destination.conversation_id = "room".into();
+            }
+        }
+        g.handle(m).await;
+    }
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+}
+
+#[tokio::test]
+async fn required_server_roles_cannot_be_bypassed_by_dm_user_grants() {
+    let mut c = server_config();
+    c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
+    let mut g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+    g.handle(server_message("dan", "789", "no-role", "hello"))
+        .await;
+    assert!(g.messenger.replies.lock().unwrap().is_empty());
+
+    let mut m = server_message("dan", "789", "with-role", "hello");
+    m.server_context.as_mut().unwrap().roles = vec!["777".into()];
+    g.handle(m).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 1);
+
+    let mut dm = server_message("dan", "room", "dm", "hello");
+    dm.server_context = None;
+    g.handle(dm).await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 2);
+
+    // Legacy ID-only server profiles retain their existing behavior.
+    g.config
+        .discord_server
+        .as_mut()
+        .unwrap()
+        .allowed_roles
+        .clear();
+    g.handle(server_message("dan", "789", "legacy", "hello"))
+        .await;
+    assert_eq!(g.messenger.replies.lock().unwrap().len(), 3);
 }

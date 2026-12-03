@@ -28,6 +28,18 @@ pub struct Config {
 pub struct DiscordServer {
     pub guild_id: String,
     pub channels: Vec<String>,
+    /// Required for server access when nonempty; otherwise allowedUsers applies.
+    #[serde(default)]
+    pub allowed_roles: Vec<String>,
+}
+impl DiscordServer {
+    pub fn allows_member(&self, users: &[String], sender: &str, roles: &[String]) -> bool {
+        if self.allowed_roles.is_empty() {
+            users.iter().any(|user| user == sender)
+        } else {
+            self.allowed_roles.iter().any(|role| roles.contains(role))
+        }
+    }
 }
 fn is_false(value: &bool) -> bool {
     !value
@@ -69,7 +81,13 @@ impl Config {
             "Missing messaging identity"
         );
         ensure!(
-            !self.allowed_users.is_empty() && self.allowed_users.iter().all(|id| !id.is_empty()),
+            self.allowed_users.iter().all(|id| !id.is_empty())
+                && (!self.allowed_users.is_empty()
+                    || (self.platform == "discord"
+                        && self
+                            .discord_server
+                            .as_ref()
+                            .is_some_and(|s| !s.allowed_roles.is_empty()))),
             "Allowlists must contain IDs"
         );
         ensure!(
@@ -85,8 +103,9 @@ impl Config {
                 self.platform == "discord"
                     && numeric(&server.guild_id)
                     && !server.channels.is_empty()
-                    && server.channels.iter().all(|v| numeric(v)),
-                "discordServer requires a numeric guildId and approved text channel IDs"
+                    && server.channels.iter().all(|v| numeric(v))
+                    && server.allowed_roles.iter().all(|v| numeric(v) && v != &server.guild_id),
+                "discordServer requires a numeric guildId, approved text channel IDs, and numeric allowedRoles excluding @everyone"
             );
         }
         self.runtime_url = url.as_str().trim_end_matches('/').to_string();
