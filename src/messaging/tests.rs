@@ -859,11 +859,20 @@ async fn server_thread_shares_context_across_people_but_not_other_threads_or_dms
 }
 #[tokio::test]
 async fn shared_thread_only_requester_can_approve_and_any_new_turn_invalidates_old_review() {
+    for all_members in [false, true] {
+        check_requester_approval(all_members).await;
+    }
+}
+
+async fn check_requester_approval(all_members: bool) {
     let mut config = server_config();
+    config.discord_server.as_mut().unwrap().allow_all_members = all_members;
     config.allowed_users.clear();
     config.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
     let with_role = |mut message: Incoming| {
-        message.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        if !all_members {
+            message.server_context.as_mut().unwrap().roles = vec!["777".into()];
+        }
         message
     };
     let g = Gateway::new(
@@ -1140,43 +1149,4 @@ async fn all_members_is_server_only_and_switching_it_off_restores_role_rules() {
     g.handle(server_message("new-member", "789", "restricted", "hello"))
         .await;
     assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
-}
-
-#[tokio::test]
-async fn all_members_still_only_allows_the_requester_to_approve() {
-    let mut c = server_config();
-    c.allowed_users.clear();
-    c.discord_server.as_mut().unwrap().allow_all_members = true;
-    let g = Gateway::new(
-        c,
-        ReviewRuntime {
-            starts: Mutex::new(vec![]),
-        },
-        FakeMessenger::default(),
-    );
-    g.handle(server_message(
-        "requester",
-        "789",
-        "proposal",
-        "Propose a workflow",
-    ))
-    .await;
-    let token = g
-        .state
-        .lock()
-        .unwrap()
-        .pending
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
-    for (sender, event) in [("other-member", "denied"), ("requester", "accepted")] {
-        let mut action = server_message(sender, "789", event, &format!("approve {token}"));
-        action.plain_text = false;
-        g.handle(action).await;
-        assert_eq!(
-            g.runtime.starts.lock().unwrap().len(),
-            usize::from(sender == "requester")
-        );
-    }
 }
