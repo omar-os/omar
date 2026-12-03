@@ -8179,7 +8179,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(4, r#","within":1"#).is_err());
+        assert!(program(CHECK_BYTECODE + 1, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -11866,7 +11866,7 @@ mod tests {
         let registry = InvocationRegistry::default();
         let (_completion, _runs) = checked(
             &registry,
-            "yes 0123456789 | head -c 100000; echo; echo FINAL LINE; exit 1",
+            "head -c 100000 </dev/zero | tr '\\0' 0; echo; echo FINAL LINE; exit 1",
             dir.path(),
             Duration::from_secs(30),
         );
@@ -12066,7 +12066,12 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(
+            CHECK_BYTECODE + 1,
+            "Claude",
+            per("tag", 1)
+        ))
+        .is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
