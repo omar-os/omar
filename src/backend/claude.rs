@@ -200,7 +200,15 @@ impl Backend for Claude {
         } else {
             ""
         };
-        format!("{no_memory}{skip_history}{command}")
+        // A prompt suggestion is one more model request after every turn,
+        // for a hint that no one reads in a worker's terminal.
+        let no_suggestions =
+            if launch.context.agent_name.is_some() || launch.context.topology.is_some() {
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "
+            } else {
+                ""
+            };
+        format!("{no_memory}{skip_history}{no_suggestions}{command}")
     }
     /// The prompt goes in by file, so it never touches argv and is unbounded;
     /// the placeholders are resolved on disk since nothing pipes it through
@@ -757,7 +765,9 @@ mod tests {
         let worker = launch(&context);
         assert!(denied(&worker).contains("Workflow"), "{worker}");
         assert!(!worker.contains("--agents"));
-        assert!(worker.starts_with("CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 claude"));
+        assert!(worker.starts_with(
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude"
+        ));
         context.agent_name = None;
         assert!(launch(&context).starts_with("claude"));
     }
@@ -837,6 +847,7 @@ mod tests {
             })
         };
         assert!(!launch(&context).contains("--session-id"));
+        assert!(launch(&context).contains("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "));
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_ORG_MEMORY"));
         context.topology = Some(TopologyMcpContext {
