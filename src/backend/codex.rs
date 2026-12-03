@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{connection, Connection, Login, SignInHome};
 use super::{detect, detect_token, Backend, Kind, Launch};
-use super::{managed, NotReady, PaneSetup, WRITE_TIMEOUT};
+use super::{managed, NotReady, PaneSetup, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use crate::manager::{
     managed_agent_command, materialize_mcp_context_file, materialize_prompt_file, omar_server_exe,
     shell_single_quote, short_protocol_dir, write_private_file, McpLaunchContext,
@@ -333,9 +333,6 @@ pub(crate) fn ensure_codex_runtime_flags(base_command: &str) -> String {
 
     command
 }
-
-/// Codex tool timeout for the omar MCP server, seconds (a day: never the binding bound).
-const MCP_TOOL_TIMEOUT_SEC: u32 = 86400;
 
 pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> {
     let server_exe = omar_server_exe()?;
@@ -839,6 +836,13 @@ mod tests {
     use crate::manager::tests::*;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
+
+    #[test]
+    fn codex_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
+        assert!(overrides.contains("mcp_servers.omar.tool_timeout_sec=86400"));
+    }
 
     #[test]
     fn codex_launch_does_not_install_untrusted_hooks() {
