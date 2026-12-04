@@ -75,7 +75,7 @@ def main():
             assert (worktree / "seed.txt").read_text() == "seeded\n"
             assert (worktree / "where.txt").read_text().strip() == str(worktree), "setup runs with a worker's environment"
             record = json.loads(next(state.glob("**/setup/s.json")).read_text())
-            assert record["exit_code"] == 0 and not record["timed_out"], record
+            assert record["exit_code"] == 0, record
 
             # Failure: the run fails with the script's output, before any launch.
             bad = run('setup {=bash echo nope >&2; exit 3 =}')

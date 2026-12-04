@@ -366,7 +366,6 @@ pub fn apply(omar_dir: &Path, ea_id: u32, to: &Bytecode, source: &Path) -> Resul
         &plan,
         &to_state,
         &runtime_dir,
-        crate::setup::TIMEOUT,
         record.sandbox_template.is_some(),
     )?;
     let result = (|| -> Result<String> {
@@ -435,7 +434,6 @@ fn carry_workspaces(
     plan: &Bytecode,
     to: &VmState,
     runtime_dir: &Path,
-    timeout: std::time::Duration,
     sandboxed: bool,
 ) -> Result<(
     BTreeMap<String, checkpoint::ArtifactRef>,
@@ -486,7 +484,6 @@ fn carry_workspaces(
                     command,
                     &workspace.worktree(omar_dir),
                     &workspace.temp(omar_dir),
-                    timeout,
                     &runtime_dir.join("setup"),
                 )?;
             }
@@ -555,7 +552,6 @@ mod tests {
                 &replacement,
                 &state,
                 &dir.path().join("runtime"),
-                std::time::Duration::from_secs(10),
                 true,
             )
             .unwrap_err()
@@ -575,7 +571,6 @@ mod tests {
             &kept,
             &state,
             &dir.path().join("runtime"),
-            std::time::Duration::from_secs(10),
             true,
         )
         .unwrap();
@@ -587,7 +582,6 @@ mod tests {
             &replacement,
             &state,
             &dir.path().join("runtime"),
-            std::time::Duration::from_secs(10),
             false,
         )
         .unwrap();

@@ -3763,6 +3763,7 @@ fn sandbox_state(state: &VmState, instance: &str) -> VmState {
     local
 }
 
+/// A setup has no time limit, so neither does the wait for a VM that runs one.
 fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
     let setup = init.resumed_from.is_none()
         && init
@@ -3770,11 +3771,11 @@ fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
             .instances
             .values()
             .any(|instance| instance.setup.is_some());
-    Duration::from_secs(180).saturating_add(if setup {
-        crate::setup::TIMEOUT
+    if setup {
+        Duration::MAX
     } else {
-        Duration::ZERO
-    })
+        Duration::from_secs(180)
+    }
 }
 
 /// Internal VM-side service. No host paths other than the two mounts are used.
@@ -3822,13 +3823,7 @@ pub fn sandbox_worker() -> Result<()> {
         let code = crate::reaction::build(&init.state, &generated)?
             .map(|code| code.with_cleanup_directory(local_root.join("reactions")));
         if init.resumed_from.is_none() {
-            run_setups(
-                &init.state,
-                &workspaces,
-                &init.root,
-                crate::setup::TIMEOUT,
-                &runtime_dir,
-            )?;
+            run_setups(&init.state, &workspaces, &init.root, &runtime_dir)?;
         }
         crate::sandbox::write_frame(
             &mut std::io::stdout(),
@@ -4607,13 +4602,7 @@ fn launch(
         // the first one starts. A resume's files are already restored. A
         // sandboxed team's setup runs in its VM, like the rest of its program.
         if resumed_from.is_none() && config.sandbox_template.is_none() {
-            run_setups(
-                &state,
-                &workspaces,
-                config.omar_dir,
-                crate::setup::TIMEOUT,
-                &runtime_dir,
-            )?;
+            run_setups(&state, &workspaces, config.omar_dir, &runtime_dir)?;
         }
         let invocation_server = InvocationServer::start()?;
         let launcher = AgentLauncher::new(
@@ -5013,7 +5002,6 @@ fn run_setups(
     state: &VmState,
     workspaces: &BTreeMap<String, crate::workspace::Workspace>,
     omar_dir: &Path,
-    timeout: Duration,
     runtime_dir: &Path,
 ) -> Result<()> {
     for (name, instance) in &state.instances {
@@ -5025,7 +5013,6 @@ fn run_setups(
             command,
             &workspace.worktree(omar_dir),
             &workspace.temp(omar_dir),
-            timeout,
             &runtime_dir.join("setup"),
         )?;
     }
@@ -10403,10 +10390,7 @@ mod tests {
             retry: Duration::from_secs(300),
             resumed_from: None,
         };
-        assert_eq!(
-            sandbox_init_timeout(&init),
-            Duration::from_secs(180) + crate::setup::TIMEOUT
-        );
+        assert_eq!(sandbox_init_timeout(&init), Duration::MAX);
         init.state.instances.get_mut("a").unwrap().setup = None;
         assert_eq!(sandbox_init_timeout(&init), Duration::from_secs(180));
     }
@@ -10432,14 +10416,7 @@ mod tests {
         let workspaces = crate::workspace::for_topology(omar_dir, 0, "setup-test", &state).unwrap();
         let error = format!(
             "{:#}",
-            run_setups(
-                &state,
-                &workspaces,
-                omar_dir,
-                Duration::from_secs(10),
-                &dir.path().join("run")
-            )
-            .unwrap_err()
+            run_setups(&state, &workspaces, omar_dir, &dir.path().join("run")).unwrap_err()
         );
         assert!(error.contains("instance 'a' exited 1"), "{error}");
         assert!(workspaces["a"].worktree(omar_dir).join("ran.txt").exists());

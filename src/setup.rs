@@ -9,25 +9,21 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// How long a setup may run before it is killed. A run has no timeout of its
-/// own to bound it, and a setup that hangs would hold every agent back.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(3600);
+use std::time::Duration;
 
 /// How much of the output's end is quoted in an error and in the record.
 const TAIL: u64 = 4096;
 
 /// Run `command` with `bash -euo pipefail -c` in `worktree`, in its own process group, with the
 /// environment a worker gets. Success is exit 0. The full combined output is
-/// `<record_dir>/<instance>.log` and a summary `<instance>.json`; a failure or
-/// a run past `timeout` is an error that carries the output's tail.
+/// `<record_dir>/<instance>.log` and a summary `<instance>.json`; a failure is
+/// an error that carries the output's tail. No time limit, like a task without
+/// `within`: the operator stops a setup that hangs by stopping the run.
 pub(crate) fn run(
     instance: &str,
     command: &str,
     worktree: &Path,
     temp: &Path,
-    timeout: Duration,
     record_dir: &Path,
 ) -> Result<()> {
     fs::create_dir_all(record_dir)?;
@@ -47,47 +43,28 @@ pub(crate) fn run(
         .stderr(log)
         .spawn()
         .with_context(|| format!("setup for instance '{instance}': cannot run bash"))?;
-    let started = Instant::now();
     // Observed without reaping, so the group id cannot be recycled before the
     // group is killed below.
-    let timed_out = loop {
-        if crate::process::child_exited(&child)?.is_some() {
-            break false;
-        }
-        if started.elapsed() >= timeout {
-            break true;
-        }
+    while crate::process::child_exited(&child)?.is_none() {
         std::thread::sleep(Duration::from_millis(10));
-    };
+    }
     // The group, not just `bash`: a setup that left a descendant running must not
-    // outlive its step. On a timeout this is also what stops it.
+    // outlive its step.
     unsafe {
         libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
     }
-    let exit = if timed_out {
-        child.wait()?;
-        None
-    } else {
-        child.wait()?.code()
-    };
+    let exit = child.wait()?.code();
     let tail = tail(&log_path);
     let summary = json!({
         "instance": instance,
         "command": command,
         "exit_code": exit,
-        "timed_out": timed_out,
         "output_tail": tail,
     });
     fs::write(
         record_dir.join(format!("{instance}.json")),
         serde_json::to_vec_pretty(&summary)?,
     )?;
-    if timed_out {
-        bail!(
-            "setup for instance '{instance}' ran past the {}s timeout and was killed: {command}\n{tail}",
-            timeout.as_secs()
-        );
-    }
     if exit != Some(0) {
         let how = exit.map_or("was killed by a signal".to_string(), |code| {
             format!("exited {code}")
@@ -131,7 +108,6 @@ mod tests {
             "pwd > where; echo \"$OMAR_WORKTREE $OMAR_TEMP $TMPDIR\" > env; echo said",
             &worktree,
             &temp,
-            Duration::from_secs(10),
             &record,
         )
         .unwrap();
@@ -162,7 +138,6 @@ mod tests {
             "echo out; echo boom >&2; exit 7",
             &worktree,
             &temp,
-            Duration::from_secs(10),
             &record,
         )
         .unwrap_err()
@@ -178,37 +153,26 @@ mod tests {
     fn a_failing_line_fails_a_multi_line_setup() {
         let (root, worktree, temp) = dirs();
         let record = root.path().join("setup");
-        let error = run(
-            "n1",
-            "false | true\ntouch after",
-            &worktree,
-            &temp,
-            Duration::from_secs(10),
-            &record,
-        )
-        .unwrap_err()
-        .to_string();
+        let error = run("n1", "false | true\ntouch after", &worktree, &temp, &record)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("exited 1"), "{error}");
         assert!(!worktree.join("after").exists());
     }
 
     #[test]
-    fn a_setup_past_the_timeout_is_killed_with_its_descendants() {
+    fn a_descendant_a_setup_leaves_running_is_killed_when_it_exits() {
         let (root, worktree, temp) = dirs();
         let record = root.path().join("setup");
-        let started = Instant::now();
-        let error = run(
+        run(
             "n1",
-            "(sleep 30; touch survived) & sleep 30",
+            "(sleep 1; touch survived) &",
             &worktree,
             &temp,
-            Duration::from_millis(300),
             &record,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("timeout"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
         assert!(!worktree.join("survived").exists());
     }
 }

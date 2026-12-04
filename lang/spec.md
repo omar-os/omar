@@ -367,10 +367,9 @@ invocation, its interpolation expands to `<absent>`.
   config) is there when the agent starts. It runs once per instance per run,
   with `bash -euo pipefail -c`, so a failing line fails it, in the instance's
   worktree, in the environment a worker gets
-  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), bounded by one hour and killed with
-  its descendants when it ends. Exit 0 continues; anything else, or the
-  timeout, fails the run before any agent launches, with the script's output
-  tail. Its output and exit are kept in the run directory's `setup/`. A team
+  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), with no time limit, and its
+  descendants are killed when it ends. Exit 0 continues; anything else fails
+  the run before any agent launches, with the script's output tail. Its output and exit are kept in the run directory's `setup/`. A team
   has at most one, and it is not empty; put every step in the one script. A
   resumed run does not rerun it, since its files are restored; an instance a
   mutation adds or replaces does run it. For a Codex agent in such an instance
