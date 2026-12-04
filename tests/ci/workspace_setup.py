@@ -99,7 +99,7 @@ def main():
                 assert launches.read_text() == ""
             print("workspace setup: ok")
         finally:
-            subprocess.run([str(BIN), "-s", "setup", "rm", "--force"], cwd=source, env=env,
+            subprocess.run([str(BIN), "down", "-s", "setup", "--force"], cwd=source, env=env,
                            capture_output=True, timeout=60)
             subprocess.run([str(BIN), "-s", "setup", "rm"], cwd=source, env=env, capture_output=True, timeout=60)
 
