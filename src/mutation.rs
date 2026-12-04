@@ -174,6 +174,7 @@ fn update_as_install(instruction: &Instruction) -> Option<(String, Instruction)>
             instance,
             within,
             deadline_handler,
+            check,
             title,
             description,
         } => Some((
@@ -189,6 +190,7 @@ fn update_as_install(instruction: &Instruction) -> Option<(String, Instruction)>
                 instance,
                 within,
                 deadline_handler,
+                check,
                 title,
                 description,
             },

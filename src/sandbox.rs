@@ -12,7 +12,19 @@ use std::time::{Duration, Instant};
 use crate::backend::Connection;
 
 pub const FRAME_LIMIT: usize = 8 * 1024 * 1024;
-pub const PROTOCOL: u32 = 2;
+/// Bump when a frame gains a field the worker must honour: the structs accept
+/// unknown fields, so an older worker would silently drop it (v2: `check`,
+/// v3: `setup`).
+pub const PROTOCOL: u32 = 3;
+
+/// Refuse a peer that speaks another protocol.
+pub fn ensure_protocol(found: Option<u64>) -> Result<()> {
+    anyhow::ensure!(
+        found == Some(PROTOCOL as u64),
+        "sandbox worker protocol mismatch; rebuild the template with this OMAR version"
+    );
+    Ok(())
+}
 
 /// The published OMAR kit (`sandbox/omar-sandbox`), used by `enabled = true`
 /// and `--sandbox` unless a run or `[sandbox].template` names another. To
@@ -1102,6 +1114,15 @@ impl Worker {
         })
     }
     pub fn request(&self, request: Value, timeout: Duration) -> Result<Value> {
+        let response = self.exchange(request, timeout)?;
+        if let Some(error) = response.get("error") {
+            bail!("sandbox worker: {error}");
+        }
+        Ok(response)
+    }
+    /// One request and its reply, an `error` reply included: a failed
+    /// invocation's reply still carries the check runs it made.
+    pub fn exchange(&self, request: Value, timeout: Duration) -> Result<Value> {
         let mut process = self
             .process
             .lock()
@@ -1124,10 +1145,7 @@ impl Worker {
         if let Some(error) = response.get("error") {
             bail!("{}", error.as_str().context("invalid sandbox error")?);
         }
-        anyhow::ensure!(
-            response.get("protocol").and_then(Value::as_u64) == Some(PROTOCOL as u64),
-            "sandbox worker protocol mismatch; rebuild the template with this OMAR version"
-        );
+        ensure_protocol(response.get("protocol").and_then(Value::as_u64))?;
         Ok(response)
     }
 }
@@ -1165,6 +1183,14 @@ mod tests {
         let data = vec![b'x'; FRAME_LIMIT + 1];
         assert!(read_frame(&mut data.as_slice()).is_err());
         assert_eq!(read_frame(&mut &b"{}\n"[..]).unwrap(), b"{}\n");
+    }
+    #[test]
+    fn a_worker_on_another_protocol_is_refused() {
+        // v1 workers ignore `check` and would accept the first completion.
+        assert!(ensure_protocol(Some(PROTOCOL as u64)).is_ok());
+        assert!(ensure_protocol(Some(1)).is_err());
+        assert!(ensure_protocol(Some(PROTOCOL as u64 + 1)).is_err());
+        assert!(ensure_protocol(None).is_err());
     }
     #[test]
     fn paths_are_remapped_only_to_the_owning_workspace() {

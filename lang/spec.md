@@ -49,12 +49,13 @@ qualified   = identifier, ".", identifier ;
 
 setup       = "setup", bash-block ;
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, string, [ deadline ] ;
+              "->", effects, string, [ check ], [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
 code-body   = "{=", [ "rust" ], rust, "=}" ;
 bash-block  = "{=bash", bash, "=}" ;
 deadline    = "within", "(", duration, ")", [ code-body ] ;
+check       = "check", bash-block ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
@@ -85,10 +86,10 @@ A code block is `{= … =}`. `rust` or `bash` may follow `{=` with no space, the
 a space or line break, as a Markdown fence names its language. `rust` is the
 default; those two are the only names, and anything else after `{=` is Rust
 code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
-`setup` is bash, so a misspelled tag on one is rejected there. A bash block is
-read verbatim up to the first `=}`, so a script cannot contain one (write
-`${x:-}`, not `${x:=}`). It loses the indentation its lines share, as a `"""`
-string does, and its trailing whitespace.
+`check` and a `setup` are bash, so a misspelled tag on one is rejected there.
+A bash block is read verbatim up to the first `=}`, so a script cannot contain
+one (write `${x:-}`, not `${x:=}`). It loses the indentation its lines share,
+as a `"""` string does, and its trailing whitespace.
 
 ### 2.1 Teams, agents and main
 
@@ -463,8 +464,9 @@ stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-`within` follows the prompt or body, and a deadline handler may follow it, as
-in Lingua Franca:
+`within` follows the prompt or body (and a task's `check`), and a deadline
+handler may follow it, as in Lingua Franca, where the deadline is a reaction's
+last clause:
 
 ```
 task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
@@ -497,6 +499,21 @@ Without a handler, what expiry does is read off the effect contract:
 
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
+
+A task may have `check {=bash … =}` after its prompt, before any `within`: a
+bash script its completion must pass (§4.2), bounded by that deadline. A script
+must not be empty, and a code reaction has no completion to check, so it takes
+none. `check` stays an ordinary port name; only a block after it makes the
+clause.
+
+```
+task coder(job) -> impl "Implement the job."
+    check {=bash
+        npm ci
+        cargo test --quiet
+    =}
+    within(2h)
+```
 
 ### 2.5 Durations
 
@@ -655,7 +672,7 @@ scoped MCP tools:
 ```text
 omar_set_port(task_id, port, value)
 omar_set_state(task_id, name, value)
-omar_complete(task_id, keep?)
+omar_complete(task_id, effects?, keep?)
 omar_pending()
 ```
 
@@ -691,6 +708,11 @@ port snapshot against the contract, and commits state writes with the effects;
 an invocation that expires or fails commits neither. Calls after completion are
 rejected.
 
+`omar_complete` may carry the effects itself: `effects` maps port names to
+values, each set as `omar_set_port` sets it, before the completion is checked.
+One call then finishes a task. A refused value ends the call there, with
+nothing completed, so the agent reads the refusal and sends it again.
+
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
 The contexts the agent shares (§2.2) are on their own line instead, and left
@@ -706,6 +728,34 @@ else in `keep` is refused too. A refusal is the tool's error, not the run's:
 the invocation stays open, and the agent completes it once it has set or kept
 what it missed. A panel answering for a `web` agent completes through the same
 check.
+
+A task with a `check` has one more step. After the contract holds,
+`omar_complete` runs the script with `bash -euo pipefail -c`, so a failing line
+fails it, in the instance workspace the agent works in. A check runs with the
+worker's environment plus `OMAR_*` (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`,
+`OMAR_TASK_ID`, `OMAR_REACTION` and `OMAR_EFFECTS`, the path of a JSON file
+mapping each port written so far to its value; state is not a port). Stdin is
+empty. Exit 0 accepts the completion and releases the writes as above. Any
+other exit refuses it: `omar_complete` returns an error holding the script's
+stdout and stderr (the last 16 KiB), the invocation stays open, and the writes
+stay private and may be changed. The agent fixes the cause and calls
+`omar_complete` again, which runs the check again, in the same turn. While the
+check runs, `omar_set_port` is rejected, and the agent counts as having
+answered: it gets no reminder and is not restarted. The writes released are the
+ones the check judged.
+
+A check runs in the agent's workspace, not a copy: what it writes
+(`node_modules` from `npm ci`, build output) stays there whether it passes or
+refuses, is visible to later reactions, and is captured by workspace snapshots.
+
+The check is bounded by the task's deadline (§2.4), measured from where the
+task's own wait starts. One still running then is killed and refuses, saying
+the task expired, and the invocation expires like any other. The script's whole
+process group is killed however it ends. Each run's start, end, exit code,
+output and tag are recorded in the run's `checks.jsonl` and published on the
+diagram stream. The check refines when a completion is accepted and never what
+it releases to ports, so §8 is unchanged. An agent that answers without calling
+`omar_complete` (a direct backend) cannot have a check, and the VM rejects one.
 
 The topology runner owns invocation records in memory. Topology-scoped MCP
 processes send authenticated commands to the runner over a loopback connection.
@@ -821,7 +871,7 @@ DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
 DECLARE_PARAM name type value
 CONNECT_PORTS source target [delay]
-INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
+INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 
 COMMIT_PLAN
 ```
@@ -843,7 +893,7 @@ KILL_AGENT name
 REMOVE_INSTANCE name
 REMOVE_TYPE name
 
-UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
+UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 ```
 
 Removals run in the reverse of declaration order. A changed declaration other
@@ -874,9 +924,12 @@ The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
 
-A program with a deadline handler is bytecode version 3, for the same reason
-as below: an older runtime would drop the handler and fail or skip a tag the
-program said to handle. Otherwise, a program with an agent lifetime is
+A program with a team setup is bytecode version 5, otherwise one with a
+completion check is version 4, and otherwise one with a deadline handler is
+version 3, for the same reason as below: an older runtime would drop the setup
+and launch agents into a workspace the program said to prepare first, drop the
+check and accept a completion the program refuses, or drop the handler and
+fail or skip a tag the program said to handle. Otherwise, a program with an agent lifetime is
 bytecode version 2; every other program, and every plan that produces one,
 stays version 1, byte for byte. A version 1
 runtime does not know `lifetime` and would read it as absent, keeping the
@@ -887,7 +940,7 @@ rejected for the same reason.
 Reaction fields are ordered:
 
 ```text
-op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler
+op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler, check
 ```
 
 `declare_instance` is `op, name, parent, team, setup`; `setup` is the team's
@@ -895,7 +948,8 @@ bash script, dedented, and is omitted when it declares none.
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
 declares no deadline. `deadline_handler` is the handler's Rust, omitted when
-there is none; a reaction with one also has a `within`.
+there is none; a reaction with one also has a `within`. `check` is the task's
+bash script, dedented, omitted when it has none.
 
 The VM verifies the complete plan before performing effects. Unknown
 instructions, invalid references, invalid types, or inconsistent contracts are

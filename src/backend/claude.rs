@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{connection, Connection, Login};
-use super::{delivery_failed, NotReady, PaneSetup, Target, WRITE_TIMEOUT};
+use super::{delivery_failed, NotReady, PaneSetup, Target, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use super::{detect, detect_token, Backend, Kind, Launch};
 use crate::manager::{
     actor_file, backend_native_disallowed_tools_csv, materialize_mcp_context_file, mcp_ea_dir,
@@ -364,12 +364,14 @@ fn omar_agent_flag(context: &McpLaunchContext) -> Option<String> {
 /// Keep caller-supplied settings intact. The durable scheduler and MCP
 /// projections still supervise sessions whose custom settings own their hooks.
 pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext) -> String {
-    if context.topology.is_some()
-        || command
-            .split_whitespace()
-            .any(|t| t == "--settings" || t.starts_with("--settings="))
+    if command
+        .split_whitespace()
+        .any(|t| t == "--settings" || t.starts_with("--settings="))
     {
         return command.to_owned();
+    }
+    if context.topology.is_some() {
+        return with_completion_hook(command);
     }
     let Some(context_file) = materialize_mcp_context_file(context) else {
         return command.to_owned();
@@ -394,6 +396,27 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     )
 }
 
+/// A topology agent's task is over once OMAR accepts its completion, so its
+/// turn ends there. Left to run on, the model is called once more, to write a
+/// closing line nobody reads. Claude Code runs PostToolUse only after a call
+/// that succeeded: a refused completion leaves the turn open to correct it.
+fn with_completion_hook(command: &str) -> String {
+    let Some(exe) = omar_server_exe() else {
+        return command.to_owned();
+    };
+    let end = format!(
+        "{} claude-hook task-complete",
+        shell_single_quote(&exe.display().to_string())
+    );
+    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
+    }});
+    format!(
+        "{command} --settings {}",
+        shell_single_quote(&settings.to_string())
+    )
+}
+
 pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Option<PathBuf> {
     let server_exe = omar_server_exe()?;
     let context_file = materialize_mcp_context_file(context)?;
@@ -403,6 +426,9 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 "type": "stdio",
                 "command": server_exe,
                 "args": ["mcp-server", "--context-file", context_file],
+                // Per-server tool-call timeout in ms; overrides
+                // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
+                "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
             }
         }
     });
@@ -719,6 +745,18 @@ mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
+    /// omar_complete waits on a task's check; Claude's per-server timeout
+    /// (ms) must outlast it, whatever MCP_TOOL_TIMEOUT the operator set.
+    #[test]
+    fn the_omar_server_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::manager::tests::test_mcp_context(dir.path());
+        let path = materialize_claude_mcp_config(&context).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["omar"]["timeout"], 86_400_000);
+    }
+
     #[test]
     fn only_the_ea_runs_workflows_and_routes_agents_to_a_held_omar_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -890,7 +928,19 @@ mod tests {
             token: "t".into(),
             attempt: None,
         });
-        assert_eq!(with_coordination_hooks("claude", &topology), "claude");
+        assert_eq!(with_coordination_hooks(custom, &topology), custom);
+        let task = with_coordination_hooks("claude", &topology);
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            assert!(!task.contains(event), "{task}");
+        }
+        // What a topology agent gets instead ends its turn at an accepted completion.
+        assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
+        assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
+        assert!(
+            task.contains(r#""matcher":"mcp__omar__omar_complete""#),
+            "{task}"
+        );
+        assert!(task.contains("claude-hook task-complete"), "{task}");
     }
 
     #[test]
