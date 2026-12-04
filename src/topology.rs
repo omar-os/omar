@@ -2185,11 +2185,30 @@ pub(crate) fn mcp_set_state(context: &TopologyMcpContext, arguments: Value) -> R
     )
 }
 
-pub(crate) fn mcp_complete(context: &TopologyMcpContext, arguments: Value) -> Result<Value> {
-    send_invocation_command(
-        context,
-        InvocationCommand::Complete(serde_json::from_value(arguments)?),
-    )
+/// `effects` sets each port as `omar_set_port` does, then completes. A refused
+/// value ends the call there, so nothing is completed and the agent reads why
+/// in the same answer: sent as two calls in one step, the completion would go
+/// through without the effect.
+pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -> Result<Value> {
+    let effects = arguments
+        .as_object_mut()
+        .and_then(|arguments| arguments.remove("effects"))
+        .filter(|effects| !effects.is_null());
+    let complete: CompleteArgs = serde_json::from_value(arguments)?;
+    if let Some(effects) = effects {
+        let effects: BTreeMap<String, Value> =
+            serde_json::from_value(effects).context("effects maps each port to its value")?;
+        for (port, value) in effects {
+            let write = SetPortArgs {
+                task_id: complete.task_id,
+                port,
+                value,
+            };
+            send_invocation_command(context, InvocationCommand::SetPort(write))
+                .map_err(|error| anyhow::anyhow!("not complete: {error:#}"))?;
+        }
+    }
+    send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
 /// What this agent owes right now, for a panel to draw.
@@ -6700,7 +6719,7 @@ fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<Str
         " Each context above is a note your team keeps between its tasks: before omar_complete, set it to its full updated text with omar_set_state, or pass it in omar_complete's keep list if nothing changed."
     };
     Ok(format!(
-        "{header}\n{described}{rendered}\n\nUse omar_set_port for each effect you choose, then call omar_complete exactly once. Pass the integer task_id above to both tools. For a signal effect, set its value to null.{state_note}{context_note} Do not address another agent directly."
+        "{header}\n{described}{rendered}\n\nCall omar_complete exactly once, with the effects you choose: omar_complete(task_id, effects: {{\"port\": value}}). Pass the integer task_id above. For a signal effect, set its value to null.{state_note}{context_note} Do not address another agent directly."
     ))
 }
 
@@ -7567,7 +7586,7 @@ mod tests {
         assert!(!message.contains("types:"), "{message}");
         assert!(
             message.contains(
-                "effects: {\"memo\":\"string\"}\ncontract: out\n\nDecide.\n\nUse omar_set_port"
+                "effects: {\"memo\":\"string\"}\ncontract: out\n\nDecide.\n\nCall omar_complete exactly once, with the effects you choose: omar_complete(task_id, effects: {\"port\": value})."
             ),
             "{message}"
         );
@@ -10355,6 +10374,54 @@ mod tests {
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["opinion"], json!("second"));
         server.registry.remove(&1);
+    }
+
+    /// One call carries the effects and the completion. A refused value stops
+    /// it before the completion, so the agent reads why and sends it again.
+    #[test]
+    fn a_completion_carries_its_effects_and_a_refused_one_completes_nothing() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            attempt: None,
+        };
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 5,
+                team: "Recovery".into(),
+                agent: "worker".into(),
+                reaction: "reaction.0".into(),
+                contract: "count ?".into(),
+                allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // The effect is optional: the completion alone would go through.
+        let error = mcp_complete(
+            &context,
+            json!({"task_id": 5, "effects": {"count": "seven"}}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("not complete: "), "{error}");
+        assert!(error.contains("expected int"), "{error}");
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!server.registry.answered(&5));
+
+        let response =
+            mcp_complete(&context, json!({"task_id": 5, "effects": {"count": 7}})).unwrap();
+        assert_eq!(response["status"], "complete");
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(writes["count"], json!(7));
+        server.registry.remove(&5);
     }
 
     #[test]
