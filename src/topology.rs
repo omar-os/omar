@@ -265,6 +265,10 @@ pub const LIFETIME_BYTECODE: u32 = 2;
 /// tag the program said to handle.
 pub const HANDLER_BYTECODE: u32 = 3;
 
+/// The bytecode version a program with a team setup carries: an older runtime
+/// would drop the setup and launch agents into an unprepared workspace.
+pub const SETUP_BYTECODE: u32 = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
     pub backend: String,
@@ -720,7 +724,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
+    if !(1..=SETUP_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -774,6 +778,11 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 }
                 if setup.as_deref().is_some_and(|s| s.trim().is_empty()) {
                     bail!("instance '{name}' has an empty setup command");
+                }
+                if setup.is_some() && bytecode.version < SETUP_BYTECODE {
+                    bail!(
+                        "instance '{name}' has a setup, which needs bytecode version {SETUP_BYTECODE}"
+                    );
                 }
                 // A parent is declared before its children, so this also
                 // rejects a cycle: neither end could be declared first.
@@ -10350,6 +10359,9 @@ mod tests {
                 r#"{{"op":"declare_instance","name":"c","parent":"","team":"Counter"{setup}}}"#
             );
             bytecode.instructions[1] = serde_json::from_str(&state).unwrap();
+            if !setup.is_empty() {
+                bytecode.version = SETUP_BYTECODE;
+            }
             bytecode
         };
         let plain = with("");
@@ -10363,12 +10375,17 @@ mod tests {
         );
         let error = verify(&with(r#","setup":"  ""#)).unwrap_err().to_string();
         assert!(error.contains("empty setup"), "{error}");
+        // An older runtime would drop the setup, so older bytecode may not carry one.
+        let mut old = with(r#","setup":"sh install.sh .""#);
+        old.version = HANDLER_BYTECODE;
+        let error = verify(&old).unwrap_err().to_string();
+        assert!(error.contains("needs bytecode version 4"), "{error}");
     }
 
     #[test]
     fn sandbox_init_deadline_includes_the_setup_budget() {
         let bytecode: Bytecode = serde_json::from_value(json!({
-            "version": 1, "team": "T", "instructions": [
+            "version": SETUP_BYTECODE, "team": "T", "instructions": [
                 {"op": "begin_plan", "team": "T"},
                 {"op": "declare_instance", "name": "a", "parent": "", "team": "T", "setup": "sleep 240"},
                 {"op": "commit_plan"}
@@ -10406,7 +10423,7 @@ mod tests {
             )
         };
         let bytecode: Bytecode = serde_json::from_str(&format!(
-            r#"{{"version":1,"team":"T","instructions":[{{"op":"begin_plan","team":"T"}},{},{},{{"op":"commit_plan"}}]}}"#,
+            r#"{{"version":4,"team":"T","instructions":[{{"op":"begin_plan","team":"T"}},{},{},{{"op":"commit_plan"}}]}}"#,
             declare("a", "echo ran > ran.txt; exit 1"),
             declare("b", "echo ran > ran.txt"),
         ))

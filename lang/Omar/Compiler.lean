@@ -1478,9 +1478,12 @@ def instructionTexts (program : Program) : Array String :=
     with one is refused by a runtime that would otherwise drop the `lifetime`
     it does not know and keep the conversation the program said to throw
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
-    dropped one would fail or skip a tag the program said to handle. -/
+    dropped one would fail or skip a tag the program said to handle. Version 4
+    adds team setups: a runtime that dropped one would launch agents into a
+    workspace the program said to prepare first. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.reactions.any (·.handler.isSome) then 3
+  if program.instances.any (·.setup.isSome) then 4
+  else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
 private def renderBytecode (version : Nat) (team : String) (instructions : Array String) : String :=

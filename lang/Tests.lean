@@ -914,12 +914,16 @@ def testSetup : IO Unit := do
     " task agent(a) -> b \"go\" } "
   let source (setup : String) := team setup ++ "main { x = T() y = T() }"
   match compileSource "S" (source "setup {=bash sh install.sh --agent codex . =}") with
-  | .ok bytecode =>
+  | .ok bytecode => do
       assertEqual "setup on every instance"
         ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex .\"").length - 1) 2
+      -- A runtime that dropped the setup would launch into an unprepared workspace.
+      assertEqual "setup version" (mentions bytecode "\"version\": 4") true
   | .error message => throw (IO.userError s!"setup: {message}")
   match compileSource "S" (source "") with
-  | .ok bytecode => assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
+  | .ok bytecode => do
+      assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
+      assertEqual "no setup, version 1" (mentions bytecode "\"version\": 1") true
   | .error message => throw (IO.userError s!"no setup: {message}")
   -- A nested instance runs its own team's setup, not its parent's.
   match compileSource "S" ("team Inner { setup {=bash inner =} } team Outer { setup {=bash outer =} i = Inner() } main { o = Outer() }") with
