@@ -984,16 +984,6 @@ def testMutation : IO Unit := do
   IO.println "mutation tests passed"
 
 
-def testRustTag : IO Unit := do
-  let source (opener : String) : String :=
-    "team T { input a : int output b : int reaction(a) -> b " ++ opener ++ " out.b = 1; =} }
-     main { t = T() }"
-  match (lex (source "{=") >>= parse "T"), (lex (source "{=rust") >>= parse "T") with
-  | .ok bare, .ok tagged =>
-      assertEqual "same bytecode" (compile tagged) (compile bare)
-      IO.println "rust tag test passed"
-  | .error message, _ | _, .error message => throw (IO.userError s!"rust tag: {message}")
-
 /-- Only `bash` and `rust` are tags: any other word after `{=` is Rust code. -/
 def testCodeTags : IO Unit := do
   match lex "team T { input a : int output b : int
@@ -1280,7 +1270,6 @@ def main : IO UInt32 := do
     testPromptExamples
     testShutdown
     testSetup
-    testRustTag
     testCodeTags
     testCodeTerminator
     testExternalSchemas

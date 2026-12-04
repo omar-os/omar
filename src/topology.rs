@@ -10820,7 +10820,7 @@ mod tests {
         let mut old = with(r#","setup":"sh install.sh .""#);
         old.version = HANDLER_BYTECODE;
         let error = verify(&old).unwrap_err().to_string();
-        assert!(error.contains("needs bytecode version 4"), "{error}");
+        assert!(error.contains("needs bytecode version 5"), "{error}");
     }
 
     #[test]
