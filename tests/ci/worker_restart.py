@@ -29,7 +29,7 @@ OMARC = Path(os.environ.get('OMARC_BIN', DEFAULT_OMARC)).resolve()
 PROGRAM = '''team Work[coder : BACKENDLIFETIME] {
     input start : string
     output result : string
-    task coder(start) -> result "PROMPT"
+    task coder(start) -> result "PROMPT" within(BUDGETs)
 }
 main Restart {
     p = Work()
@@ -87,8 +87,8 @@ class Provider(BaseHTTPRequestHandler):
             elif scenario == 'ignore' or (scenario == 'complete' and not reminded):
                 calls = []
             elif done.startswith('call_set'):
-                if task not in self.server.killed and len(self.server.killed) < self.server.deaths:
-                    self.server.killed.add(task)
+                if done not in self.server.killed and len(self.server.killed) < self.server.deaths:
+                    self.server.killed.add(done)
                     self.server.kill.set()
                     self.server.release.wait(30)
                     self.server.release.clear()
@@ -515,7 +515,7 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
                 source = source.replace('team Work[', 'team Work[researcher : Codex, ')
                 source = source.replace('    output result', '    action notes : string\n    task researcher(start) -> notes "List a fact."\n    output result')
                 source = source.replace('task coder(start)', 'task coder(notes)')
-            program.write_text(source.replace('BACKEND', backend).replace('LIFETIME', ' per task' if per else '').replace('PROMPT', prompt))
+            program.write_text(source.replace('BACKEND', backend).replace('LIFETIME', ' per task' if per else '').replace('PROMPT', prompt).replace('BUDGET', '180' if live else '90'))
             up = subprocess.run([str(BIN), 'up', '-s', 'restart-test', '--no-ea', '--port', '0'],
                                 env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
@@ -523,7 +523,7 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
             env['OMAR_TMUX_SERVER'] = launch['session']['tmux_server']
             began = time.monotonic()
             process = subprocess.Popen([str(BIN), 'run', '-s', 'restart-test', str(program),
-                                        '--input', 'p.start=go', '--timeout-seconds', '180' if live else '90', '--replace', '--fg'],
+                                        '--input', 'p.start=go', '--replace', '--fg'],
                                        env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             killed = []
             errors = []
@@ -609,6 +609,7 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
                         started_attempts.append(record['attempt_id'])
                     attempts[record['attempt_id']] = record
             records = list(attempts.values())
+            detail = output + '\n' + json.dumps(records) + ('\nLast worker screen:\n' + ''.join(screens) if live else '')
             # Only a worker that died leaves a detached child to check.
             if not live and backend == 'Claude' and deaths:
                 children = [json.loads(line) for line in (root / 'children.jsonl').read_text().splitlines()]
@@ -617,10 +618,10 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
                     for child in children:
                         status = subprocess.run(['ps', '-o', 'stat=', '-p', str(child['pid'])],
                                                 capture_output=True, text=True).stdout.strip()
-                        assert not status or status.startswith('Z'), f'detached child survived restart: {child}'
+                        assert not status or status.startswith('Z'), f'detached child survived restart: {child}\n{detail}'
                     observations = [json.loads(line) for line in (root / 'fake.jsonl').read_text().splitlines()
                                     if json.loads(line).get('event') == 'detached']
-                    assert observations and not any(item['alive'] for item in observations), observations
+                    assert observations and not any(item['alive'] for item in observations), f'{observations}\n{detail}'
                     assert {child['attempt'] for child in children} == {
                         a['attempt_id'] for a in records if a['outcome'] == 'died'}, children
                 finally:
@@ -631,7 +632,6 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
                         except ProcessLookupError:
                             pass
             assert len(started_attempts) == len(set(started_attempts)), started_attempts
-            detail = output + '\n' + json.dumps(records) + ('\nLast worker screen:\n' + ''.join(screens) if screens else '')
             if not live and backend == 'Agy':
                 assert not (home / '.gemini/config').exists(), 'workflow MCP must be session-scoped'
             assert not errors, f'{errors}\n{detail}'
@@ -655,7 +655,9 @@ def execute(backend, per=False, deaths=1, live=False, scenario=None):
                     assert 'after 2 retries' in output and 'stopped without finishing after a reminder' in output, detail
                     assert all(a['death_reason'] == 'stopped without finishing after a reminder' for a in records), detail
                     assert all(a['cleanup_status'] == 'stopped' for a in records), detail
-                    assert len({r['task_id'] for r in reminders}) == 3, detail
+                    assert len({r['task_id'] for r in reminders}) == 1, detail
+                    assert all(a['reminders'][0]['task_id'] == a['invocations'][0]['invocation_id']
+                               for a in records), detail
                     outcome = 'one reminder per attempt, failed after 2 retries'
                 else:
                     assert process.returncode == 0 and 'Output p.result = ' in output, detail
@@ -713,14 +715,14 @@ def execute_jev(deaths):
 team Work[coder : Jev] {
     input start : string
     output result : Decision
-    task coder(start) -> result "Choose ok."
+    task coder(start) -> result "Choose ok." within(30s)
 }
 main Restart { p = Work() }
 ''')
         up = subprocess.run([str(BIN), 'up', '-s', 'restart-test', '--no-ea'], env=env, capture_output=True, text=True, timeout=90)
         assert up.returncode == 0, up.stdout + up.stderr
         result = subprocess.run([str(BIN), 'run', '-s', 'restart-test', str(program), '--input', 'p.start=go',
-                                 '--timeout-seconds', '30', '--fg'], env=env, capture_output=True, text=True, timeout=90)
+                                 '--fg'], env=env, capture_output=True, text=True, timeout=90)
         output = result.stdout + result.stderr
         assert int(count.read_text()) == min(deaths + 1, 3), output
         if deaths < 3:

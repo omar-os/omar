@@ -15,6 +15,11 @@ use std::time::{Duration, Instant};
 pub struct Opencode;
 
 impl Backend for Opencode {
+    fn activity(&self, target: &super::Target<'_>, hook_file: &std::path::Path) -> Option<String> {
+        let (_, session) = from_stamp(target.stamp?)?;
+        super::hook_activity(&hook_file.with_extension(format!("{session}.json")))
+    }
+
     fn blocked_input(
         &self,
         target: &super::Target<'_>,
@@ -200,7 +205,7 @@ impl Backend for Opencode {
             .context
             .topology
             .as_ref()
-            .and_then(|t| t.attempt.as_ref())
+            .and_then(|t| t.scoped_attempt())
         {
             Some(attempt) => format!(
                 "{ATTEMPT_SESSION}={} {base_command}",

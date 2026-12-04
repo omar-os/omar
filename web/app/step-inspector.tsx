@@ -7,7 +7,7 @@ import { formatDuration, lifetimeLabel } from "./lib/protocol";
 import { componentName } from "./diagram/diagram-canvas";
 import { taskCopy } from "./lib/task-copy";
 import { WorkflowIcon } from "./workflow-icon";
-import { restartRows, restartText } from "./lib/attempts";
+import { quietStepText, restartRows, restartText } from "./lib/attempts";
 
 /** Details come from the compiled topology, never from prototype sample data. */
 export function StepInspector({ component, snapshot, source, editable, readOnly = false, onApply, onClose, onEdit, onAsk }: {
@@ -30,6 +30,7 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
   const configuration = useMemo(() => reaction ? locateStep(source, snapshot, reaction) : null, [source, snapshot, reaction]);
   const attemptRows = agent && reaction ? restartRows(attempts, reaction.name) : [];
   const reminded = attemptRows.some((attempt) => attempt.reminded);
+  const quiet = reaction ? quietStepText(attempts, reaction) : null;
   const copy = reaction ? taskCopy(reaction, agent, snapshot) : null;
   const name = copy?.title ?? port?.name ?? timer?.name ?? component;
   const label = (id: string) => snapshot.ports.find((item) => item.id === id)?.name ?? (snapshot.timers ?? []).find((item) => item.id === id)?.name ?? componentName(id);
@@ -41,6 +42,7 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
       <h3>{name}</h3>
       <p className="inspector-description">{copy?.description ?? component}</p>
       {reaction ? <>
+        {quiet ? <p role="status">{quiet}</p> : null}
         {!configuration ? <>
         <div className="inspector-field"><span>Execution backend</span><div className="step-model"><i>{(agent?.backend ?? "?").slice(0, 1)}</i>{agent?.backend ?? "Not specified"}<span className={`step-status ${reaction.status}`}>{reaction.status}</span></div></div>
         <div className="inspector-field"><span>Output contract</span><div className="step-contract">{reaction.contract || "No contract declared"}</div></div>

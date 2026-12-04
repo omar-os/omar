@@ -103,7 +103,7 @@ test("uses the LF-inspired visual grammar without KIELER", async () => {
   // Real SVG geometry, not rectangles clipped into shape by CSS.
   assert.match(diagram, /<rect className="omar-reaction-body"/);
   assert.match(diagram, /function portTriangle/);
-  assert.match(diagram, /function diamondPoints/);
+  assert.match(diagram, /function actionTriangle/);
   assert.match(diagram, /"elk\.edgeRouting": "ORTHOGONAL"/);
   // Direction is carried by the port triangles. An arrowhead on the line as
   // well says the same thing twice, so edges deliberately have none.

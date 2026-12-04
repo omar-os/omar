@@ -49,11 +49,11 @@ endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, [ deadline ], string ;
+              "->", effects, string, [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
-              [ deadline ], code-body ;
+              code-body, [ deadline ] ;
 code-body   = "{=", rust, "=}" ;
-deadline    = "within", "(", duration, ")" ;
+deadline    = "within", "(", duration, ")", [ code-body ] ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
@@ -452,12 +452,39 @@ merge them in a reaction. Values must match their port types.
 ### 2.4 Deadlines
 
 `within(30s)` bounds how long one invocation may take, measured from when that
-invocation starts. Without it the run-wide timeout applies.
+invocation starts. Without it an invocation has no deadline. OMAR waits two
+seconds after an unfinished turn before sending a reminder. It answers an agent
+question with the same reminder. A worker exit or a second unfinished turn
+after the reminder can trigger a restart. OMAR can report inactivity while an
+open turn continues.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-What expiry does is read off the effect contract, so a deadline needs no
-second clause saying what to fall back to:
+`within` follows the prompt or body, and a deadline handler may follow it, as
+in Lingua Franca:
+
+```
+task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
+    eprintln!("reviewer missed its deadline; deferring");
+    verdict = Some("defer".to_string());
+=}
+```
+
+Once the deadline passes, the invocation is abandoned and its handler runs in
+its place: a Rust body with the same names bound as a code reaction over the
+same triggers, effects and state (§3), whatever the deadline bounded. Its
+writes are what the invocation answers, held to the same contract, so the
+handler decides what expiry means:
+
+- write a fallback (and warn on stderr, which goes to the run's log): the tag
+  completes with what it wrote;
+- `request_stop()`: the run stops at the end of the tag;
+- fail, with `panic!` or by leaving a required effect unwritten: the run fails.
+
+A handler may write an enum port; its value is checked against the enum. It
+has no deadline of its own.
+
+Without a handler, what expiry does is read off the effect contract:
 
 - a contract that writing nothing already satisfies — `a?`, or no effects at
   all — completes the tag with no writes. The ports it would have written are
@@ -466,7 +493,7 @@ second clause saying what to fall back to:
   There is no value to invent, so the run fails.
 
 A body that expires is killed with nothing written, so its instance keeps the
-state it held before the invocation.
+state it held before the invocation; its handler sees that state.
 
 ### 2.5 Durations
 
@@ -625,7 +652,7 @@ scoped MCP tools:
 ```text
 omar_set_port(task_id, port, value)
 omar_set_state(task_id, name, value)
-omar_complete(task_id, keep?)
+omar_complete(task_id, effects?, keep?)
 omar_pending()
 ```
 
@@ -660,6 +687,11 @@ Writes remain private until `omar_complete`. Completion validates the final
 port snapshot against the contract, and commits state writes with the effects;
 an invocation that expires or fails commits neither. Calls after completion are
 rejected.
+
+`omar_complete` may carry the effects itself: `effects` maps port names to
+values, each set as `omar_set_port` sets it, before the completion is checked.
+One call then finishes a task. A refused value ends the call there, with
+nothing completed, so the agent reads the refusal and sends it again.
 
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
@@ -791,7 +823,7 @@ DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
 DECLARE_PARAM name type value
 CONNECT_PORTS source target [delay]
-INSTALL_REACTION id agent triggers effects contract prompt [body] [within]
+INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
 
 COMMIT_PLAN
 ```
@@ -813,7 +845,7 @@ KILL_AGENT name
 REMOVE_INSTANCE name
 REMOVE_TYPE name
 
-UPDATE_REACTION id agent triggers effects contract prompt [body] [within]
+UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
 ```
 
 Removals run in the reverse of declaration order. A changed declaration other
@@ -845,26 +877,26 @@ The port `delay` field is omitted when no fixed delay is declared. An agent's
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
 `model` when none is named.
 
-A program with an agent lifetime is bytecode version 2; every other program,
-and every plan that produces one, stays version 1, byte for byte. A version 1
+A program with a deadline handler is bytecode version 3, for the same reason
+as below: an older runtime would drop the handler and fail or skip a tag the
+program said to handle. Otherwise, a program with an agent lifetime is
+bytecode version 2; every other program, and every plan that produces one,
+stays version 1, byte for byte. A version 1
 runtime does not know `lifetime` and would read it as absent, keeping the
 conversation the program said to reset; the version is what makes it refuse
 the program instead, whether it arrives compiled or in a checkpoint, whose
 `program.json` is the bytecode. Version 1 bytecode that carries a `lifetime` is
 rejected for the same reason.
-
-A program with an agent `model` is version 3 (and may carry lifetimes), for the
-same reason: an older runtime would drop `model` and run the default. Version 1
-or 2 bytecode that carries `model` is rejected, as is any version above 3.
 Reaction fields are ordered:
 
 ```text
-op, id, agent, triggers, effects, contract, prompt, body, within
+op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler
 ```
 
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
-declares no deadline.
+declares no deadline. `deadline_handler` is the handler's Rust, omitted when
+there is none; a reaction with one also has a `within`.
 
 The VM verifies the complete plan before performing effects. Unknown
 instructions, invalid references, invalid types, or inconsistent contracts are

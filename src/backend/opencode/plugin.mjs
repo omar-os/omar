@@ -17,6 +17,12 @@ export const OmarCoordination = async () => ({
     const state = await snapshot("PreCompact");
     if (state.context) output.context.push(state.context);
   },
+  "tool.execute.before": async ({ sessionID }) => {
+    if (topology) await snapshot(`Activity:${sessionID}`);
+  },
+  "tool.execute.after": async ({ sessionID }) => {
+    if (topology) await snapshot(`Activity:${sessionID}`);
+  },
   event: async ({ event }) => {
     // The host owns wake delivery and retries; do not start a recursive prompt.
     let signal;

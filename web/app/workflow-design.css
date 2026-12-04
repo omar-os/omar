@@ -180,6 +180,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .omar-team-body { stroke-width: 1; }
 .omar-team-name { font-family: inherit; font-size: 0.9375rem; font-weight: 650; }
 .omar-team-kind { font-family: inherit; font-size: 0.75rem; }
+.omar-team-class { font-family: inherit; font-size: 0.8125rem; }
 .omar-reaction-body, .omar-reaction.web .omar-reaction-body { stroke-width: 1; }
 .omar-reaction-accent { stroke-width: 3; }
 .omar-reaction-index { font-size: 0.75rem; font-weight: 650; }
@@ -187,7 +188,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .omar-reaction-description { font-size: 0.75rem; }
 .omar-reaction-meta { font-size: 0.75rem; }
 .omar-model-mark { font-size: 0.75rem; font-weight: 700; }
-.node-connection { stroke-width: 1.3; }
 .omar-reaction.selected .omar-reaction-body { stroke-width: 2; }
 .omar-reaction-lifetime { font-size: 0.6875rem; }
 .omar-edge { stroke-width: 1.4; }
@@ -205,7 +205,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .omar-reaction-description { fill: var(--dia-meta); }
 .omar-model-badge { fill: #141317; stroke: #141317; }
 .omar-model-mark { color: #ffffff; }
-.node-connection { fill: var(--dia-node); stroke: var(--dia-node-line); }
 .diagram-zoom button { color: var(--dia-chrome-text); }
 .diagram-legend { color: var(--dia-chrome-text); border-color: var(--dia-chrome-line); background: var(--dia-chrome); }
 .timeline-handle { border-top: 1px solid var(--line); background: var(--panel-2); color: var(--muted); }
@@ -218,6 +217,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root[data-theme="light"] .omar-team.running .omar-team-body { stroke: #d7d5de; }
 :root[data-theme="light"] .omar-team-name { fill: #27242c; }
 :root[data-theme="light"] .omar-team-kind { fill: #7c7684; }
+:root[data-theme="light"] .omar-team-class { fill: #7c7684; }
 :root[data-theme="light"] .omar-reaction-body, :root[data-theme="light"] .omar-reaction.web .omar-reaction-body { fill: #fff; stroke: #dddbe3; filter: drop-shadow(0 3px 4px #24203012); }
 :root[data-theme="light"] .omar-reaction-accent { stroke: #c9c5cf; fill: none; }
 :root[data-theme="light"] .omar-reaction.running .omar-reaction-accent { stroke: #7748ed; }
@@ -226,7 +226,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root[data-theme="light"] .omar-reaction-name { fill: #25212a; }
 :root[data-theme="light"] .omar-reaction-description { fill: #817b88; }
 :root[data-theme="light"] .omar-reaction-meta { fill: #746c80; }
-:root[data-theme="light"] .node-connection { fill: #fff; stroke: #514b5b; }
 :root[data-theme="light"] .omar-reaction.completed .omar-reaction-body { fill: #fff; stroke: #cce2d6; }
 :root[data-theme="light"] .omar-reaction.completed .omar-reaction-accent { stroke: #56af87; }
 :root[data-theme="light"] .omar-reaction.completed .omar-reaction-badge { fill: #eff9f3; stroke: #dceee4; }

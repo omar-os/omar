@@ -1,3 +1,17 @@
+import type { DiagramReaction } from "./protocol";
+
+export function quietStepText(attempts: Record<string, unknown>[], reaction: DiagramReaction) {
+  if (reaction.status !== "running") return null;
+  const attempt = attempts.findLast((item) => {
+    const served = (item.invocations as { reaction?: string; invocation_id?: number }[] | undefined)?.at(-1);
+    return typeof item.quiet_seconds === "number" && served?.reaction === reaction.name
+      && String(served.invocation_id) === reaction.invocation_id;
+  });
+  if (!attempt) return null;
+  const seconds = Number(attempt.quiet_seconds);
+  return `no activity for ${seconds >= 60 ? `${Math.floor(seconds / 60)} min` : `${seconds} s`}`;
+}
+
 export function restartText(count: number) {
   return { headline: `${count} restart${count === 1 ? "" : "s"}`, badge: `restarted ×${count}` };
 }

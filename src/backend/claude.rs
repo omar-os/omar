@@ -38,8 +38,25 @@ impl Backend for Claude {
                 return None;
             }
             let lines: Vec<_> = screen.lines().map(str::trim).collect();
-            let yes = lines.iter().position(|line| line.ends_with(yes))?;
-            let no = lines.iter().position(|line| line.ends_with("No, exit"))?;
+            // An option's label, without its selection marker or "1." number.
+            // Matched by prefix, so a known label with words added after it
+            // still matches. Known wordings:
+            // - "Yes, I trust this folder": the versions this gate was first
+            //   written against (#270).
+            // - "Yes, I trust this folder and its repository": v2.1.334.
+            let label = |line: &str| {
+                let line = line.trim_start_matches(['❯', '›', '>']).trim_start();
+                let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                match unnumbered.strip_prefix('.') {
+                    Some(rest) if unnumbered.len() < line.len() => rest.trim_start(),
+                    _ => line,
+                }
+                .to_owned()
+            };
+            let yes = lines.iter().position(|line| label(line).starts_with(yes))?;
+            let no = lines
+                .iter()
+                .position(|line| label(line).starts_with("No, exit"))?;
             let selected = |line: &str| line.starts_with(['❯', '›', '>']);
             if selected(lines[yes]) {
                 Some(&["Enter"])
@@ -148,7 +165,7 @@ impl Backend for Claude {
             .context
             .topology
             .as_ref()
-            .and_then(|topology| topology.attempt.as_ref());
+            .and_then(|topology| topology.scoped_attempt());
         let base_command = match attempt {
             Some(attempt) => format!(
                 "{base_command} --session-id {}",
@@ -193,7 +210,15 @@ impl Backend for Claude {
         } else {
             ""
         };
-        format!("{no_memory}{skip_history}{command}")
+        // A prompt suggestion is one more model request after every turn,
+        // for a hint that no one reads in a worker's terminal.
+        let no_suggestions =
+            if launch.context.agent_name.is_some() || launch.context.topology.is_some() {
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "
+            } else {
+                ""
+            };
+        format!("{no_memory}{skip_history}{no_suggestions}{command}")
     }
     /// The prompt goes in by file, so it never touches argv and is unbounded;
     /// the placeholders are resolved on disk since nothing pipes it through
@@ -366,16 +391,25 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
         "{exe} agent-hook --context-file {}",
         shell_single_quote(&context_file.display().to_string())
     );
-    let guard = format!("{exe} claude-hook workflow-guard");
     let handler = serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}]);
     let mut settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
-        "PreToolUse":[{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]
     }});
+    let hooks = &mut settings["hooks"];
     if context.topology.is_some() {
-        settings["hooks"]["PreToolUse"] = serde_json::json!([{"matcher":"AskUserQuestion|ExitPlanMode", "hooks":[{"type":"command","command":hook,"timeout":600}]}]);
-        settings["hooks"]["PermissionRequest"] =
+        hooks["PreToolUse"] =
             serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":600}]}]);
+        hooks["PermissionRequest"] =
+            serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":600}]}]);
+        // End the turn once OMAR accepts completion.
+        hooks["PostToolUse"] = serde_json::json!([
+            {"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":format!("{exe} claude-hook task-complete"),"timeout":5}]},
+            handler[0],
+        ]);
+        hooks["PostToolUseFailure"] = handler;
+    } else {
+        let guard = format!("{exe} claude-hook workflow-guard");
+        hooks["PreToolUse"] = serde_json::json!([{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]);
     }
     format!(
         "{command} --settings {}",
@@ -647,6 +681,20 @@ mod tests {
                 vec!["Enter"],
             ),
             ("  No, exit\n  Yes, I trust this folder", vec![]),
+            (
+                "❯ No, exit\n  Yes, I trust this folder and its repository",
+                vec!["Down"],
+            ),
+            (
+                "  No, exit\n❯ Yes, I trust this folder and its repository",
+                vec!["Enter"],
+            ),
+            (
+                "› 2. Yes, I trust this folder and its repository\n  1. No, exit",
+                vec!["Enter"],
+            ),
+            // Prose naming the option is not the option.
+            ("Pick Yes, I trust this folder to go on\n❯ No, exit", vec![]),
         ] {
             let screen = format!("Accessing workspace:\n/tmp/team/worktree\n{options}\nEnter to confirm · Esc to cancel");
             assert_eq!(super::Claude.startup_gate(&screen).unwrap().keys, expected);
@@ -740,7 +788,9 @@ mod tests {
         let worker = launch(&context);
         assert!(denied(&worker).contains("Workflow"), "{worker}");
         assert!(!worker.contains("--agents"));
-        assert!(worker.starts_with("CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 claude"));
+        assert!(worker.starts_with(
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude"
+        ));
         context.agent_name = None;
         assert!(launch(&context).starts_with("claude"));
     }
@@ -821,6 +871,7 @@ mod tests {
             })
         };
         assert!(!launch(&context).contains("--session-id"));
+        assert!(launch(&context).contains("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "));
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_ORG_MEMORY"));
         context.topology = Some(TopologyMcpContext {
@@ -865,9 +916,19 @@ mod tests {
             token: "t".into(),
             attempt: None,
         });
-        let hooked = with_coordination_hooks("claude", &topology);
-        assert!(hooked.contains("Stop"));
-        assert!(!hooked.contains("workflow-guard"));
+        assert_eq!(with_coordination_hooks(custom, &topology), custom);
+        let task = with_coordination_hooks("claude", &topology);
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            assert!(task.contains(event), "{task}");
+        }
+        assert!(!task.contains("workflow-guard"));
+        assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
+        assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
+        assert!(
+            task.contains(r#""matcher":"mcp__omar__omar_complete""#),
+            "{task}"
+        );
+        assert!(task.contains("claude-hook task-complete"), "{task}");
     }
 
     #[test]

@@ -14,6 +14,13 @@ use anyhow::{Context, Result};
 pub struct Pi;
 
 impl Backend for Pi {
+    fn activity(&self, target: &Target<'_>, _hook_file: &std::path::Path) -> Option<String> {
+        let socket = target.stamp?.strip_prefix("pi:")?;
+        request(socket, serde_json::json!({"turn": true})).ok()?["activity"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     fn blocked_input(&self, target: &Target<'_>, _hook_file: &std::path::Path) -> Option<String> {
         let socket = target.stamp?.strip_prefix("pi:")?;
         request(socket, serde_json::json!({"input":true})).ok()?["blocked"]
@@ -190,7 +197,7 @@ fn launch_command(launch: &Launch<'_>) -> Result<String> {
             "--session" | "--resume" | "-r" | "--continue" | "-c"
         ) || word.starts_with("--session=")
     };
-    let attempt = context.topology.as_ref().and_then(|t| t.attempt.as_ref());
+    let attempt = context.topology.as_ref().and_then(|t| t.scoped_attempt());
     // An attempt's conversation is new and in memory, whatever the operator
     // keeps: nothing on its line may name another.
     if let Some(word) = attempt.and_then(|_| {

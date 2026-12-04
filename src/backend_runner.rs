@@ -41,6 +41,7 @@ struct Queue {
     path: PathBuf,
     state: Mutex<Inbox>,
     changed: Notify,
+    activity_path: PathBuf,
 }
 fn save(path: &Path, state: &Inbox) -> Result<()> {
     use std::io::Write;
@@ -58,6 +59,10 @@ fn save(path: &Path, state: &Inbox) -> Result<()> {
     Ok(())
 }
 impl Queue {
+    fn active(&self) {
+        let _ = std::fs::write(&self.activity_path, uuid::Uuid::new_v4().to_string());
+    }
+
     async fn push(&self, text: String, operator: bool) -> Result<String> {
         let mut state = self.state.lock().await;
         // A scheduled event can be retried while a long turn is still using it.
@@ -135,7 +140,13 @@ impl Engine {
                 .await?
                 .context("backend protocol exited")?;
             match serde_json::from_str(protocol_line(&line)) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    if self.topology {
+                        self.queue.active();
+                    }
+                    return Ok(value);
+                }
+
                 Err(_) => eprintln!("[backend] {line}"),
             }
         }
@@ -312,6 +323,9 @@ async fn codex_turn(
     let mut completed = false;
     while let Some(line) = output.next_line().await? {
         let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
+        if context.topology.is_some() {
+            queue.active();
+        }
         match event["type"].as_str() {
             Some("thread.started") => {
                 let session = event["thread_id"]
@@ -368,7 +382,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let attempt = context
         .topology
         .as_ref()
-        .is_some_and(|topology| topology.attempt.is_some());
+        .is_some_and(|topology| topology.scoped_attempt().is_some());
     if attempt {
         fresh_start()?;
     }
@@ -386,6 +400,7 @@ pub async fn run(path: &Path) -> Result<()> {
         path: inbox_path,
         state: Mutex::new(inbox),
         changed: Notify::new(),
+        activity_path: config.socket.with_file_name("activity"),
     });
     // Workflow ACP sessions carry their MCP server without global registration.
     let acp = config.backend == "cursor" || (config.backend == "agy" && context.topology.is_some());
