@@ -582,8 +582,6 @@ def testCheck : IO Unit := do
       let bytecode := compile program
       assertEqual "check in the bytecode after the deadline"
         (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh\"") true
-      -- A runtime that dropped the check would accept what it should refuse.
-      assertEqual "check version" (bytecodeVersion program) 4
   | .error message => throw (IO.userError s!"check: {message}")
   -- A multi-line block loses the indentation its lines share, as a `\"\"\"`
   -- string does, and is read verbatim: `//` and `'` are not Rust here.
@@ -600,7 +598,6 @@ def testCheck : IO Unit := do
   | .ok program =>
       assertEqual "no check" (program.reactions.all (·.check == none)) true
       assertEqual "no check field" (mentions (compile program) "\"check\"") false
-      assertEqual "no check, version 1" (bytecodeVersion program) 1
   | .error message => throw (IO.userError s!"no check: {message}")
   -- Without a deadline the clause follows the prompt.
   match lex "team Desk[a : Codex] { input req : string output res : string

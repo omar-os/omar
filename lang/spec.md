@@ -911,10 +911,9 @@ The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
 
-A program with a completion check is bytecode version 4, and otherwise one
-with a deadline handler is version 3, for the same reason as below: an older
-runtime would drop the check and accept a completion the program refuses, or
-drop the handler and fail or skip a tag the program said to handle. Otherwise, a program with an agent lifetime is
+A program with a deadline handler is bytecode version 3, for the same reason
+as below: an older runtime would drop the handler and fail or skip a tag the
+program said to handle. Otherwise, a program with an agent lifetime is
 bytecode version 2; every other program, and every plan that produces one,
 stays version 1, byte for byte. A version 1
 runtime does not know `lifetime` and would read it as absent, keeping the

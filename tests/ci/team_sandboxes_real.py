@@ -76,7 +76,7 @@ out = Some("isolated".to_string());
             ]
         instructions.append({"op": "commit_plan"})
         bytecode = root / "program.json"
-        bytecode.write_text(json.dumps(dict(version=4, team="IsolationSmoke", instructions=instructions)))  # 4: it has checks
+        bytecode.write_text(json.dumps(dict(version=1, team="IsolationSmoke", instructions=instructions)))
         program = source / "program.omar"
         program.write_text("// runtime isolation fixture\n")
         # A `per` agent's windows are run by the host: refused in a sandbox.
