@@ -4304,6 +4304,7 @@ fn spawn_run_thread(
                 inputs: &inputs,
                 replace,
                 retry,
+                shutdown: context.shutdown.clone(),
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
@@ -5370,6 +5371,7 @@ fn spawn_resume_thread(
                 replace: true,
                 // The paused run's recorded retry period wins.
                 retry: Duration::from_secs(default_retry_seconds()),
+                shutdown: context.shutdown.clone(),
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),

@@ -40,8 +40,7 @@ pub fn run(context_file: &Path) -> Result<()> {
     // and says so beside its spool for the runtime to check. The pid is what
     // ties the report to this worker, not an earlier one.
     let conversation = topology
-        .attempt
-        .as_ref()
+        .scoped_attempt()
         .map(|attempt| &attempt.native_session);
     if let Some(conversation) = conversation {
         let file = crate::backend::stub::conversation_file(Path::new(&spool));
@@ -198,8 +197,7 @@ fn send(topology: &TopologyMcpContext, command: Value) -> Result<()> {
         .with_context(|| format!("topology runtime '{}' is unavailable", topology.endpoint))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    // The attempt's key, for a scoped worker: the runtime takes its writes
-    // only for the invocation it was started for.
+    // The attempt key identifies the worker whose writes the runtime accepts.
     let request = json!({
         "token": topology.token,
         "team": topology.team,

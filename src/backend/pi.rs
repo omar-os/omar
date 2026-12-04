@@ -162,7 +162,7 @@ fn launch_command(launch: &Launch<'_>) -> Result<String> {
             "--session" | "--resume" | "-r" | "--continue" | "-c"
         ) || word.starts_with("--session=")
     };
-    let attempt = context.topology.as_ref().and_then(|t| t.attempt.as_ref());
+    let attempt = context.topology.as_ref().and_then(|t| t.scoped_attempt());
     // An attempt's conversation is new and in memory, whatever the operator
     // keeps: nothing on its line may name another.
     if let Some(word) = attempt.and_then(|_| {
@@ -336,6 +336,7 @@ mod tests {
         std::fs::write(&prompt, "hello").unwrap();
         let mut context = crate::manager::tests::test_mcp_context(dir.path());
         context.topology = Some(crate::manager::TopologyMcpContext {
+            resume: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

@@ -1762,6 +1762,7 @@ impl InvocationRegistry {
                     .values()
                     .filter(|entry| {
                         !entry.record.completed
+                            && !entry.record.restarting
                             && entry.record.team == team
                             && entry.record.agent == agent
                             && (entry.record.attempt.is_none()
@@ -2004,6 +2005,7 @@ pub(crate) fn pending_invocations(context: &TopologyMcpContext) -> Result<Value>
 
 fn panel_context(access: &PanelAccess, team: &str, agent: &str) -> TopologyMcpContext {
     TopologyMcpContext {
+        resume: None,
         team: team.to_string(),
         agent: agent.to_string(),
         endpoint: access.endpoint.clone(),
@@ -2108,8 +2110,7 @@ fn validate_invocation_owner(
             invocation.id
         );
     }
-    // An earlier worker of an agent with a `per` lifetime has the same name; only the
-    // attempt tells it from the worker this invocation was started for.
+    // A replacement has the same agent name, but its own worker key.
     // The key is not echoed: the caller that lacks it must not learn it.
     if let Some(expected) = &invocation.attempt {
         if attempt != Some(expected.as_str()) {
@@ -2415,6 +2416,7 @@ struct InvocationSpec {
 
 trait ReactionExecutor: Sync {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>>;
+    fn record_attempt(&self, _invocation: &InvocationSpec, _record: Value) {}
 }
 
 /// The deadline of an invocation without `within`: it may take as long as
@@ -2576,213 +2578,137 @@ struct AgentReactionExecutor {
     /// retried: told again, and after that restarted. A stalled agent is
     /// retried this often until its invocation's `within`, if it has one.
     retry: Duration,
-    /// Starts an agent without a lifetime again when a retry restarts it.
-    /// `None` where agents are started elsewhere, which only retells them.
-    launcher: Option<AgentLauncher>,
-    agents: BTreeMap<String, AgentState>,
     /// Agents on the `web` backend. Nothing was spawned for them, so there is
     /// no pane to deliver a prompt to — the registration is the work item, and
     /// a web client picks it up from there.
     web: BTreeSet<String>,
-    /// Agents with a `per` lifetime, whose workers this executor starts and
-    /// stops. `None` for a program with none.
+    /// Process workers and the run's attempt log. Web agents need neither.
     scoped: Option<ScopedWorkers>,
 }
 
+pub(crate) const MAX_TASK_RETRIES: u32 = 2;
+const WORKER_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct WorkerDied {
+    reason: String,
+}
+
+fn retry_task(invocation: &InvocationSpec, retries: u32, death: &WorkerDied) -> Result<()> {
+    anyhow::ensure!(
+        retries < MAX_TASK_RETRIES,
+        "agent '{}' task {} ({}): worker died after {MAX_TASK_RETRIES} retries: {}",
+        invocation.agent,
+        invocation.id,
+        invocation.reaction_id,
+        death.reason
+    );
+    Ok(())
+}
+
 impl ReactionExecutor for AgentReactionExecutor {
+    fn record_attempt(&self, invocation: &InvocationSpec, mut record: Value) {
+        if let Some(workers) = &self.scoped {
+            record["run"] = json!(workers.run);
+            record["logical_agent"] = json!(invocation.agent);
+            record["invocations"] = json!([served_invocation(invocation)]);
+            workers.record(&record);
+            workers.publish(&invocation.agent, &record);
+        }
+    }
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
-        let task_id = invocation.id;
-        let windowed = self
-            .scoped
-            .as_ref()
-            .filter(|scoped| scoped.states.contains_key(&invocation.agent));
-        // One invocation of such an agent at a time: they share a
-        // conversation, and the window an invocation falls in depends on the
-        // ones before it.
-        let mut slot = windowed.map(|scoped| scoped.slot(&invocation.agent));
-        // Decided here, before the invocation can be answered, so only the
-        // worker of its window can answer.
-        let admitted = match (windowed, slot.as_mut()) {
-            (Some(scoped), Some(slot)) => Some(scoped.admit(&invocation, slot)?),
+        let worker = self.scoped.as_ref().filter(|workers| {
+            workers
+                .states
+                .get(&invocation.agent)
+                .is_some_and(|agent| needs_agent_process(&agent.backend))
+        });
+        // Serialize each agent's invocations while its conversation is in use.
+        let mut slot = worker.map(|workers| workers.slot(&invocation.agent));
+        let mut record = invocation_record(&self.team, &invocation)?;
+        let worker = match (worker, slot.as_deref_mut()) {
+            (Some(workers), Some(slot)) => {
+                let (attempt, fresh) = workers.admit(&invocation, slot)?;
+                if fresh {
+                    *slot = Some(workers.open(
+                        &invocation,
+                        &attempt,
+                        0,
+                        None,
+                        Instant::now() + WORKER_START_TIMEOUT,
+                    )?);
+                } else {
+                    slot.as_mut().unwrap().record["invocations"]
+                        .as_array_mut()
+                        .context("window record has no invocations")?
+                        .push(served_invocation(&invocation));
+                }
+                record.attempt = Some(attempt.key);
+                Some((workers, slot))
+            }
             _ => None,
         };
-        let attempt = admitted.as_ref().map(|(attempt, _)| attempt);
-        let mut record = invocation_record(&self.team, &invocation)?;
-        record.attempt = attempt.map(|attempt| attempt.key.clone());
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
-        let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
-            self.answer(&invocation, &rendered, completion, restart)
-        };
-        let result = match (windowed, slot.as_mut(), &admitted) {
-            (Some(scoped), Some(slot), Some((attempt, fresh))) => {
-                scoped.run(&invocation, attempt, *fresh, slot, answer)
-            }
-            _ => answer(&mut || self.relaunch(&invocation.agent)).map(|(writes, _)| writes),
-        };
-        self.registry.remove(&task_id);
-        result
+        let mut worker = worker;
+        let result = self.answer(&invocation, &rendered, completion, &mut worker);
+        self.registry.remove(&invocation.id);
+        match worker {
+            Some((workers, slot)) => workers.finish(&invocation, slot, result),
+            None => result.map(|(writes, _)| writes),
+        }
     }
 }
 
-impl AgentReactionExecutor {
-    /// Hand the invocation to its agent and wait for the answer. The flag is
-    /// whether the deadline expired, in which case the writes are empty and
-    /// the agent may still be working on it.
-    ///
-    /// An agent that leaves it unanswered for the retry period is retried:
-    /// the first time it is told again, in the same conversation, which is
-    /// enough for one that ended its turn without answering; each time after
-    /// that, `restart` replaces its worker, which is what a hung one needs,
-    /// and the new worker is handed the invocation afresh. `restart` returns
-    /// the new worker's attempt key, if it has one.
-    fn answer(
-        &self,
-        invocation: &InvocationSpec,
-        rendered: &str,
-        completion: mpsc::Receiver<BTreeMap<String, Value>>,
-        restart: &mut dyn FnMut() -> Result<Option<String>>,
-    ) -> Result<(BTreeMap<String, Value>, bool)> {
-        let task_id = invocation.id;
-        // A web agent has no pane to deliver to: nothing was spawned for it,
-        // and the registration is the work item a panel asks for. What
-        // follows is the same either way — a client answering is a slow agent,
-        // and the registry does not care which kind it is waiting on. Nor is
-        // it retried: a person answering it is not stalled.
-        let pane = !self.web.contains(&invocation.agent);
-        let message = invocation_message(invocation, rendered)?;
-        let deliver = |text: &str| -> Result<()> {
-            let session = self.client.session_for(&invocation.agent);
-            self.client
-                .deliver_prompt_until(&session, text, &DeliveryOptions::default(), &|| {
-                    self.registry.answered(&task_id)
-                })
-                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
-        };
-        if pane {
-            deliver(&message)?;
-        }
-
-        let deadline = invocation.within.unwrap_or(NEVER);
-        let started = Instant::now();
-        let mut retries = 0u32;
-        // Long enough for a restart, readiness wait included: one that would
-        // not fit before the deadline is not begun.
-        let restart_time = Duration::from_secs(90);
-        loop {
-            let left = deadline.saturating_sub(started.elapsed());
-            // A retry can run past the deadline; nothing that arrives after
-            // it counts.
-            if left.is_zero() {
-                return expired(invocation, deadline).map(|writes| (writes, true));
-            }
-            let wait = if pane { left.min(self.retry) } else { left };
-            match completion.recv_timeout(wait) {
-                Ok(writes) => return Ok((writes, false)),
-                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= deadline => {
-                    return expired(invocation, deadline).map(|writes| (writes, true));
-                }
-                // Answered while the wait ran out: the writes are on their way.
-                Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    retries += 1;
-                    let waited = started.elapsed().as_secs();
-                    if retries == 1 {
-                        eprintln!(
-                            "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
-                            invocation.agent
-                        );
-                        match deliver(&format!(
-                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
-                        )) {
-                            Ok(()) => continue,
-                            // A hung worker may not take the reminder either:
-                            // that is what a restart is for, so it comes now.
-                            Err(error) => eprintln!(
-                                "agent '{}' did not take the reminder ({error:#}); restarting it",
-                                invocation.agent
-                            ),
-                        }
-                    }
-                    if deadline.saturating_sub(started.elapsed()) < restart_time {
-                        eprintln!(
-                            "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
-                            invocation.agent
-                        );
-                        continue;
-                    }
-                    if !self.registry.restarting(&task_id)? {
-                        continue;
-                    }
-                    eprintln!(
-                        "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {retries})",
-                        invocation.agent
-                    );
-                    let attempt = restart().with_context(|| {
-                        format!(
-                            "agent '{}' invocation {task_id}: could not restart it after {waited}s unanswered",
-                            invocation.agent
-                        )
-                    })?;
-                    self.registry.restarted(&task_id, attempt)?;
-                    // A new worker that does not take it is retried in turn.
-                    if let Err(error) = deliver(&message) {
-                        eprintln!(
-                            "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
-                            invocation.agent
-                        );
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(anyhow::anyhow!(
-                        "topology invocation service stopped unexpectedly"
-                    ))
-                }
-            }
-        }
-    }
-
-    /// Replace the worker of an agent without a lifetime: stop it, process
-    /// tree and all, and start it again as the run started it.
-    fn relaunch(&self, agent: &str) -> Result<Option<String>> {
-        let launcher = self
-            .launcher
-            .as_ref()
-            .context("this run cannot restart its agents")?;
-        let state = self.agents.get(agent).context("unknown agent")?;
-        let session = self.client.session_for(agent);
-        crate::backend::kill_worker(&self.client, &session, true)?;
-        let command = launcher.launch(agent, state, None)?;
-        launcher.wait_ready(agent, state, &command)?;
-        Ok(None)
-    }
+fn worker_conversation(client: &TmuxClient, session: &str) -> Option<String> {
+    let backend = client.session_backend(session)?;
+    let backend = crate::backend::by_name(&backend)?;
+    let stamp = client.session_delivery(session);
+    let target = crate::backend::Target {
+        name: session,
+        pane_pid: client.get_pane_pid(session).ok()?,
+        stamp: stamp.as_deref(),
+    };
+    backend
+        .conversation_id(&target)
+        .or_else(|| crate::backend::managed::conversation_id(&target))
 }
 
-/// Agents with a `per` lifetime: a worker, and a native conversation, for each
-/// window of invocations.
+/// Every process agent's window: a worker, and a native conversation.
 ///
-/// A window is one worker and one conversation, serving the invocations the
-/// agent's lifetime lets share it: `per task` serves one, `per tag` all the
-/// agent's invocations in a tag, `per 5 tasks` five. The first is started,
-/// proved to have opened a new conversation -- the one the attempt named,
-/// or, for a backend that mints its own id, one no earlier attempt reported --
-/// and handed the invocation. Later ones are handed to the same worker, and
-/// the conversation it reports must still be that one before an invocation's
+/// For an agent with a `per` lifetime, a window serves the invocations the
+/// lifetime lets share it: `per task` serves one, `per tag` all the agent's
+/// invocations in a tag, `per 5 tasks` five. The first is started, proved to
+/// have opened a new conversation -- the one the attempt named, or, for a
+/// backend that mints its own id, one no earlier attempt reported -- and
+/// handed the invocation. Later ones are handed to the same worker, and the
+/// conversation it reports must still be that one before an invocation's
 /// writes are released. The window ends lazily, when an invocation falls
 /// outside it, or at once when its count of tasks is spent, or when the run
 /// ends or an invocation in it fails: its process tree is stopped and seen
 /// gone. If any of that cannot be made sure of, the invocation fails: there is
 /// no falling back to a worker that already has a conversation.
+///
+/// An agent without `per` has one window for the run, adopting the worker
+/// started with it. A worker that dies with a task open is stopped and
+/// replaced, and the task delivered again (#411): a `per` agent's in a fresh,
+/// verified window, an unscoped agent's resuming its native conversation,
+/// whose history is kept for that. A worker that dies while idle fails the
+/// run.
 struct ScopedWorkers {
     states: BTreeMap<String, AgentState>,
     /// Each agent's open window, if any. Locked for a whole invocation.
     windows: BTreeMap<String, Mutex<Option<Window>>>,
+    /// Confirmed stops, separate from unscoped agents' retained session history.
+    stopped: Mutex<BTreeSet<String>>,
     launcher: AgentLauncher,
     run: String,
-    /// The run's record, whose `sessions` holds a window's session from
+    /// The run's record, whose `sessions` holds a `per` window's session from
     /// before its worker is launched until it is seen stopped, so a run that
     /// dies in between leaves it for `--replace` and snapshots to find, and
-    /// one that does not leaves nothing to clean.
+    /// one that does not leaves nothing to clean. Unscoped session names
+    /// remain in the record as history after a confirmed stop.
     deployment: Arc<Mutex<deploy::DeploymentRecord>>,
     /// One JSON line per window as it starts, once its conversation is
     /// checked, after each invocation it serves, and as it ends. The last line
@@ -2815,6 +2741,25 @@ struct Window {
     failed: bool,
     /// What `attempts.jsonl` holds for it.
     record: Value,
+}
+
+impl Window {
+    fn observe_conversation(&mut self, client: &TmuxClient) {
+        if self.record["lifetime"].is_null() {
+            if let Some(native) = worker_conversation(client, &self.session) {
+                self.conversation = native;
+                self.record["native_session_id"] = json!(self.conversation);
+                if self.record["retry"].as_u64().is_some_and(|retry| retry > 0) {
+                    self.record["conversation_mode"] =
+                        json!(if self.record["resume_session_id"] == self.conversation {
+                            "resumed native conversation"
+                        } else {
+                            "fresh conversation (earlier context unavailable)"
+                        });
+                }
+            }
+        }
+    }
 }
 
 /// What every process of an attempt's worker inherits, as `NAME=<attempt id>`.
@@ -2888,7 +2833,7 @@ impl ScopedWorkers {
         let states: BTreeMap<String, AgentState> = state
             .agents
             .iter()
-            .filter(|(_, agent)| agent.lifetime.is_some())
+            .filter(|(_, agent)| !is_web_backend(&agent.backend))
             .map(|(name, agent)| (name.clone(), agent.clone()))
             .collect();
         let log = launcher.runtime_dir.join("attempts.jsonl");
@@ -2903,6 +2848,7 @@ impl ScopedWorkers {
                 .map(|name| (name.clone(), Mutex::new(None)))
                 .collect(),
             states,
+            stopped: Mutex::new(BTreeSet::new()),
             seen: Mutex::new(reported_conversations(&log)),
             log,
             launcher,
@@ -2915,6 +2861,9 @@ impl ScopedWorkers {
     /// Record `agent`'s session as one the run must clean up, or, with
     /// `None`, as gone.
     fn track(&self, agent: &str, session: Option<&str>) -> Result<()> {
+        if session.is_some() {
+            self.stopped.lock().unwrap().remove(agent);
+        }
         let mut deployment = self
             .deployment
             .lock()
@@ -2926,6 +2875,24 @@ impl ScopedWorkers {
             None => deployment.sessions.remove(agent),
         };
         deployment.save(&self.launcher.runtime_dir)
+    }
+
+    fn record_stop(&self, agent: &str) -> Result<()> {
+        if self.states[agent].lifetime.is_some() {
+            self.track(agent, None)
+        } else {
+            self.stopped.lock().unwrap().insert(agent.to_owned());
+            Ok(())
+        }
+    }
+
+    fn cleanup_sessions(&self, sessions: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let stopped = self.stopped.lock().unwrap();
+        sessions
+            .iter()
+            .filter(|(agent, _)| !stopped.contains(*agent))
+            .map(|(agent, session)| (agent.clone(), session.clone()))
+            .collect()
     }
 
     fn slot(&self, agent: &str) -> std::sync::MutexGuard<'_, Option<Window>> {
@@ -2944,11 +2911,22 @@ impl ScopedWorkers {
         invocation: &InvocationSpec,
         slot: &mut Option<Window>,
     ) -> Result<(manager::TopologyAttempt, bool)> {
-        let lifetime = self.states[&invocation.agent]
-            .lifetime
-            .context("agent has no lifetime")?;
+        let lifetime = self.states[&invocation.agent].lifetime;
         if let Some(window) = slot.as_mut() {
-            if !window.used.spent(lifetime, invocation.tag) {
+            if lifetime.is_none_or(|lifetime| !window.used.spent(lifetime, invocation.tag)) {
+                anyhow::ensure!(
+                    lifetime.is_none()
+                        || (self.launcher.client.has_session(&window.session)?
+                            && !self
+                                .launcher
+                                .client
+                                .session_process_tree(&window.session)?
+                                .is_empty()),
+                    "agent '{}' task {}: worker died while idle ({})",
+                    invocation.agent,
+                    invocation.id,
+                    window.session
+                );
                 window.used.take(invocation.tag);
                 return Ok((window.attempt.clone(), false));
             }
@@ -2959,104 +2937,64 @@ impl ScopedWorkers {
                 )
             })?;
         }
+        if lifetime.is_none() {
+            return Ok((
+                self.launcher.initial_attempts[&invocation.agent].clone(),
+                true,
+            ));
+        }
         Ok((self.attempt(&invocation.agent)?, true))
     }
 
-    /// A new worker attempt of `agent`, with a conversation of its own.
     fn attempt(&self, agent: &str) -> Result<manager::TopologyAttempt> {
-        let backend = crate::backend::by_name(&self.states[agent].backend)
-            .context("agent with a lifetime has no backend")?;
+        let agent = &self.states[agent];
+        let backend = crate::backend::by_name(&agent.backend).context("unknown backend")?;
         Ok(manager::TopologyAttempt {
             id: Uuid::new_v4().to_string(),
             key: Uuid::new_v4().to_string(),
-            native_session: backend.new_conversation_id(),
+            native_session: agent
+                .lifetime
+                .map(|_| backend.new_conversation_id())
+                .unwrap_or_default(),
         })
     }
 
-    /// Run `invocation` in its window: start the window's worker when
-    /// `fresh`, hand it `answer`, and check the worker still holds the
-    /// conversation it started with before the writes are released.
-    ///
-    /// A retry that restarts the worker ends the window: its worker is
-    /// stopped and seen gone, and a new window, with a new attempt and
-    /// conversation, serves the invocation. What the old conversation held is
-    /// gone, as after any reset; the workspace keeps what work needs.
-    fn run(
+    /// Release an invocation's writes after checking its conversation and
+    /// stopping any worker whose window has ended.
+    fn finish(
         &self,
         invocation: &InvocationSpec,
-        attempt: &manager::TopologyAttempt,
-        fresh: bool,
         slot: &mut Option<Window>,
-        answer: impl FnOnce(
-            &mut dyn FnMut() -> Result<Option<String>>,
-        ) -> Result<(BTreeMap<String, Value>, bool)>,
+        result: Result<(BTreeMap<String, Value>, bool)>,
     ) -> Result<BTreeMap<String, Value>> {
+        let Some(window) = slot.as_mut() else {
+            return result.map(|(writes, _)| writes);
+        };
+        let attempt = window.attempt.id.clone();
         let agent = &self.states[&invocation.agent];
-        let backend = crate::backend::by_name(&agent.backend)
-            .context("agent with a lifetime has no backend")?;
-        if fresh {
-            *slot = Some(self.open(invocation, attempt)?);
-        }
-        let mut restarted = false;
-        let result = (|| -> Result<(BTreeMap<String, Value>, bool)> {
-            if !fresh {
-                self.same_conversation(
-                    slot.as_mut().context("agent has no open window")?,
-                    backend,
-                )?;
-            }
-            let (writes, timed_out) = answer(&mut || {
-                if let Some(window) = slot.as_mut() {
-                    window.failed = true;
-                }
-                self.close(slot)?;
-                let attempt = self.attempt(&invocation.agent)?;
-                *slot = Some(self.open(invocation, &attempt)?);
-                restarted = true;
-                Ok(Some(attempt.key))
-            })?;
-            // A worker that ran out of time is busy and about to be stopped,
-            // so what it holds is no longer asked.
+        let result = result.and_then(|(writes, timed_out)| {
             if !timed_out {
-                self.same_conversation(
-                    slot.as_mut().context("agent has no open window")?,
-                    backend,
-                )?;
+                if let Some(backend) =
+                    crate::backend::by_name(&agent.backend).filter(|_| agent.lifetime.is_some())
+                {
+                    self.same_conversation(window, backend)?;
+                } else {
+                    window.observe_conversation(&self.launcher.client);
+                }
             }
             Ok((writes, timed_out))
-        })();
-        let window = slot.as_mut().context("agent has no open window")?;
-        let attempt = &window.attempt.clone();
-        // A restarted window's record already holds the invocation.
-        if !fresh && !restarted {
-            window.record["invocations"]
-                .as_array_mut()
-                .context("window record has no invocations")?
-                .push(served_invocation(invocation));
-        }
-        let lifetime = agent.lifetime.context("agent has no lifetime")?;
+        });
+        let lifetime = agent.lifetime;
         match result {
-            Ok((writes, true)) => {
-                // The contract let it stay silent, but the worker is still on
-                // the invocation, so no later one may join its window.
-                window.failed = true;
-                self.close(slot).with_context(|| {
-                    format!(
-                        "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
-                        invocation.agent, invocation.id, attempt.id
-                    )
-                })?;
-                Ok(writes)
-            }
-            Ok((writes, false)) => {
-                // No later invocation can join a window whose tasks are
-                // spent, so its worker is stopped before the writes are
-                // released, as the last thing it did.
-                if window.used.exhausted(lifetime) {
+            Ok((writes, timed_out)) => {
+                // A `per` window must end if it is out of tasks or the
+                // worker may still be occupied by the expired invocation.
+                if lifetime.is_some_and(|lifetime| timed_out || window.used.exhausted(lifetime)) {
+                    window.failed = timed_out;
                     self.close(slot).with_context(|| {
                         format!(
                             "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
-                            invocation.agent, invocation.id, attempt.id
+                            invocation.agent, invocation.id, attempt
                         )
                     })?;
                 } else {
@@ -3069,15 +3007,19 @@ impl ScopedWorkers {
             Err(error) => {
                 // A worker that failed an invocation is in an unknown state.
                 window.failed = true;
+                if let Some(death) = error.downcast_ref::<WorkerDied>() {
+                    window.record["outcome"] = json!("died");
+                    window.record["death_reason"] = json!(death.reason);
+                }
                 let error = error.context(format!(
                     "agent '{}' invocation {}: worker attempt {}",
-                    invocation.agent, invocation.id, attempt.id
+                    invocation.agent, invocation.id, attempt
                 ));
                 match self.close(slot) {
                     Ok(()) => Err(error),
                     Err(stop) => Err(stop.context(format!(
                         "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
-                        invocation.agent, invocation.id, attempt.id
+                        invocation.agent, invocation.id, attempt
                     ))),
                 }
             }
@@ -3090,7 +3032,14 @@ impl ScopedWorkers {
         &self,
         invocation: &InvocationSpec,
         attempt: &manager::TopologyAttempt,
+        retries: u32,
+        resume: Option<&str>,
+        deadline: Instant,
     ) -> Result<Window> {
+        anyhow::ensure!(
+            retries == 0 || !self.launcher.shutdown.load(Ordering::Acquire),
+            "runtime is shutting down"
+        );
         let agent = &self.states[&invocation.agent];
         let backend = crate::backend::by_name(&agent.backend)
             .context("agent with a lifetime has no backend")?;
@@ -3100,17 +3049,27 @@ impl ScopedWorkers {
             "run": self.run,
             "logical_agent": invocation.agent,
             "attempt_id": attempt.id,
+            "worker_session": session,
             "backend": agent.backend,
             "native_session_id": Value::Null,
-            "verification": backend.freshness().name(),
+            "verification": if agent.lifetime.is_some() { backend.freshness().name() } else { "unscoped" },
+            "retry": retries,
+            "resume_session_id": resume,
             "lifetime": agent.lifetime,
             "invocations": [served_invocation(invocation)],
             "outcome": "started",
             "cleanup_status": "pending",
         });
+        if retries > 0 {
+            record["conversation_mode"] = json!(if resume.is_none() {
+                "fresh conversation (earlier context unavailable)"
+            } else {
+                "resumed native conversation"
+            });
+        }
         // Anything already in the session is some earlier worker, and taking
         // it over would be the reuse a new window rules out.
-        if client.has_session(&session)? {
+        if agent.lifetime.is_some() && client.has_session(&session)? {
             record["outcome"] = json!("refused");
             record["cleanup_status"] = json!("not_started");
             self.record(&record);
@@ -3120,7 +3079,9 @@ impl ScopedWorkers {
                 invocation.id
             );
         }
-        self.record(&record);
+        if agent.lifetime.is_some() && retries == 0 {
+            self.record(&record);
+        }
         if let Err(error) = self.track(&invocation.agent, Some(&session)) {
             record["outcome"] = json!("refused");
             record["cleanup_status"] = json!("not_started");
@@ -3135,15 +3096,35 @@ impl ScopedWorkers {
         // Whatever the worker reported, kept even when it is refused.
         let mut reported = None;
         let since = std::time::SystemTime::now();
+        let mut launched = false;
         let started = (|| -> Result<()> {
-            let command = self
-                .launcher
-                .launch(&invocation.agent, agent, Some(attempt))?;
-            self.launcher
-                .wait_ready(&invocation.agent, agent, &command)?;
-            client.finish_backend_startup(&session, WORKER_START_TIMEOUT)?;
-            self.opened_conversation(
+            if !client.has_session(&session)? {
+                let command = self
+                    .launcher
+                    .launch(&invocation.agent, agent, attempt, resume)?;
+                launched = true;
+                if resume.is_none() {
+                    self.launcher.wait_ready(
+                        &invocation.agent,
+                        agent,
+                        &command,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                }
+            }
+            if agent.lifetime.is_none() {
+                tree = client.session_process_tree(&session)?;
+                sessions.extend(crate::process::sessions(&tree));
+                reported = worker_conversation(client, &session);
+                return Ok(());
+            }
+            let startup_deadline = deadline.min(Instant::now() + WORKER_START_TIMEOUT);
+            client.finish_backend_startup(
                 &session,
+                startup_deadline.saturating_duration_since(Instant::now()),
+            )?;
+            self.opened_conversation(
+                (&session, startup_deadline),
                 backend,
                 attempt,
                 since,
@@ -3151,10 +3132,26 @@ impl ScopedWorkers {
                 &mut reported,
             )
         })();
+        // Return even a vanished worker so the regular handoff records its death.
+        let started = match started {
+            Err(_)
+                if launched
+                    && client
+                        .session_process_tree(&session)
+                        .is_ok_and(|tree| tree.is_empty()) =>
+            {
+                Ok(())
+            }
+            result => result,
+        };
         record["native_session_id"] = json!(reported);
         // A minted id is on disk before the worker hears anything: the next
         // run's check is only as good as this log.
         let started = started.and_then(|()| match backend.freshness() {
+            _ if agent.lifetime.is_none() => {
+                self.record(&record);
+                Ok(())
+            }
             Freshness::Chosen => {
                 self.record(&record);
                 Ok(())
@@ -3177,17 +3174,25 @@ impl ScopedWorkers {
                     tree,
                     sessions,
                     since,
-                    conversation: reported.unwrap_or_default(),
+                    conversation: reported
+                        .or_else(|| resume.map(str::to_owned))
+                        .unwrap_or_default(),
                     used: Used::first(invocation.tag),
                     failed: false,
                     record,
                 })
             }
             Err(error) => {
-                let stopped =
-                    self.stop(&session, attempt, (agent, since), &mut tree, &mut sessions);
+                let stopped = self.stop(
+                    &session,
+                    attempt,
+                    (agent, since),
+                    &mut tree,
+                    &mut sessions,
+                    agent.lifetime.is_none(),
+                );
                 if stopped.is_ok() {
-                    if let Err(error) = self.track(&invocation.agent, None) {
+                    if let Err(error) = self.record_stop(&invocation.agent) {
                         eprintln!("warning: could not record {session} as stopped: {error:#}");
                     }
                 }
@@ -3212,6 +3217,53 @@ impl ScopedWorkers {
                 }
             }
         }
+    }
+
+    /// Replace the old worker only after its invocation has been fenced.
+    fn relaunch<'a>(
+        &self,
+        invocation: &InvocationSpec,
+        slot: &'a mut Option<Window>,
+        deaths: u32,
+        deadline: Instant,
+    ) -> Result<&'a Window> {
+        anyhow::ensure!(
+            !self.launcher.shutdown.load(Ordering::Acquire),
+            "runtime is shutting down"
+        );
+        let window = slot.as_mut().context("agent has no open window")?;
+        let agent = &self.states[&invocation.agent];
+        let resume = (deaths > 0 && agent.lifetime.is_none() && !window.conversation.is_empty())
+            .then(|| window.conversation.clone());
+        window.failed = true;
+        self.close(slot)?;
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the invocation's deadline passed"
+        );
+        let attempt = self.attempt(&invocation.agent)?;
+        Ok(slot.insert(self.open(invocation, &attempt, deaths, resume.as_deref(), deadline)?))
+    }
+
+    fn watch_worker(&self, window: &mut Window) -> Result<()> {
+        let client = &self.launcher.client;
+        let tree = client.session_process_tree(&window.session)?;
+        if tree.is_empty() {
+            anyhow::ensure!(
+                !self.launcher.shutdown.load(Ordering::Acquire),
+                "runtime is shutting down"
+            );
+            return Err(WorkerDied {
+                reason: "worker process exited".into(),
+            }
+            .into());
+        }
+        window.sessions.extend(crate::process::sessions(&tree));
+        window.tree.extend(tree);
+        window.tree.sort_unstable();
+        window.tree.dedup();
+        window.observe_conversation(client);
+        Ok(())
     }
 
     /// Whether the window's worker still holds the conversation it started
@@ -3250,22 +3302,31 @@ impl ScopedWorkers {
             return Ok(());
         };
         let agent = &self.states[&window.agent];
+        deploy::capture_session_log(
+            &self.launcher.client,
+            &window.agent,
+            &window.session,
+            &deploy::logs_dir(&self.launcher.runtime_dir),
+        );
         let stopped = self.stop(
             &window.session,
             &window.attempt,
             (agent, window.since),
             &mut window.tree,
             &mut window.sessions,
+            agent.lifetime.is_none(),
         );
         if stopped.is_ok() {
-            if let Err(error) = self.track(&window.agent, None) {
+            if let Err(error) = self.record_stop(&window.agent) {
                 eprintln!(
                     "warning: could not record {} as stopped: {error:#}",
                     window.session
                 );
             }
         }
-        window.record["outcome"] = json!(if window.failed { "failed" } else { "completed" });
+        if window.record["outcome"] != "died" {
+            window.record["outcome"] = json!(if window.failed { "failed" } else { "completed" });
+        }
         window.record["cleanup_status"] = json!(if stopped.is_ok() {
             "stopped"
         } else {
@@ -3295,6 +3356,9 @@ impl ScopedWorkers {
     }
 
     fn publish(&self, agent: &str, record: &Value) {
+        if unscoped_without_restart(record) {
+            return;
+        }
         if let Some(publisher) = &self.publisher {
             publisher.agent_attempt(agent, record);
         }
@@ -3304,7 +3368,7 @@ impl ScopedWorkers {
     /// into `reported`, and check that conversation is new.
     fn opened_conversation(
         &self,
-        session: &str,
+        (session, deadline): (&str, Instant),
         backend: &dyn crate::backend::Backend,
         attempt: &manager::TopologyAttempt,
         since: std::time::SystemTime,
@@ -3312,7 +3376,6 @@ impl ScopedWorkers {
         reported: &mut Option<String>,
     ) -> Result<()> {
         let client = &self.launcher.client;
-        let deadline = Instant::now() + WORKER_START_TIMEOUT;
         loop {
             let pane_pid = client.get_pane_pid(session)?;
             *tree = client.session_process_tree(session)?;
@@ -3330,7 +3393,7 @@ impl ScopedWorkers {
                         &attempt.native_session,
                         &native,
                         &self.seen,
-                        || backend.prove_fresh(&target, &native, since),
+                        || backend.prove_fresh(&target, &native, since, deadline),
                     );
                     *reported = Some(native);
                     return verified;
@@ -3355,13 +3418,18 @@ impl ScopedWorkers {
         (agent, since): (&AgentState, std::time::SystemTime),
         tree: &mut Vec<(u32, String)>,
         sessions: &mut BTreeSet<u32>,
+        preserve_history: bool,
     ) -> Result<()> {
         let client = &self.launcher.client;
         if client.has_session(session)? {
             let live = client.session_process_tree(session)?;
             sessions.extend(crate::process::sessions(&live));
             tree.extend(live);
-            crate::backend::kill_worker(client, session, true)?;
+            if !preserve_history {
+                crate::backend::kill_worker(client, session, true)?;
+            } else {
+                client.kill_session_tree(session)?;
+            }
         }
         let marker = format!("{ATTEMPT_MARKER}={}", attempt.id);
         let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
@@ -3423,6 +3491,9 @@ impl ScopedWorkers {
 
     /// Best effort: a record that cannot be written does not decide the run.
     fn record(&self, record: &Value) {
+        if unscoped_without_restart(record) {
+            return;
+        }
         if let Err(error) = self.append(record) {
             eprintln!(
                 "warning: could not record worker attempt in {}: {error}",
@@ -3439,6 +3510,10 @@ impl ScopedWorkers {
             .open(&self.log)
             .and_then(|mut file| file.write_all(line.as_bytes()))
     }
+}
+
+fn unscoped_without_restart(record: &Value) -> bool {
+    record["verification"] == "unscoped" && record["retry"] == 0 && record["outcome"] != "died"
 }
 
 /// Every conversation an attempt recorded in `log`, in this run or an earlier
@@ -3500,8 +3575,193 @@ fn fresh_conversation(
     prove().with_context(|| format!("conversation {reported} could not be shown new"))
 }
 
-/// A body reaches its own instance's state and no other's.
-///
+impl AgentReactionExecutor {
+    /// A web agent's registration is its work item. Process agents also get
+    /// a prompt, one reminder, and a replacement if they stall or exit.
+    fn answer(
+        &self,
+        invocation: &InvocationSpec,
+        rendered: &str,
+        completion: mpsc::Receiver<BTreeMap<String, Value>>,
+        worker: &mut Option<(&ScopedWorkers, &mut Option<Window>)>,
+    ) -> Result<(BTreeMap<String, Value>, bool)> {
+        let task_id = invocation.id;
+        let within = invocation.within.unwrap_or(NEVER);
+        let expiry = || expired(invocation, within).map(|writes| (writes, true));
+        if self.web.contains(&invocation.agent) {
+            return match completion.recv_timeout(within) {
+                Ok(writes) => Ok((writes, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) => expiry(),
+                Err(error) => {
+                    Err(error).context("topology invocation service stopped unexpectedly")
+                }
+            };
+        }
+
+        let message = invocation_message(invocation, rendered)?;
+        let session = self.client.session_for(&invocation.agent);
+        let deliver = |text: &str, deadline: Option<Instant>| -> Result<()> {
+            let mut options = DeliveryOptions::default();
+            if let Some(deadline) = deadline {
+                options.startup_timeout = options
+                    .startup_timeout
+                    .min(deadline.saturating_duration_since(Instant::now()));
+            }
+            self.client
+                .deliver_prompt_until(&session, text, &options, &|| {
+                    self.registry.answered(&task_id)
+                        || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                })
+                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
+        };
+        let mut initial_delivery = Some((|| {
+            if let Some((workers, slot)) = worker.as_ref() {
+                if let Some(window) = slot.as_ref() {
+                    if let Some(backend) =
+                        crate::backend::by_name(&workers.states[&invocation.agent].backend)
+                            .filter(|_| workers.states[&invocation.agent].lifetime.is_some())
+                    {
+                        workers.same_conversation(window, backend)?;
+                    }
+                }
+            }
+            deliver(&message, None)
+        })());
+        // Start the invocation's clock after initial delivery, as for an
+        // ordinary run. Restarts and their delivery share this one deadline.
+        let started = Instant::now();
+        let deadline = started + within;
+        let mut next_retry = started + self.retry;
+        let mut timer_retries = 0;
+        let mut deaths = 0;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return expiry();
+            }
+            if let Ok(writes) = completion.try_recv() {
+                return Ok((writes, false));
+            }
+            let death = if let Some((workers, slot)) = worker.as_mut() {
+                match workers.watch_worker(slot.as_mut().context("agent has no open window")?) {
+                    Err(error) => Some(error.downcast::<WorkerDied>()?),
+                    Ok(()) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(result) = initial_delivery.take() {
+                if death.is_none() && !self.registry.answered(&task_id) {
+                    result?;
+                }
+            }
+
+            if death.is_none() && now < next_retry {
+                let wait = deadline
+                    .min(next_retry)
+                    .saturating_duration_since(Instant::now());
+                match completion.recv_timeout(wait.min(WORKER_POLL)) {
+                    Ok(writes) if Instant::now() < deadline => return Ok((writes, false)),
+                    Ok(_) => return expiry(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(error) => {
+                        return Err(error)
+                            .context("topology invocation service stopped unexpectedly")
+                    }
+                }
+            }
+
+            if self.registry.answered(&task_id) {
+                continue;
+            }
+            let waited = started.elapsed().as_secs();
+            if death.is_none() {
+                timer_retries += 1;
+                if timer_retries == 1 {
+                    eprintln!(
+                        "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
+                        invocation.agent
+                    );
+                    match deliver(&format!(
+                        "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
+                    ), Some(deadline)) {
+                        Ok(()) => next_retry = Instant::now() + self.retry,
+                        Err(error) => {
+                            eprintln!("agent '{}' did not take the reminder ({error:#}); restarting it", invocation.agent);
+                            // Recheck the worker before treating this as a stall.
+                            next_retry = Instant::now();
+                        }
+                    }
+                    continue;
+                }
+                // A timer restart includes readiness. Keep main's margin for
+                // stalled workers; a dead worker can be replaced immediately.
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(90) {
+                    eprintln!(
+                        "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
+                        invocation.agent
+                    );
+                    next_retry = Instant::now() + self.retry;
+                    continue;
+                }
+            }
+
+            let (workers, slot) = worker
+                .as_mut()
+                .context("this run cannot restart its agents")?;
+            if !self.registry.restarting(&task_id)? {
+                continue;
+            }
+            let restart = if let Some(death) = &death {
+                let window = slot.as_mut().context("agent has no open window")?;
+                window.record["outcome"] = json!("died");
+                window.record["death_reason"] = json!(death.reason);
+                retry_task(invocation, deaths, death)?;
+                deaths += 1;
+                eprintln!("agent '{}' task {task_id}: {}; restarting it (retry {deaths}/{MAX_TASK_RETRIES})", invocation.agent, death.reason);
+                deaths
+            } else {
+                eprintln!(
+                    "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {timer_retries})",
+                    invocation.agent
+                );
+                0
+            };
+            let result = workers.relaunch(invocation, slot, restart, deadline);
+            if Instant::now() >= deadline {
+                return expiry();
+            }
+            let window = result.with_context(|| {
+                format!(
+                    "agent '{}' task {task_id} ({}): could not restart worker",
+                    invocation.agent, invocation.reaction_id
+                )
+            })?;
+            self.registry
+                .restarted(&task_id, Some(window.attempt.key.clone()))?;
+            let mut retry_message = message.clone();
+            if restart > 0 {
+                let conversation = if window.record["resume_session_id"].is_null() {
+                    "Fresh conversation. Earlier conversation context is unavailable."
+                } else {
+                    "OMAR requested a resume of your native conversation. If it is unavailable, continue from the workspace."
+                };
+                retry_message.push_str(&format!(
+                    "\n\nThis is retry {deaths}/{MAX_TASK_RETRIES} after your worker died. Your workspace may contain files from the earlier attempt. Earlier buffered port/state writes were discarded. {conversation}"
+                ));
+            }
+            if let Err(error) = deliver(&retry_message, Some(deadline)) {
+                eprintln!(
+                    "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
+                    invocation.agent
+                );
+            }
+            next_retry = Instant::now() + self.retry;
+        }
+    }
+}
+
 /// Codegen binds only the invoking instance's variables, so a body built here
 /// cannot reach further. The check is what the VM trusts instead of the
 /// binary, which it did not write.
@@ -3616,19 +3876,53 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
             .filter(|backend| backend.topology_only())
         {
             let rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
-            let answer = backend.invoke_topology(&crate::backend::TopologyInvocation {
-                effects: &invocation.allowed_effects,
-                triggers: &invocation.trigger_values,
-                instructions: &rendered,
-                deadline: invocation.within,
-                model: self.state.agents[&invocation.agent].model.as_deref(),
-            });
-            // Bounded by `within` like any agent, so its expiry means the same.
-            let writes = match answer {
-                Err(error) if error.is::<crate::backend::DeadlineExpired>() => {
+            let started = Instant::now();
+            let mut retries = 0;
+            let writes = loop {
+                let remaining = invocation
+                    .within
+                    .map(|budget| budget.saturating_sub(started.elapsed()));
+                if remaining.is_some_and(|remaining| remaining.is_zero()) {
                     return expired(&invocation, invocation.within.unwrap_or(NEVER));
                 }
-                answer => answer?,
+                let mut attempt = json!({
+                    "attempt_id": Uuid::new_v4().to_string(), "backend": backend.kind().name(),
+                    "retry": retries, "outcome": "started", "cleanup_status": "no_process",
+                    "conversation_mode": "fresh HTTP invocation",
+                });
+                self.agents.record_attempt(&invocation, attempt.clone());
+                match backend.invoke_topology(&crate::backend::TopologyInvocation {
+                    effects: &invocation.allowed_effects,
+                    triggers: &invocation.trigger_values,
+                    instructions: &rendered,
+                    deadline: remaining,
+                    retries,
+                    model: self.state.agents[&invocation.agent].model.as_deref(),
+                }) {
+                    Ok(answer) => {
+                        attempt["outcome"] = json!("completed");
+                        self.agents.record_attempt(&invocation, attempt);
+                        break answer;
+                    }
+                    Err(error) if error.is::<crate::backend::DeadlineExpired>() => {
+                        attempt["outcome"] = json!("expired");
+                        self.agents.record_attempt(&invocation, attempt);
+                        return expired(&invocation, invocation.within.unwrap_or(NEVER));
+                    }
+                    Err(error) => {
+                        let retryable = backend.retryable_topology_error(&error);
+                        attempt["outcome"] = json!(if retryable { "died" } else { "failed" });
+                        attempt["death_reason"] = json!(error.to_string());
+                        self.agents.record_attempt(&invocation, attempt);
+                        if !retryable || retries == MAX_TASK_RETRIES {
+                            return Err(error.context(format!(
+                                "agent '{}' task {} ({}): HTTP invocation failed after {retries} retries",
+                                invocation.agent, invocation.id, invocation.reaction_id
+                            )));
+                        }
+                        retries += 1;
+                    }
+                }
             };
             validate_contract(&invocation.contract, &writes)?;
             for (port, value) in &writes {
@@ -3822,6 +4116,8 @@ pub fn sandbox_worker() -> Result<()> {
         checkpoint_policy: None,
         keep_workspaces: true,
         program_path: None,
+        // The VM goes with the run; the host's shutdown stops it.
+        shutdown: Arc::default(),
     };
     let server = InvocationServer::start()?;
     let client = TmuxClient::new("omar-team-");
@@ -3852,29 +4148,45 @@ pub fn sandbox_worker() -> Result<()> {
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
                 retry: init.retry,
-                launcher: Some(launcher.clone()),
-                agents: init.state.agents.clone(),
                 web: BTreeSet::new(),
-                // `launch` refuses a sandboxed run with a `per` agent.
-                scoped: None,
+                scoped: ScopedWorkers::new(
+                    &init.state,
+                    launcher,
+                    Arc::new(Mutex::new(deploy::DeploymentRecord::create(
+                        &init.state.team,
+                        sessions.clone(),
+                    ))),
+                    None,
+                )?,
             },
         };
-        crate::sandbox::write_frame(
-            &mut std::io::stdout(),
-            &json!({"protocol": crate::sandbox::PROTOCOL}),
-        )?;
-        loop {
-            let bytes = crate::sandbox::read_frame(&mut input)?;
-            let invocation: InvocationSpec = serde_json::from_slice(&bytes)?;
-            let result = executor.invoke(invocation);
-            let reply = match result {
-                Ok(writes) => json!({"protocol": crate::sandbox::PROTOCOL, "writes": writes}),
-                Err(error) => {
-                    json!({"protocol": crate::sandbox::PROTOCOL, "error": format!("{error:#}")})
-                }
-            };
-            crate::sandbox::write_frame(&mut std::io::stdout(), &reply)?;
+        let requests = (|| -> Result<()> {
+            crate::sandbox::write_frame(
+                &mut std::io::stdout(),
+                &json!({"protocol": crate::sandbox::PROTOCOL}),
+            )?;
+            loop {
+                let bytes = crate::sandbox::read_frame(&mut input)?;
+                let invocation: InvocationSpec = serde_json::from_slice(&bytes)?;
+                let result = executor.invoke(invocation);
+                let reply = match result {
+                    Ok(writes) => json!({"protocol": crate::sandbox::PROTOCOL, "writes": writes}),
+                    Err(error) => {
+                        json!({"protocol": crate::sandbox::PROTOCOL, "error": format!("{error:#}")})
+                    }
+                };
+                crate::sandbox::write_frame(&mut std::io::stdout(), &reply)?;
+            }
+        })();
+        let cleanup = executor
+            .agents
+            .scoped
+            .as_ref()
+            .map_or(Ok(()), ScopedWorkers::close_all);
+        if let Some(workers) = &executor.agents.scoped {
+            sessions = workers.cleanup_sessions(&sessions);
         }
+        requests.and(cleanup)
     })();
     let _ = deploy::teardown_sessions(&client, &sessions, &deploy::logs_dir(&runtime_dir));
     result
@@ -3893,6 +4205,8 @@ pub struct TopologyRunConfig<'a> {
     /// How long an agent may leave an invocation unanswered before it is
     /// retried: told again, then restarted.
     pub retry: Duration,
+    /// Runtime shutdown must not turn teardown into a worker restart.
+    pub shutdown: Arc<AtomicBool>,
     /// How the run's logical clock is paced against the wall clock.
     pub pace: Pace,
     pub diagram_address: Option<std::net::SocketAddr>,
@@ -4693,8 +5007,6 @@ fn launch(
             team: state.team.clone(),
             registry: invocation_server.registry.clone(),
             retry: config.retry,
-            launcher: Some(launcher.clone()),
-            agents: state.agents.clone(),
             web,
             scoped: ScopedWorkers::new(
                 &state,
@@ -4800,6 +5112,10 @@ fn launch(
                 .lock()
                 .map(|guard| guard.sessions.clone())
                 .unwrap_or_default();
+            let sessions = executor.host.agents.scoped.as_ref().map_or_else(
+                || sessions.clone(),
+                |workers| workers.cleanup_sessions(&sessions),
+            );
             fail_deployment(&record, &runtime_dir, &sessions, &error);
             return Err(error);
         }
@@ -4809,6 +5125,10 @@ fn launch(
         .map_err(|_| anyhow::anyhow!("deployment record lock poisoned"))?
         .sessions
         .clone();
+    let sessions = executor.host.agents.scoped.as_ref().map_or_else(
+        || sessions.clone(),
+        |workers| workers.cleanup_sessions(&sessions),
+    );
     if let Err(error) = write_json_atomic(&runtime_dir.join("state.json"), &state) {
         fail_deployment(&record, &runtime_dir, &sessions, &error);
         return Err(error);
@@ -4994,10 +5314,13 @@ struct AgentLauncher {
     ea_id: crate::ea::EaId,
     base_prefix: String,
     health_idle_warning: i64,
+    shutdown: Arc<AtomicBool>,
     endpoint: String,
     token: String,
     /// Each instance's worktree and temp directory.
     workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
+    /// Unscoped workers start before their first invocation adopts them.
+    initial_attempts: BTreeMap<String, manager::TopologyAttempt>,
     /// What every agent of a resumed run is told; empty for a fresh run.
     resumed: String,
 }
@@ -5035,6 +5358,7 @@ impl AgentLauncher {
             ea_id: config.ea_id,
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
+            shutdown: config.shutdown.clone(),
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
             workspaces: workspaces
@@ -5046,19 +5370,37 @@ impl AgentLauncher {
                     )
                 })
                 .collect(),
+            initial_attempts: state
+                .agents
+                .iter()
+                .filter(|(_, agent)| {
+                    agent.lifetime.is_none() && needs_agent_process(&agent.backend)
+                })
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        manager::TopologyAttempt {
+                            id: Uuid::new_v4().to_string(),
+                            key: Uuid::new_v4().to_string(),
+                            native_session: String::new(),
+                        },
+                    )
+                })
+                .collect(),
             resumed,
         }
     }
 
     /// Start `name`'s worker in its session and return the line it was
-    /// launched with, which says how it proves readiness. `attempt` is set
-    /// for an agent with a lifetime: the worker serves one window of it and
-    /// opens the native conversation the attempt names.
+    /// launched with, which says how it proves readiness. Each attempt
+    /// identifies the worker's processes and tools. A `per` worker also
+    /// opens the fresh conversation the attempt names.
     fn launch(
         &self,
         name: &str,
         agent: &AgentState,
-        attempt: Option<&manager::TopologyAttempt>,
+        attempt: &manager::TopologyAttempt,
+        resume: Option<&str>,
     ) -> Result<String> {
         let session = self.client.session_for(name);
         let agent_dir = self.runtime_dir.join("agents").join(name);
@@ -5071,8 +5413,8 @@ impl AgentLauncher {
         let workdir = worktree.to_str().context("workspace path is not UTF-8")?;
         // Nothing of an earlier window is put in front of it: what it knows
         // of the run is what the workspace holds.
-        let scoped = match (attempt, agent.lifetime) {
-            (Some(_), Some(lifetime)) => format!(
+        let scoped = match agent.lifetime {
+            Some(lifetime) => format!(
                 "\n\nYour conversation is reset {lifetime}. Invocations within it share it. After a reset, earlier conversations are gone and you cannot see them; whatever later work needs from them is in the workspace files."
             ),
             _ => String::new(),
@@ -5099,7 +5441,8 @@ impl AgentLauncher {
                 agent: name.to_string(),
                 endpoint: self.endpoint.clone(),
                 token: self.token.clone(),
-                attempt: attempt.cloned(),
+                attempt: Some(attempt.clone()),
+                resume: resume.map(str::to_owned),
             }),
         };
         // The model is part of the command the backend launches, not of the
@@ -5112,9 +5455,7 @@ impl AgentLauncher {
             ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
         ];
         // So what the attempt leaves running can be found once it stops.
-        if let Some(attempt) = attempt {
-            environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
-        }
+        environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
         self.client.new_session_with_backend_env(
             &session,
             &command,
@@ -5126,7 +5467,13 @@ impl AgentLauncher {
     }
 
     /// Wait for a launched worker's banner, when its backend paints one.
-    fn wait_ready(&self, name: &str, agent: &AgentState, command: &str) -> Result<()> {
+    fn wait_ready(
+        &self,
+        name: &str,
+        agent: &AgentState,
+        command: &str,
+        budget: Duration,
+    ) -> Result<()> {
         let Some(backend) = crate::backend::by_name(canonical_backend(&agent.backend)) else {
             return Ok(());
         };
@@ -5134,8 +5481,8 @@ impl AgentLauncher {
             if !self.client.wait_for_markers(
                 &self.client.session_for(name),
                 markers,
-                Duration::from_secs(60),
-                Duration::from_millis(250),
+                WORKER_START_TIMEOUT.min(budget),
+                WORKER_POLL,
             ) {
                 bail!("agent '{}' did not become ready", name);
             }
@@ -5177,13 +5524,13 @@ fn spawn_topology_agents(
         if agent.lifetime.is_some() {
             continue;
         }
-        let command = launcher.launch(name, agent, None)?;
+        let command = launcher.launch(name, agent, &launcher.initial_attempts[name], None)?;
         spawned.insert(name.clone(), session);
         launched.insert(name.clone(), command);
     }
 
     for (name, command) in &launched {
-        launcher.wait_ready(name, &state.agents[name], command)?;
+        launcher.wait_ready(name, &state.agents[name], command, WORKER_START_TIMEOUT)?;
     }
     Ok(())
 }
@@ -8123,12 +8470,11 @@ mod tests {
             // A person answering is not stalled: far shorter than the
             // panel takes, and it is still never retried.
             retry: Duration::from_millis(1),
-            launcher: None,
-            agents: state.agents.clone(),
             web: BTreeSet::from(["panel".to_string()]),
             scoped: None,
         };
         let context = TopologyMcpContext {
+            resume: None,
             team: state.team.clone(),
             agent: "panel".into(),
             endpoint: server.endpoint.clone(),
@@ -10005,6 +10351,7 @@ mod tests {
     fn reactive_scoped_port_writes_are_last_writer_wins() {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
+            resume: None,
             team: "Demo".into(),
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
@@ -10048,6 +10395,7 @@ mod tests {
         let context = TopologyMcpContext {
             team: "Recovery".into(),
             agent: "worker".into(),
+            resume: None,
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
@@ -10092,6 +10440,7 @@ mod tests {
     fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
+            resume: None,
             team: "Recovery".into(),
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
@@ -10174,6 +10523,7 @@ mod tests {
     fn reactive_invocations_enforce_owner_and_contract() {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
+            resume: None,
             team: "Demo".into(),
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
@@ -11661,9 +12011,11 @@ mod tests {
             ea_id: 0,
             base_prefix: "test-".into(),
             health_idle_warning: 15,
+            shutdown: Arc::new(AtomicBool::new(false)),
             endpoint: String::new(),
             token: String::new(),
             workspaces: BTreeMap::new(),
+            initial_attempts: BTreeMap::new(),
             resumed: String::new(),
         };
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
@@ -11856,6 +12208,261 @@ mod tests {
         assert!(fresh_conversation(Freshness::Reported, "x", "b", &seen, || Ok(())).is_err());
         fs::write(&log, "{\"native_session_id\":\"a\"}\n{\"native_sess").unwrap();
         assert!(reported_conversations(&log).is_err());
+    }
+
+    #[test]
+    fn a_dead_tasks_buffered_ports_and_state_are_discarded_and_late_calls_refused() {
+        let registry = InvocationRegistry::default();
+        let spec = InvocationSpec {
+            id: 1,
+            agent: "coder".into(),
+            reaction_id: "work".into(),
+            contract: "out".into(),
+            allowed_effects: BTreeMap::from([("out".into(), "string".into())]),
+            state_types: BTreeMap::from([("state".into(), "string".into())]),
+            ..Default::default()
+        };
+        let mut record = invocation_record("team", &spec).unwrap();
+        record.attempt = Some("first".into());
+        let answer = registry.register(record).unwrap();
+        let set = || {
+            InvocationCommand::SetPort(SetPortArgs {
+                task_id: 1,
+                port: "out".into(),
+                value: json!("ok"),
+            })
+        };
+        let complete = || {
+            InvocationCommand::Complete(CompleteArgs {
+                task_id: 1,
+                keep: Vec::new(),
+            })
+        };
+        registry
+            .execute("team", "coder", Some("first"), set())
+            .unwrap();
+        registry
+            .execute(
+                "team",
+                "coder",
+                Some("first"),
+                InvocationCommand::SetState(SetStateArgs {
+                    task_id: 1,
+                    name: "state".into(),
+                    value: json!("dead state"),
+                }),
+            )
+            .unwrap();
+        assert!(registry.restarting(&1).unwrap());
+        assert!(registry
+            .execute("team", "coder", Some("first"), complete())
+            .is_err());
+        registry.restarted(&1, Some("second".into())).unwrap();
+        assert!(registry
+            .execute("team", "coder", Some("first"), set())
+            .is_err());
+        assert!(registry
+            .execute("team", "coder", Some("second"), complete())
+            .is_err());
+        registry
+            .execute("team", "coder", Some("second"), set())
+            .unwrap();
+        registry
+            .execute("team", "coder", Some("second"), complete())
+            .unwrap();
+        assert_eq!(
+            answer.recv().unwrap(),
+            BTreeMap::from([("out".into(), json!("ok"))])
+        );
+    }
+
+    fn restart_test_workers(dir: &Path, client: &TmuxClient) -> ScopedWorkers {
+        let agent = AgentState {
+            backend: "Stub".into(),
+            instance: "".into(),
+            lifetime: None,
+            model: None,
+        };
+        ScopedWorkers {
+            states: BTreeMap::from([("coder".into(), agent)]),
+            windows: BTreeMap::new(),
+            stopped: Mutex::new(BTreeSet::new()),
+            launcher: AgentLauncher {
+                client: client.clone(),
+                team: "test".into(),
+                runtime_dir: dir.into(),
+                omar_dir: dir.into(),
+                ea_id: 0,
+                base_prefix: "restart-test".into(),
+                health_idle_warning: 0,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                endpoint: "".into(),
+                token: "".into(),
+                workspaces: BTreeMap::from([("".into(), (dir.into(), dir.into()))]),
+                initial_attempts: BTreeMap::new(),
+                resumed: "".into(),
+            },
+            run: "test".into(),
+            deployment: Arc::new(Mutex::new(deploy::DeploymentRecord::create(
+                "test",
+                BTreeMap::new(),
+            ))),
+            log: dir.join("attempts.jsonl"),
+            seen: Mutex::new(Ok(BTreeSet::new())),
+            publisher: None,
+        }
+    }
+
+    #[test]
+    fn per_tag_dead_idle_worker_is_refused_only_when_reusing_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = TmuxClient::on_server(
+            "restart-test",
+            Some(format!("omar-test-{}", Uuid::new_v4())),
+        );
+        let mut workers = restart_test_workers(dir.path(), &client);
+        let mut invocation = InvocationSpec {
+            agent: "coder".into(),
+            ..Default::default()
+        };
+        let attempt = manager::TopologyAttempt {
+            id: Uuid::new_v4().to_string(),
+            key: "test".into(),
+            native_session: String::new(),
+        };
+        let mut slot = Some(Window {
+            agent: "coder".into(),
+            attempt: attempt.clone(),
+            session: client.session_for("coder"),
+            tree: Vec::new(),
+            sessions: BTreeSet::new(),
+            since: std::time::SystemTime::now(),
+            conversation: String::new(),
+            used: Used::first(invocation.tag),
+            failed: false,
+            record: json!({"attempt_id": attempt.id, "outcome": "started"}),
+        });
+        workers.states.get_mut("coder").unwrap().lifetime = Some(life(LifetimeUnit::Tag, 1));
+        let error = workers.admit(&invocation, &mut slot).unwrap_err();
+        assert!(error.to_string().contains("worker died while idle"));
+        invocation.tag.microstep += 1;
+        let (next, fresh) = workers.admit(&invocation, &mut slot).unwrap();
+        assert!(fresh);
+        assert_ne!(next.id, attempt.id);
+        assert!(slot.is_none(), "the spent window must be closed");
+        assert!(!workers
+            .deployment
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key("coder"));
+    }
+
+    #[test]
+    fn worker_attempt_records_label_only_retries_and_start_them_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = TmuxClient::on_server(
+            "restart-test",
+            Some(format!("omar-test-{}", Uuid::new_v4())),
+        );
+        let session = client.session_for("coder");
+        struct Cleanup(TmuxClient, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.0.kill_session(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(client.clone(), session.clone());
+        client
+            .new_session(&session, "sleep 60", dir.path().to_str())
+            .unwrap();
+        let workers = restart_test_workers(dir.path(), &client);
+        let invocation = InvocationSpec {
+            agent: "coder".into(),
+            ..Default::default()
+        };
+        let original = manager::TopologyAttempt {
+            id: "original".into(),
+            key: "original".into(),
+            native_session: "".into(),
+        };
+        let deadline = Instant::now() + WORKER_START_TIMEOUT;
+        let window = workers
+            .open(&invocation, &original, 0, None, deadline)
+            .unwrap();
+        assert!(window.record.get("conversation_mode").is_none());
+        assert_eq!(window.record["worker_session"], session);
+        let retry = manager::TopologyAttempt {
+            id: "retry".into(),
+            key: "retry".into(),
+            native_session: "native".into(),
+        };
+        let mut window = workers
+            .open(&invocation, &retry, 1, Some("native"), deadline)
+            .unwrap();
+        assert_eq!(
+            window.record["conversation_mode"],
+            "resumed native conversation"
+        );
+        let lines: Vec<Value> = fs::read_to_string(&workers.log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|record| record["attempt_id"] == "retry" && record["outcome"] == "started")
+                .count(),
+            1
+        );
+        client.kill_session(&session).unwrap();
+        let error = workers.watch_worker(&mut window).unwrap_err();
+        assert_eq!(error.to_string(), "worker process exited");
+        workers.launcher.shutdown.store(true, Ordering::Release);
+        let error = workers
+            .open(&invocation, &retry, 1, Some("native"), deadline)
+            .err()
+            .expect("shutdown must refuse a retry");
+        assert!(error.to_string().contains("runtime is shutting down"));
+        let error = workers.watch_worker(&mut window).unwrap_err();
+        assert_eq!(error.to_string(), "runtime is shutting down");
+        assert!(!error.is::<WorkerDied>());
+        let mut slot = Some(window);
+        workers.close(&mut slot).unwrap();
+        assert_eq!(
+            workers.deployment.lock().unwrap().sessions.get("coder"),
+            Some(&session)
+        );
+        let sessions = workers.deployment.lock().unwrap().sessions.clone();
+        assert!(workers.cleanup_sessions(&sessions).is_empty());
+        workers.track("coder", Some(&session)).unwrap();
+        assert_eq!(workers.cleanup_sessions(&sessions), sessions);
+    }
+
+    #[test]
+    fn a_task_gets_exactly_two_retries_and_its_failure_names_the_worker_and_task() {
+        let task = InvocationSpec {
+            id: 42,
+            agent: "p.coder".into(),
+            reaction_id: "p.work".into(),
+            ..Default::default()
+        };
+        let death = WorkerDied {
+            reason: "worker process exited".into(),
+        };
+        assert!(retry_task(&task, 0, &death).is_ok());
+        assert!(retry_task(&task, 1, &death).is_ok());
+        let error = retry_task(&task, 2, &death).unwrap_err().to_string();
+        for expected in [
+            "p.coder",
+            "task 42",
+            "p.work",
+            "after 2 retries",
+            "worker process exited",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

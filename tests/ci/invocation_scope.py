@@ -551,7 +551,7 @@ def fresh_worker_per_invocation(backend='claude'):
                 assert launch['session_id'] == launch['attempt']['native_session'], launch
         assert opened[0] != opened[1], coder
         assert all(launch['attempt'] for launch in coder), coder
-        assert keeper[0]['session_id'] is None and keeper[0]['attempt'] is None, keeper
+        assert keeper[0]['session_id'] is None and keeper[0]['attempt']['native_session'] == '', keeper
         coder_messages = [m for m in messages if m['agent'] == 'p.coder']
         keeper_messages = [m for m in messages if m['agent'] == 'p.keeper']
         assert [m['history_before'] for m in coder_messages] == [0, 0], coder_messages

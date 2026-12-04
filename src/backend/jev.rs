@@ -93,6 +93,11 @@ impl Backend for Jev {
     fn fresh_conversation(&self) -> bool {
         true
     }
+    fn retryable_topology_error(&self, error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<Failure>()
+            .is_some_and(|failure| matches!(failure.kind, "transport" | "service"))
+    }
     /// Sent as the request's `model` by `invoke_topology`; there is no command
     /// to add it to.
     fn model_flag(&self, _model: &str) -> Option<String> {
@@ -112,6 +117,7 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         triggers,
         instructions,
         deadline,
+        retries,
         model: agent_model,
     } = invocation;
     let mut decision = None;
@@ -173,6 +179,12 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         // The program's `within` passed: its handler or contract decides, not
         // the error policy, which is for the provider failing.
         Err(error) if error.kind == "deadline" => return Err(super::DeadlineExpired.into()),
+        Err(error)
+            if *retries < crate::topology::MAX_TASK_RETRIES
+                && matches!(error.kind, "transport" | "service") =>
+        {
+            return Err(error.into())
+        }
         Err(error) if on_error == OnError::Defer => {
             eprintln!("Jev deferred after {}", error.kind);
             (
@@ -462,6 +474,7 @@ mod tests {
                 triggers: &triggers,
                 instructions: "not sent",
                 deadline: Some(Duration::from_secs(1)),
+                retries: 0,
                 model: None,
             };
             assert!(Jev.invoke_topology(&request).is_err());

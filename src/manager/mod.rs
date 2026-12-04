@@ -39,15 +39,24 @@ pub struct TopologyMcpContext {
     pub agent: String,
     pub endpoint: String,
     pub token: String,
-    /// Set for a worker of an agent with a `per` lifetime, which exists for
-    /// one window. Its calls carry the attempt, so a worker from an earlier
-    /// attempt cannot answer for a later one.
+    /// Identifies the worker whose calls the invocation registry accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<TopologyAttempt>,
+    /// Native conversation for an unscoped worker retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
-/// One `per`-lifetime worker: the attempt OMAR started it for, and the
-/// native conversation it was told to open, which no earlier worker used.
+impl TopologyMcpContext {
+    /// A `per` worker also names the fresh native conversation it must open.
+    pub(crate) fn scoped_attempt(&self) -> Option<&TopologyAttempt> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| !attempt.native_session.is_empty())
+    }
+}
+
+/// Identity of one topology worker. Only `per` workers name a fresh conversation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopologyAttempt {
     pub id: String,
@@ -246,7 +255,7 @@ pub(crate) fn mcp_ea_dir(context: &McpLaunchContext) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Where a `per`-lifetime attempt's launch writes its context and
+/// Where a topology worker's launch writes its context and
 /// configs: its own, so a process left from an earlier attempt that rereads
 /// its paths finds nothing of a later one's. Removed once the attempt stops.
 pub(crate) fn attempt_mcp_dir(omar_dir: &Path, ea_id: EaId, attempt: &str) -> PathBuf {
@@ -439,6 +448,13 @@ pub(crate) fn managed_agent_command(
         .context("missing EA context directory")?
         .join(format!("protocol-{}.json", Uuid::new_v4().simple()));
     write_private_file(&config_path, &serde_json::to_vec(&config)?)?;
+    write_private_file(
+        &directory.join("inbox-path"),
+        config_path
+            .with_extension("inbox.json")
+            .to_string_lossy()
+            .as_bytes(),
+    )?;
     Ok(format!(
         "export OMAR_AGENT_SOCKET={}; {} backend-runner --backend {} --config-file {}",
         shell_single_quote(&socket.display().to_string()),
@@ -714,6 +730,7 @@ pub(crate) mod tests {
         // A topology agent's identity, and its attempt's, stay in its own file.
         let mut scoped = a.clone();
         scoped.topology = Some(TopologyMcpContext {
+            resume: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
