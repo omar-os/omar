@@ -206,9 +206,7 @@ total = Some(self.count);
         for name, team, plan in [("program", "SandboxTeams", instructions), ("ticker", "SandboxTicker", ticker),
                                  ("claude", "SandboxClaude", claude), ("codex", "SandboxCodex", codex),
                                  ("web_check", "SandboxWebCheck", web_check)]:
-            # A setup needs bytecode version 5, a check 4.
-            version = 5 if any("setup" in step for step in plan) else 4 if any("check" in step for step in plan) else 1
-            (root / (name + ".json")).write_text(json.dumps(dict(version=version, team=team, instructions=plan)))
+            (root / (name + ".json")).write_text(json.dumps(dict(version=1, team=team, instructions=plan)))
             (source / (name + ".omar")).write_text("// Compiler-fixture input\n")
         # A `per` agent's windows are run by the host: refused in a sandbox.
         scoped = [{"op": "begin_plan", "team": "SandboxScoped"},

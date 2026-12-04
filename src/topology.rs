@@ -273,14 +273,6 @@ pub const LIFETIME_BYTECODE: u32 = 2;
 /// tag the program said to handle.
 pub const HANDLER_BYTECODE: u32 = 3;
 
-/// The bytecode version a program with a completion check carries: an older
-/// runtime would drop the check and accept a completion the program refuses.
-pub const CHECK_BYTECODE: u32 = 4;
-
-/// The bytecode version a program with a team setup carries: an older runtime
-/// would drop the setup and launch agents into an unprepared workspace.
-pub const SETUP_BYTECODE: u32 = 5;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
     pub backend: String,
@@ -739,7 +731,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=SETUP_BYTECODE).contains(&bytecode.version) {
+    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -793,11 +785,6 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 }
                 if setup.as_deref().is_some_and(|s| s.trim().is_empty()) {
                     bail!("instance '{name}' has an empty setup command");
-                }
-                if setup.is_some() && bytecode.version < SETUP_BYTECODE {
-                    bail!(
-                        "instance '{name}' has a setup, which needs bytecode version {SETUP_BYTECODE}"
-                    );
                 }
                 // A parent is declared before its children, so this also
                 // rejects a cycle: neither end could be declared first.
@@ -1145,11 +1132,6 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     }
                 } else if !state.agents.contains_key(agent) {
                     bail!("reaction '{id}' references unknown agent '{agent}'");
-                }
-                if check.is_some() && bytecode.version < CHECK_BYTECODE {
-                    bail!(
-                        "reaction '{id}' has a check, which needs bytecode version {CHECK_BYTECODE}"
-                    );
                 }
                 if let Some(command) = check {
                     // A body completes by returning, and a direct backend
@@ -4118,7 +4100,10 @@ pub fn sandbox_worker() -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
     let init: crate::sandbox::Init =
         serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
-    crate::sandbox::ensure_protocol(Some(init.protocol as u64))?;
+    anyhow::ensure!(
+        init.protocol == crate::sandbox::PROTOCOL,
+        "sandbox protocol mismatch"
+    );
     let local_root = dirs::home_dir()
         .context("sandbox home")?
         .join(".omar-sandbox");
@@ -8353,7 +8338,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(SETUP_BYTECODE + 1, r#","within":1"#).is_err());
+        assert!(program(4, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -10800,9 +10785,6 @@ mod tests {
                 r#"{{"op":"declare_instance","name":"c","parent":"","team":"Counter"{setup}}}"#
             );
             bytecode.instructions[1] = serde_json::from_str(&state).unwrap();
-            if !setup.is_empty() {
-                bytecode.version = SETUP_BYTECODE;
-            }
             bytecode
         };
         let plain = with("");
@@ -10816,17 +10798,12 @@ mod tests {
         );
         let error = verify(&with(r#","setup":"  ""#)).unwrap_err().to_string();
         assert!(error.contains("empty setup"), "{error}");
-        // An older runtime would drop the setup, so older bytecode may not carry one.
-        let mut old = with(r#","setup":"sh install.sh .""#);
-        old.version = HANDLER_BYTECODE;
-        let error = verify(&old).unwrap_err().to_string();
-        assert!(error.contains("needs bytecode version 5"), "{error}");
     }
 
     #[test]
-    fn sandbox_init_deadline_includes_the_setup_budget() {
+    fn sandbox_init_waits_without_limit_for_a_setup() {
         let bytecode: Bytecode = serde_json::from_value(json!({
-            "version": SETUP_BYTECODE, "team": "T", "instructions": [
+            "version": 1, "team": "T", "instructions": [
                 {"op": "begin_plan", "team": "T"},
                 {"op": "declare_instance", "name": "a", "parent": "", "team": "T", "setup": "sleep 240"},
                 {"op": "commit_plan"}
@@ -10861,7 +10838,7 @@ mod tests {
             )
         };
         let bytecode: Bytecode = serde_json::from_str(&format!(
-            r#"{{"version":5,"team":"T","instructions":[{{"op":"begin_plan","team":"T"}},{},{},{{"op":"commit_plan"}}]}}"#,
+            r#"{{"version":1,"team":"T","instructions":[{{"op":"begin_plan","team":"T"}},{},{},{{"op":"commit_plan"}}]}}"#,
             declare("a", "echo ran > ran.txt; exit 1"),
             declare("b", "echo ran > ran.txt"),
         ))
@@ -12316,9 +12293,9 @@ mod tests {
 
     #[test]
     fn a_check_is_a_task_clause_the_vm_verifies() {
-        let versioned = |version: u32, agent: &str, backend: &str, body: &str, check: &str| {
+        let task = |agent: &str, backend: &str, body: &str, check: &str| {
             serde_json::from_str::<Bytecode>(&format!(
-                r#"{{"version":{version},"team":"Desk","instructions":[
+                r#"{{"version":1,"team":"Desk","instructions":[
                   {{"op":"begin_plan","team":"Desk"}},
                   {{"op":"spawn_agent","name":"panel","backend":"{backend}"}},
                   {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
@@ -12330,14 +12307,6 @@ mod tests {
             ))
             .unwrap()
         };
-        let task = |agent: &str, backend: &str, body: &str, check: &str| {
-            versioned(CHECK_BYTECODE, agent, backend, body, check)
-        };
-        // An older runtime would drop the check, so older bytecode may not carry one.
-        let error = verify(&versioned(3, "panel", "Web", r#""prompt":"p""#, "true"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("needs bytecode version 4"), "{error}");
         let state = verify(&task("panel", "Web", r#""prompt":"p""#, "true")).unwrap();
         assert_eq!(state.reactions["reaction.0"].check.as_deref(), Some("true"));
         // An invalid runtime root proves refusal happens before launch can
@@ -12503,12 +12472,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(
-            SETUP_BYTECODE + 1,
-            "Claude",
-            per("tag", 1)
-        ))
-        .is_err());
+        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the

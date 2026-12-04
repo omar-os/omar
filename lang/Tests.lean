@@ -606,8 +606,6 @@ def testCheck : IO Unit := do
       let bytecode := compile program
       assertEqual "check in the bytecode after the deadline"
         (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh\"") true
-      -- A runtime that dropped the check would accept what it should refuse.
-      assertEqual "check version" (bytecodeVersion program) 4
   | .error message => throw (IO.userError s!"check: {message}")
   -- A multi-line block loses the indentation its lines share, as a `\"\"\"`
   -- string does, and is read verbatim: `//` and `'` are not Rust here.
@@ -624,7 +622,6 @@ def testCheck : IO Unit := do
   | .ok program =>
       assertEqual "no check" (program.reactions.all (·.check == none)) true
       assertEqual "no check field" (mentions (compile program) "\"check\"") false
-      assertEqual "no check, version 1" (bytecodeVersion program) 1
   | .error message => throw (IO.userError s!"no check: {message}")
   -- Without a deadline the clause follows the prompt.
   match lex "team Desk[a : Codex] { input req : string output res : string
@@ -1010,13 +1007,10 @@ def testSetup : IO Unit := do
   | .ok bytecode => do
       assertEqual "setup on every instance"
         ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex .\"").length - 1) 2
-      -- A runtime that dropped the setup would launch into an unprepared workspace.
-      assertEqual "setup version" (mentions bytecode "\"version\": 5") true
   | .error message => throw (IO.userError s!"setup: {message}")
   match compileSource "S" (source "") with
   | .ok bytecode => do
       assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
-      assertEqual "no setup, version 1" (mentions bytecode "\"version\": 1") true
   | .error message => throw (IO.userError s!"no setup: {message}")
   -- A nested instance runs its own team's setup, not its parent's.
   match compileSource "S" ("team Inner { setup {=bash inner =} } team Outer { setup {=bash outer =} i = Inner() } main { o = Outer() }") with
