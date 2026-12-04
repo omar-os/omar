@@ -632,7 +632,7 @@ scoped MCP tools:
 ```text
 omar_set_port(task_id, port, value)
 omar_set_state(task_id, name, value)
-omar_complete(task_id, keep?)
+omar_complete(task_id, effects?, keep?)
 omar_pending()
 ```
 
@@ -667,6 +667,11 @@ Writes remain private until `omar_complete`. Completion validates the final
 port snapshot against the contract, and commits state writes with the effects;
 an invocation that expires or fails commits neither. Calls after completion are
 rejected.
+
+`omar_complete` may carry the effects itself: `effects` maps port names to
+values, each set as `omar_set_port` sets it, before the completion is checked.
+One call then finishes a task. A refused value ends the call there, with
+nothing completed, so the agent reads the refusal and sends it again.
 
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
