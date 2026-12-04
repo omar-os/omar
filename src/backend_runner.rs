@@ -291,7 +291,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let attempt = context
         .topology
         .as_ref()
-        .is_some_and(|topology| topology.attempt.is_some());
+        .is_some_and(|topology| topology.scoped_attempt().is_some());
     if attempt {
         fresh_start()?;
     }

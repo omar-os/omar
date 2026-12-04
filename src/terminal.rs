@@ -179,10 +179,11 @@ impl Attachment {
         Self::open(session, dimensions, false)
     }
 
-    /// Attach as a read-only tmux client at the window's own size, for a
-    /// viewer that may watch but must not type into or reshape the session.
-    pub fn open_session_read_only(session: &str) -> Result<Self> {
-        Self::open(session, None, true)
+    /// Attach as a read-only tmux client, for a viewer that may watch and
+    /// fit the session to its screen, as `open_session_sized` does, but must
+    /// not type into it.
+    pub fn open_session_read_only(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
+        Self::open(session, dimensions, true)
     }
 
     fn open(session: &str, dimensions: Option<(u16, u16)>, read_only: bool) -> Result<Self> {

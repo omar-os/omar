@@ -147,7 +147,7 @@ impl Backend for Opencode {
             .context
             .topology
             .as_ref()
-            .and_then(|t| t.attempt.as_ref())
+            .and_then(|t| t.scoped_attempt())
         {
             Some(attempt) => format!(
                 "{ATTEMPT_SESSION}={} {base_command}",

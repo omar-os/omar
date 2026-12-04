@@ -510,7 +510,7 @@ def run(root, coder='Claude per task', env=None, program_text=PROGRAM,
     assert up.returncode == 0 or "already exists" in up.stderr, up.stdout + up.stderr
     result = subprocess.run(
         [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
-         '--timeout-seconds', '60', '--replace', '--fg'],
+         '--replace', '--fg'],
         env=environment, capture_output=True, text=True, timeout=300)
     # Records only: a scenario may have spoiled the log on purpose.
     attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
@@ -551,7 +551,7 @@ def fresh_worker_per_invocation(backend='claude'):
                 assert launch['session_id'] == launch['attempt']['native_session'], launch
         assert opened[0] != opened[1], coder
         assert all(launch['attempt'] for launch in coder), coder
-        assert keeper[0]['session_id'] is None and keeper[0]['attempt'] is None, keeper
+        assert keeper[0]['session_id'] is None and keeper[0]['attempt']['native_session'] == '', keeper
         coder_messages = [m for m in messages if m['agent'] == 'p.coder']
         keeper_messages = [m for m in messages if m['agent'] == 'p.keeper']
         assert [m['history_before'] for m in coder_messages] == [0, 0], coder_messages
@@ -859,7 +859,7 @@ HANG = '''team Pipe[coder : {coder}] {{
     action mid : string
     action kmid : string
 
-    task coder(start) -> {first} within(2s) "Hang."
+    task coder(start) -> {first} "Hang." within(2s)
     task coder(start) -> kmid "Keeper one $(start)"
 }}
 

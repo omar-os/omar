@@ -5,7 +5,9 @@ Runs the real `claude -p` against a loopback mock Anthropic API (no credentials,
 no model calls) with the same `--agents` omar stand-in, PreToolUse guard and
 env Omar's EA launch uses. The mock plays the model: the main agent calls
 Workflow, the stand-in calls spawn_agent on a stub MCP server and then
-StructuredOutput. Each assertion names the Claude Code behavior that changed.
+StructuredOutput. A topology agent's turn is checked the same way: the hook
+that ends it at an accepted omar_complete, and only there.
+Each assertion names the Claude Code behavior that changed.
 Needs `claude` on PATH and a built target/debug/omar (or OMAR_BIN).
 Run with --stub-mcp <log> to act as the stub MCP server instead.
 """
@@ -23,6 +25,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", ROOT / "target/debug/omar"))
 SPAWN = "mcp__omar-hold__spawn_agent"
+COMPLETE = "mcp__omar__omar_complete"
 SCHEMA = '{type: "object", properties: {answer: {type: "integer"}}, required: ["answer"]}'
 # Routes the agent through the omar stand-in the way the EA prompt teaches.
 ROUTED = ("export const meta = {name: 'contract', description: 'omar routing contract'}\n"
@@ -45,18 +48,21 @@ def stub_mcp(log):
             result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
                       "serverInfo": {"name": "stub", "version": "0"}}
         elif method == "tools/list":
-            result = {"tools": [tool(n) for n in ("add_project", "spawn_agent", "get_task")]}
+            result = {"tools": [tool(n) for n in ("add_project", "spawn_agent", "get_task", "omar_complete")]}
         elif method == "tools/call":
             with open(log, "a") as f:
                 f.write(json.dumps(msg["params"]) + "\n")
             text = {"spawn_agent": {"status": "completed", "task_id": "t1", "result": {"answer": 42}},
                     "add_project": {"id": "p1"}}.get(msg["params"]["name"], {"status": "completed"})
-            result = {"content": [{"type": "text", "text": json.dumps(text)}]}
+            # The stub refuses task 0, as OMAR refuses a completion that breaks its contract.
+            refused = msg["params"]["name"] == "omar_complete" and not msg["params"]["arguments"]["task_id"]
+            result = {"content": [{"type": "text", "text": json.dumps(text)}], "isError": refused}
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 
 
 class Mock(http.server.BaseHTTPRequestHandler):
     script = ROUTED  # None: the main agent just answers
+    task = None  # a task_id: the main agent is a topology agent completing it
     seen = []  # every /v1/messages body, in arrival order
 
     def log_message(self, *_):
@@ -78,6 +84,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
                 step = tool_use("t2", "StructuredOutput", {"answer": 42})
         elif Mock.script and "Workflow" in tools and "Workflow" not in used:  # the main agent
             step = tool_use("t3", "Workflow", {"script": Mock.script})
+        elif Mock.task is not None and COMPLETE in tools and COMPLETE not in used:  # a topology agent
+            step = tool_use("t4", COMPLETE, {"task_id": Mock.task})
         self.reply(step, body)
 
     def reply(self, block, body):
@@ -134,20 +142,23 @@ def main():
                            "mcpServers": [{"omar-hold": {"command": sys.executable,
                                                          "args": [str(Path(__file__).resolve()), "--stub-mcp", str(stub_log)]}}]}}
         settings = {"hooks": {"PreToolUse": [{"matcher": "Workflow", "hooks": [
-            {"type": "command", "command": f"{BIN} claude-hook workflow-guard", "timeout": 5}]}]}}
+            {"type": "command", "command": f"{BIN} claude-hook workflow-guard", "timeout": 5}]}],
+                              "PostToolUse": [{"matcher": COMPLETE, "hooks": [
+            {"type": "command", "command": f"{BIN} claude-hook task-complete", "timeout": 5}]}]}}
         env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "ANTHROPIC_API_KEY": "local-mock-only",
                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1",
                "DISABLE_ERROR_REPORTING": "1", "API_TIMEOUT_MS": "20000"}
 
-        def run(name, script, extra_env=None):
+        def run(name, script, extra_env=None, extra_args=()):
             """One `claude -p` turn. -p stays alive until the background workflow
             finishes (its completion notification starts a last model turn), so
             no stream-json session is needed. Returns (config dir, requests)."""
             config = root / name
             Mock.script, Mock.seen[:] = script, []
             cmd = [cli, "-p", "run the workflow", "--model", "claude-sonnet-4-6", "--agents", json.dumps(agents),
-                   "--settings", json.dumps(settings), "--setting-sources", "", "--dangerously-skip-permissions"]
+                   "--settings", json.dumps(settings), "--setting-sources", "", "--dangerously-skip-permissions",
+                   *extra_args]
             process = subprocess.run(cmd, cwd=root, env=dict(env, CLAUDE_CONFIG_DIR=str(config), **(extra_env or {})),
                                      capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
             check(process.returncode == 0, f"claude -p exited {process.returncode}: {process.stderr[-1500:]}")
@@ -195,6 +206,26 @@ def main():
         check(glob.glob(f"{control}/projects/**/*.jsonl", recursive=True),
               "without CLAUDE_CODE_SKIP_PROMPT_HISTORY Claude wrote no transcript, so the history check proves nothing")
         print("PASS: CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 writes no transcript", flush=True)
+
+        # Run 4: the PostToolUse hook ends a topology agent's turn at an accepted omar_complete.
+        # The mock cannot search for tools, so it has to be offered omar_complete outright.
+        omar = ["--mcp-config", json.dumps({"mcpServers": {"omar": {"command": sys.executable, "args": [
+            str(Path(__file__).resolve()), "--stub-mcp", str(stub_log)]}}})]
+        offered = {"ENABLE_TOOL_SEARCH": "false"}
+        turns = lambda requests: [r for r in requests if COMPLETE in {t["name"] for t in r.get("tools", [])}]
+        Mock.task = 1
+        _, seen = run("complete", None, offered, extra_args=omar)
+        check(turns(seen), f"an MCP server named omar no longer offers the model {COMPLETE}")
+        check(len(turns(seen)) == 1, f"an accepted omar_complete no longer ends the turn: the model was called "
+              f"{len(turns(seen))} times (PostToolUse `continue: false` is ignored, or the hook did not run)")
+        Mock.task = 0
+        _, seen = run("refused", None, offered, extra_args=omar)
+        refusal = [r for r in tool_results(seen) if r["tool_use_id"] == "t4"]
+        check(len(turns(seen)) == 2 and refusal and refusal[0].get("is_error"),
+              f"a refused omar_complete no longer returns to the model, so the agent cannot correct it: "
+              f"{len(turns(seen))} calls, {json.dumps(refusal)[:400]}")
+        Mock.task = None
+        print("PASS: PostToolUse ends the turn at an accepted omar_complete, not at a refused one", flush=True)
     server.shutdown()
 
 

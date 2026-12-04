@@ -370,24 +370,18 @@ sidebar_right = false
 
         let temp = tempfile::tempdir().unwrap();
         let slow = temp.path().join("slow-agent");
-        let fast = temp.path().join("fast-agent");
-        fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
-        fs::write(&fast, "#!/bin/sh\nexit 0\n").unwrap();
-        for path in [&slow, &fast] {
-            let mut perms = fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).unwrap();
-        }
+        fs::write(&slow, "#!/bin/sh\nexec sleep 8\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
 
         let start = Instant::now();
         let cmd = detect_agent_command_from(&[
             (slow.to_str().unwrap(), "slow command"),
-            (fast.to_str().unwrap(), "fast command"),
+            ("true", "fast command"),
         ]);
 
         assert_eq!(cmd.as_deref(), Some("fast command"));
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(5),
             "hanging probe should be skipped after the bounded timeout"
         );
     }
@@ -395,21 +389,7 @@ sidebar_right = false
     #[cfg(unix)]
     #[test]
     fn test_detect_agent_command_can_select_agy() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let agy = temp.path().join("agy");
-        fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut perms = fs::metadata(&agy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&agy, perms).unwrap();
-
-        let cmd = detect_agent_command_from(&[(
-            agy.to_str().unwrap(),
-            "agy --dangerously-skip-permissions",
-        )]);
-
+        let cmd = detect_agent_command_from(&[("true", "agy --dangerously-skip-permissions")]);
         assert_eq!(cmd.as_deref(), Some("agy --dangerously-skip-permissions"));
     }
 

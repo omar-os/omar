@@ -29,7 +29,7 @@ OMARC = Path(os.environ.get('OMARC_BIN', DEFAULT_OMARC)).resolve()
 PROGRAM = '''team Work[coder : BACKENDLIFETIME] {
     input start : string
     output result : string
-    task coder(start) -> result "PROMPT"
+    task coder(start) -> result "PROMPT" within(BUDGETs)
 }
 main Restart {
     p = Work()
@@ -55,8 +55,8 @@ class Provider(BaseHTTPRequestHandler):
             last = items[-1] if items else {}
             done = last.get('tool_call_id' if chat else 'call_id', '')
             if done.startswith('call_set'):
-                if task not in self.server.killed and len(self.server.killed) < self.server.deaths:
-                    self.server.killed.add(task)
+                if done not in self.server.killed and len(self.server.killed) < self.server.deaths:
+                    self.server.killed.add(done)
                     self.server.kill.set()
                     self.server.release.wait(30)
                     self.server.release.clear()
@@ -375,14 +375,14 @@ def execute(backend, per=False, deaths=1, live=False):
             prompt = ('First execute this exact shell command: touch .restart-ready; sleep 8. '
                       'Then set result to recovered and complete. Answer one word.') if live else 'Return one word.'
             program = root / 'Restart.omar'
-            program.write_text(PROGRAM.replace('BACKEND', backend).replace('LIFETIME', ' per task' if per else '').replace('PROMPT', prompt))
+            program.write_text(PROGRAM.replace('BACKEND', backend).replace('LIFETIME', ' per task' if per else '').replace('PROMPT', prompt).replace('BUDGET', '180' if live else '90'))
             up = subprocess.run([str(BIN), 'up', '-s', 'restart-test', '--no-ea'],
                                 env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
             launch = json.loads((state / 'sessions/restart-test/launch.json').read_text())
             env['OMAR_TMUX_SERVER'] = launch['session']['tmux_server']
             process = subprocess.Popen([str(BIN), 'run', '-s', 'restart-test', str(program),
-                                        '--input', 'p.start=go', '--timeout-seconds', '180' if live else '90', '--replace', '--fg'],
+                                        '--input', 'p.start=go', '--replace', '--fg'],
                                        env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             killed = []
             errors = []
@@ -451,6 +451,7 @@ def execute(backend, per=False, deaths=1, live=False):
                         started_attempts.append(record['attempt_id'])
                     attempts[record['attempt_id']] = record
             records = list(attempts.values())
+            detail = output + '\n' + json.dumps(records) + ('\nLast worker screen:\n' + ''.join(screens) if live else '')
             # Only a worker that died leaves a detached child to check.
             if not live and backend == 'Claude' and deaths:
                 children = [json.loads(line) for line in (root / 'children.jsonl').read_text().splitlines()]
@@ -462,7 +463,7 @@ def execute(backend, per=False, deaths=1, live=False):
                         assert not status or status.startswith('Z'), f'detached child survived restart: {child}'
                     observations = [json.loads(line) for line in (root / 'fake.jsonl').read_text().splitlines()
                                     if json.loads(line).get('event') == 'detached']
-                    assert observations and not any(item['alive'] for item in observations), observations
+                    assert observations and not any(item['alive'] for item in observations), f'{observations}\n{detail}'
                     assert {child['attempt'] for child in children} == {
                         a['attempt_id'] for a in records if a['outcome'] == 'died'}, children
                 finally:
@@ -473,7 +474,6 @@ def execute(backend, per=False, deaths=1, live=False):
                         except ProcessLookupError:
                             pass
             assert len(started_attempts) == len(set(started_attempts)), started_attempts
-            detail = output + '\n' + json.dumps(records) + ('\nLast worker screen:\n' + ''.join(screens) if live else '')
             if not live and backend == 'Agy':
                 assert not (home / '.gemini/config').exists(), 'workflow MCP must be session-scoped'
             assert not errors, f'{errors}\n{detail}'
@@ -524,14 +524,14 @@ def execute_jev(deaths):
 team Work[coder : Jev] {
     input start : string
     output result : Decision
-    task coder(start) -> result "Choose ok."
+    task coder(start) -> result "Choose ok." within(30s)
 }
 main Restart { p = Work() }
 ''')
         up = subprocess.run([str(BIN), 'up', '-s', 'restart-test', '--no-ea'], env=env, capture_output=True, text=True, timeout=90)
         assert up.returncode == 0, up.stdout + up.stderr
         result = subprocess.run([str(BIN), 'run', '-s', 'restart-test', str(program), '--input', 'p.start=go',
-                                 '--timeout-seconds', '30', '--fg'], env=env, capture_output=True, text=True, timeout=90)
+                                 '--fg'], env=env, capture_output=True, text=True, timeout=90)
         output = result.stdout + result.stderr
         assert int(count.read_text()) == min(deaths + 1, 3), output
         if deaths < 3:

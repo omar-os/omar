@@ -243,11 +243,25 @@ pub struct TopologyInvocation<'a> {
     pub effects: &'a BTreeMap<String, String>,
     pub triggers: &'a BTreeMap<String, Value>,
     pub instructions: &'a str,
-    pub timeout: Duration,
+    /// The program's `within`. A backend that runs past it answers
+    /// `DeadlineExpired`, and the program's handler or contract decides.
+    pub deadline: Option<Duration>,
     pub retries: u32,
     /// The agent's `model`, when its program named one.
     pub model: Option<&'a str>,
 }
+
+/// A topology-only backend's answer when the invocation's `within` passed:
+/// what that means is the program's to decide, not the backend's.
+#[derive(Debug)]
+pub struct DeadlineExpired;
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the invocation's deadline passed")
+    }
+}
+impl std::error::Error for DeadlineExpired {}
 
 pub trait Backend: Send + Sync {
     fn retryable_topology_error(&self, _error: &anyhow::Error) -> bool {
@@ -412,7 +426,7 @@ pub trait Backend: Send + Sync {
     fn forget(&self, _target: &Target<'_>) {}
 
     /// Whether this backend can run an agent with a `per` lifetime: a launch whose
-    /// topology context names an attempt opens a new native conversation,
+    /// topology context names a scoped attempt opens a new native conversation,
     /// holding nothing from an earlier one, and `conversation_id` reports it
     /// once it is open. That report is what the runtime checks before it
     /// delivers anything, so a backend that cannot make it must say no here.
@@ -483,7 +497,7 @@ pub(crate) fn ephemeral_worker(context: &McpLaunchContext) -> bool {
         || context
             .topology
             .as_ref()
-            .is_some_and(|topology| topology.attempt.is_some()))
+            .is_some_and(|topology| topology.scoped_attempt().is_some()))
         && !persist_worker_sessions()
 }
 
@@ -533,7 +547,7 @@ fn forget_worker(client: &crate::tmux::TmuxClient, session: &str) {
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {
     if let Some(topology) = &context.topology {
         return topology
-            .attempt
+            .scoped_attempt()
             .is_none()
             .then(|| topology.resume.clone())
             .flatten();

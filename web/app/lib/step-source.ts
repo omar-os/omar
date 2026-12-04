@@ -109,11 +109,10 @@ export function locateStep(source: string, snapshot: DiagramSnapshot, reaction: 
     const firstString = all.findIndex((token, i) => i > close + 1 && token.string);
     // Constant strings in output contracts are deliberately left to source editing.
     if (firstString < 0 || all[firstString - 1]?.text === "=" || firstString >= end) return null;
+    // `within(...)` follows the prompt, so the contract runs up to it.
     const body = firstString;
-    const deadline = all.findIndex((token, i) => i > close + 1 && i < body && !token.string && token.text === "within");
-    const contractEnd = deadline < 0 ? body : deadline;
     const triggersSpan = { start: all[position + 2].end, end: all[close].start };
-    const contractSpan = { start: all[close + 2].start, end: all[contractEnd - 1].end };
+    const contractSpan = { start: all[close + 2].start, end: all[body - 1].end };
     return {
       title: declaration.annotations?.title,
       description: declaration.annotations?.description,
