@@ -566,6 +566,106 @@ def testRejection (label : String) (source : String) (expected : String) : IO Un
       if mentions message expected then IO.println s!"{label} rejected as expected"
       else throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
 
+/-- A task's check is the bash block `omar_complete` runs before accepting. It
+    follows the prompt, before the deadline that bounds it, and reaches the
+    bytecode in its own field. -/
+def testCheck : IO Unit := do
+  let team (clauses : String) : String :=
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" " ++ clauses ++ " within(2h) }
+     main { d = Desk() }"
+  match lex (team "check {=bash bash ok.sh =}") >>= parse "Desk" with
+  | .ok program => do
+      assertEqual "check kept" (program.reactions.any (·.check == some "bash ok.sh")) true
+      assertEqual "deadline kept beside it" (program.reactions.any (·.within == some 7200000000000)) true
+      assertEqual "prompt kept beside it" (program.reactions.any (·.prompt == "do it")) true
+      let bytecode := compile program
+      assertEqual "check in the bytecode after the deadline"
+        (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh\"") true
+  | .error message => throw (IO.userError s!"check: {message}")
+  -- A multi-line block loses the indentation its lines share, as a `\"\"\"`
+  -- string does, and is read verbatim: `//` and `'` are not Rust here.
+  match lex (team "check {=bash
+          npm ci
+          curl -fsS http://localhost/health | grep -q 'ok'
+      =}") >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "multi-line check" (program.reactions.any
+        (·.check == some "npm ci\ncurl -fsS http://localhost/health | grep -q 'ok'")) true
+  | .error message => throw (IO.userError s!"multi-line check: {message}")
+  -- No check leaves the bytecode as it was: the field is omitted, not null.
+  match lex (team "") >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "no check" (program.reactions.all (·.check == none)) true
+      assertEqual "no check field" (mentions (compile program) "\"check\"") false
+  | .error message => throw (IO.userError s!"no check: {message}")
+  -- Without a deadline the clause follows the prompt.
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" check {=bash true =} } main { d = Desk() }" >>= parse "Desk" with
+  | .ok program => assertEqual "check without deadline" (program.reactions.any (·.check == some "true")) true
+  | .error message => throw (IO.userError s!"check without deadline: {message}")
+  -- `check` stays an ordinary port name: only a block after it makes a clause.
+  match lex "team Desk[a : Codex] { input check : string output res : string
+      task a(check) -> res \"go\"
+      check -> res } main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "port named check" (program.connections.size) 1
+      assertEqual "no clause" (program.reactions.all (·.check == none)) true
+  | .error message => throw (IO.userError s!"port named check: {message}")
+  testRejection "empty check" (team "check {=bash =}") "check is empty"
+  testRejection "blank check" (team "check {=bash\n   \n =}") "check is empty"
+  testRejection "quoted check" (team "check \"true\"") "not a string"
+  testRejection "Rust check" (team "check {= true =}") "a check runs bash"
+  testRejection "tagged Rust check" (team "check {=rust true =}") "a check runs bash"
+  -- Only `bash` and `rust` are tags: any other word after `{=` is Rust code.
+  testRejection "misspelled check tag" (team "check {=bsah true =}") "a check runs bash"
+  testRejection "python check" (team "check {=python print(1) =}") "a check runs bash"
+  match lex "team T { input a : int output b : int
+      reaction(a) -> b {=let x = 1; out.b = Some(x); =} } main { t = T() }" >>= parse "T" with
+  | .ok program => assertEqual "Rust body led by let" program.reactions.size 1
+  | .error message => throw (IO.userError s!"Rust body led by let: {message}")
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" within(2h) {=res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "handler led by an identifier" (program.reactions.any (·.handler.isSome)) true
+  | .error message => throw (IO.userError s!"handler led by an identifier: {message}")
+  testRejection "check on a code reaction"
+    "team T { input a : int output b : int reaction(a) -> b {= out.b = 1; =} check {=bash true =} }
+     main { t = T() }" "a check applies to a task"
+  testRejection "bash reaction body"
+    "team T { input a : int output b : int reaction(a) -> b {=bash true =} }
+     main { t = T() }" "a reaction body is Rust"
+  testRejection "bash deadline handler"
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" within(2h) {=bash true =} } main { d = Desk() }"
+    "a deadline handler is Rust"
+  testRejection "check after the deadline"
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" within(2h) check {=bash true =} } main { d = Desk() }"
+    "goes before `within(...)`"
+  -- A check, then the deadline and its handler: all three kept.
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" check {=bash true =} within(1h) {= res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "check, deadline and handler"
+        (program.reactions.any fun r => r.check == some "true" && r.within.isSome && r.handler.isSome) true
+  | .error message => throw (IO.userError s!"check with handler: {message}")
+  IO.println "check tests passed"
+
+/-- `{=rust` names the language a bare `{=` already means: the same body, so
+    the same bytecode. -/
+def testRustTag : IO Unit := do
+  let source (opener : String) : String :=
+    "team T { input a : int output b : int reaction(a) -> b " ++ opener ++ " out.b = 1; =} }
+     main { t = T() }"
+  match (lex (source "{=") >>= parse "T"), (lex (source "{=rust") >>= parse "T") with
+  | .ok bare, .ok tagged =>
+      assertEqual "same bytecode" (compile tagged) (compile bare)
+      IO.println "rust tag test passed"
+  | .error message, _ | _, .error message => throw (IO.userError s!"rust tag: {message}")
+
 /-- A team with neither parameters nor agents needs neither bracket pair, and
     an unnamed main takes the fallback name — its source file's. -/
 def testBareTeamHeader : IO Unit :=
@@ -1077,6 +1177,8 @@ def main : IO UInt32 := do
     testBareTeamHeader
     testNamedMain
     testWithin
+    testCheck
+    testRustTag
     testDelayUnits
     testStateLiterals
     testPromptReads

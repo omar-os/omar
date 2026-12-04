@@ -17,6 +17,9 @@ inductive Token where
   /-- A `{= ... =}` body, captured as raw source. Rust is lexed by rustc, not
       here, so nothing inside is interpreted. -/
   | code : String -> Token
+  /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
+      indentation its lines share. Only a task's `check` takes one. -/
+  | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
   deriving Repr, BEq
@@ -144,6 +147,13 @@ private partial def readCode (acc : List Char) :
       | none => readCode ('r' :: acc) rest
   | c :: rest => readCode (c :: acc) rest
 
+/-- A shell block, read verbatim up to the first `=}`: shell has no Rust
+    strings or comments, and `//` in a URL starts none. -/
+private partial def readShell (acc : List Char) : List Char -> Except String (String × List Char)
+  | [] => throw "unterminated code block"
+  | '=' :: '}' :: rest => pure (String.ofList acc.reverse, rest)
+  | c :: rest => readShell (c :: acc) rest
+
 private partial def readLineComment (acc : List Char) :
     List Char -> Except String (String × List Char)
   | [] => throw "unterminated code block"
@@ -237,9 +247,22 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
+  -- `bash` or `rust` may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Anything else after `{=` is
+  -- Rust code (`{=let x = 1; =}`), so it stays untagged. A misspelled tag on a
+  -- check is Rust and fails there, since a check needs bash.
   | '{' :: '=' :: rest => do
-      let (raw, tail) ← readCode [] rest
-      pure (Token.code raw :: (← lexChars tail))
+      let (name, afterName) := takeWhile isWordRest rest
+      let tagged := ["bash", "rust"].contains (String.ofList name) &&
+        match afterName with
+        | next :: _ => next.isWhitespace
+        | [] => false
+      if tagged && String.ofList name == "bash" then
+        let (raw, tail) ← readShell [] afterName
+        pure (Token.shell (dedent raw).trimAsciiEnd.toString :: (← lexChars tail))
+      else
+        let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+        pure (Token.code raw :: (← lexChars tail))
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))
@@ -361,6 +384,10 @@ structure Reaction where
       Lingua Franca deadline handler is. Without one, expiry is read off the
       contract. -/
   handler : Option String := none
+  /-- A shell command a task's completion must pass: `omar_complete` runs it and
+      accepts the completion only on exit 0. `none` accepts as soon as the
+      contract holds. Tasks only; a code reaction has no completion to refuse. -/
+  check : Option String := none
   instance_ : String := ""
   deriving Repr
 
@@ -633,6 +660,7 @@ private def tokenSource : Token -> String
   | .sym value => value
   | .text _ => "<prompt>"
   | .code _ => "<code>"
+  | .shell _ => "<code>"
 
 private def productionTargets (tokens : List Token) : Array String :=
   -- Keep only words which occur at the start of an atom. Literals always
@@ -668,6 +696,7 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
@@ -682,6 +711,7 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` runs bash"
       | _ => pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
@@ -829,15 +859,31 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `within(30s)` follows the prompt, as a Lingua Franca deadline follows
-      -- its reaction body, so a handler can follow it in turn. Without one,
-      -- expiry is read off the contract.
+      -- `check {=bash ... =}` follows the prompt. `check -> x` is still a
+      -- connection from a port of that name, so only a block makes it a clause.
+      let (check, rest) ← match rest with
+        | Token.word "check" :: Token.shell script :: tail =>
+            if script.trimAscii.isEmpty then
+              throw "the task's check is empty"
+            else
+              pure (some script, tail)
+        | Token.word "check" :: Token.code _ :: _ =>
+            throw "a check runs bash: write `check {=bash ... =}`"
+        | Token.word "check" :: Token.text _ :: _ =>
+            throw "a check is a bash block, not a string: write `check {=bash ... =}`"
+        | _ => pure (none, rest)
+      -- `within(30s)` comes last, as a Lingua Franca deadline follows its
+      -- reaction's body and other clauses, so a handler can follow it in turn.
+      -- It bounds the check too. Without a handler, expiry is read off the
+      -- contract.
       let ((within, handler), rest) ← deadlineClause rest
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
+        throw "`check {=bash ... =}` goes before `within(...)`: the deadline bounds the check"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
         id := s!"reaction.{reactionIndex}"
-        agent, triggers, effects, contract, prompt, within, handler, title, description
+        agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
       parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
@@ -852,6 +898,9 @@ private partial def parseDeclarations
       -- `within(30s)` bounds a body the way it bounds an agent: an expired
       -- body is killed unwritten, and its handler, or the contract, decides.
       let ((within, handler), rest) ← deadlineClause rest
+      -- A body completes by returning; there is no `omar_complete` to check.
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
+        throw "a check applies to a task, not a code reaction: a body completes by returning"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
@@ -1418,8 +1467,10 @@ def instructionTexts (program : Program) : Array String :=
       | some body => [("body", toJson body)]
       | none => []) ++ (match reaction.within with
       | some within => [("within", toJson within)]
-      | none => []) ++ match reaction.handler with
+      | none => []) ++ (match reaction.handler with
       | some handler => [("deadline_handler", toJson handler)]
+      | none => []) ++ match reaction.check with
+      | some check => [("check", toJson check)]
       | none => []
     instruction "install_reaction" fields
   let commit := instruction "commit_plan"

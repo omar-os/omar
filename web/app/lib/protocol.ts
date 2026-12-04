@@ -425,10 +425,14 @@ export function applyDiagramEvent(
         // Carried on the event as well as the snapshot, so the reading stays
         // right after the run's server has gone and there is nothing to refetch.
         lag: typeof lag === "number" ? lag : snapshot.lag,
-        // A new tag: a task reads idle until it fires again.
-        reactions: snapshot.reactions.map((reaction) =>
-          reaction.status === "idle" ? reaction : { ...reaction, status: "idle", invocation_id: null },
-        ),
+        // A new tag: a task reads idle until it fires again, and its last
+        // check result belongs to the invocation that is now history.
+        reactions: snapshot.reactions.map((reaction) => {
+          if (reaction.status === "idle" && !reaction.check) return reaction;
+          const next = { ...reaction, status: "idle" as const, invocation_id: null };
+          delete next.check;
+          return next;
+        }),
         timers: snapshot.timers.map((timer) =>
           timer.name in fired ? { ...timer, last_tag: event.tag } : timer,
         ),
@@ -446,6 +450,19 @@ export function applyDiagramEvent(
             : reaction,
         ),
       };
+    case "check_completed": {
+      // The latest run of a task's completion check, shown on its inspector.
+      const { exit_code } = event.payload as { exit_code?: unknown };
+      return {
+        ...snapshot,
+        reactions: withReaction(reactionId, {
+          check: {
+            passed: (event.payload as { outcome?: unknown }).outcome === "passed",
+            exit_code: typeof exit_code === "number" ? exit_code : null,
+          },
+        }),
+      };
+    }
     case "run_checkpointed":
       // A checkpoint is a fact about the run's history, not its picture; the
       // timeline draws it from the listing it refetches on this event.
