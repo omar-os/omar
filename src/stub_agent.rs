@@ -32,6 +32,7 @@ pub fn run(context_file: &Path) -> Result<()> {
     let context: McpLaunchContext = serde_json::from_str(&raw).context("invalid MCP context")?;
     let topology = context
         .topology
+        .as_ref()
         .context("stub agent requires a topology context")?;
 
     let spool =
@@ -64,47 +65,82 @@ pub fn run(context_file: &Path) -> Result<()> {
     }
     std::io::stdout().flush().ok();
 
+    let mut pending = None;
+    let mut stops = std::env::var("OMAR_STUB_STOP_TURNS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
     loop {
-        for message in crate::backend::spool::drain_spool(Path::new(&spool)) {
-            let mut lines = message.lines();
-            while let Some(line) = lines.next() {
-                if !line.contains(INVOCATION) {
+        for delivery in crate::backend::spool::drain_spool(Path::new(&spool)) {
+            if !delivery.starts_with("OMAR REMINDER") {
+                let Some((_, body)) = delivery.split_once(INVOCATION) else {
                     continue;
+                };
+                let fields = body
+                    .lines()
+                    .skip(1)
+                    .take_while(|line| !line.trim().is_empty())
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+                    .collect::<BTreeMap<_, _>>();
+                pending = Some((delivery, fields));
+            }
+            let Some((message, fields)) = &pending else {
+                continue;
+            };
+            crate::supervision::backend_hook_response(
+                &context,
+                &json!({"hook_event_name":"Busy"}),
+                "stub",
+            )?;
+            if stops > 0 {
+                stops -= 1;
+            } else if stalls(message, fields) {
+                println!(
+                    "stub agent ignored {}",
+                    fields.get("task_id").map_or("?", String::as_str)
+                );
+            } else {
+                if let Ok(delay) = std::env::var("OMAR_STUB_WORK_MILLIS") {
+                    std::thread::sleep(Duration::from_millis(delay.parse()?));
                 }
-                let mut fields = BTreeMap::new();
-                for next in lines.by_ref() {
-                    if next.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((key, value)) = next.split_once(':') {
-                        fields.insert(key.trim().to_string(), value.trim().to_string());
-                    }
+                if let Some(seconds) = prompt_number(message, "stub-quiet:") {
+                    std::thread::sleep(Duration::from_secs(seconds.into()));
                 }
-                if stalls(&message, &fields) {
-                    println!(
-                        "stub agent ignored {}",
-                        fields.get("task_id").map_or("?", String::as_str)
-                    );
-                    std::io::stdout().flush().ok();
-                    break;
+                for elapsed in 0..prompt_number(message, "stub-busy:").unwrap_or(0) {
+                    println!("stub agent working ({elapsed}s)");
+                    std::thread::sleep(Duration::from_millis(500));
+                    println!("stub agent working ({elapsed}.5s)");
+                    std::thread::sleep(Duration::from_millis(500));
                 }
-                if let Err(error) = answer(&topology, &fields) {
+                if let Err(error) = answer(topology, fields) {
                     eprintln!("stub agent could not answer: {error:#}");
                 }
+                pending = None;
             }
+            crate::supervision::backend_hook_response(
+                &context,
+                &json!({"hook_event_name":"Stop"}),
+                "stub",
+            )?;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
 
+fn prompt_number(message: &str, marker: &str) -> Option<u32> {
+    message
+        .split_once(marker)?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Whether to leave this delivery unanswered, as `stub-ignore: N` asks.
 fn stalls(message: &str, fields: &BTreeMap<String, String>) -> bool {
-    let Some(ignore) = message
-        .split("stub-ignore:")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|count| count.parse::<u32>().ok())
-    else {
+    let Some(ignore) = prompt_number(message, "stub-ignore:") else {
         return false;
     };
     let (Some(temp), Some(task)) = (std::env::var_os("OMAR_TEMP"), fields.get("task_id")) else {

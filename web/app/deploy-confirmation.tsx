@@ -5,7 +5,7 @@ import { fetchBackends } from "./lib/runtime-client";
 
 /** What the operator chose for the run, beyond the program itself. */
 export type DeployOptions = {
-  /** How long an agent may leave a step unanswered before it is reminded, then restarted. */
+  /** How long a step can be quiet before inactivity is reported. */
   retrySeconds: number;
   keepWorkspaces: boolean;
   /** A cadence spec the daemon parses: `off`, `tag`, `1h`, `logical:2h30m`. */
@@ -115,7 +115,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
         <p>Reopen Mission Control to reconnect to the runtime and pick up your saved chat.</p>
       </div>
       <label className="deploy-timeout">
-        Retry unanswered steps after
+        Report a quiet step after
         <select value={retrySeconds} onChange={(event) => setRetrySeconds(Number(event.target.value))}>
           <option value={60}>1 minute</option>
           <option value={300}>5 minutes</option>
@@ -123,7 +123,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
           <option value={1800}>30 minutes</option>
         </select>
       </label>
-      <p>An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or its deadline in the workflow passes.</p>
+      <p>Mission Control reports inactivity after this long while an agent’s turn is open.</p>
       {manual ? <p>This workflow includes manual Web steps. They wait for you to submit a result in the response panel; OMAR does not contact ChatGPT automatically.</p> : null}
       <fieldset className="deploy-options">
         <legend>Workspaces</legend>

@@ -18,7 +18,7 @@ import {
   type DiagramSnapshot,
   type Lifetime,
 } from "../lib/protocol";
-import { restartText } from "../lib/attempts";
+import { quietStepText, restartText } from "../lib/attempts";
 
 /**
  * Runtime instances stay grouped with their boundary ports and reactions.
@@ -477,7 +477,7 @@ function reactionLabels(snapshot: DiagramSnapshot): Map<string, ReactionLabels> 
       const owner = agents.get(reaction.agent);
       // Which model is behind an agent changes how you read what it did, and
       // the program picked it deliberately, so it belongs on the task card.
-      const detail = [owner?.backend, owner?.model, reaction.status].filter(Boolean).join(" · ");
+      const detail = [owner?.backend, owner?.model, quietStepText(owner?.attempts ?? [], reaction) ?? reaction.status].filter(Boolean).join(" · ");
       return [
         reaction.id,
         {

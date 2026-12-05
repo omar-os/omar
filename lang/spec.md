@@ -452,8 +452,11 @@ merge them in a reaction. Values must match their port types.
 ### 2.4 Deadlines
 
 `within(30s)` bounds how long one invocation may take, measured from when that
-invocation starts. Without it an invocation has no deadline: an agent that
-stalls is retried (reminded, then restarted) until it answers.
+invocation starts. Without it an invocation has no deadline. OMAR waits two
+seconds after an unfinished turn before sending a reminder. It answers an agent
+question with the same reminder. A worker exit or a second unfinished turn
+after the reminder can trigger a restart. OMAR can report inactivity while an
+open turn continues.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 

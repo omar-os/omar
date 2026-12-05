@@ -280,6 +280,7 @@ export type RunRequest = {
   inputs: Record<string, unknown>;
   conversation_id?: string;
   /** Seconds an agent may leave a step unanswered before it is retried; 300 if absent. */
+  /** Seconds of inactivity before a quiet step is reported. */
   retry_seconds?: number;
   /**
    * Files the program imports, by the relative path it imports them under.

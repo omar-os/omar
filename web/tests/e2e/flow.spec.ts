@@ -3027,8 +3027,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await page.reload();
   await expect(feedback).toBeVisible();
   await again.click();
-  await expect(dialog.getByLabel("Retry unanswered steps after")).toHaveValue("300");
-  await dialog.getByLabel("Retry unanswered steps after").selectOption("900");
+  await expect(dialog.getByLabel("Report a quiet step after")).toHaveValue("300");
+  await dialog.getByLabel("Report a quiet step after").selectOption("900");
   const admission = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/v1/runs"));
   await dialog.getByRole("button", { name: "Confirm deploy" }).click();
   const body = (await admission).postDataJSON();

@@ -88,8 +88,7 @@ pub struct StartOptions {
     pub inputs: Vec<String>,
     #[arg(long)]
     pub replace: bool,
-    /// Seconds an agent may leave an invocation unanswered before it is
-    /// retried: the first time it is told again, after that it is restarted
+    /// Report a quiet step after this many seconds without agent activity
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     pub retry_seconds: u64,
     #[arg(long)]

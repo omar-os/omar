@@ -2400,7 +2400,7 @@ struct InvocationSpec {
     contract: String,
     prompt: String,
     /// What the program allows this invocation. `None` means the program
-    /// said nothing: no deadline, and a stalled agent is retried until it answers.
+    /// sets no deadline.
     within: Option<Duration>,
     /// The program handles this invocation's expiry, so it is reported as
     /// `crate::reaction::EXPIRED` rather than read off the contract.
@@ -2419,9 +2419,8 @@ trait ReactionExecutor: Sync {
     fn record_attempt(&self, _invocation: &InvocationSpec, _record: Value) {}
 }
 
-/// The deadline of an invocation without `within`: it may take as long as
-/// its agent needs, retried while it stalls. Far enough off to never arrive,
-/// near enough that adding it to an `Instant` cannot overflow.
+/// Effectively unbounded wait for an invocation without `within` that can
+/// still be added to an `Instant`.
 pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// What an expired deadline means, which the effect contract decides.
@@ -2574,9 +2573,7 @@ struct AgentReactionExecutor {
     client: TmuxClient,
     team: String,
     registry: InvocationRegistry,
-    /// How long an agent may leave an invocation unanswered before it is
-    /// retried: told again, and after that restarted. A stalled agent is
-    /// retried this often until its invocation's `within`, if it has one.
+    /// How long a mid-turn worker can be quiet before reporting inactivity.
     retry: Duration,
     /// Agents on the `web` backend. Nothing was spawned for them, so there is
     /// no pane to deliver a prompt to — the registration is the work item, and
@@ -2588,6 +2585,35 @@ struct AgentReactionExecutor {
 
 pub(crate) const MAX_TASK_RETRIES: u32 = 2;
 const WORKER_POLL: Duration = Duration::from_millis(250);
+const TURN_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct TaskTurnWatch {
+    seen: Option<String>,
+    idle: Option<(String, Instant)>,
+    reminded: bool,
+}
+
+impl TaskTurnWatch {
+    fn stopped(&mut self, ended: Option<String>, now: Instant) -> bool {
+        let Some(ended) = ended.filter(|id| Some(id) != self.seen.as_ref()) else {
+            self.idle = None;
+            return false;
+        };
+        let (id, since) = self.idle.get_or_insert_with(|| (ended.clone(), now));
+        if *id != ended {
+            *id = ended;
+            *since = now;
+        }
+        now.duration_since(*since) >= TURN_GRACE
+    }
+}
+
+struct TaskActivity {
+    last: Instant,
+    backend: Option<String>,
+    pane: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
@@ -2741,9 +2767,94 @@ struct Window {
     failed: bool,
     /// What `attempts.jsonl` holds for it.
     record: Value,
+    turn_file: PathBuf,
+    turn_monitor: Option<Box<dyn crate::backend::TurnMonitor>>,
 }
 
 impl Window {
+    fn blocked_input(&self, client: &TmuxClient) -> Option<String> {
+        if let Some(monitor) = &self.turn_monitor {
+            return monitor.blocked_input();
+        }
+        let backend = crate::backend::by_name(self.record["backend"].as_str()?)?;
+        let stamp = client.session_delivery(&self.session);
+        backend.blocked_input(
+            &crate::backend::Target {
+                name: &self.session,
+                pane_pid: client.get_pane_pid(&self.session).ok()?,
+                stamp: stamp.as_deref(),
+            },
+            &self.turn_file,
+        )
+    }
+
+    fn answer_input(&mut self, client: &TmuxClient, id: &str, text: &str) -> Result<bool> {
+        if let Some(monitor) = &mut self.turn_monitor {
+            return monitor.answer_input(id, text);
+        }
+        let backend = crate::backend::by_name(
+            self.record["backend"]
+                .as_str()
+                .context("worker has no backend")?,
+        )
+        .context("unknown worker backend")?;
+        let stamp = client.session_delivery(&self.session);
+        backend.answer_input(
+            &crate::backend::Target {
+                name: &self.session,
+                pane_pid: client.get_pane_pid(&self.session)?,
+                stamp: stamp.as_deref(),
+            },
+            &self.turn_file,
+            id,
+            text,
+        )
+    }
+
+    fn ended_turn(&mut self, client: &TmuxClient, confirm: bool) -> Option<String> {
+        let backend = crate::backend::by_name(self.record["backend"].as_str()?)?;
+        let stamp = client.session_delivery(&self.session);
+        let target = crate::backend::Target {
+            name: &self.session,
+            pane_pid: client.get_pane_pid(&self.session).ok()?,
+            stamp: stamp.as_deref(),
+        };
+        if self.turn_monitor.is_none() {
+            self.turn_monitor = backend.turn_monitor(&target);
+        }
+        match self.turn_monitor.as_mut() {
+            Some(monitor) if confirm => monitor.confirm_ended_turn(),
+            Some(monitor) => monitor.ended_turn(),
+            None => backend.ended_turn(&target, &self.turn_file),
+        }
+    }
+    fn activity(&self, client: &TmuxClient) -> Option<String> {
+        if let Some(monitor) = &self.turn_monitor {
+            return Some(monitor.activity().to_string());
+        }
+        let backend = crate::backend::by_name(self.record["backend"].as_str()?)?;
+        let stamp = client.session_delivery(&self.session);
+        backend.activity(
+            &crate::backend::Target {
+                name: &self.session,
+                pane_pid: client.get_pane_pid(&self.session).ok()?,
+                stamp: stamp.as_deref(),
+            },
+            &self.turn_file,
+        )
+    }
+
+    fn turn_watch(&mut self, client: &TmuxClient) -> TaskTurnWatch {
+        let ended = self.ended_turn(client, true);
+        TaskTurnWatch {
+            seen: self
+                .blocked_input(client)
+                .map(|id| format!("input:{id}"))
+                .or(ended),
+            ..Default::default()
+        }
+    }
+
     fn observe_conversation(&mut self, client: &TmuxClient) {
         if self.record["lifetime"].is_null() {
             if let Some(native) = worker_conversation(client, &self.session) {
@@ -2970,6 +3081,7 @@ impl ScopedWorkers {
         let Some(window) = slot.as_mut() else {
             return result.map(|(writes, _)| writes);
         };
+        self.quiet_step(window, None);
         let attempt = window.attempt.id.clone();
         let agent = &self.states[&invocation.agent];
         let result = result.and_then(|(writes, timed_out)| {
@@ -3168,6 +3280,14 @@ impl ScopedWorkers {
                 // Mission Control shows the window as soon as it is proved.
                 self.publish(&invocation.agent, &record);
                 Ok(Window {
+                    turn_monitor: None,
+                    turn_file: manager::topology_turn_file(
+                        &self.launcher.omar_dir,
+                        self.launcher.ea_id,
+                        &self.launcher.team,
+                        &invocation.agent,
+                        Some(&attempt.id),
+                    ),
                     agent: invocation.agent.clone(),
                     attempt: attempt.clone(),
                     session,
@@ -3364,6 +3484,22 @@ impl ScopedWorkers {
         }
     }
 
+    fn quiet_step(&self, window: &mut Window, seconds: Option<u64>) {
+        let Some(record) = window.record.as_object_mut() else {
+            return;
+        };
+        match seconds {
+            Some(seconds) => {
+                record.insert("quiet_seconds".into(), json!(seconds));
+            }
+            None if record.remove("quiet_seconds").is_none() => return,
+            None => {}
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.agent_attempt(&window.agent, &window.record);
+        }
+    }
+
     /// Wait for the started worker to report the conversation it opened,
     /// into `reported`, and check that conversation is new.
     fn opened_conversation(
@@ -3513,7 +3649,10 @@ impl ScopedWorkers {
 }
 
 fn unscoped_without_restart(record: &Value) -> bool {
-    record["verification"] == "unscoped" && record["retry"] == 0 && record["outcome"] != "died"
+    record["verification"] == "unscoped"
+        && record["retry"] == 0
+        && record["outcome"] != "died"
+        && record["reminders"].as_array().is_none_or(Vec::is_empty)
 }
 
 /// Every conversation an attempt recorded in `log`, in this run or an earlier
@@ -3577,7 +3716,7 @@ fn fresh_conversation(
 
 impl AgentReactionExecutor {
     /// A web agent's registration is its work item. Process agents also get
-    /// a prompt, one reminder, and a replacement if they stall or exit.
+    /// a prompt, turn monitoring, and worker recovery.
     fn answer(
         &self,
         invocation: &InvocationSpec,
@@ -3614,151 +3753,206 @@ impl AgentReactionExecutor {
                 })
                 .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
         };
-        let mut initial_delivery = Some((|| {
-            if let Some((workers, slot)) = worker.as_ref() {
-                if let Some(window) = slot.as_ref() {
-                    if let Some(backend) =
-                        crate::backend::by_name(&workers.states[&invocation.agent].backend)
-                            .filter(|_| workers.states[&invocation.agent].lifetime.is_some())
-                    {
-                        workers.same_conversation(window, backend)?;
-                    }
+        let (workers, slot) = worker
+            .as_mut()
+            .context("this run cannot monitor its agents")?;
+        let window = slot.as_mut().context("agent has no open window")?;
+        if let Some(backend) = crate::backend::by_name(&workers.states[&invocation.agent].backend)
+            .filter(|_| workers.states[&invocation.agent].lifetime.is_some())
+        {
+            // If the worker is already gone, let the death watch replace it.
+            if let Err(error) = workers.watch_worker(window) {
+                if !error.is::<WorkerDied>() {
+                    return Err(error);
                 }
+            } else {
+                workers.same_conversation(window, backend)?;
             }
-            deliver(&message, None)
-        })());
-        // Start the invocation's clock after initial delivery, as for an
-        // ordinary run. Restarts and their delivery share this one deadline.
+        }
+        let mut turns = window.turn_watch(&self.client);
+        let mut delivery = Some(deliver(&message, None));
+        // Initial delivery precedes the invocation clock. Replacement workers
+        // and their deliveries share the original deadline.
         let started = Instant::now();
         let deadline = started + within;
-        let mut next_retry = started + self.retry;
-        let mut timer_retries = 0;
+        let mut activity = TaskActivity {
+            last: started,
+            backend: None,
+            pane: None,
+        };
         let mut deaths = 0;
 
         loop {
-            let now = Instant::now();
-            if now >= deadline {
+            if Instant::now() >= deadline {
                 return expiry();
             }
             if let Ok(writes) = completion.try_recv() {
                 return Ok((writes, false));
             }
-            let death = if let Some((workers, slot)) = worker.as_mut() {
-                match workers.watch_worker(slot.as_mut().context("agent has no open window")?) {
-                    Err(error) => Some(error.downcast::<WorkerDied>()?),
-                    Ok(()) => None,
-                }
-            } else {
-                None
-            };
-            if let Some(result) = initial_delivery.take() {
-                if death.is_none() && !self.registry.answered(&task_id) {
-                    result?;
-                }
-            }
-
-            if death.is_none() && now < next_retry {
-                let wait = deadline
-                    .min(next_retry)
-                    .saturating_duration_since(Instant::now());
-                match completion.recv_timeout(wait.min(WORKER_POLL)) {
-                    Ok(writes) if Instant::now() < deadline => return Ok((writes, false)),
-                    Ok(_) => return expiry(),
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(error) => {
-                        return Err(error)
-                            .context("topology invocation service stopped unexpectedly")
+            let window = slot.as_mut().context("agent has no open window")?;
+            let status = workers.watch_worker(window);
+            if status.is_ok() {
+                if let Some(result) = delivery.take() {
+                    if !self.registry.answered(&task_id) {
+                        result?;
                     }
                 }
             }
-
-            if self.registry.answered(&task_id) {
-                continue;
-            }
-            let waited = started.elapsed().as_secs();
-            if death.is_none() {
-                timer_retries += 1;
-                if timer_retries == 1 {
-                    eprintln!(
-                        "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
-                        invocation.agent
-                    );
-                    match deliver(&format!(
-                        "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
-                    ), Some(deadline)) {
-                        Ok(()) => next_retry = Instant::now() + self.retry,
-                        Err(error) => {
-                            eprintln!("agent '{}' did not take the reminder ({error:#}); restarting it", invocation.agent);
-                            // Recheck the worker before treating this as a stall.
-                            next_retry = Instant::now();
-                        }
-                    }
+            let status = status.and_then(|()| {
+                if self.registry.answered(&task_id) || Instant::now() >= deadline {
+                    return Ok(());
+                }
+                self.observe_turn(
+                    workers,
+                    window,
+                    invocation,
+                    &mut turns,
+                    &mut activity,
+                    |text| deliver(text, Some(deadline)),
+                )
+            });
+            if let Err(error) = status {
+                let death = error.downcast::<WorkerDied>()?;
+                if Instant::now() >= deadline {
+                    return expiry();
+                }
+                if !self.registry.restarting(&task_id)? {
                     continue;
                 }
-                // A timer restart includes readiness. Keep main's margin for
-                // stalled workers; a dead worker can be replaced immediately.
-                if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(90) {
-                    eprintln!(
-                        "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
-                        invocation.agent
-                    );
-                    next_retry = Instant::now() + self.retry;
-                    continue;
-                }
-            }
-
-            let (workers, slot) = worker
-                .as_mut()
-                .context("this run cannot restart its agents")?;
-            if !self.registry.restarting(&task_id)? {
-                continue;
-            }
-            let restart = if let Some(death) = &death {
-                let window = slot.as_mut().context("agent has no open window")?;
+                workers.quiet_step(window, None);
                 window.record["outcome"] = json!("died");
                 window.record["death_reason"] = json!(death.reason);
-                retry_task(invocation, deaths, death)?;
+                retry_task(invocation, deaths, &death)?;
                 deaths += 1;
                 eprintln!("agent '{}' task {task_id}: {}; restarting it (retry {deaths}/{MAX_TASK_RETRIES})", invocation.agent, death.reason);
-                deaths
-            } else {
-                eprintln!(
-                    "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {timer_retries})",
-                    invocation.agent
-                );
-                0
-            };
-            let result = workers.relaunch(invocation, slot, restart, deadline);
-            if Instant::now() >= deadline {
-                return expiry();
-            }
-            let window = result.with_context(|| {
-                format!(
-                    "agent '{}' task {task_id} ({}): could not restart worker",
-                    invocation.agent, invocation.reaction_id
-                )
-            })?;
-            self.registry
-                .restarted(&task_id, Some(window.attempt.key.clone()))?;
-            let mut retry_message = message.clone();
-            if restart > 0 {
+                let result = workers.relaunch(invocation, slot, deaths, deadline);
+                if Instant::now() >= deadline {
+                    return expiry();
+                }
+                result.with_context(|| {
+                    format!(
+                        "agent '{}' task {task_id} ({}): could not restart worker",
+                        invocation.agent, invocation.reaction_id
+                    )
+                })?;
+                let window = slot.as_mut().context("agent has no open window")?;
+                self.registry
+                    .restarted(&task_id, Some(window.attempt.key.clone()))?;
+                turns = window.turn_watch(&self.client);
                 let conversation = if window.record["resume_session_id"].is_null() {
                     "Fresh conversation. Earlier conversation context is unavailable."
                 } else {
                     "OMAR requested a resume of your native conversation. If it is unavailable, continue from the workspace."
                 };
-                retry_message.push_str(&format!(
-                    "\n\nThis is retry {deaths}/{MAX_TASK_RETRIES} after your worker died. Your workspace may contain files from the earlier attempt. Earlier buffered port/state writes were discarded. {conversation}"
-                ));
-            }
-            if let Err(error) = deliver(&retry_message, Some(deadline)) {
-                eprintln!(
-                    "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
-                    invocation.agent
+                let retry_message = format!(
+                    "{message}\n\nThis is retry {deaths}/{MAX_TASK_RETRIES} after your worker died. Your workspace may contain files from the earlier attempt. Earlier buffered port/state writes were discarded. {conversation}"
                 );
+                delivery = Some(deliver(&retry_message, Some(deadline)));
+                activity = TaskActivity {
+                    last: Instant::now(),
+                    backend: None,
+                    pane: None,
+                };
+                continue;
             }
-            next_retry = Instant::now() + self.retry;
+
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(WORKER_POLL);
+            match completion.recv_timeout(wait) {
+                Ok(writes) if Instant::now() < deadline => return Ok((writes, false)),
+                Ok(_) => return expiry(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => {
+                    return Err(error).context("topology invocation service stopped unexpectedly")
+                }
+            }
         }
+    }
+
+    fn observe_turn(
+        &self,
+        workers: &ScopedWorkers,
+        window: &mut Window,
+        invocation: &InvocationSpec,
+        turns: &mut TaskTurnWatch,
+        activity: &mut TaskActivity,
+        deliver: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        let ended = window.ended_turn(&self.client, false);
+        let input = window.blocked_input(&self.client);
+        let backend = window.activity(&self.client);
+        let pane = self.client.capture_pane(&window.session, 50).ok();
+        let now = Instant::now();
+        if ended.is_some()
+            || input.is_some()
+            || backend != activity.backend
+            || pane != activity.pane
+        {
+            activity.last = now;
+            activity.backend = backend;
+            activity.pane = pane;
+            workers.quiet_step(window, None);
+        } else if now.duration_since(activity.last) >= self.retry
+            && window.record["quiet_seconds"].is_null()
+        {
+            let seconds = now.duration_since(activity.last).as_secs();
+            eprintln!(
+                "agent '{}' task {}: no activity for {seconds}s",
+                invocation.agent, invocation.id
+            );
+            workers.quiet_step(window, Some(seconds));
+        }
+
+        let stopped = input.as_ref().map(|id| format!("input:{id}")).or(ended);
+        if !turns.stopped(stopped, now) || self.registry.answered(&invocation.id) {
+            return Ok(());
+        }
+        // Reading activity and the pane can take time. Confirm that the same
+        // native stop is still current, then check the registry again before
+        // sending a reminder or fencing the worker for a retry.
+        let ended = window.ended_turn(&self.client, input.is_none());
+        let current = window.blocked_input(&self.client);
+        let stopped = current.as_ref().map(|id| format!("input:{id}")).or(ended);
+        if !turns.stopped(stopped, Instant::now()) || self.registry.answered(&invocation.id) {
+            return Ok(());
+        }
+        if turns.reminded {
+            return Err(WorkerDied {
+                reason: "stopped without finishing after a reminder".into(),
+            }
+            .into());
+        }
+        let message = format!(
+            "OMAR REMINDER\ntask_id: {}\nYour task is still open. Required output contract: {}. Outputs: {}. Finish the task, set its required outputs with omar_set_port, and call omar_complete with this task_id. No questions will be answered. Continue now.",
+            invocation.id, invocation.contract, serde_json::to_string(&invocation.effect_names)?,
+        );
+        if let Some(id) = &input {
+            if !window.answer_input(&self.client, id, &message)? {
+                return Ok(());
+            }
+        } else if let Err(error) = deliver(&message) {
+            workers.watch_worker(window)?;
+            return Err(error);
+        }
+        turns.seen = turns.idle.take().map(|(id, _)| id);
+        turns.reminded = true;
+        window.record["outcome"] = json!("open");
+        let reminders = window
+            .record
+            .as_object_mut()
+            .unwrap()
+            .entry("reminders")
+            .or_insert_with(|| json!([]));
+        reminders.as_array_mut().unwrap().push(json!({
+            "task_id": invocation.id, "reaction": invocation.reaction_id,
+            "invocation_id": invocation.id,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "reason": if input.is_some() { "asked the user a question" } else { "stopped without finishing" },
+        }));
+        workers.record(&window.record);
+        workers.publish(&window.agent, &window.record);
+        Ok(())
     }
 }
 
@@ -4202,8 +4396,7 @@ pub struct TopologyRunConfig<'a> {
     pub sandbox_template: Option<&'a str>,
     pub inputs: &'a [String],
     pub replace: bool,
-    /// How long an agent may leave an invocation unanswered before it is
-    /// retried: told again, then restarted.
+    /// How long a mid-turn worker can be quiet before reporting inactivity.
     pub retry: Duration,
     /// Runtime shutdown must not turn teardown into a worker restart.
     pub shutdown: Arc<AtomicBool>,
@@ -8467,8 +8660,7 @@ mod tests {
             client: TmuxClient::new("omar-test"),
             team: state.team.clone(),
             registry: server.registry.clone(),
-            // A person answering is not stalled: far shorter than the
-            // panel takes, and it is still never retried.
+            // A Web step is not monitored for inactivity.
             retry: Duration::from_millis(1),
             web: BTreeSet::from(["panel".to_string()]),
             scoped: None,
@@ -12042,6 +12234,8 @@ mod tests {
                 conversation: String::new(),
                 used,
                 failed: false,
+                turn_file: PathBuf::new(),
+                turn_monitor: None,
                 record: json!({"logical_agent": agent}),
             });
         }
@@ -12340,6 +12534,8 @@ mod tests {
             conversation: String::new(),
             used: Used::first(invocation.tag),
             failed: false,
+            turn_file: PathBuf::new(),
+            turn_monitor: None,
             record: json!({"attempt_id": attempt.id, "outcome": "started"}),
         });
         workers.states.get_mut("coder").unwrap().lifetime = Some(life(LifetimeUnit::Tag, 1));
@@ -12438,6 +12634,28 @@ mod tests {
         assert!(workers.cleanup_sessions(&sessions).is_empty());
         workers.track("coder", Some(&session)).unwrap();
         assert_eq!(workers.cleanup_sessions(&sessions), sessions);
+    }
+
+    #[test]
+    fn turn_recovery_waits_for_grace_and_ignores_busy_or_earlier_tasks() {
+        let now = Instant::now();
+        let mut watch = TaskTurnWatch {
+            seen: Some("earlier-task".into()),
+            ..Default::default()
+        };
+        assert!(!watch.stopped(Some("earlier-task".into()), now));
+        assert!(!watch.stopped(Some("current-task".into()), now));
+        assert!(!watch.stopped(Some("current-task".into()), now + TURN_GRACE / 2));
+        // Activity during grace cancels the candidate, even on a quiet screen.
+        assert!(!watch.stopped(None, now + TURN_GRACE));
+        assert!(!watch.stopped(Some("current-task".into()), now + TURN_GRACE));
+        assert!(watch.stopped(Some("current-task".into()), now + TURN_GRACE * 2));
+        watch.seen = watch.idle.take().map(|(id, _)| id);
+        watch.reminded = true;
+        assert!(!watch.stopped(Some("current-task".into()), now + TURN_GRACE * 3));
+        assert!(!watch.stopped(Some("reminder-turn".into()), now + TURN_GRACE * 3));
+        assert!(watch.stopped(Some("reminder-turn".into()), now + TURN_GRACE * 4));
+        assert!(watch.reminded);
     }
 
     #[test]

@@ -115,9 +115,7 @@ pub struct DeploymentRecord {
     /// Confirmed teardown, independent of whether tmux still has a server/socket.
     #[serde(default)]
     pub sessions_cleaned: bool,
-    /// How long an agent may leave an invocation unanswered before it is
-    /// retried. Records from before retries had none and stopped at the
-    /// run-wide timeout, which was 300s by default.
+    /// Seconds of inactivity before a quiet step is reported.
     #[serde(default = "default_retry_seconds")]
     pub retry_seconds: u64,
     pub history: Vec<TransitionEvent>,
@@ -159,10 +157,9 @@ fn default_retry_seconds() -> u64 {
 
 impl DeploymentRecord {
     /// How long a graceful stop waits for the current tag to close. An
-    /// invocation without `within` is bounded by nothing, so the wait is one
-    /// retry period and some to spare, and a stalled one is left for `omar kill`.
+    /// invocation without `within` may still be open after the stop wait.
     pub fn stop_wait_seconds(&self) -> u64 {
-        self.retry_seconds.saturating_add(120)
+        420
     }
 
     pub fn create(team: &str, sessions: BTreeMap<String, String>) -> Self {

@@ -191,8 +191,7 @@ struct StartRunRequest {
     /// replaced rather than treated as a conflict.
     #[serde(default = "default_replace")]
     replace: bool,
-    /// How long an agent may leave an invocation unanswered before it is
-    /// retried.
+    /// Seconds of inactivity before a quiet step is reported.
     #[serde(default = "default_retry_seconds")]
     retry_seconds: u64,
     /// Run the logical clock as fast as the work allows. Per run rather than
@@ -5369,7 +5368,7 @@ fn spawn_resume_thread(
                 sandbox_template: None,
                 inputs: &[],
                 replace: true,
-                // The paused run's recorded retry period wins.
+                // The paused run's recorded inactivity threshold wins.
                 retry: Duration::from_secs(default_retry_seconds()),
                 shutdown: context.shutdown.clone(),
                 pace: topology::Pace::RealTime,

@@ -251,6 +251,16 @@ pub struct TopologyInvocation<'a> {
     pub model: Option<&'a str>,
 }
 
+pub(crate) trait TurnMonitor: Send {
+    /// A candidate turn end from native events.
+    fn ended_turn(&mut self) -> Option<String>;
+    /// The current idle turn, re-read before recovering an unfinished task.
+    fn confirm_ended_turn(&mut self) -> Option<String>;
+    fn activity(&self) -> u64;
+    fn blocked_input(&self) -> Option<String>;
+    fn answer_input(&mut self, id: &str, text: &str) -> Result<bool>;
+}
+
 /// A topology-only backend's answer when the invocation's `within` passed:
 /// what that means is the program's to decide, not the backend's.
 #[derive(Debug)]
@@ -263,7 +273,68 @@ impl std::fmt::Display for DeadlineExpired {
 }
 impl std::error::Error for DeadlineExpired {}
 
+pub(crate) fn hook_activity_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".activity");
+    PathBuf::from(name)
+}
+
+fn hook_activity(path: &Path) -> Option<String> {
+    let revision = |file| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    let turn = revision(path);
+    let tool = revision(&hook_activity_file(path));
+    turn.max(tool).map(|time| format!("{time:?}"))
+}
+
 pub trait Backend: Send + Sync {
+    /// A token that changes on native turn or tool activity.
+    fn activity(&self, target: &Target<'_>, hook_file: &Path) -> Option<String> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return managed::activity(target);
+        }
+        hook_activity(hook_file)
+    }
+
+    fn blocked_input(&self, target: &Target<'_>, hook_file: &Path) -> Option<String> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return managed::blocked_input(target);
+        }
+        let value: Value = serde_json::from_slice(&std::fs::read(hook_file).ok()?).ok()?;
+        value["input"].as_str().map(str::to_owned)
+    }
+    fn answer_input(
+        &self,
+        target: &Target<'_>,
+        hook_file: &Path,
+        id: &str,
+        text: &str,
+    ) -> Result<bool> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return managed::answer_input(target, id, text);
+        }
+        if self.blocked_input(target, hook_file).as_deref() != Some(id) {
+            return Ok(false);
+        }
+        crate::manager::write_private_file(
+            &hook_file.with_extension("answer.json"),
+            &serde_json::to_vec(&serde_json::json!({"id":id,"text":text}))?,
+        )?;
+        Ok(true)
+    }
+    fn turn_monitor(&self, _target: &Target<'_>) -> Option<Box<dyn TurnMonitor>> {
+        None
+    }
+    /// A native turn boundary, only while idle. Unknown or busy returns none.
+    fn ended_turn(&self, target: &Target<'_>, hook_file: &Path) -> Option<String> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return managed::ended_turn(target);
+        }
+        let value: Value = serde_json::from_slice(&std::fs::read(hook_file).ok()?).ok()?;
+        (value["idle"] == true)
+            .then(|| value["turn"].as_str().map(str::to_owned))
+            .flatten()
+    }
+
     fn retryable_topology_error(&self, _error: &anyhow::Error) -> bool {
         false
     }

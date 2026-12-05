@@ -196,7 +196,13 @@ channel.listen()
 while True:
     conn = channel.accept()[0]
     message = json.loads(conn.makefile().readline())
-    if message.get("session") is True:
+    if message.get("input") is True:
+        conn.sendall(b'{"blocked":null}\n')
+        conn.close()
+    elif message.get("turn") is True:
+        conn.sendall(b'{"ended":null}\n')
+        conn.close()
+    elif message.get("session") is True:
         conn.sendall((json.dumps({"session": None, "id": session}) + "\n").encode())
         conn.close()
     else:
@@ -609,7 +615,9 @@ def fresh_worker_per_invocation(backend='claude'):
             assert 'memories' not in keeper[0]['argv'], keeper
             sockets = {launch['argv'].split('--listen ')[1].split()[0] for launch in launches}
             assert len(sockets) == 3, sockets
-            reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read']
+            # Turn-end confirmations read with turns; only the scope check reads without.
+            reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read'
+                     and not e['params'].get('includeTurns')]
             assert [(r['pid'], r['params']) for r in reads] == [
                 (launch['pid'], {'threadId': thread, 'includeTurns': False})
                 for launch, thread in zip(coder, opened)], reads

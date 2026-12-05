@@ -380,9 +380,6 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     {
         return command.to_owned();
     }
-    if context.topology.is_some() {
-        return with_completion_hook(command);
-    }
     let Some(context_file) = materialize_mcp_context_file(context) else {
         return command.to_owned();
     };
@@ -394,33 +391,26 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
         "{exe} agent-hook --context-file {}",
         shell_single_quote(&context_file.display().to_string())
     );
-    let guard = format!("{exe} claude-hook workflow-guard");
     let handler = serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}]);
-    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+    let mut settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
-        "PreToolUse":[{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]
     }});
-    format!(
-        "{command} --settings {}",
-        shell_single_quote(&settings.to_string())
-    )
-}
-
-/// A topology agent's task is over once OMAR accepts its completion, so its
-/// turn ends there. Left to run on, the model is called once more, to write a
-/// closing line nobody reads. Claude Code runs PostToolUse only after a call
-/// that succeeded: a refused completion leaves the turn open to correct it.
-fn with_completion_hook(command: &str) -> String {
-    let Some(exe) = omar_server_exe() else {
-        return command.to_owned();
-    };
-    let end = format!(
-        "{} claude-hook task-complete",
-        shell_single_quote(&exe.display().to_string())
-    );
-    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
-        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
-    }});
+    let hooks = &mut settings["hooks"];
+    if context.topology.is_some() {
+        hooks["PreToolUse"] =
+            serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":600}]}]);
+        hooks["PermissionRequest"] =
+            serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":600}]}]);
+        // End the turn once OMAR accepts completion.
+        hooks["PostToolUse"] = serde_json::json!([
+            {"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":format!("{exe} claude-hook task-complete"),"timeout":5}]},
+            handler[0],
+        ]);
+        hooks["PostToolUseFailure"] = handler;
+    } else {
+        let guard = format!("{exe} claude-hook workflow-guard");
+        hooks["PreToolUse"] = serde_json::json!([{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]);
+    }
     format!(
         "{command} --settings {}",
         shell_single_quote(&settings.to_string())
@@ -908,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn coordination_hooks_preserve_explicit_settings_and_skip_topology() {
+    fn coordination_hooks_preserve_settings_and_observe_topology_turns() {
         let dir = tempfile::tempdir().unwrap();
         let context = test_mcp_context(dir.path());
         let custom = "claude --settings '/tmp/my settings.json'";
@@ -929,9 +919,9 @@ mod tests {
         assert_eq!(with_coordination_hooks(custom, &topology), custom);
         let task = with_coordination_hooks("claude", &topology);
         for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
-            assert!(!task.contains(event), "{task}");
+            assert!(task.contains(event), "{task}");
         }
-        // What a topology agent gets instead ends its turn at an accepted completion.
+        assert!(!task.contains("workflow-guard"));
         assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
         assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
         assert!(
