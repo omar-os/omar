@@ -18,7 +18,8 @@ inductive Token where
       here, so nothing inside is interpreted. -/
   | code : String -> Token
   /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
-      indentation its lines share. Only a task's `check` takes one. -/
+      indentation its lines share. Only a task's `check` and a team's `setup`
+      take one. -/
   | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
@@ -460,6 +461,9 @@ structure TeamDecl where
       inside another nests the template rather than sharing it: `b.a.out` is
       not `c.a.out`. -/
   instances : Array Instance := #[]
+  /-- `setup {=bash ... =}`: a bash script run in each instance's workspace
+      before any of its agents launch. At most one per team, never empty. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `a.out -> b.in after 1`. Ends are qualified by instance, so unlike a
@@ -487,6 +491,10 @@ structure InstanceDecl where
   team : String
   /-- The instance that declared it, or empty for one `main` declared. -/
   parent : String := ""
+  /-- The team's `setup` script, run once in this instance's workspace before
+      any of its agents launch. Carried on the instance, so a changed script
+      replaces the instance like a changed team does. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `type Decision from "./schemas/decision.json"`, as the bytecode carries it:
@@ -696,7 +704,7 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
-  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` runs bash"
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` or a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
@@ -711,7 +719,7 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
-      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` runs bash"
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` or a team's `setup` runs bash"
       | _ => pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
@@ -777,34 +785,35 @@ private partial def parseDeclarations
     (connections : Array Connection)
     (reactions : Array Reaction)
     (instances : Array Instance)
-    (states : Array StateVar) (tokens : List Token) :
+    (states : Array StateVar)
+    (setup : Option String) (tokens : List Token) :
       Except String
         (Array Port × Array Timer × Array Connection × Array Reaction × Array Instance ×
-          Array StateVar × List Token) := do
+          Array StateVar × Option String × List Token) := do
   let (title, description, tokens) := match tokens with
     | Token.annotation title description :: rest => (title, description, rest)
     | _ => (none, none, tokens)
   match tokens with
   | Token.sym "}" :: rest =>
-      pure (ports, timers, connections, reactions, instances, states, rest)
+      pure (ports, timers, connections, reactions, instances, states, setup, rest)
   -- `a = A();` ends with an optional semicolon; it separates declarations and
   -- means nothing else.
   | Token.sym ";" :: rest =>
-      parseDeclarations aliases reactionIndex ports timers connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states setup rest
   | Token.word "input" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .input, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup rest
   | Token.word "output" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .output, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
@@ -813,9 +822,9 @@ private partial def parseDeclarations
           let ((type, spelled), tail) ← parseType aliases tail
           parseDeclarations aliases reactionIndex
             (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled })
-            timers connections reactions instances states tail
+            timers connections reactions instances states setup tail
       | _ =>
-          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states rest
+          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states setup rest
   | Token.word "timer" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -823,7 +832,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "," rest
       let (period, rest) ← delayValue rest
       let (_, rest) ← expectSym ")" rest
-      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states setup rest
   -- `state round : int = 0`: a value a code body keeps between invocations.
   | Token.word "state" :: rest => do
       let (name, rest) ← word rest
@@ -832,7 +841,18 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "=" rest
       let (initial, rest) ← literal rest
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
-        (states.push { name, type, initial }) rest
+        (states.push { name, type, initial }) setup rest
+  -- `setup {=bash ... =}`: run once in each instance's workspace before its
+  -- agents launch. One per team, and a script that says nothing is a mistake.
+  | Token.word "setup" :: Token.shell script :: rest => do
+      if setup.isSome then throw "team declares more than one setup; combine the scripts in one"
+      if script.trimAscii.isEmpty then throw "setup script is empty"
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states
+        (some script) rest
+  | Token.word "setup" :: Token.code _ :: _ =>
+      throw "a setup runs bash: write `setup {=bash ... =}`"
+  | Token.word "setup" :: Token.text _ :: _ =>
+      throw "a setup is a bash block, not a string: write `setup {=bash ... =}`"
   -- `context notes(planner, coder) "…"`: state the listed agents' tasks are
   -- handed before they run and asked to update after. Matched with the name
   -- and `(` after it, so a port named `context` still connects.
@@ -843,13 +863,13 @@ private partial def parseDeclarations
         | _ => (none, rest)
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
         (states.push { name, type := "string", initial := .str "", sharedBy := agents, directive })
-        rest
+        setup rest
   | Token.word name :: Token.sym "=" :: rest => do
       let (team, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
       let (args, rest) ← parseArgs #[] rest
       parseDeclarations aliases reactionIndex ports timers connections reactions
-        (instances.push { name, team, args }) states rest
+        (instances.push { name, team, args }) states setup rest
   | Token.word "task" :: rest => do
       let (agent, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -885,7 +905,7 @@ private partial def parseDeclarations
         id := s!"reaction.{reactionIndex}"
         agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
   | Token.word "reaction" :: rest => do
       let (_, rest) ← expectSym "(" rest
@@ -908,7 +928,7 @@ private partial def parseDeclarations
         agent := "", triggers, effects, contract, prompt := "", body := some body, within,
         handler, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
   | Token.word first :: rest => do
       -- An endpoint is either a port of this team or `instance.port` of one it
       -- instantiated. Both are one name once the instance path is prepended,
@@ -924,7 +944,7 @@ private partial def parseDeclarations
             let (value, tail) ← delayValue tail
             pure (some value, tail)
         | _ => pure (none, rest)
-      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup rest
   | token :: _ => throw s!"unexpected token in team body: {reprStr token}"
   | [] => throw "unterminated team body"
 
@@ -946,8 +966,8 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
         pure (agents, rest)
     | _ => pure (#[], tokens)
   let (_, tokens) ← expectSym "{" tokens
-  let (ports, timers, connections, reactions, instances, states, tokens) ←
-    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] tokens
+  let (ports, timers, connections, reactions, instances, states, setup, tokens) ←
+    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] none tokens
   -- `shutdown` is the runtime's, so a team cannot declare something by that
   -- name, and reacting to it is what declares it.
   for var in states do
@@ -970,7 +990,7 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
   let timers := if reactions.any (·.triggers.contains "shutdown") then
       timers.push { name := "shutdown", offset := 0, period := 0, shutdown := true }
     else timers
-  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states }, tokens)
+  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states, setup }, tokens)
 
 private partial def parseMainBody
     (instances : Array Instance)
@@ -1316,7 +1336,7 @@ private partial def elaborateInstance
   let own : Elaborated :=
     { agents, ports, timers, connections, reactions, states
       params := boundParams decl inst path
-      instances := #[{ name := path, team := inst.team, parent }] }
+      instances := #[{ name := path, team := inst.team, parent, setup := decl.setup }] }
   decl.instances.foldlM
     (fun acc nested => do
       pure (acc.append (← elaborateInstance teams (depth + 1) path nested)))
@@ -1394,11 +1414,13 @@ def instructionTexts (program : Program) : Array String :=
       | none => []
     instruction "define_type" fields
   let instances := program.instances.map fun inst =>
-    instruction "declare_instance" [
+    instruction "declare_instance" ([
       ("name", toJson inst.name),
       ("parent", toJson inst.parent),
       ("team", toJson inst.team)
-    ]
+    ] ++ match inst.setup with
+      | some setup => [("setup", toJson setup)]
+      | none => [])
   let agents := program.agents.map fun agent =>
     instruction "spawn_agent" ([
       ("instance", toJson agent.instance_),

@@ -435,6 +435,30 @@ def rejectionCases : Array (String × String × String) := #[
   ("a parameter named like a state variable",
     "team Wire(n : int) { input src : int output dst : int state n : int = 0 }
      main { w = Wire(1) }", "is also a port, timer or state"),
+  -- A setup is one bash script that says something.
+  ("an empty setup",
+    wireTeam "setup {=bash =}", "setup script is empty"),
+  ("a blank setup",
+    wireTeam "setup {=bash  \n =}", "setup script is empty"),
+  ("two setups in one team",
+    wireTeam "setup {=bash a =} setup {=bash b =}", "more than one setup"),
+  ("a setup that is not a block",
+    wireTeam "setup 1", "expected '->'"),
+  ("a quoted setup",
+    wireTeam "setup \"true\"", "not a string"),
+  ("a Rust setup",
+    wireTeam "setup {= true =}", "a setup runs bash"),
+  ("a tagged Rust setup",
+    wireTeam "setup {=rust true =}", "a setup runs bash"),
+  ("a misspelled bash tag",
+    wireTeam "setup {=bsah true =}", "a setup runs bash"),
+  ("bash on a reaction body",
+    "team T { input a : int output b : int reaction(a) -> b {=bash true =} } main { t = T() }",
+    "a reaction body is Rust"),
+  ("bash on a deadline handler",
+    "team T[a : Codex] { input r : string output s : string
+       task a(r) -> s \"go\" within(2h) {=bash true =} } main { t = T() }",
+    "a deadline handler is Rust"),
   -- A context names the agents of its own team that share it.
   ("a context listing an unknown agent",
     contextTeam "context ops(a, ghost)", "lists 'ghost', which is not an agent of team 'T'"),
@@ -957,6 +981,60 @@ def testMutation : IO Unit := do
   IO.println "mutation tests passed"
 
 
+/-- Only `bash` and `rust` are tags: any other word after `{=` is Rust code. -/
+def testCodeTags : IO Unit := do
+  match lex "team T { input a : int output b : int
+      reaction(a) -> b {=let x = 1; out.b = Some(x); =} } main { t = T() }" >>= parse "T" with
+  | .ok program => assertEqual "Rust body led by let" program.reactions.size 1
+  | .error message => throw (IO.userError s!"Rust body led by let: {message}")
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" within(2h) {=res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "handler led by an identifier" (program.reactions.any (·.handler.isSome)) true
+  | .error message => throw (IO.userError s!"handler led by an identifier: {message}")
+  IO.println "code tag tests passed"
+
+/-- `setup {=bash ... =}` rides on each instance of its team as an optional field of
+    `declare_instance`; a program without one compiles exactly as before, and a
+    changed script replaces the instance the way a changed team does. -/
+def testSetup : IO Unit := do
+  let team (setup : String) :=
+    "team T[agent : Stub] { input a : int output b : int " ++ setup ++
+    " task agent(a) -> b \"go\" } "
+  let source (setup : String) := team setup ++ "main { x = T() y = T() }"
+  match compileSource "S" (source "setup {=bash sh install.sh --agent codex . =}") with
+  | .ok bytecode => do
+      assertEqual "setup on every instance"
+        ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex .\"").length - 1) 2
+  | .error message => throw (IO.userError s!"setup: {message}")
+  match compileSource "S" (source "") with
+  | .ok bytecode => do
+      assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
+  | .error message => throw (IO.userError s!"no setup: {message}")
+  -- A nested instance runs its own team's setup, not its parent's.
+  match compileSource "S" ("team Inner { setup {=bash inner =} } team Outer { setup {=bash outer =} i = Inner() } main { o = Outer() }") with
+  | .ok bytecode => do
+      assertEqual "outer setup" (mentions bytecode "\"team\": \"Outer\", \"setup\": \"outer\"") true
+      assertEqual "inner setup" (mentions bytecode "\"team\": \"Inner\", \"setup\": \"inner\"") true
+  | .error message => throw (IO.userError s!"nested setup: {message}")
+  -- A multi-line script loses its shared indentation and is read verbatim: `//`
+  -- in a URL starts no comment.
+  match compileSource "S" (source "setup {=bash
+        curl https://example.com/x | sh
+        echo \"$OMAR_WORKTREE\"
+      =}") with
+  | .ok bytecode =>
+      assertEqual "dedented script"
+        (mentions bytecode "\"setup\": \"curl https://example.com/x | sh\\necho \\\"$OMAR_WORKTREE\\\"\"") true
+  | .error message => throw (IO.userError s!"multi-line setup: {message}")
+  let before := source "setup {=bash one =}"
+  let changed ← planOf before (source "setup {=bash two =}")
+  for expected in ["kill_agent", "remove_instance", "declare_instance", "\"setup\":\"two\""] do
+    unless changed.any (mentions · expected) do
+      throw (IO.userError s!"changed setup: {expected} missing from {changed}")
+  IO.println "setup tests passed"
+
 /-- Contracts are read the way the runtime reads them (`parse_contract`). -/
 def testContracts : IO Unit := do
   let show_ (text : String) : String :=
@@ -1185,6 +1263,8 @@ def main : IO UInt32 := do
     testContexts
     testPromptExamples
     testShutdown
+    testSetup
+    testCodeTags
     testCodeTerminator
     testExternalSchemas
     testSchemaTypeResolution
