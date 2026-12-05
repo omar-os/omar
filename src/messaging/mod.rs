@@ -542,7 +542,9 @@ pub enum Command {
     /// Connect approved Discord DMs and optional server channels; manage credentials
     ///
     /// Server access is opt-in in the JSON config: discordServer contains guildId
-    /// and channels (approved text channel IDs). Nonempty allowedRoles requires
+    /// and channels (approved text channel IDs). allowAllMembers admits human
+    /// server members in those channels, overriding server role/user grants.
+    /// Otherwise nonempty allowedRoles requires
     /// a matching server role, even for allowedUsers. allowedUsers always grants
     /// DM access; it grants server access only when allowedRoles is empty.
     /// Mention the bot to start a thread or ask a follow-up;

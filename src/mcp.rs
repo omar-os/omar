@@ -3032,11 +3032,12 @@ fn topology_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "omar_complete",
-            "Complete the active OMAR invocation after setting its effects. The runtime validates the final effect snapshot and releases the tag barrier. Every shared context in the invocation must first be set with omar_set_state or named in keep; otherwise completion is refused and the invocation stays open.",
+            "Complete the active OMAR invocation, setting its effects here or with omar_set_port before. The runtime validates the final effect snapshot and releases the tag barrier. Every shared context in the invocation must first be set with omar_set_state or named in keep; otherwise completion is refused and the invocation stays open.",
             json!({
                 "type":"object",
                 "properties":{
                     "task_id":{"type":"integer","minimum":1,"description":"The exact task_id supplied in the task prompt or returned by omar_pending."},
+                    "effects":{"type":"object","description":"The effects you choose, by port name: for example {\"answer\": \"hello\"}. Each value is a bare JSON value of the port's declared type, as omar_set_port takes it: a JSON string for string, path and bytes ports (never an object wrapping it), a number for int and float, true or false for bool, an array for list<...>, and null for a signal or an empty option. If a value is refused, nothing is completed."},
                     "keep":{"type":"array","items":{"type":"string"},"description":"Shared contexts this task leaves unchanged, by name. Every context in the invocation's contexts line must be set with omar_set_state or listed here."}
                 },
                 "required":["task_id"],
