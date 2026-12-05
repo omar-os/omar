@@ -29,4 +29,4 @@ program=${1:?usage: run-schema-example.sh PROGRAM INPUT_PORT INPUT_TEXT}
 input_port=${2:?missing input port}
 input_text=${3:?missing input text}
 target/debug/omar run "$program" \
-    --input "$input_port=$input_text" --timeout-seconds 120 --fast
+    --input "$input_port=$input_text" --fast

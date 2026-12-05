@@ -157,6 +157,12 @@ test("the diagram reflects live reaction state from the run, relayed by serve", 
 
   // Effects written during the run mark their action ports as carrying a value.
   await expect(page.locator(".omar-action.filled")).toHaveCount(2);
+  // Drawn as Lingua Franca draws a logical action: a triangle marked L.
+  const actions = page.locator(".omar-actions .omar-action-group");
+  await expect(actions.locator(".omar-action-kind")).toHaveText(
+    Array(await actions.count()).fill("L"),
+  );
+  expect(await actions.locator("polygon").first().evaluate((node) => node.getAttribute("points")!.split(" ").length)).toBe(3);
 });
 
 test("the run header reports how far behind it is, in readable units", async ({
@@ -190,7 +196,7 @@ test("a reaction's deadline is drawn as a stopwatch on its chevron", async ({
   await expect(page.locator(".omar-reaction")).toHaveCount(3);
 
   // One reaction in the captured topology declares `within(5min)`; the other
-  // two are bounded only by the run and carry nothing.
+  // two have no deadline and carry nothing.
   const deadlines = page.locator(".omar-within");
   await expect(deadlines).toHaveCount(1);
   await expect(deadlines.locator(".omar-within-face")).toBeVisible();
@@ -1427,17 +1433,16 @@ test("each instance is drawn as its own container", async ({ page }) => {
   await page.getByLabel("Describe a workflow").fill("go");
   await page.getByLabel("Draft workflow").click();
 
-  // One box per instantiation, each titled with the instance and subtitled
-  // with the team it came from.
+  // One box per instantiation, each titled with the team it came from and
+  // the instance.
   const containers = page.locator(".omar-team");
   await expect(containers).toHaveCount(2);
   // The runtime reports instances in name order; the layout places them by
   // data flow, so compare the set rather than the sequence.
   const names = await page.locator(".omar-team-name").allTextContents();
   expect(names.sort()).toEqual(["checker", "producer"]);
-  const subtitles = await page.locator(".omar-team-kind").allTextContents();
-  expect(subtitles.join(" ")).toMatch(/Producer/);
-  expect(subtitles.join(" ")).toMatch(/Checker/);
+  const classes = await page.locator(".omar-team-class").allTextContents();
+  expect(classes.sort()).toEqual(["CHECKER", "PRODUCER"]);
 
   // Ports read locally: the container already says `producer`, so repeating it
   // on every port is what pushed the labels into the shapes.
@@ -2134,37 +2139,69 @@ test("a program wider than the panel still fits in it", async ({ page }) => {
   expect(scene.height).toBeLessThanOrEqual(panel.height + 1);
 });
 
-test("an edge into a reaction actually reaches it", async ({ page }) => {
-  // Reserving the title band on the border moved the ports but not the
-  // children ELK routes to, so edges ran past the chevrons at the ports'
-  // height and the chevrons read as unconnected.
+test("every edge at a task card ends on that card's own triangle", async ({ page }) => {
+  // A card used to have one dot per side and every line converged on its
+  // border near it, so three inputs read as one. Now each trigger and each
+  // effect has its own triangle, and its line has to land on it.
   await showFanIn(page);
+  await expect(page.locator(".omar-card-port").first()).toBeVisible();
 
-  const reactions = await page.locator(".omar-reaction").all();
-  expect(reactions.length).toBeGreaterThan(5);
-  // Shapes are placed by a transform that transitions, so a chevron and the
-  // edges into it can be sampled mid-flight and read as a few pixels apart.
-  // Poll until they agree: the transition is 320ms, and a real regression
-  // never converges.
-  const strays = async () => {
-    const found: string[] = [];
-    for (const reaction of reactions) {
-      const id = await reaction.getAttribute("data-component");
-      const box = (await reaction.boundingBox())!;
-      const edges = page.locator(`[data-id$="${id}"]`);
-      if ((await edges.count()) === 0) found.push(`${id}: no edge`);
-      for (const edge of await edges.all()) {
-        const line = (await edge.boundingBox())!;
-        // The edge has to arrive within the chevron's own band, not above or
-        // below it.
-        const above = line.y + line.height < box.y - 2;
-        const below = line.y > box.y + box.height + 2;
-        if (above || below) found.push(`${id}: edge at ${line.y.toFixed(1)} misses band ${box.y.toFixed(1)}..${(box.y + box.height).toFixed(1)}`);
+  // Shapes are placed by a transform that transitions, so a triangle and its
+  // line can be sampled mid-flight and read as a few pixels apart. Poll until
+  // they agree: the transition is 320ms, and a real regression never converges.
+  const strays = () =>
+    page.evaluate(() => {
+      const screen = (element: SVGGraphicsElement, x: number, y: number) => {
+        const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
+        return { x: point.x, y: point.y };
+      };
+      const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
+      const found: string[] = [];
+      const claimed = new Set<Element>();
+      for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
+        // `trigger::<port>::<task>` arrives at the task's left side;
+        // `effect::<task>::<port>` leaves from its right.
+        const id = path.getAttribute("data-id")!;
+        const trigger = path.classList.contains("trigger");
+        const [, a, b] = id.split("::");
+        const task = trigger ? b : a;
+        const side = trigger ? "in" : "out";
+        const triangle = document.querySelector<SVGPolygonElement>(
+          `.omar-card-port[data-port="card-${side}::${CSS.escape(id)}"]`,
+        );
+        if (!triangle) {
+          found.push(`${id}: no triangle`);
+          continue;
+        }
+        claimed.add(triangle);
+        const card = triangle.closest(".omar-reaction");
+        if (card?.getAttribute("data-component") !== task || !triangle.classList.contains(side)) {
+          found.push(`${id}: triangle is on ${card?.getAttribute("data-component")}, not ${side} of ${task}`);
+          continue;
+        }
+        // The triangle's centre: its back edge is 5 units behind it.
+        const [p, , q] = [...triangle.points];
+        const centre = screen(triangle, p.x + 5, (p.y + q.y) / 2);
+        const length = path.getTotalLength();
+        const raw = path.getPointAtLength(trigger ? length : 0);
+        const end = screen(path, raw.x, raw.y);
+        // Ends are pulled back from the glyph by a few units, along the line.
+        if (Math.abs(centre.y - end.y) > 1.5 || Math.abs(centre.x - end.x) > 11 * scale) {
+          found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)}, triangle at ${centre.x.toFixed(1)},${centre.y.toFixed(1)}`);
+        }
       }
-    }
-    return found;
-  };
+      // And no triangle that no line uses.
+      for (const triangle of document.querySelectorAll(".omar-card-port")) {
+        if (!claimed.has(triangle)) found.push(`${triangle.getAttribute("data-port")}: no line`);
+      }
+      return found;
+    });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
+
+  // One triangle per trigger and per effect: the fan-in's last task reads
+  // several ports, so its card shows several on its left.
+  const triggers = await page.locator(".omar-edge.trigger, .omar-edge.effect").count();
+  await expect(page.locator(".omar-card-port")).toHaveCount(triggers);
 });
 
 test("the timeline projects a program before anything is deployed", async ({
@@ -2984,7 +3021,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await again.click();
   const dialog = page.getByRole("dialog", { name: /Run ReviewFlow again/ });
   await expect(dialog).toContainText("from the beginning");
-  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("3600");
+  // No run-wide step limit: a step's deadline is the workflow's `within`.
+  await expect(dialog.getByLabel("Default step timeout")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(again).toBeFocused();
   const previous = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;
@@ -2992,11 +3030,13 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await page.reload();
   await expect(feedback).toBeVisible();
   await again.click();
-  await dialog.getByLabel("Default step timeout").selectOption("7200");
+  await expect(dialog.getByLabel("Retry unanswered steps after")).toHaveValue("300");
+  await dialog.getByLabel("Retry unanswered steps after").selectOption("900");
   const admission = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/v1/runs"));
   await dialog.getByRole("button", { name: "Confirm deploy" }).click();
   const body = (await admission).postDataJSON();
-  expect(body.timeout_seconds).toBe(7200);
+  expect(body.timeout_seconds).toBeUndefined();
+  expect(body.retry_seconds).toBe(900);
   expect(body.inputs["flow.request"]).toBe("Review the release plan");
   await expect(feedback).toBeVisible();
   const restarted = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;

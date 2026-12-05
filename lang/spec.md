@@ -22,8 +22,9 @@ team        = "team", identifier, [ "(", [ params ], ")" ],
 params      = param, { ",", param } ;
 param       = identifier, ":", type ;
 agents      = agent, { ",", agent } ;
-agent       = identifier, ":", backend ;
+agent       = identifier, ":", backend, [ "per", lifetime ] ;
 backend     = identifier ;
+lifetime    = "task" | "tag" | natural, ( "task" | "tasks" | "tag" | "tags" ) ;
 
 main        = "main", [ identifier ], "{", { instance | wiring }, "}" ;
 wiring      = qualified, "->", qualified, [ "after", delay ] ;
@@ -47,11 +48,11 @@ endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, [ deadline ], string ;
+              "->", effects, string, [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
-              [ deadline ], code-body ;
+              code-body, [ deadline ] ;
 code-body   = "{=", rust, "=}" ;
-deadline    = "within", "(", duration, ")" ;
+deadline    = "within", "(", duration, ")", [ code-body ] ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
@@ -107,9 +108,155 @@ A parameter is read back in a prompt as `$(idx)`, the same spelling a trigger
 uses.
 
 An agent's backend names what answers its reactions: `Claude` (or
-`ClaudeCode`), `Codex`, `Cursor`, `OpenCode`, `Agy`, `Stub`, or `Web`. The
+`ClaudeCode`), `Codex`, `Cursor`, `OpenCode`, `Pi`, `Agy` (or `Antigravity`),
+`Jev`, `Stub`, or `Web`. The
 compiler takes any identifier here; an unknown one compiles and fails when the
-runtime tries to start it. Case does not matter.
+runtime tries to start it, unless the agent has a lifetime (below). Case
+does not matter.
+
+An agent may name its lifetime with `per`: `reviewer: Codex per task` starts a
+fresh conversation for every invocation, `per tag` for each tag in which the
+agent runs, and `per 10 tags` or `per 5 tasks` after that many. Without `per`,
+an agent keeps one conversation for the whole run. Only the conversation is
+reset; the instance's workspace and state remain. A reset happens between
+invocations, never during one, and counts only the tags in which the agent
+itself is invoked, so the activity of other teams does not shorten its
+lifetime. A tag is a timestamp and a microstep, so a loop through `after 0`
+reaches a new tag on every pass.
+
+```omar
+team Foo[coder : Claude, reviewer : Codex per tag]
+{
+    input brief : string
+    action draft : string
+    output report : string
+
+    task coder(brief) -> draft "Draft $(brief) into draft.md."
+    task reviewer(draft) -> report "Review draft.md and report."
+}
+
+main Lead {
+    foo = Foo()
+}
+```
+
+`per task` and `per tag` are `per 1 task` and `per 1 tag`; the count is a
+positive integer (`per 0 tags` is refused) and `task`/`tasks`, `tag`/`tags`
+are interchangeable after any count. The lifetime follows the backend.
+
+A window is one worker and one conversation, serving the invocations of one
+lifetime. The agent's first invocation starts a worker and a new conversation.
+Later invocations that fall in the same window, by the agent's own count of
+tasks or of tags, are delivered to that same worker, still running between
+them. The first invocation outside the window stops the worker and starts the
+next; the stop waits for that invocation, never interrupts one. Two
+invocations of an agent in one tag run one after another, in declaration
+order, so the second finds in the conversation what the first left. A window
+whose tasks are used up (`per task`, or the last of `per 5 tasks`) is stopped
+right after its last invocation, before that invocation's effects are
+released. A run that is paused, stopped, resumed or rolled back ends every
+window: a conversation cannot be rolled back, so a resumed run starts new
+ones. Changing an agent's `per` in a mutation replaces the agent, like a
+change of backend.
+
+Within a window, a task is a message to the same worker as ever. What carries
+over from window to window is what was written down: the workspace is the
+same, so `draft.md` written in one is there in the next. Nothing of an earlier
+window is put in front of a later one: no transcript, no summary.
+
+The runtime makes sure of it rather than assuming it:
+
+- the compiler refuses an agent with a lifetime whose backend cannot promise
+  a fresh conversation, or that it does not know, before it writes any
+  bytecode or mutation plan, and names the backends that can:
+
+  ```text
+  agent 'step' resets its conversation (per tag), but backend 'Web' cannot
+  start a fresh conversation; supported: claude, codex, opencode, pi, jev,
+  stub
+  ```
+
+  The runtime refuses it again before the run starts, so bytecode from
+  anywhere else cannot get one through. `Web` is always refused: its client
+  is no process OMAR starts, so nothing can show its context is new. `Agy`
+  (or `Antigravity`) is refused too: its system prompt points every new
+  conversation at earlier conversations' transcripts, and its Knowledge Items
+  and conversation search reach them, with no switch for any of it, so a new
+  conversation id is not a new context. `Claude`, `Codex`,
+  `OpenCode`, `Pi`, `Stub` and `Jev` can today;
+- the runtime checks the conversation a worker reports before delivering
+  anything to a window's first invocation. Where the backend is told the id of the new conversation to open
+  (`Claude`, by `--session-id`, with auto memory, and the team and subagent
+  memory it gates, off, and org memory off, since all of them outlive the
+  conversation; `Pi`, by `--no-session --session-id`, an
+  in-memory conversation that reads nothing from disk; `OpenCode`, created
+  through its `/api/session`, which needs an opencode that has it, only once
+  the server has no session of that id, and taken only while it holds no
+  message and the server is the worker's own; `Stub`, in its launch context), the worker must report exactly
+  that id. Where the backend mints its own (`Codex`, which takes
+  no id), the id must be non-empty, never reported by an earlier
+  attempt of the deployment (those recorded in `attempts.jsonl` included), and
+  pass whatever proof the backend has that the conversation is new. A `Codex`
+  attempt starts an app-server of its own with memories off, never resumes,
+  and never falls back to the exec runner; its thread must be the server's
+  only loaded one, not forked, no subagent's, hold no message, and be created
+  after the attempt began. `Cursor` and `Antigravity` are refused: each saves
+  earlier conversations' transcripts where a new one finds them, with no
+  switch to stop it;
+- every later invocation in a window is delivered to the same worker, and the
+  conversation it reports, by the same means, must be the one it started with,
+  both before the invocation is delivered and before its writes are released.
+  A worker that moved to another conversation fails the invocation, its writes
+  refused, and the window ends;
+- a worker that cannot be started, or whose conversation fails the check, fails
+  the invocation, and is stopped without being handed it. There is no falling
+  back to a worker that has one;
+- the window's worker is the only caller that may answer its invocations:
+  its calls carry a key that only its own files hold, never recorded, and
+  those files are removed when it stops, so a worker left from an earlier
+  window of the same agent is refused;
+- when a window ends (because an invocation fell outside it, the run ended or
+  its last task was served, or an invocation in it failed or expired), the
+  worker's processes are stopped and seen gone, before the effects of the
+  invocation that ended it are released downstream: its
+  process tree, and whatever it left running outside it, found by the
+  session it was started in and by an `OMAR_ATTEMPT` variable in its
+  environment. macOS hides the environment of its own binaries, the shells
+  among them, so there a process is also found by having its working
+  directory, or a file open, in the instance's workspace, if it started
+  during the attempt and is no process of the runtime's or of another live
+  worker's (their trees and sessions). Not found: a process that starts a
+  session of its own and clears its environment (on macOS: or is one of its
+  binaries) and holds nothing in the workspace when the worker is stopped,
+  say one that writes there later by its full path. If the stop cannot be
+  confirmed in time, or what is left cannot be listed, the invocation fails
+  with the effects withheld. Between invocations in a window the worker is
+  idle, not stopped, and its effects are released as each invocation
+  completes.
+  A worker that exits while idle fails the next invocation in its window (its
+  conversation cannot be checked), and the run; it is not replaced silently.
+
+`Jev` starts no worker and has no conversation, so there is nothing to check
+or stop: every invocation is one request built from that invocation's
+triggers and prompt alone, sent by a process of its own that has exited
+before the answer is used. Its lifetime changes nothing it does, and it
+records no attempts.
+
+Each window is recorded in `attempts.jsonl` in the run's directory, as it
+starts, once its conversation is checked, after each invocation it serves, and
+as it ends; the last line of an `attempt_id` is its record: `run`,
+`logical_agent`, `attempt_id`, `backend`, `native_session_id` (what the worker
+reported, refused or not), `verification` (`chosen` or `reported`, the form of
+the check), `lifetime` (`{"unit": "tag", "count": 1}`), `invocations` (each
+with its `invocation_id`, `reaction` and `tag`), `outcome` (`open`, `completed`,
+`failed` or `refused`) and `cleanup_status`. A minted id that cannot be
+recorded fails the window: the next run's check reads it from there.
+Mission Control draws an agent that resets its conversation with a dashed
+card and its lifetime, and shows a step the windows that served it.
+
+Anything else after `per` is refused: `Claude per`, `Claude per week`,
+`Claude per 5`, `Claude per 0 tasks`, `Claude(scope = invocation)` and
+`Web per tag` do not compile.
 
 An argument is an int or a string literal, and nothing else — there are no
 expressions. `main` may be named or bare; the name identifies the run, and a
@@ -288,12 +435,36 @@ merge them in a reaction. Values must match their port types.
 ### 2.4 Deadlines
 
 `within(30s)` bounds how long one invocation may take, measured from when that
-invocation starts. Without it the run-wide timeout applies.
+invocation starts. Without it an invocation has no deadline: an agent that
+stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-What expiry does is read off the effect contract, so a deadline needs no
-second clause saying what to fall back to:
+`within` follows the prompt or body, and a deadline handler may follow it, as
+in Lingua Franca:
+
+```
+task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
+    eprintln!("reviewer missed its deadline; deferring");
+    verdict = Some("defer".to_string());
+=}
+```
+
+Once the deadline passes, the invocation is abandoned and its handler runs in
+its place: a Rust body with the same names bound as a code reaction over the
+same triggers, effects and state (§3), whatever the deadline bounded. Its
+writes are what the invocation answers, held to the same contract, so the
+handler decides what expiry means:
+
+- write a fallback (and warn on stderr, which goes to the run's log): the tag
+  completes with what it wrote;
+- `request_stop()`: the run stops at the end of the tag;
+- fail, with `panic!` or by leaving a required effect unwritten: the run fails.
+
+A handler may write an enum port; its value is checked against the enum. It
+has no deadline of its own.
+
+Without a handler, what expiry does is read off the effect contract:
 
 - a contract that writing nothing already satisfies — `a?`, or no effects at
   all — completes the tag with no writes. The ports it would have written are
@@ -302,7 +473,7 @@ second clause saying what to fall back to:
   There is no value to invent, so the run fails.
 
 A body that expires is killed with nothing written, so its instance keeps the
-state it held before the invocation.
+state it held before the invocation; its handler sees that state.
 
 ### 2.5 Durations
 
@@ -461,7 +632,7 @@ scoped MCP tools:
 ```text
 omar_set_port(task_id, port, value)
 omar_set_state(task_id, name, value)
-omar_complete(task_id, keep?)
+omar_complete(task_id, effects?, keep?)
 omar_pending()
 ```
 
@@ -496,6 +667,11 @@ Writes remain private until `omar_complete`. Completion validates the final
 port snapshot against the contract, and commits state writes with the effects;
 an invocation that expires or fails commits neither. Calls after completion are
 rejected.
+
+`omar_complete` may carry the effects itself: `effects` maps port names to
+values, each set as `omar_set_port` sets it, before the completion is checked.
+One call then finishes a task. A refused value ends the call there, with
+nothing completed, so the agent reads the refusal and sends it again.
 
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
@@ -545,6 +721,10 @@ The name says what answers the reaction, not how the bytes get there. `Codex`
 and `ClaudeCode` do not encode their transport either; a `Web` agent's panel may
 reach it however it likes, and changing that must not mean editing the program.
 
+A `Web` agent cannot have a lifetime (§2.1): whatever answers it may
+remember every earlier invocation, and the runtime cannot tell, so the
+compiler refuses `Web per tag`.
+
 Everything after that is unchanged. Its reactions are invoked when their
 triggers are present, their prompts are interpolated the same way, and their
 writes are checked against the same effect contract. A client answering is a
@@ -591,6 +771,8 @@ Executing a plan on a checkpoint:
 - an instance whose team, parent or arguments changed is replaced whole, with
   everything it contains: state from its initial values, a new empty
   workspace;
+- an agent whose backend or `per` lifetime changed is killed and spawned again,
+  so no conversation outlives the lifetime it was started under;
 - a removed port or timer drops its queued events (reported); a removed
   instance's workspace stays reachable from earlier checkpoints;
 - a new timer is armed from the last completed tag: `timer t(1s, …)` first
@@ -615,13 +797,13 @@ BEGIN_PLAN team
 
 DEFINE_TYPE name type [title] [description]
 DECLARE_INSTANCE name team parent
-SPAWN_AGENT name backend
+SPAWN_AGENT name backend [lifetime]
 DEFINE_PORT kind name type [delay]
 DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
 DECLARE_PARAM name type value
 CONNECT_PORTS source target [delay]
-INSTALL_REACTION id agent triggers effects contract prompt [body] [within]
+INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
 
 COMMIT_PLAN
 ```
@@ -643,7 +825,7 @@ KILL_AGENT name
 REMOVE_INSTANCE name
 REMOVE_TYPE name
 
-UPDATE_REACTION id agent triggers effects contract prompt [body] [within]
+UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
 ```
 
 Removals run in the reverse of declaration order. A changed declaration other
@@ -670,16 +852,30 @@ op, kind, name, type, delay
 op, source, target, delay
 ```
 
-The port `delay` field is omitted when no fixed delay is declared.
+The port `delay` field is omitted when no fixed delay is declared. An agent's
+`lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
+`{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
+
+A program with a deadline handler is bytecode version 3, for the same reason
+as below: an older runtime would drop the handler and fail or skip a tag the
+program said to handle. Otherwise, a program with an agent lifetime is
+bytecode version 2; every other program, and every plan that produces one,
+stays version 1, byte for byte. A version 1
+runtime does not know `lifetime` and would read it as absent, keeping the
+conversation the program said to reset; the version is what makes it refuse
+the program instead, whether it arrives compiled or in a checkpoint, whose
+`program.json` is the bytecode. Version 1 bytecode that carries a `lifetime` is
+rejected for the same reason.
 Reaction fields are ordered:
 
 ```text
-op, id, agent, triggers, effects, contract, prompt, body, within
+op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler
 ```
 
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
-declares no deadline.
+declares no deadline. `deadline_handler` is the handler's Rust, omitted when
+there is none; a reaction with one also has a `within`.
 
 The VM verifies the complete plan before performing effects. Unknown
 instructions, invalid references, invalid types, or inconsistent contracts are

@@ -11,7 +11,7 @@ const program = `team ReviewFlow[planner:Codex, reviewer:Codex] {
  action critique:string
  /* task fake() -> result "fake" /* nested */ */
  task planner(request) -> plan "Use $(request). A \\"quoted\\" word and prompt text."
- task reviewer(plan) -> critique within(30s) "Inspect $(plan)."
+ task reviewer(plan) -> critique "Inspect $(plan)." within(30s)
  task planner(critique) -> result "Return $(critique)."
 }
 main ReviewFlow { flow = ReviewFlow() }`;
@@ -44,6 +44,14 @@ test('unsupported or ambiguous source remains for the source editor', () => {
  assert.equal(locateStep(program, snapshot, {...snapshot.reactions[0], agent:'agent::unknown'}), null);
 });
 
+test('an agent lifetime is kept when its step backend is edited', () => {
+ const timed = program.replace('planner:Codex', 'planner:Claude per 5 tasks');
+ const step = locateStep(timed, snapshot, snapshot.reactions[0]);
+ assert.equal(step.backend, 'Claude');
+ const changed = replaceStep(timed, step, { backend:'ClaudeCode', prompt:step.prompt, triggers:step.triggers, contract:step.contract });
+ assert.match(changed, /planner:ClaudeCode per 5 tasks/);
+});
+
 test('editing task configuration preserves metadata and the other steps', () => {
  const metadata = '// @title Review campaign script\n // @desc Inspect the prompt, identify gaps, and return a critique.';
  for (const deadline of ['', 'within(30s)']) {
@@ -53,6 +61,8 @@ test('editing task configuration preserves metadata and the other steps', () => 
   assert.equal(step.contract, 'critique');
   const changed = replaceStep(source, step, {...step, prompt:'Review $(plan) carefully.', contract:'critique?'});
   assert.ok(changed.includes(metadata));
+  // The deadline follows the prompt and survives its edit.
+  if (deadline) assert.ok(changed.includes('"Review $(plan) carefully." within(30s)'), changed);
   const edited = locateStep(changed, snapshot, snapshot.reactions[1]);
   assert.equal(edited.prompt, 'Review $(plan) carefully.');
   assert.equal(edited.contract, 'critique?');

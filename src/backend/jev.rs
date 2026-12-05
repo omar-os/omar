@@ -12,6 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// How long a request may take when the program set no `within`. With one,
+/// the request has exactly what `within` allows.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,13 @@ impl Backend for Jev {
     fn topology_only(&self) -> bool {
         true
     }
+    /// There is no conversation to carry over: every invocation is one
+    /// request, built from that invocation's triggers and prompt alone, sent
+    /// by a curl process of its own that is gone before its answer is
+    /// returned, and nothing here outlives the call.
+    fn fresh_conversation(&self) -> bool {
+        true
+    }
     fn invoke_topology(
         &self,
         invocation: &TopologyInvocation<'_>,
@@ -97,7 +106,7 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         effects,
         triggers,
         instructions,
-        timeout,
+        deadline,
     } = invocation;
     let mut decision = None;
     let mut evidence = None;
@@ -140,7 +149,7 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         "decision": {"type": "choice", "instructions": instructions, "criteria": criteria},
         "sufficient_context": {"type": "noul", "instructions": context_instructions}
     }});
-    let result = evaluate(&request, *timeout).and_then(|response| {
+    let result = evaluate(&request, *deadline).and_then(|response| {
         let choice = validate(&response, &options, &model).map_err(|_| {
             Failure::new(
                 "invalid_response",
@@ -151,6 +160,9 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
     });
     let (choice, mut response) = match result {
         Ok(answer) => answer,
+        // The program's `within` passed: its handler or contract decides, not
+        // the error policy, which is for the provider failing.
+        Err(error) if error.kind == "deadline" => return Err(super::DeadlineExpired.into()),
         Err(error) if on_error == OnError::Defer => {
             eprintln!("Jev deferred after {}", error.kind);
             (
@@ -172,10 +184,16 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
     Ok(writes)
 }
 
-fn evaluate(request: &Value, timeout: Duration) -> std::result::Result<Value, Failure> {
-    let budget = timeout.min(HTTP_TIMEOUT);
+fn evaluate(request: &Value, deadline: Option<Duration>) -> std::result::Result<Value, Failure> {
+    let budget = deadline.unwrap_or(HTTP_TIMEOUT);
+    // Past the program's `within` is its deadline; past the default is a
+    // request that took too long, which the error policy covers.
+    let expired = || match deadline {
+        Some(_) => Failure::new("deadline", "Jev request exceeded the invocation's deadline"),
+        None => Failure::new("timeout", "Jev request exceeded its deadline"),
+    };
     if budget.is_zero() {
-        return Err(Failure::new("timeout", "Invocation deadline is exhausted"));
+        return Err(expired());
     }
     let started = Instant::now();
     let key = std::env::var("TYPESAFE_API_KEY")
@@ -234,7 +252,7 @@ fn evaluate(request: &Value, timeout: Duration) -> std::result::Result<Value, Fa
     let mut written = false;
     let transport = (|| loop {
         if started.elapsed() >= budget {
-            return Err(Failure::new("timeout", "Jev request exceeded its deadline"));
+            return Err(expired());
         }
         if !written {
             match written_rx.try_recv() {
@@ -287,7 +305,12 @@ fn evaluate(request: &Value, timeout: Duration) -> std::result::Result<Value, Fa
     let _ = writer.join();
     let _ = reader.join();
     if exit.ok().and_then(|status| status.code()) == Some(28) {
-        return Err(Failure::new("timeout", "Jev request exceeded its deadline"));
+        // Curl's 28 is also its 5s connect timeout: only a spent budget
+        // (measured from before curl started) is the deadline.
+        if started.elapsed() >= budget {
+            return Err(expired());
+        }
+        return Err(Failure::new("transport", "Could not connect to Jev"));
     }
     transport
 }
@@ -406,8 +429,10 @@ mod tests {
     #[test]
     fn zero_deadline_does_not_launch_http() {
         let start = Instant::now();
-        let error = evaluate(&json!({}), Duration::ZERO).unwrap_err();
-        assert_eq!(error.kind, "timeout");
+        // The program's `within` is reported as its deadline, for the program
+        // to handle; the error policy never sees it.
+        let error = evaluate(&json!({}), Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(error.kind, "deadline");
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
@@ -426,7 +451,7 @@ mod tests {
                 effects: &effects,
                 triggers: &triggers,
                 instructions: "not sent",
-                timeout: Duration::from_secs(1),
+                deadline: Some(Duration::from_secs(1)),
             };
             assert!(Jev.invoke_topology(&request).is_err());
         }

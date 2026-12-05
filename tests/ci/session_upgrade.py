@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A session survives an upgrade of the omar binary.
 
-The package manager replaces the binary; omar itself has no upgrade command.
-The operator pauses what they want kept (`omar down` pauses the rest), the
+Here a package manager replaces the binary (`omar upgrade`, tested in
+omar_upgrade.py, drives these same steps itself). The operator pauses what they want kept (`omar down` pauses the rest), the
 new build restarts the session by name at the same URL, and `omar resume`
 continues each workflow from its checkpoint. A second build of omar (the
 same binary with bytes appended, so its build id differs) stands in for the
@@ -190,8 +190,6 @@ def main():
             text = ls_text()
             assert any(l.startswith("alpha") and "1 running, 1 paused" in l for l in text.splitlines()), text
             assert "WORKFLOWS" in text.splitlines()[0], text
-            assert "upgrade" not in subprocess.run([str(BIN), "--help"], env=env, text=True, capture_output=True).stdout
-            refused("alpha", "upgrade")
 
             # 1. `omar down` pauses the workflow still running at its next tag
             #    boundary; the stopped session keeps its state, like a container.
