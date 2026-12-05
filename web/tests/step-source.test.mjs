@@ -11,7 +11,7 @@ const program = `team ReviewFlow[planner:Codex, reviewer:Codex] {
  action critique:string
  /* task fake() -> result "fake" /* nested */ */
  task planner(request) -> plan "Use $(request). A \\"quoted\\" word and prompt text."
- task reviewer(plan) -> critique within(30s) "Inspect $(plan)."
+ task reviewer(plan) -> critique "Inspect $(plan)." within(30s)
  task planner(critique) -> result "Return $(critique)."
 }
 main ReviewFlow { flow = ReviewFlow() }`;
@@ -46,7 +46,7 @@ test('unsupported or ambiguous source remains for the source editor', () => {
 
 test('prompt-only save preserves adjacent Rust and the other role configuration', () => {
  const body = 'reaction(plan) -> critique {= /* nested /* =} */ */ let s = r#"=}"#; critique = Some(s.into()); =}';
- const mixed = program.replace('task reviewer(plan) -> critique within(30s) "Inspect $(plan)."', body)
+ const mixed = program.replace('task reviewer(plan) -> critique "Inspect $(plan)." within(30s)', body)
    .replace('"Return $(critique)."', '"""\n    Return $(critique).\n    Add a "quote".\n    """');
  assert.equal(locateStep(mixed, snapshot, snapshot.reactions[1]), null);
  const last = locateStep(mixed, snapshot, snapshot.reactions[2]);
@@ -55,6 +55,14 @@ test('prompt-only save preserves adjacent Rust and the other role configuration'
  assert.equal(edited.slice(0, last.promptSpan.start), mixed.slice(0, last.promptSpan.start));
  assert.equal(locateStep(edited, snapshot, snapshot.reactions[2]).prompt, 'Use $(critique).\nReview "again".');
  assert.ok(edited.includes(body));
+});
+
+test('an agent lifetime is kept when its step backend is edited', () => {
+ const timed = program.replace('planner:Codex', 'planner:Claude per 5 tasks');
+ const step = locateStep(timed, snapshot, snapshot.reactions[0]);
+ assert.equal(step.backend, 'Claude');
+ const changed = replaceStep(timed, step, { backend:'ClaudeCode', prompt:step.prompt, triggers:step.triggers, contract:step.contract });
+ assert.match(changed, /planner:ClaudeCode per 5 tasks/);
 });
 
 test('editing task configuration preserves metadata and the other steps', () => {
@@ -66,6 +74,8 @@ test('editing task configuration preserves metadata and the other steps', () => 
   assert.equal(step.contract, 'critique');
   const changed = replaceStep(source, step, {...step, prompt:'Review $(plan) carefully.', contract:'critique?'});
   assert.ok(changed.includes(metadata));
+  // The deadline follows the prompt and survives its edit.
+  if (deadline) assert.ok(changed.includes('"Review $(plan) carefully." within(30s)'), changed);
   const edited = locateStep(changed, snapshot, snapshot.reactions[1]);
   assert.equal(edited.prompt, 'Review $(plan) carefully.');
   assert.equal(edited.contract, 'critique?');

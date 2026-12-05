@@ -149,10 +149,8 @@ export function locateStep(source: string, snapshot: DiagramSnapshot, reaction: 
     const body = firstString;
     if (body < 0 || all[body - 1]?.text === "=" || body >= end ||
         all.slice(close + 2, body).some(token => ["task", "reaction", "{=…=}"].includes(token.text))) return null;
-    const deadline = all.findIndex((token, i) => i > close + 1 && i < body && !token.string && token.text === "within");
-    const contractEnd = deadline < 0 ? body : deadline;
     const triggersSpan = { start: all[position + 2].end, end: all[close].start };
-    const contractSpan = { start: all[close + 2].start, end: all[contractEnd - 1].end };
+    const contractSpan = { start: all[close + 2].start, end: all[body - 1].end };
     return {
       title: declaration.annotations?.title,
       description: declaration.annotations?.description,
