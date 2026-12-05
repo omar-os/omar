@@ -2811,7 +2811,7 @@ impl Window {
         )
     }
 
-    fn ended_turn(&mut self, client: &TmuxClient) -> Option<String> {
+    fn ended_turn(&mut self, client: &TmuxClient, confirm: bool) -> Option<String> {
         let backend = crate::backend::by_name(self.record["backend"].as_str()?)?;
         let stamp = client.session_delivery(&self.session);
         let target = crate::backend::Target {
@@ -2823,6 +2823,7 @@ impl Window {
             self.turn_monitor = backend.turn_monitor(&target);
         }
         match self.turn_monitor.as_mut() {
+            Some(monitor) if confirm => monitor.confirm_ended_turn(),
             Some(monitor) => monitor.ended_turn(),
             None => backend.ended_turn(&target, &self.turn_file),
         }
@@ -2844,7 +2845,7 @@ impl Window {
     }
 
     fn turn_watch(&mut self, client: &TmuxClient) -> TaskTurnWatch {
-        let ended = self.ended_turn(client);
+        let ended = self.ended_turn(client, true);
         TaskTurnWatch {
             seen: self
                 .blocked_input(client)
@@ -3878,7 +3879,7 @@ impl AgentReactionExecutor {
         activity: &mut TaskActivity,
         deliver: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        let ended = window.ended_turn(&self.client);
+        let ended = window.ended_turn(&self.client, false);
         let input = window.blocked_input(&self.client);
         let backend = window.activity(&self.client);
         let pane = self.client.capture_pane(&window.session, 50).ok();
@@ -3905,6 +3906,15 @@ impl AgentReactionExecutor {
 
         let stopped = input.as_ref().map(|id| format!("input:{id}")).or(ended);
         if !turns.stopped(stopped, now) || self.registry.answered(&invocation.id) {
+            return Ok(());
+        }
+        // Reading activity and the pane can take time. Confirm that the same
+        // native stop is still current, then check the registry again before
+        // sending a reminder or fencing the worker for a retry.
+        let ended = window.ended_turn(&self.client, input.is_none());
+        let current = window.blocked_input(&self.client);
+        let stopped = current.as_ref().map(|id| format!("input:{id}")).or(ended);
+        if !turns.stopped(stopped, Instant::now()) || self.registry.answered(&invocation.id) {
             return Ok(());
         }
         if turns.reminded {

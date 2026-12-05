@@ -252,7 +252,10 @@ pub struct TopologyInvocation<'a> {
 }
 
 pub(crate) trait TurnMonitor: Send {
+    /// A candidate turn end from native events.
     fn ended_turn(&mut self) -> Option<String>;
+    /// The current idle turn, re-read before recovering an unfinished task.
+    fn confirm_ended_turn(&mut self) -> Option<String>;
     fn activity(&self) -> u64;
     fn blocked_input(&self) -> Option<String>;
     fn answer_input(&mut self, id: &str, text: &str) -> Result<bool>;

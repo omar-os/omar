@@ -63,6 +63,11 @@ impl Backend for Codex {
             socket,
             thread,
             ended,
+            current_turn: state["thread"]["turns"]
+                .as_array()
+                .and_then(|turns| turns.last())
+                .and_then(|turn| turn["id"].as_str())
+                .map(str::to_owned),
             inputs,
             activity: 0,
         }))
@@ -683,6 +688,7 @@ struct CodexTurnMonitor {
     socket: PathBuf,
     thread: String,
     ended: Option<String>,
+    current_turn: Option<String>,
     activity: u64,
     inputs: Vec<serde_json::Value>,
 }
@@ -722,19 +728,25 @@ impl super::TurnMonitor for CodexTurnMonitor {
                         Some("serverRequest/resolved") => self
                             .inputs
                             .retain(|input| input["id"] != event["params"]["requestId"]),
-                        Some("turn/started") => self.ended = None,
+                        Some("turn/started") => {
+                            self.current_turn =
+                                event["params"]["turn"]["id"].as_str().map(str::to_owned);
+                            self.ended = None;
+                        }
                         Some("turn/completed")
-                            if event["params"]["turn"]["status"] == "completed" =>
+                            if event["params"]["turn"]["status"] == "completed"
+                                && self
+                                    .current_turn
+                                    .as_deref()
+                                    .is_none_or(|turn| event["params"]["turn"]["id"] == turn) =>
                         {
                             self.inputs
                                 .retain(|input| input["method"] == "item/completed");
                             self.ended = event["params"]["turn"]["id"].as_str().map(str::to_owned);
                         }
-                        Some("thread/status/changed")
-                            if event["params"]["status"]["type"] != "idle" =>
-                        {
-                            self.ended = None
-                        }
+                        // Thread status notifications have no turn ID and can
+                        // race the turn events. Confirm idle from thread/read
+                        // before acting on a completed turn.
                         _ => {}
                     }
                 }
@@ -754,6 +766,23 @@ impl super::TurnMonitor for CodexTurnMonitor {
             }
         }
         self.ended.clone()
+    }
+
+    fn confirm_ended_turn(&mut self) -> Option<String> {
+        self.ended_turn();
+        let mut session = CodexSession::open(&self.socket).ok()?;
+        let state = session
+            .call(
+                "thread/read",
+                serde_json::json!({"threadId":self.thread,"includeTurns":true}),
+            )
+            .ok()?;
+        let ended = completed_turn(&state);
+        if let Some(id) = &ended {
+            self.current_turn = Some(id.clone());
+            self.ended = ended.clone();
+        }
+        ended
     }
 
     fn activity(&self) -> u64 {
@@ -1187,6 +1216,52 @@ mod tests {
             std::fs::read_to_string(history).unwrap(),
             "persistent conversation"
         );
+    }
+
+    #[test]
+    fn a_late_status_notification_does_not_lose_a_completed_turn() {
+        use crate::backend::TurnMonitor;
+        use serde_json::json;
+        use tungstenite::protocol::Role;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let mut server = tungstenite::WebSocket::from_raw_socket(server, Role::Server, None);
+        let mut monitor = CodexTurnMonitor {
+            session: CodexSession {
+                socket: tungstenite::WebSocket::from_raw_socket(client, Role::Client, None),
+                next_id: 1,
+                inputs: Vec::new(),
+            },
+            socket: PathBuf::new(),
+            thread: "own".into(),
+            ended: None,
+            current_turn: None,
+            activity: 0,
+            inputs: Vec::new(),
+        };
+        for event in [
+            json!({"method":"turn/started","params":{"threadId":"own","turn":{"id":"current"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"own","turn":{"id":"current","status":"completed"}}}),
+            json!({"method":"thread/status/changed","params":{"threadId":"own","status":{"type":"active"}}}),
+            json!({"method":"thread/status/changed","params":{"threadId":"own","status":{"type":"idle"}}}),
+        ] {
+            server
+                .send(tungstenite::Message::Text(event.to_string()))
+                .unwrap();
+        }
+        assert_eq!(monitor.ended_turn().as_deref(), Some("current"));
+        for event in [
+            json!({"method":"turn/started","params":{"threadId":"own","turn":{"id":"next"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"own","turn":{"id":"current","status":"completed"}}}),
+        ] {
+            server
+                .send(tungstenite::Message::Text(event.to_string()))
+                .unwrap();
+        }
+        assert_eq!(monitor.ended_turn(), None);
     }
 
     #[test]
