@@ -7,7 +7,7 @@ import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-his
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
-import { defaultRunTimeout, describeRunFailure } from "./lib/run-feedback";
+import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
@@ -912,7 +912,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         program: source,
         files: design.files,
         inputs: design.inputs,
-        timeout_seconds: options.timeoutSeconds,
+        retry_seconds: options.retrySeconds,
         conversation_id: conversationIdRef.current ?? undefined,
         keep_workspaces: options.keepWorkspaces,
         checkpoint_period: options.checkpointPeriod,
@@ -1948,7 +1948,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           disabled={!canRun || applyingConfiguration || switchingChat || sourceErrors.length > 0}
           retry={retrying}
           manual={snapshot?.agents.some((agent) => agent.backend.toLowerCase() === "web")}
-          initialTimeoutSeconds={defaultRunTimeout(snapshot?.agents ?? [])}
           onCancel={() => setConfirming(false)}
           onConfirm={(options) => void confirmDesign(options)}
         />
