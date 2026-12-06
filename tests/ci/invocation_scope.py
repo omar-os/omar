@@ -383,14 +383,17 @@ if "app-server" in argv:
             key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()).decode()
         conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                       f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        client = None
         while True:
             try:
                 message = text(conn)
             except (EOFError, OSError):
                 return
             method, params = message.get("method"), message.get("params") or {}
+            if method == "initialize":
+                client = params.get("clientInfo", {}).get("name")
             write({"event": "rpc", "agent": topology["agent"], "method": method,
-                   "params": params})
+                   "params": params, "client": client})
             if "id" not in message:
                 continue
             result = {}
@@ -608,7 +611,10 @@ def fresh_worker_per_invocation(backend='claude'):
             assert 'memories' not in keeper[0]['argv'], keeper
             sockets = {launch['argv'].split('--listen ')[1].split()[0] for launch in launches}
             assert len(sockets) == 3, sockets
-            reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read']
+            # The independent permission monitor can read the same threads.
+            # Only the runtime's own reads prove that it checked freshness.
+            reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read'
+                     and e['client'] != 'omar-approvals']
             assert [(r['pid'], r['params']) for r in reads] == [
                 (launch['pid'], {'threadId': thread, 'includeTurns': False})
                 for launch, thread in zip(coder, opened)], reads
