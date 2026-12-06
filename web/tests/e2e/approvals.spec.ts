@@ -104,6 +104,9 @@ test("reviewing a backend permission preserves an unfinished workflow response",
   await expect(critique).toHaveValue("Ship the revised plan");
   await step.getByRole("button", { name: "Submit result and continue" }).click();
   await expect(step).toHaveCount(0);
+  const receipt = page.locator(".response-receipt");
+  await expect(receipt).toContainText("Response received");
+  await expect(receipt).not.toContainText("No more input needed");
   await expect(count).toBeVisible();
   fake.setApprovals(feed([]));
   await expect(count).toHaveCount(0);

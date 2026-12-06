@@ -471,8 +471,10 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .notice-action { flex: none; padding: 7px 10px; border: 1px solid var(--line-2); border-radius: 7px; background: var(--panel); color: var(--text); font: inherit; cursor: pointer; }
 .notice-action:hover { border-color: #9b79f4; }
 .workflow-notice select { max-width: 160px; min-width: 0; padding: 6px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
-.response-receipt p { flex: 1; margin: 0; }
-.response-receipt .notice-indicator { background: #59ba93; }
+.response-receipt { position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); z-index: 18; display: flex; align-items: center; gap: 10px; width: max-content; max-width: min(380px, calc(100% - 32px)); padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel); color: var(--text); box-shadow: 0 4px 20px #0003; font-size: .875rem; }
+.response-receipt p { margin: 3px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.response-check { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: #197044; color: white; font-weight: 700; }
+.response-receipt .notice-action { display: grid; place-items: center; padding: 5px; }
 .step-inspector.has-response { --panel: #fff; --bg: #faf9fc; --line: #e5e0ea; --text: #302a39; --muted: #71677d; flex-basis: min(380px, 58%); min-width: 0; color: var(--text); background: var(--panel); }
 .step-inspector.has-response.expanded { flex-basis: min(640px, 85%); }
 .step-inspector-actions { display: flex; gap: 6px; }
@@ -497,7 +499,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .approval-response, .revision-feedback { display: grid; gap: 12px; min-width: 0; }
 .approval-response h4 { margin: 0; font-size: .8125rem; font-weight: 650; }
 .approval-artifact { max-height: 300px; overflow: auto; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: #faf9fc; color: #302a39; white-space: pre-wrap; overflow-wrap: anywhere; }
-.step-response-success { padding: 12px; background: #eef8f2; border: 1px solid #c9e5d4; color: #286444; border-radius: 8px; font-size: .875rem; }
 @media (max-width: 760px) {
   .workflow-notice { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
   .workflow-notice-copy { flex-basis: calc(100% - 20px); }

@@ -307,8 +307,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [conversationId, setConversationId] = useState("");
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
-  /** Keep accepted responses visible after the invocation leaves the queue. */
-  const [responseReceipt, setResponseReceipt] = useState<{ run: string; reaction: string; text: string } | null>(null);
+  const submittedResponse = useRef<{ run: string; invocation: PendingInvocation; text: string } | null>(null);
+  // An older panel fetch must not clear a newer prompt or reopen one already answered.
+  const panelRequest = useRef(0);
+  const [responseReceipt, setResponseReceipt] = useState<{ run: string; text: string } | null>(null);
 
   /**
    * Which inputs the projection should treat as arriving.
@@ -511,6 +513,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setQuote("");
     setError("");
     setTerminalAgent(null);
+    submittedResponse.current = null;
     setResponseReceipt(null);
     setReviewingApproval(null);
     setSteps([]);
@@ -550,20 +553,38 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  const updateResponses = useCallback((runId: string, next: PendingInvocation[]) => {
+    setPending(next);
+    if (next.length) setResponseReceipt(null);
+    const submitted = submittedResponse.current;
+    if (!submitted || submitted.run !== runId) return;
+    const { invocation, text } = submitted;
+    if (next.some(item => item.agent === invocation.agent && item.task_id === invocation.task_id)) return;
+
+    submittedResponse.current = null;
+    const answeredStep = componentName(invocation.reaction);
+    const following = next.find(item => componentName(item.reaction) === answeredStep) ?? next[0];
+    const nextStep = following ? componentName(following.reaction) : null;
+    setInspected(current => current === answeredStep ? nextStep : current);
+    if (nextStep) setSelection(current => current.length === 1 && current[0] === answeredStep ? [nextStep] : current);
+    if (!following) setResponseReceipt({ run: runId, text });
+  }, []);
+
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
     async (runId: string) => {
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
+      const request = ++panelRequest.current;
       try {
         const next = await fetchPanel(serveUrl, runId);
-        if (runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) setPending(next);
+        if (request === panelRequest.current && runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) updateResponses(runId, next);
       } catch {
         // A panel that cannot be read is not a run that has failed. The next
         // event asks again.
       }
     },
-    [serveUrl, readOnly],
+    [serveUrl, readOnly, updateResponses],
   );
 
   /** Answer one invocation, as one completion. */
@@ -583,9 +604,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         agent: invocation.agent,
         values,
       });
-      if (scope !== scopeRef.current) return;
-      setResponseReceipt({ run: run.run_id, reaction: componentName(invocation.reaction), text: receipt });
-      await loadPanel(run.run_id);
+      const current = runRef.current;
+      if (scope !== scopeRef.current || current?.run_id !== run.run_id) return;
+      if (current.status === "completed" || !isRunFinished(current.status)) {
+        submittedResponse.current = { run: run.run_id, invocation, text: receipt };
+        if (current.status === "completed") updateResponses(run.run_id, []);
+        else await loadPanel(run.run_id);
+      }
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -626,8 +651,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // finished; only `failed` is a failure. A still-running record
             // must not undo a terminal event while persistence catches up.
             setPhase(latest.status === "failed" ? "failed" : "finished");
-            setPending([]);
-            if (latest.status === "failed") setResponseReceipt(null);
+            if (latest.status === "completed") updateResponses(latest.run_id, []);
+            else {
+              submittedResponse.current = null;
+              setResponseReceipt(null);
+              setPending([]);
+            }
             if (latest.error) setError(latest.error);
             return;
           }
@@ -677,7 +706,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setPhase("finished");
             // The run's invocation service goes with it, so nothing is owed
             // any more whatever the last fetch saw.
-            setPending([]);
+            updateResponses(record.run_id, []);
             void settle();
           }
           if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
@@ -711,7 +740,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         unsubscribe();
       };
     },
-    [serveUrl, loadPanel],
+    [serveUrl, loadPanel, updateResponses],
   );
 
   // A chat can be reopened during admission, before its diagram binds.
@@ -1251,7 +1280,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     const scope = scopeRef.current;
     const next = await fetchPanel(serveUrl, run.run_id);
     if (scope !== scopeRef.current) throw new Error("The workflow changed.");
-    setPending(next);
+    if (runRef.current?.run_id === run.run_id && !isRunFinished(runRef.current.status)) updateResponses(run.run_id, next);
     return next.some(item => item.task_id === invocation.task_id && item.agent === invocation.agent);
   }
 
@@ -1803,7 +1832,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <button type="button" className="notice-action" onClick={() => { setInspected(componentName(manualStep.reaction)); setSelection([componentName(manualStep.reaction)]); }}>{manualCopy.action}</button>
             </div>
           ) : null}
-          {receipt ? <div className="workflow-notice response-receipt" role="status"><span className="notice-indicator" aria-hidden="true" /><p>{receipt.text}</p><button type="button" className="notice-action" aria-label="Dismiss response confirmation" onClick={() => setResponseReceipt(null)}>Dismiss</button></div> : null}
           {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus}
             {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>Retry save</button><button onClick={() => void restoreSavedDraft()}>Use saved version</button></> : null}
           </div> : null}
@@ -1826,7 +1854,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
           {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep}>
             {stepResponses.length ? stepResponses.map(item => <StepResponse key={`${run?.run_id}:${item.task_id}`} invocation={item} snapshot={snapshot} sending={answering} guide={(responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])} onAnswer={answer} onCheck={() => checkRequirement(item)} onConfigure={() => askAboutStep(`Resolve the ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).kind} requirements for ${componentName(item.reaction)}. ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).required} Explain the exact configuration steps and verify readiness before continuing. `)} />)
-              : receipt?.reaction === inspected ? <p className="step-response-success" role="status">{receipt.text}</p> : null}
+              : null}
           </StepInspector> : null}
           </div>
           {timelineOpen ? (
@@ -1994,6 +2022,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       </section>
       </div>
 
+      {receipt && !pending.length && !failedRun ? (
+        <div className="response-receipt">
+          <span className="response-check" aria-hidden="true">✓</span>
+          <div role="status"><strong>{runApprovals.length || assistantApproval ? "Response received" : "No more input needed right now"}</strong><p>{receipt.text}</p></div>
+          <button type="button" className="notice-action" aria-label="Dismiss response confirmation" onClick={() => setResponseReceipt(null)}><WorkflowIcon name="close" size={16} /></button>
+        </div>
+      ) : null}
       {confirming && canConfirm ? (
         <DeployConfirmation
           serveUrl={serveUrl}

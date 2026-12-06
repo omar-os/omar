@@ -282,6 +282,7 @@ test("a manual task is answered inside its workflow step and retains rejected dr
   await waiting.getByRole("button", { name: "Submit result and continue" }).click();
   await expect(waiting.getByRole("alert")).toContainText("Test rejection");
   await expect(waiting.getByRole("textbox")).toHaveValue("looks fine");
+  await expect(page.locator(".response-receipt")).toBeHidden();
   await page.unroute("**/v1/runs/*/panel");
   const response = page.waitForRequest(request =>
     request.method() === "POST" && /\/v1\/runs\/[^/]+\/panel$/.test(new URL(request.url()).pathname));
@@ -289,13 +290,20 @@ test("a manual task is answered inside its workflow step and retains rejected dr
   // Friendly labels still submit to the exact qualified runtime output.
   expect((await response).postDataJSON().values).toEqual({ "flow.critique": "looks fine" });
 
-  // Answered, so it leaves the queue; the panel stays open on the component.
-  await expect(panel.locator(".port-waiting")).toHaveCount(0);
-  await expect(panel).toContainText("Response accepted");
-
-  // Closing the inspector returns to the full canvas.
-  await panel.getByRole("button", { name: "Close step details" }).click();
   await expect(panel).toBeHidden();
+  const receipt = page.locator(".response-receipt");
+  await expect(receipt.getByRole("status")).toContainText("No more input needed right now");
+  await expect(receipt).toContainText("Response accepted");
+  await expect(receipt.getByText("✓")).toBeVisible();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const box = (await receipt.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(Math.round(box.x + box.width)).toBe(width - 16);
+    expect(Math.round(box.y + box.height)).toBe(844 - 16);
+  }
+  await receipt.getByRole("button", { name: "Dismiss response confirmation" }).click();
+  await expect(receipt).toBeHidden();
 });
 
 test("every waiting step remains selectable until answered inside its step", async ({ page }) => {
@@ -328,16 +336,18 @@ test("every waiting step remains selectable until answered inside its step", asy
   await expect(choices.locator("option")).toHaveCount(2);
   await expect(choices).not.toContainText("Provide critique");
 
-  // The notice opens the next invocation, even when it shares an agent.
+  // The open panel advances to each remaining request.
   for (let i = 0; i < 2; i++) {
-    await notice.getByRole("button", { name: "Open task" }).click();
+    await expect(page.locator(".response-receipt")).toBeHidden();
     const form = panel.locator(".port-waiting");
     await expect(form).toHaveCount(1);
     await form.getByRole("textbox").fill(`answer ${i}`);
     await form.getByRole("button", { name: "Submit result and continue" }).click();
-    await expect(form).toHaveCount(0);
+    if (i === 0) await expect(form.getByRole("textbox")).toHaveValue("");
   }
   await expect(notice).toHaveCount(0);
+  await expect(panel).toBeHidden();
+  await expect(page.locator(".response-receipt")).toContainText("No more input needed right now");
 });
 
 test("a delayed connection is solid, with its delay in a break in the line", async ({
