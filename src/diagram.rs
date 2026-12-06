@@ -401,6 +401,9 @@ pub struct DiagramEvent {
 }
 
 pub trait TopologyObserver: Send + Sync {
+    fn evidence_directory(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn run_started(&self) {}
     /// `lag` is how far physical time had run past this tag's logical time
     /// when it executed, in nanoseconds. Zero means the run is on or ahead of
@@ -456,6 +459,7 @@ pub struct DiagramPublisher {
     snapshot: Arc<RwLock<DiagramSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::SyncSender<DiagramEvent>>>>,
     sequence: Arc<AtomicU64>,
+    evidence_directory: Option<std::path::PathBuf>,
     journal: Option<Arc<Mutex<Option<crate::trace::Journal>>>>,
 }
 
@@ -540,6 +544,9 @@ impl DiagramPublisher {
 }
 
 impl TopologyObserver for DiagramPublisher {
+    fn evidence_directory(&self) -> Option<&std::path::Path> {
+        self.evidence_directory.as_deref()
+    }
     fn run_started(&self) {
         self.publish_status(
             DiagramEventKind::RunStarted,
@@ -740,6 +747,7 @@ impl DiagramServer {
             snapshot: snapshot.clone(),
             subscribers: subscribers.clone(),
             sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
             journal: None,
         };
         // Blocking accept rather than a polling loop: `Drop` wakes it with a
@@ -777,9 +785,9 @@ impl DiagramServer {
     }
 
     pub fn record_trace(&mut self, path: &std::path::Path) -> Result<()> {
-        self.publisher.journal = Some(Arc::new(Mutex::new(Some(crate::trace::Journal::open(
-            path,
-        )?))));
+        let journal = crate::trace::Journal::open(path)?;
+        self.publisher.evidence_directory = Some(path.with_extension("").join(&journal.segment));
+        self.publisher.journal = Some(Arc::new(Mutex::new(Some(journal))));
         Ok(())
     }
 
@@ -1207,6 +1215,7 @@ mod tests {
             snapshot: Arc::new(RwLock::new(snapshot)),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
             journal: None,
         };
         publisher.tag_advanced(30, 0, 0, &BTreeMap::from([("beat".into(), json!(30))]));

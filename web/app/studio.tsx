@@ -122,12 +122,19 @@ export function Studio({ serveUrl = "", designAgent }: StudioProps) {
   const [readOnly, setReadOnly] = useState(false);
   const select = useCallback((conversation: ConversationSummary) => {
     setSelected(conversation.id);
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("view") === "traces" && url.searchParams.get("chat") !== conversation.id) {
+      if (url.searchParams.has("chat")) url.searchParams.delete("run");
+      url.searchParams.set("chat", conversation.id);
+      window.history.replaceState(window.history.state, "", url);
+    }
     try { sessionStorage.setItem(`omar-chat:${serveUrl}`, conversation.id); localStorage.setItem(`omar-chat:${serveUrl}`, conversation.id); } catch { /* Server also remembers selection. */ }
   }, [serveUrl]);
   useEffect(() => {
     if (!serveUrl) return;
     let saved: string | null = null;
     try { saved = sessionStorage.getItem(`omar-chat:${serveUrl}`) || localStorage.getItem(`omar-chat:${serveUrl}`); } catch { /* Use server selection. */ }
+    saved = new URLSearchParams(window.location.search).get("chat") ?? saved;
     const abort = new AbortController();
     const health = checkServeHealth(serveUrl, abort.signal).then((health) => {
       if (!abort.signal.aborted && health.ok) setReadOnly(health.access === "view");
@@ -203,12 +210,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [truncated, setTruncated] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const [timelineOpen, setTimelineOpen] = useState(false);
-  const [traceMode, setTraceMode] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "traces");
+  const [workspaceView, setWorkspaceView] = useState<"traces" | "topology" | null>(() =>
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "traces" ? "traces" : null);
+  const traceMode = workspaceView === "traces";
   function changeView(traces: boolean) {
-    setTraceMode(traces);
+    setWorkspaceView(traces ? "traces" : "topology");
     const url = new URL(window.location.href);
-    if (traces) url.searchParams.set("view", "traces");
-    else url.searchParams.delete("view");
+    if (traces) {
+      url.searchParams.set("view", "traces");
+      if (selectedId) url.searchParams.set("chat", selectedId);
+    }
+    else { url.searchParams.delete("view"); url.searchParams.delete("run"); url.searchParams.delete("chat"); }
     window.history.replaceState(window.history.state, "", url);
   }
   /** Following the run rather than being scrubbed by hand. */
@@ -1460,8 +1472,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   // Without a topology there is nothing to divide, so the conversation has the
   // window to itself.
-  const columns = traceMode && snapshot ? `min(${builderWidth}px, 37%) auto minmax(0, 1fr)` : snapshot
-    ? `${builderWidth}px auto minmax(0, 1fr) auto ${inspectorWidth}px`
+  const showWorkflow = Boolean(snapshot || workspaceView);
+  const conversationTrack = `min(${builderWidth}px, max(40%, calc(100% - ${MIN_DIAGRAM + (snapshot ? inspectorWidth : 0) + 24}px)))`;
+  const columns = showWorkflow
+    ? `${conversationTrack} auto minmax(0, 1fr)${snapshot ? ` auto ${inspectorWidth}px` : ""}`
     : "minmax(0, 1fr)";
 
   function editSource() {
@@ -1533,7 +1547,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
       <section
         ref={workspaceRef}
-        className={traceMode && snapshot ? "workspace trace-workspace" : "workspace"}
+        className="workspace"
         inert={switchingChat}
         aria-busy={switchingChat}
         style={{ gridTemplateColumns: columns }}
@@ -1541,10 +1555,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         <aside
           className={[
             "builder-panel",
-            snapshot && builderWidth === 0 ? "collapsed" : "",
+            showWorkflow && builderWidth === 0 ? "collapsed" : "",
             // Alone in the window, so the thread is read as a column rather
             // than stretched across it.
-            snapshot ? "" : "solo",
+            showWorkflow ? "" : "solo",
             !snapshot && messages.length === 0 ? "opening" : "",
           ]
             .filter(Boolean)
@@ -1554,7 +1568,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{snapshot ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView(true)}>Traces</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -1694,7 +1708,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           {readOnly ? null : <p className="composer-footnote">OMAR can make mistakes. Review changes before running.</p>}
         </aside>
 
-        {snapshot ? (
+        {showWorkflow ? (
           <Resizer
             label="the conversation"
             collapsed={builderWidth === 0}
@@ -1709,13 +1723,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
         ) : null}
 
-        {snapshot ? (
+        {showWorkflow ? (
         <section className="diagram-panel">
           <div className="trace-switch" role="group" aria-label="Workflow view">
             <button type="button" aria-pressed={!traceMode} onClick={() => changeView(false)}><WorkflowIcon name="workflow" size={15}/> Topology</button>
             <button type="button" aria-pressed={traceMode} onClick={() => changeView(true)}><WorkflowIcon name="layers" size={15}/> Traces</button>
           </div>
-          {traceMode ? <TraceExplorer key={serveUrl + snapshot.team} base={serveUrl} team={run?.team ?? snapshot.team} current={run}/> : <>
+          {traceMode ? <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}}/> : snapshot ? <>
           <div className="diagram-heading">
             <div>
               {/* The panel draws a proposal before a run and the run after it,
@@ -1826,11 +1840,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {runControls}
             </div>
           )}
-          </>}
+          </> : <p className="trace-message">Propose a workflow to see its topology.</p>}
         </section>
         ) : null}
 
-        {snapshot && !traceMode ? (
+        {snapshot ? (
           <Resizer
             label="the source pane"
             collapsed={inspectorWidth === 0}
@@ -1845,7 +1859,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
         ) : null}
 
-        {snapshot && !traceMode ? (
+        {snapshot ? (
         <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`}>
           <div className="tabs" role="tablist">
             <button

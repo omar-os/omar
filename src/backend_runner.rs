@@ -132,12 +132,36 @@ impl Engine {
         }
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_with_trace(method, params, None).await
+    }
+
+    async fn rpc_with_trace(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+    ) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         loop {
             let msg = self.next().await?;
+            if msg["method"] == "session/update" {
+                let update = &msg["params"]["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.tool(
+                            &update["toolCallId"],
+                            update["kind"].as_str().unwrap_or("tool"),
+                            update["status"].as_str().unwrap_or("pending"),
+                        );
+                    }
+                }
+            }
             if msg["id"] == id && msg.get("method").is_none() {
                 if let Some(error) = msg.get("error") {
                     bail!("{method}: {error}");
@@ -208,6 +232,7 @@ async fn codex_turn(
     context: &crate::manager::McpLaunchContext,
     queue: &Queue,
     prompt: &str,
+    mut trace: Option<&mut crate::trace::ProviderTurn>,
 ) -> Result<()> {
     let previous = queue.state.lock().await.session.clone();
     let resume = previous
@@ -235,6 +260,9 @@ async fn codex_turn(
     let mut completed = false;
     while let Some(line) = output.next_line().await? {
         let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
+        if let Some(turn) = trace.as_deref_mut() {
+            turn.codex_event(&event);
+        }
         match event["type"].as_str() {
             Some("thread.started") => {
                 let session = event["thread_id"]
@@ -418,32 +446,42 @@ pub async fn run(path: &Path) -> Result<()> {
             // Queued events may contain an older ownership snapshot. Finish with
             // the state read immediately before this native turn.
             let prompt = format!("{instructions}\n\n[{origin}; message {}]\n{}\n\n{live}", message.id, message.text);
-            if config.backend == "codex" {
-                codex_turn(&config, &context, &queue, &prompt).await?;
-            } else if config.backend == "cursor" {
-                let engine = engine.as_mut().unwrap();
-                let session = queue.state.lock().await.session.clone().context("missing ACP session")?;
-                let result = engine.rpc("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]})).await?;
-                anyhow::ensure!(result["stopReason"] != "cancelled", "Cursor cancelled the turn; message remains pending");
-            } else {
-                let engine = engine.as_mut().unwrap();
-                engine.write(json!({"event":"user","message":{"content":prompt}})).await?;
-                loop {
-                    let event = engine.next().await?;
-                    if event["event"] == "init" {
-                        if let Some(session) = event["conversation_id"].as_str() {
-                            let mut state = queue.state.lock().await;
-                            crate::backend::remember_conversation(&context, "agy", session)?;
-                            state.session = Some(session.to_owned()); save(&queue.path, &state)?;
+            let directory = std::env::var_os("OMAR_TRACE_EVIDENCE_DIR").map(PathBuf::from);
+            let mut trace = if context.topology.is_some() && !message.operator {
+                crate::trace::ProviderTurn::begin(directory.as_deref(), &message.text, &config.backend)
+            } else { None };
+            let outcome: Result<()> = async {
+                if config.backend == "codex" {
+                    codex_turn(&config, &context, &queue, &prompt, trace.as_mut()).await?;
+                } else if config.backend == "cursor" {
+                    let engine = engine.as_mut().unwrap();
+                    let session = queue.state.lock().await.session.clone().context("missing ACP session")?;
+                    let result = engine.rpc_with_trace("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}), trace.as_mut()).await?;
+                    anyhow::ensure!(result["stopReason"] != "cancelled", "Cursor cancelled the turn; message remains pending");
+                } else {
+                    let engine = engine.as_mut().unwrap();
+                    engine.write(json!({"event":"user","message":{"content":prompt}})).await?;
+                    loop {
+                        let event = engine.next().await?;
+                        if event["event"] == "init" {
+                            if let Some(session) = event["conversation_id"].as_str() {
+                                let mut state = queue.state.lock().await;
+                                crate::backend::remember_conversation(&context, "agy", session)?;
+                                state.session = Some(session.to_owned()); save(&queue.path, &state)?;
+                            }
+                        }
+                        if let Some(text) = event["step_update"]["text_delta"].as_str() { print!("{text}"); std::io::Write::flush(&mut std::io::stdout())?; }
+                        if event["event"] == "result" {
+                            if let Some(turn) = trace.as_mut() { turn.usage(&event["result"]); }
+                            anyhow::ensure!(event["result"]["status"] == "SUCCESS", "Antigravity turn failed: {}", event["result"]);
+                            break;
                         }
                     }
-                    if let Some(text) = event["step_update"]["text_delta"].as_str() { print!("{text}"); std::io::Write::flush(&mut std::io::stdout())?; }
-                    if event["event"] == "result" {
-                        anyhow::ensure!(event["result"]["status"] == "SUCCESS", "Antigravity turn failed: {}", event["result"]);
-                        break;
-                    }
                 }
-            }
+                Ok(())
+            }.await;
+            if let Some(turn) = trace.as_mut() { turn.finish(outcome.is_ok()); }
+            outcome?;
             println!("\n[OMAR turn complete: {}]", message.id);
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
@@ -458,6 +496,50 @@ pub async fn run(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_trace_uses_reported_usage_and_the_process_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = serde_json::from_value(json!({
+            "omar_dir":dir.path(), "ea_id":0, "session_prefix":"test", "default_command":"",
+            "default_workdir":dir.path(), "health_idle_warning":0
+        }))
+        .unwrap();
+        let queue = Queue {
+            path: dir.path().join("inbox"),
+            state: Mutex::new(Inbox::default()),
+            changed: Notify::new(),
+        };
+        for exit in [0, 1] {
+            let script = dir.path().join("engine.sh");
+            std::fs::write(&script, format!("cat >/dev/null\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"output_tokens\":3}}}}'\nexit {exit}\n")).unwrap();
+            let config = Config {
+                backend: "codex".into(),
+                command: format!(
+                    "sh {}",
+                    crate::manager::shell_single_quote(&script.to_string_lossy())
+                ),
+                context_file: dir.path().join("context"),
+                prompt_file: dir.path().join("prompt"),
+                socket: dir.path().join("socket"),
+                initial_session: None,
+            };
+            let mut trace = crate::trace::ProviderTurn::begin(
+                Some(dir.path()),
+                &format!("OMAR INVOCATION\ntask_id: {exit}\n"),
+                "codex",
+            )
+            .unwrap();
+            let result = codex_turn(&config, &context, &queue, "quote", Some(&mut trace)).await;
+            trace.finish(result.is_ok());
+            let recorded = crate::trace::details(dir.path(), exit).unwrap();
+            assert_eq!(recorded["turns"][0]["output_tokens"], 3);
+            assert_eq!(
+                recorded["turns"][0]["status"],
+                if exit == 0 { "completed" } else { "failed" }
+            );
+        }
+    }
 
     #[test]
     fn cursor_spinner_prefix_does_not_discard_initialize_reply() {

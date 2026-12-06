@@ -1,7 +1,7 @@
 import type { DiagramEvent, DiagramTag } from "./protocol.ts";
 import { formatDuration } from "./protocol.ts";
 
-export type TraceRow = { segment: string; elapsed_us: number; event: DiagramEvent };
+export type TraceRow = { segment: string; elapsed_us: number; failed?: boolean; event: DiagramEvent };
 export type TraceSpan = {
   key: string; segment: string; invocation: string; reaction: string; title: string;
   tag: DiagramTag; backend: string; start?: TraceRow; end?: TraceRow;

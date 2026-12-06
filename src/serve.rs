@@ -2071,18 +2071,24 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .unwrap();
             if Uuid::parse_str(id).is_err() {
                 (404, json!({"error": "Unknown run"}))
-            } else if let Ok(cursor) = cursor.parse::<u64>() {
-                let path = trace_path(&context, id);
-                if !path.exists() {
-                    (404, json!({"error": "No trace was recorded for this run."}))
-                } else {
-                    match crate::trace::page(&path, cursor) {
-                        Ok(page) => (200, page),
-                        Err(error) => (400, json!({"error": error.to_string()})),
-                    }
-                }
             } else {
-                (400, json!({"error":"Invalid trace cursor"}))
+                let status = context
+                    .runs
+                    .lock()
+                    .expect("serve runs poisoned")
+                    .get(id)
+                    .map(|record| record.status)
+                    .or_else(|| {
+                        fs::read(run_record_path(&context, id))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+                            .map(|record| record.status)
+                    });
+                crate::trace::read(
+                    &trace_path(&context, id),
+                    cursor,
+                    status == Some(RunStatus::Failed),
+                )
             }
         }
         ("GET", "/v1/runs") => {

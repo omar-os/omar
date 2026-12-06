@@ -1537,6 +1537,7 @@ struct InvocationEntry {
 
 #[derive(Clone, Default)]
 struct InvocationRegistry {
+    evidence_directory: Option<PathBuf>,
     entries: Arc<Mutex<BTreeMap<u64, InvocationEntry>>>,
 }
 
@@ -1694,6 +1695,12 @@ impl InvocationRegistry {
                 validate_value(&ty, &args.value)
                     .with_context(|| format!("invalid value for port '{}'", port))?;
                 invocation.record.writes.insert(port.clone(), args.value);
+                crate::trace::runtime_call(
+                    self.evidence_directory.as_deref(),
+                    args.task_id,
+                    "omar_set_port",
+                    Some(&port),
+                );
                 Ok(json!({"status":"buffered","port":port}))
             }
             // Any state of the invocation's own instance: its reactions run
@@ -1786,6 +1793,12 @@ impl InvocationRegistry {
                 completion
                     .send(writes)
                     .map_err(|_| anyhow::anyhow!("invocation is no longer active"))?;
+                crate::trace::runtime_call(
+                    self.evidence_directory.as_deref(),
+                    args.task_id,
+                    "omar_complete",
+                    None,
+                );
                 Ok(json!({"status":"complete"}))
             }
         }
@@ -1802,11 +1815,18 @@ struct InvocationServer {
 
 impl InvocationServer {
     fn start() -> Result<Self> {
+        Self::start_with_evidence(None)
+    }
+
+    fn start_with_evidence(directory: Option<&Path>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .context("failed to bind topology invocation service")?;
         let endpoint = listener.local_addr()?.to_string();
         let token = Uuid::new_v4().to_string();
-        let registry = InvocationRegistry::default();
+        let registry = InvocationRegistry {
+            evidence_directory: directory.map(Path::to_owned),
+            ..Default::default()
+        };
         let thread_registry = registry.clone();
         let thread_token = token.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -4559,7 +4579,8 @@ fn launch(
                 .collect();
             guard.save(&runtime_dir)?;
         }
-        let invocation_server = InvocationServer::start()?;
+        let invocation_server =
+            InvocationServer::start_with_evidence(observer.evidence_directory())?;
         let launcher = AgentLauncher::new(
             &state,
             &client,
@@ -4950,6 +4971,7 @@ const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR I
 /// window.
 #[derive(Clone)]
 struct AgentLauncher {
+    evidence_directory: Option<PathBuf>,
     client: TmuxClient,
     team: String,
     runtime_dir: PathBuf,
@@ -4998,6 +5020,7 @@ impl AgentLauncher {
             ea_id: config.ea_id,
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
+            evidence_directory: invocation_server.registry.evidence_directory.clone(),
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
             workspaces: workspaces
@@ -5071,6 +5094,12 @@ impl AgentLauncher {
             ("OMAR_TEMP".into(), temp.to_string_lossy().into_owned()),
             ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
         ];
+        if let Some(directory) = &self.evidence_directory {
+            environment.push((
+                "OMAR_TRACE_EVIDENCE_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            ));
+        }
         // So what the attempt leaves running can be found once it stops.
         if let Some(attempt) = attempt {
             environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
@@ -6065,7 +6094,17 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                                 // in a run that is already failing.
                                 let mut done = Vec::new();
                                 for (index, spec) in run {
+                                    let task_id = spec.id;
+                                    let start = Instant::now();
                                     let result = executor.invoke(spec);
+                                    if let Some(directory) = observer.evidence_directory() {
+                                        crate::trace::record_receipt(
+                                            directory,
+                                            task_id,
+                                            start.elapsed(),
+                                            result.as_ref().err(),
+                                        );
+                                    }
                                     let failed = result.is_err();
                                     done.push((index, result));
                                     if failed {
@@ -11499,6 +11538,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            evidence_directory: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),
             runtime_dir: dir.path().to_owned(),
