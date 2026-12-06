@@ -2698,7 +2698,9 @@ test("chat history restores messages and proposals after switching and reloading
   expect(sidebarBounds.x + sidebarBounds.width).toBeLessThanOrEqual(workspaceBounds.x);
   await expect(page.getByRole("dialog", { name: "Chat history" })).toHaveCount(0);
   await expect(history.getByRole("list", { name: "Saved chats" })).toContainText("Review the release plan");
-  await history.getByRole("button", { name: "New workflow" }).click();
+  await expect(history.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+  await history.getByRole("button", { name: "New agent" }).click();
+  await expect(page.locator(".conversation-crumb strong")).toHaveText("New agent");
   await expect(history).toBeVisible();
   await expect(page.locator(".messages")).not.toContainText("Review the release plan");
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeHidden();
@@ -2749,7 +2751,7 @@ test("chat history reports load failures and allows switching during a reply", a
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Open chat history" }).click();
   const history = page.getByRole("dialog", { name: "Chat history" });
-  await expect(history.getByRole("button", { name: "New workflow" })).toBeEnabled();
+  await expect(history.getByRole("button", { name: "New agent" })).toBeEnabled();
   await expect(history).toContainText("Thinking");
   const bounds = (await history.boundingBox())!;
   expect(bounds.x).toBeGreaterThanOrEqual(0);
@@ -2775,7 +2777,7 @@ test("chat history keeps tab selections independent and refreshes background cha
   const second = await context.newPage();
   try {
     await useFakeServe(second);
-    await second.getByRole("complementary", { name: "Chat history" }).getByRole("button", { name: "New workflow", exact: true }).click();
+    await second.getByRole("complementary", { name: "Chat history" }).getByRole("button", { name: "New agent", exact: true }).click();
     await expect(history.locator('[aria-current="true"]')).toContainText("Review the release plan");
     await expect(page.locator(".messages")).toContainText("Review the release plan");
     await second.getByLabel("Describe a workflow").fill("Plan the next release");
@@ -2804,7 +2806,8 @@ test("chat history drawer closes after selecting a chat and responds to viewport
   expect(bounds.width).toBeLessThan(390);
   await expect(drawer.getByRole("list", { name: "Saved chats" })).not.toBeEmpty();
   await page.screenshot({ path: "/tmp/omar-history-sidebar-mobile.png" });
-  await drawer.getByRole("button", { name: "New workflow", exact: true }).click();
+  await expect(drawer.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+  await drawer.getByRole("button", { name: "New agent", exact: true }).click();
   await expect(drawer).toBeHidden();
   await expect(page.getByRole("button", { name: "Open chat history" })).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -2823,7 +2826,7 @@ test("switching chats while thinking preserves both replies", async ({ page }) =
   await page.getByLabel("Draft workflow").click();
   const history = page.getByRole("complementary", { name: "Chat history" });
   await expect(page.locator(".connection")).toContainText("drafting");
-  await history.getByRole("button", { name: "New workflow", exact: true }).click();
+  await history.getByRole("button", { name: "New agent", exact: true }).click();
   await expect(page.locator(".messages")).not.toContainText("First workspace");
   await page.getByLabel("Describe a workflow").fill("Second workspace");
   await page.getByLabel("Draft workflow").click();
@@ -2853,7 +2856,7 @@ test("two chats keep live topologies when switching and reloading", async ({ pag
     await expect(page.locator(".connection")).toContainText("observing");
   };
   await draft("Topology A");
-  await history.getByRole("button", { name: "New workflow", exact: true }).click();
+  await history.getByRole("button", { name: "New agent", exact: true }).click();
   await draft("Topology B");
   await page.getByLabel("Describe a workflow").fill("Continue monitoring B");
   await page.getByLabel("Draft workflow").click();
@@ -2912,7 +2915,7 @@ test("an undeployed proposal remains actionable after a finished run and chat sw
   const controls = page.getByRole("group", { name: "Deploy design" });
   await expect(controls).toBeVisible();
   const history = page.getByRole("complementary", { name: "Chat history" });
-  await history.getByRole("button", { name: "New workflow", exact: true }).click();
+  await history.getByRole("button", { name: "New agent", exact: true }).click();
   await history.getByRole("button", { name: /Review the release plan/ }).click();
   await expect(controls).toBeVisible();
   await expect(controls.getByRole("button", { name: "Deploy", exact: true })).toBeEnabled();
@@ -2994,7 +2997,7 @@ test("a delayed deploy response cannot replace the chat selected afterward", asy
   await admission;
   try {
     const history = page.getByRole("complementary", { name: "Chat history" });
-    await history.getByRole("button", { name: "New workflow", exact: true }).click();
+    await history.getByRole("button", { name: "New agent", exact: true }).click();
     await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "false");
     await expect(page.locator(".messages")).not.toContainText("Review the release plan");
     release();
