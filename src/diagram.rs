@@ -420,6 +420,7 @@ pub trait TopologyObserver: Send + Sync {
         _microstep: u64,
         _reaction: &str,
         _invocation_id: &str,
+        _inputs: &BTreeMap<String, Value>,
     ) {
     }
     fn reaction_completed(
@@ -455,6 +456,7 @@ pub struct DiagramPublisher {
     snapshot: Arc<RwLock<DiagramSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::SyncSender<DiagramEvent>>>>,
     sequence: Arc<AtomicU64>,
+    journal: Option<Arc<Mutex<Option<crate::trace::Journal>>>>,
 }
 
 impl DiagramPublisher {
@@ -486,6 +488,13 @@ impl DiagramPublisher {
             kind,
             payload,
         };
+        if let Some(journal) = &self.journal {
+            let mut journal = journal.lock().expect("trace journal poisoned");
+            if let Some(Err(error)) = journal.as_mut().map(|log| log.record(&event)) {
+                eprintln!("Could not record run trace: {error:#}");
+                *journal = None;
+            }
+        }
         let mut subscribers = self
             .subscribers
             .lock()
@@ -586,6 +595,7 @@ impl TopologyObserver for DiagramPublisher {
         microstep: u64,
         reaction: &str,
         invocation_id: &str,
+        inputs: &BTreeMap<String, Value>,
     ) {
         let tag = DiagramTag {
             timestamp,
@@ -601,12 +611,17 @@ impl TopologyObserver for DiagramPublisher {
                 item.invocation_id = Some(invocation_id.to_string());
             }
         };
-        self.publish_with(
-            DiagramEventKind::ReactionStarted,
-            Some(tag),
-            json!({ "reaction": reaction_id(reaction), "invocation_id": invocation_id }),
-            apply,
-        );
+        let snapshot = self.snapshot.read().expect("diagram snapshot poisoned");
+        let definition = snapshot.reactions.iter().find(|r| r.name == reaction);
+        let backend = definition
+            .and_then(|r| snapshot.agents.iter().find(|a| a.id == r.agent))
+            .map(|a| a.backend.as_str())
+            .unwrap_or("Code");
+        let payload = json!({ "reaction": reaction_id(reaction), "invocation_id": invocation_id,
+            "inputs": inputs, "title": definition.and_then(|r| r.title.as_deref()), "backend": backend,
+            "contract": definition.map(|r| &r.contract) });
+        drop(snapshot);
+        self.publish_with(DiagramEventKind::ReactionStarted, Some(tag), payload, apply);
     }
 
     fn reaction_completed(
@@ -725,6 +740,7 @@ impl DiagramServer {
             snapshot: snapshot.clone(),
             subscribers: subscribers.clone(),
             sequence: Arc::new(AtomicU64::new(0)),
+            journal: None,
         };
         // Blocking accept rather than a polling loop: `Drop` wakes it with a
         // self-connection, so there is no need to spin, and no added latency on
@@ -758,6 +774,13 @@ impl DiagramServer {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub fn record_trace(&mut self, path: &std::path::Path) -> Result<()> {
+        self.publisher.journal = Some(Arc::new(Mutex::new(Some(crate::trace::Journal::open(
+            path,
+        )?))));
+        Ok(())
     }
 
     pub fn publisher(&self) -> DiagramPublisher {
@@ -1184,6 +1207,7 @@ mod tests {
             snapshot: Arc::new(RwLock::new(snapshot)),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             sequence: Arc::new(AtomicU64::new(0)),
+            journal: None,
         };
         publisher.tag_advanced(30, 0, 0, &BTreeMap::from([("beat".into(), json!(30))]));
         let fired = publisher.snapshot.read().expect("snapshot").clone();

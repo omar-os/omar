@@ -3786,6 +3786,7 @@ pub fn sandbox_worker() -> Result<()> {
         pace: Pace::Fast,
         diagram_address: None,
         diagram_ready: None,
+        trace_path: None,
         panel_ready: None,
         // The host checkpoints and owns the workspace's lifetime.
         checkpoint_policy: None,
@@ -3868,6 +3869,7 @@ pub struct TopologyRunConfig<'a> {
     /// Receives the bound diagram address once the server is up. `omar serve`
     /// needs it while the run is still in flight; `omar run` prints it instead.
     pub diagram_ready: Option<mpsc::Sender<std::net::SocketAddr>>,
+    pub trace_path: Option<PathBuf>,
     /// Receives the invocation service's address and token once it is up.
     ///
     /// A `web` agent has nothing spawned for it, so nothing is ever handed the
@@ -4484,10 +4486,15 @@ fn launch(
         guard.keep_workspaces = config.keep_workspaces;
         guard.save(&runtime_dir)?;
     }
-    let diagram_server = config
+    let mut diagram_server = config
         .diagram_address
         .map(|address| DiagramServer::start(&state, address))
         .transpose()?;
+    if let (Some(server), Some(path)) = (&mut diagram_server, &config.trace_path) {
+        if let Err(error) = server.record_trace(path) {
+            eprintln!("Could not start run trace: {error:#}");
+        }
+    }
     if let Some(server) = &diagram_server {
         println!("Diagram server: http://{}", server.address());
         if let Some(sender) = &config.diagram_ready {
@@ -6025,6 +6032,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                     tag.microstep,
                     &spec.reaction_id,
                     &spec.id.to_string(),
+                    &spec.trigger_values,
                 );
             }
             let task_ids: Vec<_> = specs.iter().map(|spec| spec.id).collect();
@@ -8659,7 +8667,14 @@ mod tests {
             tag: Mutex<Option<(u64, u64)>>,
         }
         impl TopologyObserver for At {
-            fn reaction_started(&self, timestamp: u64, microstep: u64, _: &str, _: &str) {
+            fn reaction_started(
+                &self,
+                timestamp: u64,
+                microstep: u64,
+                _: &str,
+                _: &str,
+                _: &BTreeMap<String, Value>,
+            ) {
                 *self.tag.lock().unwrap() = Some((timestamp, microstep));
             }
         }

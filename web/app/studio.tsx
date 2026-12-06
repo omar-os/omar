@@ -9,6 +9,7 @@ import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
+import { TraceExplorer } from "./trace-explorer";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
@@ -202,6 +203,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [truncated, setTruncated] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const [traceMode, setTraceMode] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "traces");
+  function changeView(traces: boolean) {
+    setTraceMode(traces);
+    const url = new URL(window.location.href);
+    if (traces) url.searchParams.set("view", "traces");
+    else url.searchParams.delete("view");
+    window.history.replaceState(window.history.state, "", url);
+  }
   /** Following the run rather than being scrubbed by hand. */
   const [following, setFollowing] = useState(true);
   /** Ports the operator has set on the live run. */
@@ -582,6 +591,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const observe = useCallback(
     (record: RunRecord) => {
       const diagramUrl = diagramUrlFor(record, serveUrl);
+      setEvents([]);
       disconnectRef.current?.();
       let connected = true;
 
@@ -1450,7 +1460,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   // Without a topology there is nothing to divide, so the conversation has the
   // window to itself.
-  const columns = snapshot
+  const columns = traceMode && snapshot ? `min(${builderWidth}px, 37%) auto minmax(0, 1fr)` : snapshot
     ? `${builderWidth}px auto minmax(0, 1fr) auto ${inspectorWidth}px`
     : "minmax(0, 1fr)";
 
@@ -1523,7 +1533,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
       <section
         ref={workspaceRef}
-        className="workspace"
+        className={traceMode && snapshot ? "workspace trace-workspace" : "workspace"}
         inert={switchingChat}
         aria-busy={switchingChat}
         style={{ gridTemplateColumns: columns }}
@@ -1701,6 +1711,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
         {snapshot ? (
         <section className="diagram-panel">
+          <div className="trace-switch" role="group" aria-label="Workflow view">
+            <button type="button" aria-pressed={!traceMode} onClick={() => changeView(false)}><WorkflowIcon name="workflow" size={15}/> Topology</button>
+            <button type="button" aria-pressed={traceMode} onClick={() => changeView(true)}><WorkflowIcon name="layers" size={15}/> Traces</button>
+          </div>
+          {traceMode ? <TraceExplorer key={serveUrl + snapshot.team} base={serveUrl} team={run?.team ?? snapshot.team} current={run}/> : <>
           <div className="diagram-heading">
             <div>
               {/* The panel draws a proposal before a run and the run after it,
@@ -1811,10 +1826,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {runControls}
             </div>
           )}
+          </>}
         </section>
         ) : null}
 
-        {snapshot ? (
+        {snapshot && !traceMode ? (
           <Resizer
             label="the source pane"
             collapsed={inspectorWidth === 0}
@@ -1829,7 +1845,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
         ) : null}
 
-        {snapshot ? (
+        {snapshot && !traceMode ? (
         <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`}>
           <div className="tabs" role="tablist">
             <button

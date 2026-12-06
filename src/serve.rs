@@ -2063,6 +2063,28 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 check_program(&read_body(content_length)?)
             }
         }
+        ("GET", "/v1/traces") => (200, json!({"runs": trace_runs(&context)})),
+        ("GET", route) if route.starts_with("/v1/runs/") && route.contains("/trace/") => {
+            let (id, cursor) = route
+                .trim_start_matches("/v1/runs/")
+                .split_once("/trace/")
+                .unwrap();
+            if Uuid::parse_str(id).is_err() {
+                (404, json!({"error": "Unknown run"}))
+            } else if let Ok(cursor) = cursor.parse::<u64>() {
+                let path = trace_path(&context, id);
+                if !path.exists() {
+                    (404, json!({"error": "No trace was recorded for this run."}))
+                } else {
+                    match crate::trace::page(&path, cursor) {
+                        Ok(page) => (200, page),
+                        Err(error) => (400, json!({"error": error.to_string()})),
+                    }
+                }
+            } else {
+                (400, json!({"error":"Invalid trace cursor"}))
+            }
+        }
         ("GET", "/v1/runs") => {
             let runs = context.runs.lock().expect("serve runs poisoned");
             (200, json!({"runs": runs.values().collect::<Vec<_>>()}))
@@ -4307,6 +4329,7 @@ fn spawn_run_thread(
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy,
                 keep_workspaces,
@@ -5055,6 +5078,42 @@ fn staged_program(run_dir: &Path) -> Option<std::path::PathBuf> {
         .find(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "omar"))
 }
 
+fn trace_dir(context: &Context_) -> std::path::PathBuf {
+    crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("traces")
+}
+
+fn trace_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
+    trace_dir(context).join(format!("{run_id}.jsonl"))
+}
+
+/// Recovery restores only the latest controllable run per team. Older recordings
+/// are still inspectable without putting those runs back into the control plane.
+fn trace_runs(context: &Context_) -> Vec<RunRecord> {
+    let mut runs = context.runs.lock().expect("serve runs poisoned").clone();
+    if let Ok(files) = fs::read_dir(trace_dir(context)) {
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "jsonl")
+                || Uuid::parse_str(id).is_err()
+                || runs.contains_key(id)
+            {
+                continue;
+            }
+            if let Some(mut record) = fs::read(run_record_path(context, id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+            {
+                record.diagram_address = None;
+                runs.insert(id.to_owned(), record);
+            }
+        }
+    }
+    runs.into_values().collect()
+}
+
 /// A run's record on disk, beside its staged program. Written whenever the
 /// run parks or ends, so a paused run outlives the daemon that paused it.
 fn run_record_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
@@ -5373,6 +5432,7 @@ fn spawn_resume_thread(
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy: None,
                 keep_workspaces: false,
@@ -6057,6 +6117,27 @@ mod tests {
             0,
         )
         .expect("server starts")
+    }
+
+    #[test]
+    fn trace_history_keeps_recorded_runs_outside_the_control_plane() {
+        let server = test_server();
+        let context = &server.context;
+        let mut archived = record("Example", RunStatus::Completed);
+        archived.run_id = Uuid::new_v4().to_string();
+        persist_run(context, &archived);
+        fs::create_dir_all(trace_dir(context)).unwrap();
+        fs::write(trace_path(context, &archived.run_id), b"").unwrap();
+        let other = record("Other", RunStatus::Running);
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(other.run_id.clone(), other);
+        let history = trace_runs(context);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|r| r.run_id == archived.run_id));
+        assert!(!context.runs.lock().unwrap().contains_key(&archived.run_id));
     }
 
     #[test]
