@@ -27,7 +27,7 @@ PROGRAM = '''team Ping[worker : {backend}] {{
     output result : string
 
     task worker(request) -> result?
-    "Set `result` to pong. Request: $(request)" within(15s) {= =}
+    "Set `result` to pong. Request: $(request)"
 }}
 
 main Runner{backend} {{
