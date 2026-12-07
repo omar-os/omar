@@ -5,7 +5,8 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -165,6 +166,9 @@ pub struct Reactions {
     cleanup_directory: Option<PathBuf>,
     binary: PathBuf,
     reactions: BTreeSet<String>,
+    /// Set by an operator's hard stop: a body still running is killed rather
+    /// than waited for.
+    abort: Option<Arc<AtomicBool>>,
 }
 
 /// Persists uncertainty across runner crashes; snapshots refuse outstanding markers.
@@ -329,6 +333,9 @@ static DRAFTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// bounded rather than waited out: the text is worth having, not worth hanging
 /// for.
 const SPEAK_GRACE: Duration = Duration::from_millis(250);
+
+/// How often a waiting body checks for a hard stop.
+const ABORT_POLL: Duration = Duration::from_millis(100);
 
 /// What one invocation may say on a stream before it is cut off.
 ///
@@ -636,6 +643,7 @@ pub fn build(state: &VmState, dir: &Path) -> Result<Option<Reactions>> {
                 cleanup_directory: None,
                 binary: published,
                 reactions,
+                abort: None,
             }));
         }
         // JSON inspection is opt-in for bodies that name serde_json. Its sources
@@ -687,6 +695,7 @@ pub fn build(state: &VmState, dir: &Path) -> Result<Option<Reactions>> {
         cleanup_directory: None,
         binary: published,
         reactions,
+        abort: None,
     }))
 }
 
@@ -819,6 +828,19 @@ impl Reactions {
     pub fn with_cleanup_directory(mut self, directory: PathBuf) -> Self {
         self.cleanup_directory = Some(directory);
         self
+    }
+
+    /// A flag that, once set, kills whatever body is running instead of
+    /// waiting for its answer or its deadline.
+    pub fn with_abort(mut self, abort: Arc<AtomicBool>) -> Self {
+        self.abort = Some(abort);
+        self
+    }
+
+    fn aborted(&self) -> bool {
+        self.abort
+            .as_ref()
+            .is_some_and(|abort| abort.load(Ordering::Acquire))
     }
 
     /// Where the built body lives, which a test asserts about.
@@ -972,7 +994,19 @@ impl Reactions {
             });
 
             let started = Instant::now();
-            let out = match finished.recv_timeout(deadline) {
+            // Sliced, so a hard stop is seen within a beat of being asked.
+            let answered = loop {
+                let left = deadline.saturating_sub(started.elapsed());
+                match finished.recv_timeout(left.min(ABORT_POLL)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) if self.aborted() => {
+                        said();
+                        bail!("reaction '{reaction_id}' abandoned by a hard stop");
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => continue,
+                    answered => break answered,
+                }
+            };
+            let out = match answered {
                 Ok(out) => {
                     // The answer is a protocol frame, so half of one is not a
                     // short answer — it is one that cannot be read. A value cut
@@ -1001,6 +1035,10 @@ impl Reactions {
                     None if started.elapsed() >= deadline => {
                         said();
                         return Ok(None);
+                    }
+                    None if self.aborted() => {
+                        said();
+                        bail!("reaction '{reaction_id}' abandoned by a hard stop");
                     }
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -1087,6 +1125,7 @@ mod tests {
                 cleanup_directory: None,
                 binary,
                 reactions: BTreeSet::new(),
+                abort: None,
             };
             let state = verify(&node_bytecode(RING_BODY)).unwrap();
             let result = code.invoke_in(

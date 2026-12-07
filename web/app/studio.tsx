@@ -67,6 +67,7 @@ import {
   type CheckpointSummary,
   startRun,
   stopRun,
+  hardStopRun,
   subscribeToDiagram,
   fetchConversations,
   fetchBackendStatus,
@@ -100,7 +101,7 @@ const HEALTH_POLL_MS = 5000;
 const SNAPSHOT_REFRESH_MS = 1000;
 /** Events that change what the run is, not only what it shows: applied and
     refetched at once rather than with the next frame or refresh. */
-const CONTROL_EVENTS = new Set<DiagramEvent["kind"]>(["run_started", "run_completed", "run_failed", "run_paused", "run_checkpointed"]);
+const CONTROL_EVENTS = new Set<DiagramEvent["kind"]>(["run_started", "run_completed", "run_failed", "run_paused", "run_hard_stopped", "run_checkpointed"]);
 /**
  * Column bounds. A panel dragged below its minimum collapses to nothing rather
  * than lingering unusably narrow; its divider becomes the control to bring it
@@ -655,6 +656,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           setPending([]);
           void settle();
         }
+        if (event.kind === "run_hard_stopped") {
+          // An ending the operator asked for, not a failure.
+          runRef.current = { ...record, status: "hard_stopped" };
+          setRun(runRef.current);
+          setPhase("finished");
+          setPending([]);
+          void settle();
+        }
         if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
           // A new mark for the timeline: refetch the listing it draws.
           setCheckpointEpoch((n) => n + 1);
@@ -1020,6 +1029,31 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setError("");
     try {
       const record = await stopRun(serveUrl, run.run_id);
+      if (scope === scopeRef.current) setRun(record);
+    } catch (cause) {
+      if (scope !== scopeRef.current) return;
+      setError(describeError(cause));
+    }
+  }
+
+  /**
+   * End the run now, for one a graceful stop cannot reach: an agent stuck
+   * mid-tag never closes the tag. Destructive — the tag in flight is
+   * abandoned and its writes dropped — so it asks first.
+   */
+  async function requestHardStop() {
+    if (!run) return;
+    if (
+      !window.confirm(
+        "Hard stop this run now? The current tag is abandoned: running agents are killed and that tag's writes are dropped. Outputs and state stay as of the last completed tag.",
+      )
+    ) {
+      return;
+    }
+    const scope = scopeRef.current;
+    setError("");
+    try {
+      const record = await hardStopRun(serveUrl, run.run_id);
       if (scope === scopeRef.current) setRun(record);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
@@ -1484,6 +1518,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             }
           >
             {isStopping ? "Stopping…" : "Stop"}
+          </button>
+        ) : null}
+        {phase === "observing" && run ? (
+          <button
+            className="secondary-button"
+            onClick={() => void requestHardStop()}
+            type="button"
+            disabled={offline}
+            title={
+              offline
+                ? "Runtime offline"
+                : "Ends the run now without waiting for the current tag: agents are killed and that tag's writes dropped"
+            }
+          >
+            Hard stop
           </button>
         ) : null}
       </span>

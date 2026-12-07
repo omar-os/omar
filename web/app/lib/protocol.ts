@@ -303,7 +303,13 @@ export type RunRequest = {
  * failure. It was missing here for as long as the daemon could answer it.
  */
 export function isRunFinished(status: RunStatus): boolean {
-  return status === "completed" || status === "stopped" || status === "paused" || status === "failed";
+  return (
+    status === "completed" ||
+    status === "stopped" ||
+    status === "hard_stopped" ||
+    status === "paused" ||
+    status === "failed"
+  );
 }
 
 export function assertRunRecord(value: unknown): RunRecord {
@@ -498,6 +504,18 @@ export function applyDiagramEvent(
         reactions: snapshot.reactions.map((reaction) =>
           reaction.status === "running"
             ? { ...reaction, status: "completed", invocation_id: null }
+            : reaction,
+        ),
+      };
+    case "run_hard_stopped":
+      // An operator's hard stop abandoned whatever was running: it did not
+      // complete, so it goes back to idle as a failure's does.
+      return {
+        ...snapshot,
+        status: "hard_stopped",
+        reactions: snapshot.reactions.map((reaction) =>
+          reaction.status === "running"
+            ? { ...reaction, status: "idle", invocation_id: null }
             : reaction,
         ),
       };

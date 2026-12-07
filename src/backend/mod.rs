@@ -251,6 +251,9 @@ pub struct TopologyInvocation<'a> {
     /// The program's `within`. A backend that runs past it answers
     /// `DeadlineExpired`, and the program's handler or contract decides.
     pub deadline: Option<Duration>,
+    /// Set by an operator's hard stop: the request is abandoned, and what
+    /// the backend started for it is killed.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// A topology-only backend's answer when the invocation's `within` passed:

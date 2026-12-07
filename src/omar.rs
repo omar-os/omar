@@ -257,6 +257,12 @@ enum Commands {
     Stop {
         /// Deployment (team) name
         deployment: String,
+        /// End it now, without waiting for the current tag: in-flight
+        /// invocations are abandoned, agents killed, and that tag's port and
+        /// state writes dropped. Also escalates a pending stop or pause. For
+        /// a run stuck mid-tag, e.g. agents out of credits
+        #[arg(long)]
+        hard: bool,
     },
 
     /// Show a deployment's lifecycle state
@@ -731,7 +737,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
-        Some(Commands::Stop { deployment }) => {
+        Some(Commands::Stop { deployment, .. }) => {
             let target = resolve_cli_ea(&omar_dir, cli.ea.as_deref())?;
             stop_deployment(&omar_dir, target.id, &deployment)
         }

@@ -68,6 +68,9 @@ fn queue_finished(context: &Arc<Context_>, record: &RunRecord) {
         RunStatus::Stopped => format!(
             "**{} was stopped.** Review saved outputs before deciding whether to run again.", record.team
         ),
+        RunStatus::HardStopped => format!(
+            "**{} was hard stopped.** The tag in flight was abandoned and its writes dropped; outputs and state are as of the last completed tag.", record.team
+        ),
         _ => return,
     };
     if !notice_once(

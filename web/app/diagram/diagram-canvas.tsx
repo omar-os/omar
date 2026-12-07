@@ -1843,7 +1843,7 @@ export function DiagramCanvas({
                   x={container.box.x + 14}
                   y={container.box.y + 34}
                 >
-                  {layout.status}
+                  {layout.status.replace("_", " ")}
                   {sandbox ? (
                     <tspan className="omar-team-sandbox-name">
                       {` · sandbox ${shortSandbox(sandbox)}`}
