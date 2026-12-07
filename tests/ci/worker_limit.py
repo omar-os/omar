@@ -6,11 +6,13 @@ use deterministic protocol peers; no sign-in or credentials are needed.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import worker_restart as workers
@@ -182,6 +184,9 @@ def execute(backend, unknown=False, expiry=False, credit=None, slow=False, over_
     try:
         with scratch('omar-limit-', workers.BIN, 'limit-test') as root:
             home, env = workers.isolated_environment(root)
+            # Deadline handlers are Rust that OMAR compiles; keep the real toolchain.
+            env.update(CARGO_HOME=os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+                       RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
             if credit:
                 env['LIMIT_CREDIT_ERROR'] = json.dumps(credit['error'])
             answer = ANSWER.replace('int(time.time()) + 16', f'int(time.time()) + {server.wait}')
@@ -299,6 +304,9 @@ def execute_jev(credit_status=None, expiry=False, handler=False):
     try:
         with scratch('omar-limit-', workers.BIN, 'limit-test') as root:
             home, env = workers.isolated_environment(root)
+            # Deadline handlers are Rust that OMAR compiles; keep the real toolchain.
+            env.update(CARGO_HOME=os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+                       RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
             shims = root / 'shims'
             shims.mkdir()
             import shutil
