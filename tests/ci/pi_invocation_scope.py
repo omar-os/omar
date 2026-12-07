@@ -198,7 +198,7 @@ def execute(program_text):
             assert up.returncode == 0, up.stdout + up.stderr
             result = subprocess.run(
                 [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
-                 '--timeout-seconds', '90', '--replace', '--fg'],
+                 '--replace', '--fg'],
                 env=environment, capture_output=True, text=True, timeout=400)
             attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
                         for line in path.read_text().splitlines()]

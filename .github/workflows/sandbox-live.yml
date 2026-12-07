@@ -37,9 +37,35 @@ jobs:
         run: |
           git clean -ffdx -e target
           echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+      # Recovers what a runner loses on its own: a stopped sbx daemon (started
+      # again outside the job's process tree, so the runner's orphan cleanup
+      # leaves it running) and a lapsed Docker sign-in (renewed with the token
+      # the kit is published with, sandbox-kit.yml). Anything else, or a
+      # recovery that does not take, fails naming each check and its hint.
       - name: Check Docker Sandboxes
+        env:
+          DOCKER_USERNAME: lsk567
+          DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          sbx diagnose --json | jq -e '[.checks[] | select(.status == "fail")] | length == 0'
+          failing() {
+            sbx diagnose --json | jq -r '.checks[] | select(.status == "fail") | "\(.name): \(.message). \(.hint // "")"'
+          }
+          problems=$(failing)
+          if grep -q '^Daemon:' <<<"$problems"; then
+            echo "sbx daemon not reachable; starting it"
+            RUNNER_TRACKING_ID= sbx daemon start --detach
+            for _ in $(seq 30); do sbx daemon status >/dev/null 2>&1 && break; sleep 2; done
+            problems=$(failing)
+          fi
+          if grep -q '^Authentication:' <<<"$problems" && [ -n "$DOCKER_TOKEN" ]; then
+            echo "Docker sign-in lapsed; signing in as $DOCKER_USERNAME"
+            printf '%s' "$DOCKER_TOKEN" | sbx login --username "$DOCKER_USERNAME" --password-stdin
+            problems=$(failing)
+          fi
+          if [ -n "$problems" ]; then
+            while IFS= read -r problem; do echo "::error title=sbx diagnose::$problem"; done <<<"$problems"
+            exit 1
+          fi
           sbx policy ls | grep -q '^default-deny-all '
       - name: Build
         run: cargo build -p omar

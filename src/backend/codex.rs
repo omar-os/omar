@@ -13,6 +13,7 @@ use crate::manager::{
 };
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct Codex;
 
@@ -92,7 +93,13 @@ impl Backend for Codex {
             credit_error,
             limit,
             reset: None,
+            current_turn: state["thread"]["turns"]
+                .as_array()
+                .and_then(|turns| turns.last())
+                .and_then(|turn| turn["id"].as_str())
+                .map(str::to_owned),
             inputs,
+            activity: 0,
         }))
     }
     fn ended_turn(&self, target: &super::Target<'_>, _hook_file: &Path) -> Option<String> {
@@ -342,7 +349,7 @@ fn is_attempt(context: &McpLaunchContext) -> bool {
     context
         .topology
         .as_ref()
-        .is_some_and(|topology| topology.attempt.is_some())
+        .is_some_and(|topology| topology.scoped_attempt().is_some())
 }
 
 /// Codex memories carry notes from one conversation into the next. Off for
@@ -715,6 +722,8 @@ struct CodexTurnMonitor {
     credit_error: Option<super::OutOfCredit>,
     limit: Option<super::UsageLimit>,
     reset: Option<i64>,
+    current_turn: Option<String>,
+    activity: u64,
     inputs: Vec<serde_json::Value>,
 }
 
@@ -766,6 +775,7 @@ impl super::TurnMonitor for CodexTurnMonitor {
                     if event["params"]["threadId"] != self.thread {
                         continue;
                     }
+                    self.activity += 1;
                     if matches!(event["method"].as_str(), Some("error" | "turn/completed")) {
                         let error = if event["method"] == "error" {
                             &event["params"]["error"]
@@ -797,22 +807,25 @@ impl super::TurnMonitor for CodexTurnMonitor {
                         Some("serverRequest/resolved") => self
                             .inputs
                             .retain(|input| input["id"] != event["params"]["requestId"]),
-                        Some("turn/started") => self.ended = None,
+                        Some("turn/started") => {
+                            self.current_turn =
+                                event["params"]["turn"]["id"].as_str().map(str::to_owned);
+                            self.ended = None;
+                        }
                         Some("turn/completed")
-                            if matches!(
-                                event["params"]["turn"]["status"].as_str(),
-                                Some("completed" | "failed")
-                            ) =>
+                            if event["params"]["turn"]["status"] == "completed"
+                                && self
+                                    .current_turn
+                                    .as_deref()
+                                    .is_none_or(|turn| event["params"]["turn"]["id"] == turn) =>
                         {
                             self.inputs
                                 .retain(|input| input["method"] == "item/completed");
                             self.ended = event["params"]["turn"]["id"].as_str().map(str::to_owned);
                         }
-                        Some("thread/status/changed")
-                            if event["params"]["status"]["type"] != "idle" =>
-                        {
-                            self.ended = None
-                        }
+                        // Thread status notifications have no turn ID and can
+                        // race the turn events. Confirm idle from thread/read
+                        // before acting on a completed turn.
                         _ => {}
                     }
                 }
@@ -831,6 +844,27 @@ impl super::TurnMonitor for CodexTurnMonitor {
             }
         }
         self.ended.clone()
+    }
+
+    fn confirm_ended_turn(&mut self) -> Option<String> {
+        self.ended_turn();
+        let mut session = CodexSession::open(&self.socket).ok()?;
+        let state = session
+            .call(
+                "thread/read",
+                serde_json::json!({"threadId":self.thread,"includeTurns":true}),
+            )
+            .ok()?;
+        let ended = completed_turn(&state);
+        if let Some(id) = &ended {
+            self.current_turn = Some(id.clone());
+            self.ended = ended.clone();
+        }
+        ended
+    }
+
+    fn activity(&self) -> u64 {
+        self.activity
     }
 
     fn blocked_input(&self) -> Option<String> {
@@ -883,6 +917,11 @@ impl super::TurnMonitor for CodexTurnMonitor {
     }
 }
 
+/// How long to wait for an app-server answer once the session is up. Answers
+/// wait on the server, busy for seconds when several agents start at once; the
+/// upgrade keeps `WRITE_TIMEOUT`, since provisioning retries `open` until it listens.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl CodexSession {
     /// Connect, upgrade, and complete the app-server's opening handshake.
     pub(crate) fn open(path: &Path) -> Result<CodexSession> {
@@ -906,6 +945,8 @@ impl CodexSession {
                 }
             }
         })?;
+        // Requests from here on wait on the server, not on the socket.
+        socket.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))?;
 
         let mut session = CodexSession {
             socket,
@@ -1257,6 +1298,56 @@ mod tests {
     }
 
     #[test]
+    fn a_late_status_notification_does_not_lose_a_completed_turn() {
+        use crate::backend::TurnMonitor;
+        use serde_json::json;
+        use tungstenite::protocol::Role;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let mut server = tungstenite::WebSocket::from_raw_socket(server, Role::Server, None);
+        let mut monitor = CodexTurnMonitor {
+            session: CodexSession {
+                socket: tungstenite::WebSocket::from_raw_socket(client, Role::Client, None),
+                next_id: 1,
+                inputs: Vec::new(),
+                events: Default::default(),
+            },
+            socket: PathBuf::new(),
+            thread: "own".into(),
+            ended: None,
+            credit_error: None,
+            limit: None,
+            reset: None,
+            current_turn: None,
+            activity: 0,
+            inputs: Vec::new(),
+        };
+        for event in [
+            json!({"method":"turn/started","params":{"threadId":"own","turn":{"id":"current"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"own","turn":{"id":"current","status":"completed"}}}),
+            json!({"method":"thread/status/changed","params":{"threadId":"own","status":{"type":"active"}}}),
+            json!({"method":"thread/status/changed","params":{"threadId":"own","status":{"type":"idle"}}}),
+        ] {
+            server
+                .send(tungstenite::Message::Text(event.to_string()))
+                .unwrap();
+        }
+        assert_eq!(monitor.ended_turn().as_deref(), Some("current"));
+        for event in [
+            json!({"method":"turn/started","params":{"threadId":"own","turn":{"id":"next"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"own","turn":{"id":"current","status":"completed"}}}),
+        ] {
+            server
+                .send(tungstenite::Message::Text(event.to_string()))
+                .unwrap();
+        }
+        assert_eq!(monitor.ended_turn(), None);
+    }
+
+    #[test]
     fn a_resumed_nonmodal_question_is_answered_on_its_own_request() {
         let dir = short_tempdir();
         let path = dir.path().join("input.sock");
@@ -1338,13 +1429,16 @@ mod tests {
             serde_json::json!({
                 "result": { "turn": { "id": "new-turn", "status": "inProgress", "items": [], "error": null } }
             }),
+            Duration::ZERO,
         )
     }
 
+    /// `initialize_delay` stands in for a busy server: it holds the first answer.
     fn fake_app_server_reply(
         listener: UnixListener,
         threads: Vec<&'static str>,
         turn_reply: serde_json::Value,
+        initialize_delay: Duration,
     ) -> Vec<String> {
         let (stream, _) = listener.accept().unwrap();
         // `tungstenite::accept` answers the upgrade, so the test exercises the
@@ -1372,6 +1466,7 @@ mod tests {
             let request: serde_json::Value = serde_json::from_str(&body).unwrap();
             match request["method"].as_str().unwrap_or_default() {
                 "initialize" => {
+                    std::thread::sleep(initialize_delay);
                     // The server talks unprompted; a reply is found by id, not
                     // by being the next thing to arrive.
                     socket
@@ -1678,6 +1773,7 @@ mod tests {
                 listener,
                 vec!["thread"],
                 serde_json::json!({"result": {"turn": {"id": "already-active", "status": "inProgress", "items": [], "error": null}}}),
+                Duration::ZERO,
             )
         });
         deliver_via_app_server(&socket, "event during a tool call").unwrap();
@@ -1714,6 +1810,7 @@ mod tests {
                 listener,
                 vec!["thread"],
                 serde_json::json!({"error": {"code": -32602, "message": "tool output rejected"}}),
+                Duration::ZERO,
             )
         });
         let error = deliver_via_app_server(&socket, "event").unwrap_err();
@@ -1723,6 +1820,26 @@ mod tests {
             4,
             "do not inject after a rejected wake"
         );
+    }
+
+    /// A busy app-server can take longer to answer than a write may take: the
+    /// delivery waits for the answer instead of failing at `WRITE_TIMEOUT`.
+    #[test]
+    fn a_slow_app_server_still_takes_the_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            fake_app_server_reply(
+                listener,
+                vec!["thread"],
+                serde_json::json!({"result": {"turn": {"id": "new-turn", "status": "inProgress", "items": [], "error": null}}}),
+                WRITE_TIMEOUT + Duration::from_secs(2),
+            )
+        });
+
+        deliver_via_app_server(&socket, "standup in 5").expect("a slow answer is still an answer");
+        server.join().unwrap();
     }
 
     #[test]

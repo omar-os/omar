@@ -457,6 +457,13 @@ pub fn backend_hook_response(
                 if let Ok(raw) = fs::read(path.with_extension("answer.json")) {
                     let answer: Value = serde_json::from_slice(&raw)?;
                     if answer["id"] == id {
+                        if fs::read(&path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                            .is_some_and(|current| current["input"] == id)
+                        {
+                            crate::manager::write_private_file(&path, b"{\"idle\":false}")?;
+                        }
                         let _ = fs::remove_file(path.with_extension("answer.json"));
                         if event == "PermissionRequest" {
                             return Ok(
@@ -471,7 +478,17 @@ pub fn backend_hook_response(
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
         }
-        if matches!(event, "Stop" | "UserPromptSubmit" | "Busy" | "UsageLimit") {
+        if matches!(
+            event,
+            "Stop"
+                | "UserPromptSubmit"
+                | "Busy"
+                | "UsageLimit"
+                | "Activity"
+                | "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+        ) {
             let mut path = crate::manager::topology_turn_file(
                 &context.omar_dir,
                 context.ea_id,
@@ -488,6 +505,16 @@ pub fn backend_hook_response(
                     "invalid session id"
                 );
                 path.set_extension(format!("{session}.json"));
+            }
+            if matches!(
+                event,
+                "Activity" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+            ) {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                fs::write(crate::backend::hook_activity_file(&path), b"")?;
+                return Ok(json!({}));
             }
             let mut state: Value = std::fs::read(&path)
                 .ok()

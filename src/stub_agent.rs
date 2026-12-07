@@ -7,6 +7,10 @@
 //!
 //! Only the thinking is faked. The compiler, VM, scheduler, superdense-time
 //! barrier, invocation server and diagram stream all run for real.
+//!
+//! A prompt with `stub-ignore: N` in it plays a stalled agent: the first N
+//! deliveries of each such invocation go unanswered, counted in the run's
+//! temp directory so a restarted worker carries on the count.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -37,8 +41,7 @@ pub fn run(context_file: &Path) -> Result<()> {
     // and says so beside its spool for the runtime to check. The pid is what
     // ties the report to this worker, not an earlier one.
     let conversation = topology
-        .attempt
-        .as_ref()
+        .scoped_attempt()
         .map(|attempt| &attempt.native_session);
     if let Some(conversation) = conversation {
         let file = crate::backend::stub::conversation_file(Path::new(&spool));
@@ -62,7 +65,7 @@ pub fn run(context_file: &Path) -> Result<()> {
     }
     std::io::stdout().flush().ok();
 
-    let mut pending = BTreeMap::new();
+    let mut pending = None;
     let mut stops = std::env::var("OMAR_STUB_STOP_TURNS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -71,56 +74,62 @@ pub fn run(context_file: &Path) -> Result<()> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
     loop {
-        for message in crate::backend::spool::drain_spool(Path::new(&spool)) {
+        for delivery in crate::backend::spool::drain_spool(Path::new(&spool)) {
+            if !delivery.starts_with("OMAR REMINDER") && !delivery.starts_with("OMAR CONTINUE") {
+                let Some((_, body)) = delivery.split_once(INVOCATION) else {
+                    continue;
+                };
+                let fields = body
+                    .lines()
+                    .skip(1)
+                    .take_while(|line| !line.trim().is_empty())
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+                    .collect::<BTreeMap<_, _>>();
+                pending = Some((delivery, fields));
+            }
+            let Some((message, fields)) = &pending else {
+                continue;
+            };
             crate::supervision::backend_hook_response(
                 &context,
                 &json!({"hook_event_name":"Busy"}),
                 "stub",
             )?;
-            if (message.starts_with("OMAR REMINDER") || message.starts_with("OMAR CONTINUE"))
-                && !pending.is_empty()
-            {
-                if stops == 0 {
-                    answer(topology, &pending)?;
-                } else {
-                    stops -= 1;
-                }
+            if let Some(millis) = usage_wait.take() {
+                crate::supervision::backend_hook_response(
+                    &context,
+                    &json!({
+                        "hook_event_name":"UsageLimit", "error":{"type":"usage_limit_reached", "resets_at":chrono::Utc::now().timestamp() + millis.div_ceil(1000) as i64}
+                    }),
+                    "stub",
+                )?;
+                continue;
             }
-            let mut lines = message.lines();
-            while let Some(line) = lines.next() {
-                if !line.contains(INVOCATION) {
-                    continue;
-                }
-                let mut fields = BTreeMap::new();
-                for next in lines.by_ref() {
-                    if next.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((key, value)) = next.split_once(':') {
-                        fields.insert(key.trim().to_string(), value.trim().to_string());
-                    }
-                }
-                pending = fields;
-                if let Some(millis) = usage_wait.take() {
-                    crate::supervision::backend_hook_response(
-                        &context,
-                        &json!({
-                            "hook_event_name":"UsageLimit", "error":{"type":"usage_limit_reached", "resets_at":chrono::Utc::now().timestamp() + millis.div_ceil(1000) as i64}
-                        }),
-                        "stub",
-                    )?;
-                    continue;
-                }
-                if stops > 0 {
-                    stops -= 1;
-                    continue;
-                }
+            if stops > 0 {
+                stops -= 1;
+            } else if stalls(message, fields) {
+                println!(
+                    "stub agent ignored {}",
+                    fields.get("task_id").map_or("?", String::as_str)
+                );
+            } else {
                 if let Ok(delay) = std::env::var("OMAR_STUB_WORK_MILLIS") {
                     std::thread::sleep(Duration::from_millis(delay.parse()?));
                 }
-                if let Err(error) = answer(topology, &pending) {
+                if let Some(seconds) = prompt_number(message, "stub-quiet:") {
+                    std::thread::sleep(Duration::from_secs(seconds.into()));
+                }
+                for elapsed in 0..prompt_number(message, "stub-busy:").unwrap_or(0) {
+                    println!("stub agent working ({elapsed}s)");
+                    std::thread::sleep(Duration::from_millis(500));
+                    println!("stub agent working ({elapsed}.5s)");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if let Err(error) = answer(topology, fields) {
                     eprintln!("stub agent could not answer: {error:#}");
                 }
+                pending = None;
             }
             crate::supervision::backend_hook_response(
                 &context,
@@ -130,6 +139,33 @@ pub fn run(context_file: &Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn prompt_number(message: &str, marker: &str) -> Option<u32> {
+    message
+        .split_once(marker)?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Whether to leave this delivery unanswered, as `stub-ignore: N` asks.
+fn stalls(message: &str, fields: &BTreeMap<String, String>) -> bool {
+    let Some(ignore) = prompt_number(message, "stub-ignore:") else {
+        return false;
+    };
+    let (Some(temp), Some(task)) = (std::env::var_os("OMAR_TEMP"), fields.get("task_id")) else {
+        return false;
+    };
+    let counter = Path::new(&temp).join(format!("stub-deliveries-{task}"));
+    let seen = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let _ = std::fs::write(&counter, (seen + 1).to_string());
+    seen < ignore
 }
 
 fn answer(topology: &TopologyMcpContext, fields: &BTreeMap<String, String>) -> Result<()> {
@@ -210,8 +246,7 @@ fn send(topology: &TopologyMcpContext, command: Value) -> Result<()> {
         .with_context(|| format!("topology runtime '{}' is unavailable", topology.endpoint))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    // The attempt's key, for a scoped worker: the runtime takes its writes
-    // only for the invocation it was started for.
+    // The attempt key identifies the worker whose writes the runtime accepts.
     let request = json!({
         "token": topology.token,
         "team": topology.team,

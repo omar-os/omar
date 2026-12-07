@@ -15,13 +15,15 @@ export default function omarPiExtension(pi, { createClient = () => new OmarMcpCl
   let client;
   let closeDelivery;
   const turn = { idle: false };
-  pi.on("agent_start", async () => { turn.idle = false; turn.error = undefined; });
+  pi.on("agent_start", async () => { turn.idle = false; turn.error = undefined; turn.activity = randomUUID(); });
+  pi.on("tool_execution_start", async () => { turn.activity = randomUUID(); });
+  pi.on("tool_execution_end", async () => { turn.activity = randomUUID(); });
   pi.on("message_end", async (event) => {
     if (event.message?.role === "assistant" && event.message.stopReason === "error") {
       turn.error = event.message.errorMessage; turn.limitId = randomUUID();
     }
   });
-  pi.on("agent_end", async () => { turn.id = randomUUID(); turn.idle = true; });
+  pi.on("agent_end", async () => { turn.id = randomUUID(); turn.activity = turn.id; turn.idle = true; });
 
   const discover = async (ctx) => {
     if (client) return;

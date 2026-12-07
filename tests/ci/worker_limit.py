@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait out native provider limits, preserving task id, deadline and attempt.
+"""Wait out native provider limits, preserving task id and attempt without pausing the deadline.
 
 Codex/Pi/OpenCode are real CLIs against local HTTP providers. Claude and ACP
 use deterministic protocol peers; no sign-in or credentials are needed.
@@ -17,13 +17,15 @@ import worker_restart as workers
 from scratch_session import scratch
 
 WAIT = 16
+# An expiry case's reset, far enough past WITHIN that a slow start can't reach it.
+EXPIRY_WAIT = 60
 WITHIN = 10
 
 
 class Provider(workers.Provider):
     def do_POST(self):
         if self.server.reset is None:
-            self.server.reset = int(time.time()) + (5 if self.server.over_within else WAIT)
+            self.server.reset = int(time.time()) + (5 if self.server.over_within else self.server.wait)
         credit = getattr(self.server, "credit", None)
         if credit or time.time() < self.server.reset:
             request = json.loads(self.rfile.read(int(self.headers.get('content-length', '0'))))
@@ -127,6 +129,7 @@ def check_records(state, output, result, port='result'):
     assert len(attempts) == 1, detail
     attempt = next(iter(attempts.values()))
     assert attempt.get('retry', 0) == 0 and not attempt.get('reminders'), detail
+    assert not any(item.get('quiet_seconds') and item.get('usage_waits') and not item['usage_waits'][-1].get('ended_at') for item in lines), detail
     waits = attempt.get('usage_waits', [])
     assert waits and all(w.get('ended_at') for w in waits), detail
     assert len({w['task_id'] for w in waits}) == 1, detail
@@ -135,6 +138,24 @@ def check_records(state, output, result, port='result'):
     assert waited > WITHIN, detail
     assert any(item.get('usage_waits') and not item['usage_waits'][-1].get('ended_at') for item in lines), detail
     return waits
+
+
+def check_expiry(state, output, result, handler=False, fallback='fallback'):
+    lines = [json.loads(line) for path in state.rglob('attempts.jsonl') for line in path.read_text().splitlines()]
+    detail = output + '\n' + json.dumps(lines)
+    if handler:
+        assert result == 0 and f'Output p.result = "{fallback}"' in output, detail
+    else:
+        assert result != 0 and 'requires an effect' in output, detail
+    assert len({a['attempt_id'] for a in lines}) == 1, detail
+    assert all(not a.get('reminders') and not a.get('retry', 0) and not a.get('quiet_seconds') for a in lines), detail
+    assert lines[-1]['outcome'] == 'expired', detail
+    waits = lines[-1]['usage_waits']
+    assert waits and all(w.get('ended_at') for w in waits), detail
+    from datetime import datetime
+    last = waits[-1]
+    if last['resets_at'] is not None:
+        assert datetime.fromisoformat(last['ended_at']).timestamp() < last['resets_at'], detail
 
 
 def check_credit(state, output, result, elapsed):
@@ -148,11 +169,12 @@ def check_credit(state, output, result, elapsed):
     assert elapsed < WAIT, f'credit failure took {elapsed:.1f}s after the credit error, expected less than {WAIT}s\n{detail}'
 
 
-def execute(backend, unknown=False, timeout=False, credit=None, slow=False, over_within=False):
+def execute(backend, unknown=False, expiry=False, credit=None, slow=False, over_within=False, handler=False):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     server.requests, server.limited, server.reset = [], [], None
     server.credit = credit
     server.over_within, server.resumed = over_within, None
+    server.wait = EXPIRY_WAIT if expiry else WAIT
     server.killed, server.deaths = set(), 0
     server.scenario, server.waited = 'working' if slow else None, set()
     server.kill, server.release = threading.Event(), threading.Event()
@@ -162,32 +184,35 @@ def execute(backend, unknown=False, timeout=False, credit=None, slow=False, over
             home, env = workers.isolated_environment(root)
             if credit:
                 env['LIMIT_CREDIT_ERROR'] = json.dumps(credit['error'])
-            answer = ANSWER
-            managed = MANAGED
+            answer = ANSWER.replace('int(time.time()) + 16', f'int(time.time()) + {server.wait}')
+            managed = MANAGED.replace('int(time.time()) + 16', f'int(time.time()) + {server.wait}')
             if unknown:
                 managed = managed.replace('"resets_at":reset', '"resets_at":None')
-            if timeout:
+            if expiry and unknown:
                 managed = managed.replace('if not limited or (not flag("--mcp-config") and time.time() < limit_reset):', 'if True:')
             with patch.object(workers, 'FAKE_ANSWER', answer), patch.object(workers, 'FAKE_MANAGED', managed):
                 workers.configure(root, home, env, backend, server, False)
             if backend == 'Stub':
                 with (home / '.profile').open('a') as out:
-                    out.write('export OMAR_STUB_USAGE_WAIT_MILLIS=16000\n')
+                    out.write(f'export OMAR_STUB_USAGE_WAIT_MILLIS={server.wait * 1000}\n')
             program = root / 'Limit.omar'
             # Exercise the demo's effect name too: the provider must not hardcode result.
             port = 'patch' if slow and backend in ['Codex', 'Pi', 'OpenCode'] else 'result'
-            # Work after the reset counts toward within; the slow model's 6 s
-            # needs room, and the 16 s wait still runs past the deadline.
-            within = 30 if credit else WITHIN + 5 if slow else WITHIN
-            program.write_text(workers.PROGRAM.replace('BACKENDLIFETIME', backend).replace(
-                '-> result "PROMPT"', f'-> result within({within}s) "Return one word."').replace('result', port))
+            # Both the reset wait and post-reset work count toward within.
+            # Unknown resets may take a third probe (5 + 10 + 20 seconds).
+            within = WITHIN if expiry or over_within else 55 if unknown else 45 if slow else 35
+            source = workers.PROGRAM.replace('BACKENDLIFETIME', backend).replace(
+                'PROMPT', 'Return one word.').replace('BUDGET', str(within)).replace('result', port)
+            if handler:
+                source = source.replace(f'within({within}s)', f'within({within}s) {{= {port} = Some("fallback".to_string()); =}}')
+            program.write_text(source)
             up = subprocess.run([str(workers.BIN), 'up', '-s', 'limit-test', '--no-ea'], env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
             launch = json.loads((home / '.omar/sessions/limit-test/launch.json').read_text())
             env['OMAR_TMUX_SERVER'] = launch['session']['tmux_server']
             began = time.monotonic()
             process = subprocess.Popen([str(workers.BIN), 'run', '-s', 'limit-test', str(program), '--input', 'p.start=go',
-                '--timeout-seconds', '14' if timeout else '55', '--fg'], env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                '--retry-seconds', '2', '--fg'], env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             screens = []
             def capture():
                 while process.poll() is None:
@@ -210,12 +235,13 @@ def execute(backend, unknown=False, timeout=False, credit=None, slow=False, over
                              time.monotonic() - (getattr(server, 'first_error', None) or began))
                 print(f'PASS: {backend} credit exhaustion: failed fast, no wait/reminder/restart', flush=True)
                 return
-            if timeout:
-                assert process.returncode != 0 and 'run-wide timeout' in output, output
-                records = [json.loads(line) for path in home.rglob('attempts.jsonl') for line in path.read_text().splitlines()]
-                assert records and len({a['attempt_id'] for a in records}) == 1 and not any(a.get('reminders') or a.get('retry', 0) for a in records), records
-                assert records[-1]['usage_waits'][-1].get('ended_at'), records
-                print(f'PASS: {backend}: unknown reset bounded by run-wide timeout', flush=True)
+            if expiry:
+                check_expiry(home / '.omar', output, process.returncode, handler)
+                if backend == 'Claude':
+                    # No reminder or continue; keys may follow, from stopping the expired worker.
+                    log = [json.loads(line) for line in (root / 'fake.jsonl').read_text().splitlines()]
+                    assert len([e for e in log if e['event'] == 'prompt']) == 1, log
+                print(f'PASS: {backend}: {"unknown reset" if unknown else "limit wait"} bounded by within; {"handler ran" if handler else "contract error"}, no restart', flush=True)
                 return
             if over_within:
                 records = [json.loads(line) for path in home.rglob('attempts.jsonl') for line in path.read_text().splitlines()]
@@ -228,7 +254,7 @@ def execute(backend, unknown=False, timeout=False, credit=None, slow=False, over
                 assert waits and all(w.get('ended_at') for w in waits), detail
                 assert 'OMAR CONTINUE' not in json.dumps(server.requests), detail
                 assert time.monotonic() - server.resumed < 13, detail
-                print(f'PASS: {backend}: native retry resumes within clock, active work expires, no prompt/reminder/restart', flush=True)
+                print(f'PASS: {backend}: native retry and active work share within, expires, no prompt/reminder/restart', flush=True)
                 return
             waits = check_records(home / '.omar', output + f'\nRun took {time.monotonic()-began:.1f}s\nLast screen:\n' + '\n'.join(screens[-2:]) + '\nProvider requests: ' + json.dumps([{'items':r.get('input', r.get('messages'))[-2:]} for r in server.requests]) + '\nLimited requests: ' + str(len(server.limited)), process.returncode, port)
             if backend == 'Claude':
@@ -239,14 +265,14 @@ def execute(backend, unknown=False, timeout=False, credit=None, slow=False, over
                 assert all(w['resets_at'] for w in waits), waits
             if slow:
                 assert time.monotonic() - began >= WAIT + 5, 'post-limit model did not stay active for 6s'
-            print(f'PASS: {backend}{" slow model" if slow else " unknown reset" if unknown else ""}: waited past within, no reminder/restart, same task completed' + ('; automatic continue, no input' if backend == 'Claude' else ''), flush=True)
+            print(f'PASS: {backend}{" slow model" if slow else " unknown reset" if unknown else ""}: waited for the reset, no reminder/restart, same task completed' + ('; automatic continue, no input' if backend == 'Claude' else ''), flush=True)
     finally:
         server.release.set()
         server.shutdown()
         server.server_close()
 
 
-def execute_jev(credit_status=None):
+def execute_jev(credit_status=None, expiry=False, handler=False):
     class JevProvider(workers.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -255,7 +281,7 @@ def execute_jev(credit_status=None):
             self.rfile.read(int(self.headers.get('content-length', '0')))
             first = self.server.reset is None
             if first:
-                self.server.reset = int(time.time()) + WAIT
+                self.server.reset = int(time.time()) + (EXPIRY_WAIT if expiry else WAIT)
             status = credit_status or (429 if time.time() < self.server.reset else 200)
             response = {'error': {'type': 'insufficient_quota', 'message': 'insufficient credits'}} if credit_status else {'error': {'type': 'rate_limit'}} if status == 429 else {'model': 'jev-test', 'answers': {
                 'decision': {'type': 'choice', 'choice': 'ok', 'confidence': .99, 'probabilities': {'ok': .99, 'no': .01}},
@@ -287,19 +313,24 @@ def execute_jev(credit_status=None):
             program = root / 'Limit.omar'
             program.write_text('type Decision from "./decision.json"\nteam Work[coder : Jev] {\n'
                 ' input start : string\n output result : Decision\n'
-                f' task coder(start) -> result within({WITHIN}s) "Choose ok."\n' +
+                f' task coder(start) -> result "Choose ok." within({WITHIN if expiry else 35}s)' +
+                (' {= result = Some("no".to_string()); =}' if handler else '') + '\n' +
                 '}\nmain Restart { p = Work() }\n')
             up = subprocess.run([str(workers.BIN), 'up', '-s', 'limit-test', '--no-ea'], env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
             began = time.monotonic()
             result = subprocess.run([str(workers.BIN), 'run', '-s', 'limit-test', str(program), '--input', 'p.start=go',
-                '--timeout-seconds', '30', '--fg'], env=env, cwd=root, capture_output=True, text=True, timeout=60)
+                '--fg'], env=env, cwd=root, capture_output=True, text=True, timeout=60)
             if credit_status:
                 check_credit(home / '.omar', result.stdout + result.stderr, result.returncode, time.monotonic() - began)
                 print(f'PASS: Jev HTTP {credit_status} insufficient_quota: failed fast, no wait/reminder/retry', flush=True)
                 return
+            if expiry:
+                check_expiry(home / '.omar', result.stdout + result.stderr, result.returncode, handler, fallback='no')
+                print(f'PASS: Jev: limit wait bounded by within; {"handler ran" if handler else "contract error"}, no retry', flush=True)
+                return
             check_records(home / '.omar', result.stdout + result.stderr, result.returncode)
-            print('PASS: Jev mock HTTP 429 + Retry-After: waited past within, no retry, same task completed', flush=True)
+            print('PASS: Jev mock HTTP 429 + Retry-After: waited for the reset, no retry, same task completed', flush=True)
     finally:
         server.shutdown()
         server.server_close()
@@ -315,15 +346,18 @@ def main():
         for backend in backends:
             if backend == 'Jev':
                 execute_jev()
+                execute_jev(expiry=True)
+                execute_jev(expiry=True, handler=True)
             else:
                 execute(backend)
+                execute(backend, expiry=True, handler=backend == "Stub")
                 if backend != 'Stub':
                     execute(backend, slow=True)
                 if backend in ['Pi', 'OpenCode']:
                     execute(backend, over_within=True)
         if not args.backend:
             execute('Cursor', unknown=True)
-            execute('Cursor', unknown=True, timeout=True)
+            execute('Cursor', unknown=True, expiry=True)
     for backend in backends:
         if backend == 'Stub':
             continue

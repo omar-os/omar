@@ -687,6 +687,8 @@ impl TmuxClient {
                 {
                     return true;
                 }
+            } else if self.session_has_live_pane(session).is_ok_and(|live| !live) {
+                return false;
             }
             thread::sleep(poll_interval);
         }
@@ -915,7 +917,9 @@ impl TmuxClient {
         ]);
         let panes = match panes {
             Ok(panes) => panes,
-            Err(error) if missing_target(&error.to_string()) => return Ok(Vec::new()),
+            Err(error) if missing_target(&error.to_string()) || !self.has_session(name)? => {
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error),
         };
         let mut tree = Vec::new();

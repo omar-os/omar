@@ -26,8 +26,8 @@ PROGRAM = '''team Ping[worker : {backend}] {{
     input request : string
     output result : string
 
-    task worker(request) -> result? within(15s)
-    "Set `result` to pong. Request: $(request)"
+    task worker(request) -> result?
+    "Set `result` to pong. Request: $(request)" within(15s)
 }}
 
 main Runner{backend} {{
@@ -48,6 +48,9 @@ def main():
             shim = shims / executable
             shim.write_text(f"#!/bin/sh\nexec python3 '{peer}' '{root}' {executable} \"$@\"\n")
             shim.chmod(0o700)
+            if backend == 'Cursor':
+                # The standalone Cursor CLI takes precedence over `cursor agent`.
+                (shims / 'cursor-agent').symlink_to(shim)
             # `sh -lc` reads this in the pane, so the peer is found the way an
             # operator's own CLI is: from PATH, not from a config override.
             (home / '.profile').write_text(f'export PATH="{shims}:$PATH"\n')
@@ -65,6 +68,7 @@ def main():
             elapsed = time.monotonic() - started
             assert run.returncode == 0, f'{backend}: omar run failed\n{run.stdout}\n{run.stderr}'
             assert 'completed' in run.stdout, f'{backend}: {run.stdout}'
+            assert 'Output ping.result = "pong"' in run.stdout, f'{backend}: {run.stdout}'
             requests = root / 'requests.jsonl'
             assert requests.exists(), f'{backend}: the runner never started the peer'
             seen = [json.loads(line) for line in requests.read_text().splitlines()]

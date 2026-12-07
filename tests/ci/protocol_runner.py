@@ -14,11 +14,28 @@ import time
 
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get('OMAR_BIN', REPO / 'target/debug/omar')).resolve()
-PEER = r'''
-import json, sys, time
+PEER = f'OMAR_BIN = {str(BIN)!r}\n' + r'''
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 root = Path(sys.argv[1])
 backend = sys.argv[2]
+
+def answer(text):
+    if 'OMAR INVOCATION\n' not in text:
+        return
+    task = int(re.findall(r'task_id: (\d+)', text)[-1])
+    context = os.environ['OMAR_MCP_CONTEXT_FILE']
+    requests = [
+        {'jsonrpc':'2.0','id':1,'method':'initialize','params':{}},
+        {'jsonrpc':'2.0','id':2,'method':'tools/call','params':{
+            'name':'omar_complete','arguments':{'task_id':task,'effects':{'result':'pong'}}}},
+    ]
+    reply = subprocess.run([OMAR_BIN, 'mcp-server', '--context-file', context],
+                           input=''.join(json.dumps(r)+'\n' for r in requests),
+                           text=True, capture_output=True, check=True)
+    result = json.loads(reply.stdout.splitlines()[-1])
+    assert 'error' not in result and not result['result'].get('isError'), result
+
 with (root / 'launches.jsonl').open('a') as log: log.write(json.dumps(sys.argv) + '\n')
 for line in sys.stdin:
     message = json.loads(line)
@@ -28,6 +45,7 @@ for line in sys.stdin:
         method = message.get('method')
         if method == 'session/prompt':
             while (root / 'hold').exists(): time.sleep(.02)
+            answer(message['params']['prompt'][0]['text'])
             result = {'stopReason': 'cancelled' if (root / 'cancel').exists() else 'end_turn'}
         elif method == 'session/new': result = {'sessionId': 'native-session'}
         else: result = {}
@@ -39,6 +57,7 @@ for line in sys.stdin:
     else:
         print(json.dumps({'event':'init','conversation_id':'native-session'}), flush=True)
         while (root / 'hold').exists(): time.sleep(.02)
+        answer(message['message']['content'])
         print(json.dumps({'event':'result','result':{'status': 'FAILED' if (root / 'cancel').exists() else 'SUCCESS','response':'done','conversation_id':'native-session'}}), flush=True)
 '''
 

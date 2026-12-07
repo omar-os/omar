@@ -245,13 +245,16 @@ pub struct TopologyInvocation<'a> {
     pub effects: &'a BTreeMap<String, String>,
     pub triggers: &'a BTreeMap<String, Value>,
     pub instructions: &'a str,
-    pub timeout: Duration,
+    /// The program's `within`. A backend that runs past it answers
+    /// `DeadlineExpired`, and the program's handler or contract decides.
+    pub deadline: Option<Duration>,
     pub retries: u32,
     /// The agent's `model`, when its program named one.
     pub model: Option<&'a str>,
 }
 
 pub(crate) trait TurnMonitor: Send {
+    /// A candidate turn end from native events.
     fn ended_turn(&mut self) -> Option<String>;
     fn out_of_credit(&mut self) -> Option<OutOfCredit> {
         None
@@ -259,8 +262,36 @@ pub(crate) trait TurnMonitor: Send {
     fn usage_limit(&mut self) -> Option<UsageLimit> {
         None
     }
+    /// The current idle turn, re-read before recovering an unfinished task.
+    fn confirm_ended_turn(&mut self) -> Option<String>;
+    fn activity(&self) -> u64;
     fn blocked_input(&self) -> Option<String>;
     fn answer_input(&mut self, id: &str, text: &str) -> Result<bool>;
+}
+
+/// A topology-only backend's answer when the invocation's `within` passed:
+/// what that means is the program's to decide, not the backend's.
+#[derive(Debug)]
+pub struct DeadlineExpired;
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the invocation's deadline passed")
+    }
+}
+impl std::error::Error for DeadlineExpired {}
+
+pub(crate) fn hook_activity_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".activity");
+    PathBuf::from(name)
+}
+
+fn hook_activity(path: &Path) -> Option<String> {
+    let revision = |file| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    let turn = revision(path);
+    let tool = revision(&hook_activity_file(path));
+    turn.max(tool).map(|time| format!("{time:?}"))
 }
 
 pub trait Backend: Send + Sync {
@@ -286,6 +317,14 @@ pub trait Backend: Send + Sync {
             value.to_string(),
             serde_json::from_value(value["usage_limit"].clone()).ok()?,
         ))
+    }
+
+    /// A token that changes on native turn or tool activity.
+    fn activity(&self, target: &Target<'_>, hook_file: &Path) -> Option<String> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return managed::activity(target);
+        }
+        hook_activity(hook_file)
     }
 
     fn blocked_input(&self, target: &Target<'_>, hook_file: &Path) -> Option<String> {
@@ -490,7 +529,7 @@ pub trait Backend: Send + Sync {
     fn forget(&self, _target: &Target<'_>) {}
 
     /// Whether this backend can run an agent with a `per` lifetime: a launch whose
-    /// topology context names an attempt opens a new native conversation,
+    /// topology context names a scoped attempt opens a new native conversation,
     /// holding nothing from an earlier one, and `conversation_id` reports it
     /// once it is open. That report is what the runtime checks before it
     /// delivers anything, so a backend that cannot make it must say no here.
@@ -561,7 +600,7 @@ pub(crate) fn ephemeral_worker(context: &McpLaunchContext) -> bool {
         || context
             .topology
             .as_ref()
-            .is_some_and(|topology| topology.attempt.is_some()))
+            .is_some_and(|topology| topology.scoped_attempt().is_some()))
         && !persist_worker_sessions()
 }
 
@@ -611,7 +650,7 @@ fn forget_worker(client: &crate::tmux::TmuxClient, session: &str) {
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {
     if let Some(topology) = &context.topology {
         return topology
-            .attempt
+            .scoped_attempt()
             .is_none()
             .then(|| topology.resume.clone())
             .flatten();

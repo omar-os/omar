@@ -72,6 +72,13 @@ pub(crate) fn conversation_id(target: &super::Target<'_>) -> Option<String> {
     value["session"].as_str().map(str::to_owned)
 }
 
+pub(crate) fn activity(target: &super::Target<'_>) -> Option<String> {
+    let socket = from_stamp(target.stamp?)?;
+    std::fs::read_to_string(socket.parent()?.join("activity"))
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 pub(crate) fn ended_turn(target: &super::Target<'_>) -> Option<String> {
     let socket = from_stamp(target.stamp?)?;
     let path = std::fs::read_to_string(socket.parent()?.join("inbox-path")).ok()?;

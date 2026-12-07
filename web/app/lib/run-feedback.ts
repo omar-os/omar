@@ -1,10 +1,5 @@
 import type { DiagramAgent } from "./protocol.ts";
 
-/** Web agents wait for an operator, so allow time for the manual handoff. */
-export function defaultRunTimeout(agents: DiagramAgent[]): number {
-  return agents.some((agent) => agent.backend.toLowerCase() === "web") ? 3600 : 300;
-}
-
 export function describeRunFailure(error: string, agents: DiagramAgent[]): {
   summary: string;
   guidance: string;

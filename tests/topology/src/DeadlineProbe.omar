@@ -18,21 +18,21 @@ team DeadlineProbe[punctual : ClaudeCode, tardy : ClaudeCode, reporter : ClaudeC
     action missed : string
     output report : string
 
-    task punctual(start) -> met within(10min)
+    task punctual(start) -> met
     "
         The timer fired at logical time $(start).
         Your deadline is 10 minutes, far more than you need.
         Set `met` to exactly: punctual
-    "
+    " within(10min)
 
-    task tardy(start) -> missed? within(1ms)
+    task tardy(start) -> missed?
     "
         The timer fired at logical time $(start).
         This invocation has a deadline of 1ms, which has almost certainly
         expired before you read this. If you somehow answer in time, set
         `missed` to exactly: tardy. Otherwise the deadline passes and nothing
         is written, which is the expected outcome.
-    "
+    " within(1ms)
 
     task reporter(met, missed) -> report
     "

@@ -516,7 +516,7 @@ def run(root, coder='Claude per task', env=None, program_text=PROGRAM,
     assert up.returncode == 0 or "already exists" in up.stderr, up.stdout + up.stderr
     result = subprocess.run(
         [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
-         '--timeout-seconds', '60', '--replace', '--fg'],
+         '--replace', '--fg'],
         env=environment, capture_output=True, text=True, timeout=300)
     # Records only: a scenario may have spoiled the log on purpose.
     attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
@@ -557,7 +557,7 @@ def fresh_worker_per_invocation(backend='claude'):
                 assert launch['session_id'] == launch['attempt']['native_session'], launch
         assert opened[0] != opened[1], coder
         assert all(launch['attempt'] for launch in coder), coder
-        assert keeper[0]['session_id'] is None and keeper[0]['attempt'] is None, keeper
+        assert keeper[0]['session_id'] is None and keeper[0]['attempt']['native_session'] == '', keeper
         coder_messages = [m for m in messages if m['agent'] == 'p.coder']
         keeper_messages = [m for m in messages if m['agent'] == 'p.keeper']
         assert [m['history_before'] for m in coder_messages] == [0, 0], coder_messages
@@ -615,7 +615,7 @@ def fresh_worker_per_invocation(backend='claude'):
             assert 'memories' not in keeper[0]['argv'], keeper
             sockets = {launch['argv'].split('--listen ')[1].split()[0] for launch in launches}
             assert len(sockets) == 3, sockets
-            # Turn monitors also read with turns (usage-limit errors); only proofs count here.
+            # Turn-end confirmations read with turns; only the scope check reads without.
             reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read'
                      and not e['params'].get('includeTurns')]
             assert [(r['pid'], r['params']) for r in reads] == [
@@ -867,7 +867,7 @@ HANG = '''team Pipe[coder : {coder}] {{
     action mid : string
     action kmid : string
 
-    task coder(start) -> {first} within(2s) "Hang."
+    task coder(start) -> {first} "Hang." within(2s)
     task coder(start) -> kmid "Keeper one $(start)"
 }}
 
@@ -889,7 +889,7 @@ def an_expired_invocation_ends_its_window():
         found = windows(attempts)
         assert len(found) == 2, attempts
         assert [(w['outcome'], w['cleanup_status']) for w in found] == \
-            [('failed', 'stopped'), ('completed', 'stopped')], attempts
+            [('expired', 'stopped'), ('completed', 'stopped')], attempts
         assert [len(w['invocations']) for w in found] == [1, 1], attempts
         assert len({e['pid'] for e in events if e['event'] == 'message'}) == 2, events
         print('PASS: an invocation that expired ended its window: the next one '
@@ -907,7 +907,7 @@ def a_failure_stops_the_rest_of_the_sequence():
         assert result.returncode != 0, output
         assert 'did not answer within' in output, output
         found = windows(attempts)
-        assert len(found) == 1 and found[0]['outcome'] == 'failed', attempts
+        assert len(found) == 1 and found[0]['outcome'] == 'expired', attempts
         assert not any('Keeper one' in e.get('text', '') for e in events), events
         print('PASS: after a failed invocation the same agent started nothing more')
 
