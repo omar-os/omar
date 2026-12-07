@@ -30,7 +30,7 @@ main        = "main", [ identifier ], "{", { instance | wiring }, "}" ;
 wiring      = qualified, "->", qualified, [ "after", delay ] ;
 
 declaration = input | output | action | timer | state | context | instance
-            | connection | task | reaction | ";" ;
+            | connection | task | reaction | setup | ";" ;
 input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
 action      = "action", identifier, [ "(", "delay", "=", delay, ")" ],
@@ -47,6 +47,7 @@ connection  = endpoint, "->", endpoint, [ "after", delay ] ;
 endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
+setup       = "setup", bash-block ;
 task        = "task", identifier, "(", [ triggers ], ")",
               "->", effects, string, [ check ], [ deadline ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
@@ -85,10 +86,10 @@ A code block is `{= … =}`. `rust` or `bash` may follow `{=` with no space, the
 a space or line break, as a Markdown fence names its language. `rust` is the
 default; those two are the only names, and anything else after `{=` is Rust
 code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
-`check` is bash, so a misspelled tag on one is rejected there. A bash block is
-read verbatim up to the first `=}`, so a script cannot contain one (write
-`${x:-}`, not `${x:=}`). It loses the indentation its lines share, as a `"""`
-string does, and its trailing whitespace.
+`check` and a `setup` are bash, so a misspelled tag on one is rejected there.
+A bash block is read verbatim up to the first `=}`, so a script cannot contain
+one (write `${x:-}`, not `${x:=}`). It loses the indentation its lines share,
+as a `"""` string does, and its trailing whitespace.
 
 ### 2.1 Teams, agents and main
 
@@ -362,6 +363,18 @@ invocation, its interpolation expands to `<absent>`.
   crate and the bytecode are written to `src-gen/<program>/` beside the
   program — next to `src/` when the program is in one — and an unchanged
   program is not rebuilt.
+- `setup {=bash … =}` is a bash script run in each instance's workspace before
+  any agent of the run launches, so what it writes (an agent's hooks, skills,
+  config) is there when the agent starts. It runs once per instance per run,
+  with `bash -euo pipefail -c`, so a failing line fails it, in the instance's
+  worktree, in the environment a worker gets
+  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), with no time limit, and its
+  descendants are killed when it ends. Exit 0 continues; anything else fails
+  the run before any agent launches, with the script's output tail. Its output and exit are kept in the run directory's `setup/`. A team
+  has at most one, and it is not empty; put every step in the one script. A
+  resumed run does not rerun it, since its files are restored; an instance a
+  mutation adds or replaces does run it. For a Codex agent in such an instance
+  OMAR also trusts the workspace and its hooks, so `.codex/hooks.json` loads.
 - `shutdown` is a trigger every team has without declaring it, and no team
   may declare a name of its own by it. It fires once, at the run's last tag,
   carrying that tag's timestamp. A body calls `request_stop()` to end the run:
@@ -851,7 +864,7 @@ not accepted by the CLI.
 BEGIN_PLAN team
 
 DEFINE_TYPE name type [title] [description]
-DECLARE_INSTANCE name team parent
+DECLARE_INSTANCE name team parent [setup]
 SPAWN_AGENT name backend [lifetime]
 DEFINE_PORT kind name type [delay]
 DECLARE_TIMER name offset period
@@ -927,6 +940,8 @@ Reaction fields are ordered:
 op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler, check
 ```
 
+`declare_instance` is `op, name, parent, team, setup`; `setup` is the team's
+bash script, dedented, and is omitted when it declares none.
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
 declares no deadline. `deadline_handler` is the handler's Rust, omitted when
@@ -950,7 +965,8 @@ verifyBytecode : Bytecode -> Except VerifyError VerifiedBytecode
 ```
 
 MCP calls, event persistence, scheduling, and process observation belong to the
-Rust runtime.
+Rust runtime, and so does running a team's `setup`: it precedes the first tag
+and reads and writes no port, so it is not part of the model §8 reasons about.
 
 Important verification targets are:
 
