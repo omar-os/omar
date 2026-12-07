@@ -18,6 +18,7 @@ import { DiagramCanvas } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
 import { PortPanel } from "./port-panel";
 import { WorkflowDraftStore } from "./lib/workflow-state";
+import { coalesce } from "./lib/coalesce";
 import { PropertiesPanel } from "./properties";
 import { Resizer } from "./resizer";
 import { useWorkflowNames } from "./lib/workflow-names";
@@ -95,6 +96,11 @@ type Daemon =
   | { state: "offline"; reason: string };
 
 const HEALTH_POLL_MS = 5000;
+/** How often a live run's snapshot and panel are refetched, at most. */
+const SNAPSHOT_REFRESH_MS = 1000;
+/** Events that change what the run is, not only what it shows: applied and
+    refetched at once rather than with the next frame or refresh. */
+const CONTROL_EVENTS = new Set<DiagramEvent["kind"]>(["run_started", "run_completed", "run_failed", "run_paused", "run_checkpointed"]);
 /**
  * Column bounds. A panel dragged below its minimum collapses to nothing rather
  * than lingering unusably narrow; its divider becomes the control to bring it
@@ -436,6 +442,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [events, setEvents] = useState<DiagramEvent[]>([]);
   const disconnectRef = useRef<null | (() => void)>(null);
+  /** The last picture of each chat's live or paused run, by chat. */
+  const snapshotCacheRef = useRef(new Map<string, { runId: string; snapshot: DiagramSnapshot }>());
+  useEffect(() => {
+    // Only once the workspace shows this chat, so a switch never files one
+    // chat's picture under another.
+    if (!snapshot || !run || hydratedUrl !== serveUrl || (isRunFinished(run.status) && run.status !== "paused")) return;
+    const cache = snapshotCacheRef.current;
+    cache.delete(serveUrl);
+    cache.set(serveUrl, { runId: run.run_id, snapshot });
+    if (cache.size > 16) cache.delete(cache.keys().next().value!);
+  }, [snapshot, run, serveUrl, hydratedUrl]);
   const threadRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => () => disconnectRef.current?.(), []);
@@ -537,11 +554,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
-    async (runId: string) => {
+    async (runId: string, signal?: AbortSignal) => {
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
       try {
-        const next = await fetchPanel(serveUrl, runId);
+        const next = await fetchPanel(serveUrl, runId, signal);
         if (runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) setPending(next);
       } catch {
         // A panel that cannot be read is not a run that has failed. The next
@@ -584,14 +601,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       const diagramUrl = diagramUrlFor(record, serveUrl);
       disconnectRef.current?.();
       let connected = true;
+      // Everything this observer fetches is abandoned with it: a backlog left
+      // running after a switch delays the chat the operator switched to.
+      const abort = new AbortController();
+      const { signal } = abort;
 
-      const refresh = async () => {
-        const next = await fetchDiagram(diagramUrl);
+      // Events are applied locally; the snapshot only catches up what they
+      // cannot carry, so once a second is plenty.
+      const refresh = coalesce(async () => {
+        const next = await fetchDiagram(diagramUrl, signal);
         if (connected && !isRunFinished(runRef.current?.status ?? record.status)) setSnapshot(next);
-      };
-      void refresh().catch(() => {
-        /* the SSE stream reports connection loss */
-      });
+      }, SNAPSHOT_REFRESH_MS);
+      refresh.request(true);
+      const panel = coalesce(() => loadPanel(record.run_id, signal), SNAPSHOT_REFRESH_MS);
 
       /**
        * The stream is authoritative for *that* the run ended; serve is
@@ -600,7 +622,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
        */
       const settle = async () => {
         for (let attempt = 0; attempt < 10; attempt += 1) {
-          const latest = await fetchRun(serveUrl, record.run_id).catch(() => null);
+          const latest = await fetchRun(serveUrl, record.run_id, signal).catch(() => null);
           if (!connected) return;
           if (latest && isRunFinished(latest.status)) {
             runRef.current = latest;
@@ -618,71 +640,96 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         }
       };
 
+      /** What a run's ending, pause or checkpoint changes beyond the picture. */
+      const control = (event: DiagramEvent) => {
+        if (event.kind === "run_completed") {
+          // Release ownership synchronously: the EA can propose again before
+          // the final run record is persisted or React commits this update.
+          runRef.current = { ...record, status: "completed" };
+          setRun(runRef.current);
+          setPhase("finished");
+          // The run's invocation service goes with it, so nothing is owed
+          // any more whatever the last fetch saw.
+          setPending([]);
+          void settle();
+        }
+        if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
+          // A new mark for the timeline: refetch the listing it draws.
+          setCheckpointEpoch((n) => n + 1);
+        }
+        if (event.kind === "run_paused") {
+          // Checkpointed and parked at a tag boundary: the picture stays,
+          // labelled paused, and nothing is owed until `omar resume`.
+          setPhase("finished");
+          setPending([]);
+          void settle();
+        }
+        if (event.kind === "run_failed") {
+          runRef.current = { ...record, status: "failed" };
+          setRun(runRef.current);
+          setPhase("failed");
+          setPending([]);
+          setPanelAgent(null);
+          const message = (event.payload as { message?: unknown }).message;
+          setError(typeof message === "string" ? message : "The run failed.");
+          void settle();
+        }
+      };
+
+      // Hundreds of events a second, but one render a frame: buffered and
+      // applied together. The timer covers a hidden tab, where frames stop.
+      let queue: DiagramEvent[] = [];
+      let frame: number | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const flush = () => {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        frame = timer = undefined;
+        const batch = queue;
+        queue = [];
+        if (!connected || batch.length === 0) return;
+        setEvents((current) => [...batch.slice(-8).reverse(), ...current].slice(0, 8));
+        // A live run walks the same list the projection drew. Matched on the
+        // tag rather than counted, so a run that reaches a tag the projection
+        // did not expect leaves the strip where it was rather than lying
+        // about where the run is.
+        const tag = batch.findLast((event) => event.kind === "tag_advanced" && event.tag)?.tag;
+        if (tag) {
+          setSteps((current) => {
+            const at = current.findIndex(
+              (step) =>
+                step.timestamp === tag.timestamp && step.microstep === tag.microstep,
+            );
+            if (at >= 0) setStepIndex(at);
+            return current;
+          });
+        }
+        // Apply first, then refetch. The diagram server shuts down with the
+        // run, so the fetch that follows the closing events often loses and
+        // the picture would otherwise keep a reaction painted as running.
+        setSnapshot((current) =>
+          current ? batch.reduce((next, event) => applyDiagramEvent(next, event), current) : current,
+        );
+        for (const event of batch) control(event);
+      };
+
       const unsubscribe = subscribeToDiagram(
         diagramUrl,
         (event) => {
           if (!connected) return;
-          setEvents((current) => [event, ...current].slice(0, 8));
-          // A live run walks the same list the projection drew. Matched on the
-          // tag rather than counted, so a run that reaches a tag the projection
-          // did not expect leaves the strip where it was rather than lying
-          // about where the run is.
-          if (event.kind === "tag_advanced" && event.tag) {
-            const tag = event.tag;
-            setSteps((current) => {
-              const at = current.findIndex(
-                (step) =>
-                  step.timestamp === tag.timestamp && step.microstep === tag.microstep,
-              );
-              if (at >= 0) setStepIndex(at);
-              return current;
-            });
+          queue.push(event);
+          if (CONTROL_EVENTS.has(event.kind)) flush();
+          else if (frame === undefined) {
+            frame = requestAnimationFrame(flush);
+            timer = setTimeout(flush, 250);
           }
-          // Apply first, then refetch. The diagram server shuts down with the
-          // run, so the fetch that follows the closing events often loses and
-          // the picture would otherwise keep a reaction painted as running.
-          setSnapshot((current) =>
-            current ? applyDiagramEvent(current, event) : current,
-          );
-          void refresh().catch(() => {});
+          refresh.request(CONTROL_EVENTS.has(event.kind));
           // A reaction starting is how a client learns a web agent is waiting:
           // the event carries an id, so the detail is fetched rather than
           // pushed. Completion is when to look again -- an answered invocation
-          // leaves the queue the same way.
-          if (event.kind === "reaction_started" || event.kind === "reaction_completed") {
-            void loadPanel(record.run_id);
-          }
-          if (event.kind === "run_completed") {
-            // Release ownership synchronously: the EA can propose again before
-            // the final run record is persisted or React commits this update.
-            runRef.current = { ...record, status: "completed" };
-            setRun(runRef.current);
-            setPhase("finished");
-            // The run's invocation service goes with it, so nothing is owed
-            // any more whatever the last fetch saw.
-            setPending([]);
-            void settle();
-          }
-          if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
-            // A new mark for the timeline: refetch the listing it draws.
-            setCheckpointEpoch((n) => n + 1);
-          }
-          if (event.kind === "run_paused") {
-            // Checkpointed and parked at a tag boundary: the picture stays,
-            // labelled paused, and nothing is owed until `omar resume`.
-            setPhase("finished");
-            setPending([]);
-            void settle();
-          }
-          if (event.kind === "run_failed") {
-            runRef.current = { ...record, status: "failed" };
-            setRun(runRef.current);
-            setPhase("failed");
-            setPending([]);
-            setPanelAgent(null);
-            const message = (event.payload as { message?: unknown }).message;
-            setError(typeof message === "string" ? message : "The run failed.");
-            void settle();
+          // leaves the queue the same way. A view port is never shown it.
+          if (!readOnly && (event.kind === "reaction_started" || event.kind === "reaction_completed")) {
+            panel.request();
           }
         },
         // The per-run diagram server dies with the run, so a dropped stream is
@@ -691,10 +738,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       );
       disconnectRef.current = () => {
         connected = false;
+        abort.abort();
+        refresh.cancel();
+        panel.cancel();
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        clearTimeout(timer);
         unsubscribe();
       };
     },
-    [serveUrl, loadPanel],
+    [serveUrl, loadPanel, readOnly],
   );
 
   // A chat can be reopened during admission, before its diagram binds.
@@ -817,23 +869,34 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         buffered = [];
         const restore = async () => {
           const restoringChat = conversationIdRef.current !== conversation.id;
-          let savedWorkflow: Awaited<ReturnType<typeof draftStore.load>> | null = null;
-          let saveLoadError = "";
-          if (restoringChat) {
-            try { savedWorkflow = await draftStore.load(); }
-            catch (cause) { saveLoadError = cause instanceof Error ? cause.message : String(cause); }
-          }
           const activeRun = conversation.run && !isRunFinished(conversation.run.status);
           // Parked, not over: a paused run keeps its controls and its timeline.
           const parkedRun = conversation.run?.status === "paused";
           // Keep the current chat on screen while its replacement is replayed
           // and its live snapshot is fetched. Commit them in one React batch.
           // A paused run's diagram server is gone; serve kept its last picture.
-          const liveSnapshot = activeRun && conversation.run?.diagram_address
-            ? await fetchDiagram(diagramUrlFor(conversation.run, serveUrl), abort.signal).catch(() => null)
-            : conversation.run?.status === "paused"
-              ? await fetchRunSnapshot(serveUrl, conversation.run.run_id, abort.signal).catch(() => null)
-              : null;
+          const runId = conversation.run?.run_id;
+          const liveRun = activeRun && conversation.run?.diagram_address ? conversation.run : null;
+          const fetchSnapshot = () => (liveRun
+            ? fetchDiagram(diagramUrlFor(liveRun, serveUrl), abort.signal)
+            : parkedRun && runId
+              ? fetchRunSnapshot(serveUrl, runId, abort.signal)
+              : Promise.resolve(null)).catch(() => null);
+          // Switching back draws the picture this run last showed at once,
+          // rather than waiting on serve; fresh data replaces it below.
+          const cachedEntry = snapshotCacheRef.current.get(serveUrl);
+          const cached = (liveRun || parkedRun) && cachedEntry && cachedEntry.runId === runId ? cachedEntry.snapshot : null;
+          const [saved, liveSnapshot] = await Promise.all([
+            restoringChat
+              ? draftStore.load().then(
+                (workflow) => ({ workflow, error: "" }),
+                (cause: unknown) => ({ workflow: null, error: cause instanceof Error ? cause.message : String(cause) }),
+              )
+              : { workflow: null, error: "" },
+            cached ?? fetchSnapshot(),
+          ]);
+          const savedWorkflow = saved.workflow;
+          const saveLoadError = saved.error;
           if (!connected || currentRevision !== revision || conversation.id !== subscribedId) return;
           restoreConversation(conversation);
           runRef.current = conversation.run ?? null;
@@ -862,6 +925,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               observe(record);
               void loadPanel(record.run_id);
             }
+          }
+          // A live run's observer refetches its snapshot itself; a parked one has none.
+          if (cached && parkedRun) {
+            void fetchSnapshot().then((next) => {
+              if (next && connected && currentRevision === revision && runRef.current?.run_id === runId) setSnapshot(next);
+            });
           }
           setAssistantBusy(conversation.busy);
           // A finished run must not override the proposal restored from the
