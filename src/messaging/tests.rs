@@ -1042,7 +1042,7 @@ fn role_only_discord_config_validates_and_rejects_unsafe_role_ids() {
 }
 
 #[tokio::test]
-async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_channels() {
+async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_guilds() {
     let mut c = server_config();
     c.allowed_users.clear();
     c.discord_server.as_mut().unwrap().allowed_roles = vec!["777".into()];
@@ -1056,20 +1056,13 @@ async fn server_roles_grant_commands_and_chat_without_granting_dms_or_other_chan
     assert_eq!(g.runtime.starts.load(Ordering::SeqCst), 1);
     let count = g.messenger.replies.lock().unwrap().len();
     assert!(count >= 4);
-    for case in [
-        "missing-role",
-        "wrong-role",
-        "wrong-channel",
-        "wrong-guild",
-        "dm",
-    ] {
+    for case in ["missing-role", "wrong-role", "wrong-guild", "dm"] {
         let mut m = server_message("role-user", "789", case, "hello");
         let context = m.server_context.as_mut().unwrap();
         context.roles = vec!["777".into()];
         match case {
             "missing-role" => context.roles.clear(),
             "wrong-role" => context.roles = vec!["778".into()],
-            "wrong-channel" => context.parent_id = "000".into(),
             "wrong-guild" => context.guild_id = "222".into(),
             _ => {
                 m.server_context = None;
@@ -1149,4 +1142,27 @@ async fn all_members_is_server_only_and_switching_it_off_restores_role_rules() {
     g.handle(server_message("new-member", "789", "restricted", "hello"))
         .await;
     assert_eq!(g.messenger.replies.lock().unwrap().len(), count);
+}
+
+#[test]
+fn server_role_bypasses_channel_list_but_not_guild_or_dm_checks() {
+    for all_members in [false, true] {
+        let mut c = server_config();
+        let server = c.discord_server.as_mut().unwrap();
+        server.allowed_roles = vec!["777".into()];
+        server.allow_all_members = all_members;
+        let g = Gateway::new(c, FakeRuntime::default(), FakeMessenger::default());
+        let mut m = server_message("role-user", "789", "role-channel", "hello");
+        let context = m.server_context.as_mut().unwrap();
+        context.parent_id = "000".into();
+        context.roles = vec!["777".into()];
+        assert!(g.authorized(&m));
+        m.server_context.as_mut().unwrap().guild_id = "222".into();
+        assert!(!g.authorized(&m));
+        m.server_context.as_mut().unwrap().guild_id = "111".into();
+        m.server_context.as_mut().unwrap().roles.clear();
+        assert!(!g.authorized(&m));
+        m.server_context = None;
+        assert!(!g.authorized(&m));
+    }
 }

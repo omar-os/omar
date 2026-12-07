@@ -221,7 +221,7 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
                     c.platform != "discord"
                         || !c.discord_server.as_ref().is_some_and(|server| {
                             server.guild_id == context.guild_id
-                                && server.channels.contains(&context.parent_id)
+                                && server.allows_channel(&context.parent_id, &context.roles)
                                 && server.allows_member(
                                     &c.allowed_users,
                                     &message.sender_id,
