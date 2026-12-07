@@ -474,6 +474,31 @@ export async function stopRun(
   return assertRunRecord(await response.json());
 }
 
+/**
+ * End a run now, without waiting for the tag in flight: for a run whose
+ * agents are stuck mid-tag. Escalates a pending stop or pause. That tag's
+ * writes are dropped; the run ends `hard_stopped`. Answers with the record,
+ * `stopping` until the runner has torn it down.
+ */
+export async function hardStopRun(
+  serveUrl: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunRecord> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/runs/${encodeURIComponent(runId)}/hard-stop`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal,
+    },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return assertRunRecord(await response.json());
+}
+
 /** One runtime checkpoint of a run, as the daemon lists it. */
 export interface CheckpointSummary {
   id: string;

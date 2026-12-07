@@ -42,7 +42,9 @@ NEVER = '''
 team Silent[agent : Stub] {
     input q : int
     output a : int
-    task agent(q) -> a "stub-quiet: 10 answer $(q)" within(4s)
+    task agent(q) -> a "stub-quiet: 10 answer $(q)" within(4s) {=
+        panic!("the agent did not answer within 4s");
+    =}
 }
 main Hung {
     silent = Silent()
@@ -60,6 +62,9 @@ def main():
             path.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("OMAR_") and k not in ("TMUX", "TMUX_PANE")}
         env.update(HOME=str(home), OMARC_BIN=str(OMARC), TMUX_TMPDIR=str(tmux))
+        # Deadline handlers are Rust that OMAR compiles; keep the real toolchain.
+        env.update(CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+                   RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
         (source / "activity.omar").write_text(PROGRAM)
         (source / "hung.omar").write_text(NEVER)
         runtime = json.loads(subprocess.run([str(BIN), "up", "--no-ea", "-s", "retry", "--port", "0", "--json"],

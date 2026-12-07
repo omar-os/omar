@@ -148,7 +148,8 @@ def check_expiry(state, output, result, handler=False, fallback='fallback'):
     if handler:
         assert result == 0 and f'Output p.result = "{fallback}"' in output, detail
     else:
-        assert result != 0 and 'requires an effect' in output, detail
+        # `within` always has a handler; without a fallback it panics.
+        assert result != 0 and 'no answer within' in output, detail
     assert len({a['attempt_id'] for a in lines}) == 1, detail
     assert all(not a.get('reminders') and not a.get('retry', 0) and not a.get('quiet_seconds') for a in lines), detail
     assert lines[-1]['outcome'] == 'expired', detail
@@ -209,7 +210,9 @@ def execute(backend, unknown=False, expiry=False, credit=None, slow=False, over_
             source = workers.PROGRAM.replace('BACKENDLIFETIME', backend).replace(
                 'PROMPT', 'Return one word.').replace('BUDGET', str(within)).replace('result', port)
             if handler:
-                source = source.replace(f'within({within}s)', f'within({within}s) {{= {port} = Some("fallback".to_string()); =}}')
+                source = source.replace(f'within({within}s) {{= panic!("no answer within {within}s"); =}}',
+                                        f'within({within}s) {{= {port} = Some("fallback".to_string()); =}}')
+                assert 'fallback' in source, source
             program.write_text(source)
             up = subprocess.run([str(workers.BIN), 'up', '-s', 'limit-test', '--no-ea'], env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
@@ -246,13 +249,13 @@ def execute(backend, unknown=False, expiry=False, credit=None, slow=False, over_
                     # No reminder or continue; keys may follow, from stopping the expired worker.
                     log = [json.loads(line) for line in (root / 'fake.jsonl').read_text().splitlines()]
                     assert len([e for e in log if e['event'] == 'prompt']) == 1, log
-                print(f'PASS: {backend}: {"unknown reset" if unknown else "limit wait"} bounded by within; {"handler ran" if handler else "contract error"}, no restart', flush=True)
+                print(f'PASS: {backend}: {"unknown reset" if unknown else "limit wait"} bounded by within; {"handler wrote a fallback" if handler else "handler failed the run"}, no restart', flush=True)
                 return
             if over_within:
                 records = [json.loads(line) for path in home.rglob('attempts.jsonl') for line in path.read_text().splitlines()]
                 detail = output + '\n' + json.dumps(records)
                 assert server.resumed is not None, detail
-                assert process.returncode != 0 and 'requires an effect' in output, detail
+                assert process.returncode != 0 and 'no answer within' in output, detail
                 assert len({a['attempt_id'] for a in records}) == 1, detail
                 assert all(not a.get('reminders') and not a.get('retry', 0) for a in records), detail
                 waits = records[-1].get('usage_waits', [])
@@ -322,7 +325,7 @@ def execute_jev(credit_status=None, expiry=False, handler=False):
             program.write_text('type Decision from "./decision.json"\nteam Work[coder : Jev] {\n'
                 ' input start : string\n output result : Decision\n'
                 f' task coder(start) -> result "Choose ok." within({WITHIN if expiry else 35}s)' +
-                (' {= result = Some("no".to_string()); =}' if handler else '') + '\n' +
+                (' {= result = Some("no".to_string()); =}' if handler else ' {= panic!("no answer within the deadline"); =}') + '\n' +
                 '}\nmain Restart { p = Work() }\n')
             up = subprocess.run([str(workers.BIN), 'up', '-s', 'limit-test', '--no-ea'], env=env, cwd=root, capture_output=True, text=True, timeout=90)
             assert up.returncode == 0, up.stdout + up.stderr
@@ -335,7 +338,7 @@ def execute_jev(credit_status=None, expiry=False, handler=False):
                 return
             if expiry:
                 check_expiry(home / '.omar', result.stdout + result.stderr, result.returncode, handler, fallback='no')
-                print(f'PASS: Jev: limit wait bounded by within; {"handler ran" if handler else "contract error"}, no retry', flush=True)
+                print(f'PASS: Jev: limit wait bounded by within; {"handler wrote a fallback" if handler else "handler failed the run"}, no retry', flush=True)
                 return
             check_records(home / '.omar', result.stdout + result.stderr, result.returncode)
             print('PASS: Jev mock HTTP 429 + Retry-After: waited for the reset, no retry, same task completed', flush=True)
