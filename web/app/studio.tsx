@@ -1827,7 +1827,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           {manualStep && manualCopy ? (
             <div className="workflow-notice run-waiting" role="status">
               <span className="notice-indicator" aria-hidden="true" />
-              <div className="workflow-notice-copy"><strong>{manualCopy.label} · {manualCopy.title}</strong><p>{manualCopy.summary} {manualCopy.required}</p></div>
+              <div className="workflow-notice-copy"><strong>{manualCopy.label} · {manualCopy.title}</strong>{(manualCopy.summary || manualCopy.required) && <p>{manualCopy.summary} {manualCopy.required}</p>}</div>
               {pending.length > 1 ? <select aria-label="Waiting steps" value={manualStep.task_id} onChange={event => { const item = pending.find(item => item.task_id === Number(event.target.value)); if (item) { setInspected(componentName(item.reaction)); setSelection([componentName(item.reaction)]); } }}>{pending.map(item => <option key={item.task_id} value={item.task_id}>{responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).title}</option>)}</select> : null}
               <button type="button" className="notice-action" onClick={() => { setInspected(componentName(manualStep.reaction)); setSelection([componentName(manualStep.reaction)]); }}>{manualCopy.action}</button>
             </div>
@@ -1852,8 +1852,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // Web tasks use the same step inspector as the rest of the workflow.
             onOpenPanel={run ? openResponse : undefined}
           />
-          {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep}>
-            {stepResponses.length ? stepResponses.map(item => <StepResponse key={`${run?.run_id}:${item.task_id}`} invocation={item} snapshot={snapshot} sending={answering} guide={(responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])} onAnswer={answer} onCheck={() => checkRequirement(item)} onConfigure={() => askAboutStep(`Resolve the ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).kind} requirements for ${componentName(item.reaction)}. ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).required} Explain the exact configuration steps and verify readiness before continuing. `)} />)
+          {inspected ? <StepInspector responseTitle={stepResponses.length === 1 ? manualCopy?.question : undefined} key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep}>
+            {stepResponses.length ? stepResponses.map(item => <StepResponse showQuestion={stepResponses.length > 1} key={`${run?.run_id}:${item.task_id}`} invocation={item} snapshot={snapshot} sending={answering} guide={(responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])} onAnswer={answer} onCheck={() => checkRequirement(item)} onConfigure={() => askAboutStep(`Resolve the ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).kind} requirements for ${componentName(item.reaction)}. ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).required} Explain the exact configuration steps and verify readiness before continuing. `)} />)
               : null}
           </StepInspector> : null}
           </div>

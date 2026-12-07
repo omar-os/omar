@@ -84,24 +84,32 @@ export function responseGuide(invocation: PendingInvocation, explicit: ResponseG
     ...(!needsProject && !needsSlot && !needsStory ? ["Review the missing requirements in Full instructions."] : []),
     "Replace the setup-only request with an approved production request before continuing production.",
   ];
-  const promptSummary = invocation.prompt.split(/\n|(?<=[.!?])\s/)[0].trim();
+  const prompt = invocation.prompt.trim();
+  const lead = prompt.split(/\n|(?<=[.!?])\s/)[0].trim();
   const fields = Object.keys(invocation.allowed_effects);
-  const kind: InteractionKind = setupOnly ? "setup" : explicit.kind ?? "manual";
+  const promptQuestion = lead.endsWith("?") && lead.length <= 220 ? lead : "";
+  const singleAnswer = fields.length === 1 && invocation.allowed_effects[fields[0]] !== "signal";
+  const kind: InteractionKind = setupOnly ? "setup" : explicit.kind ?? (singleAnswer && promptQuestion ? "input" : "manual");
+  const question = kind === "input" ? (explicit.title?.trim().endsWith("?") ? explicit.title.trim() : promptQuestion) : "";
+  const details = question && question === lead ? prompt.slice(lead.length).trim() : prompt;
+  const summary = explicit.summary ?? (question ? (details.length <= 320 ? details : "")
+    : lead.length <= 220 ? lead : "Complete the task in Full instructions, then submit its result below.");
   const labels = { approval: "Approval required", input: "Information needed", manual: "Manual task", setup: "Setup required" };
   const actions = { approval: "Review step", input: "Provide information", manual: "Open task", setup: "View setup" };
   return {
-    kind, label: labels[kind], action: actions[kind],
+    kind, question, label: labels[kind], action: actions[kind],
+    showFullInstructions: !question || (details.length > 0 && summary !== details),
     required: explicit.required || (kind === "approval" ? "Review the result, then approve it or request changes."
       : kind === "setup" ? "Complete the setup requirements for this step."
-      : kind === "input" ? "Provide the missing information in this step."
+      : kind === "input" ? (question ? "" : "Provide the missing information in this step.")
       : "Complete the task and submit its result in this step."),
     setupUrl: explicit.setupUrl,
-    title: setupOnly ? (needsProject ? "Project details required" : "Setup details required") : (typeof explicit.title === "string" ? explicit.title : kind === "approval" ? "Review the result" : kind === "setup" ? "Complete step setup" : fields.length === 1 ? `Provide ${fieldLabel(fields[0]).toLowerCase()}` : "Submit a result or report a blocker"),
+    title: setupOnly ? (needsProject ? "Project details required" : "Setup details required") : (question || explicit.title || (kind === "approval" ? "Review the result" : kind === "setup" ? "Complete step setup" : fields.length === 1 ? `Provide ${fieldLabel(fields[0]).toLowerCase()}` : "Submit a result or report a blocker")),
     summary: setupOnly ? "Production is on hold. This request is in setup-review mode and is not authorized for production."
-      : typeof explicit.summary === "string" ? explicit.summary : promptSummary.length <= 220 ? promptSummary : "Complete the task in Full instructions, then submit its result below.",
+      : summary,
     instructions: setupOnly ? missing : Array.isArray(explicit.instructions) ? explicit.instructions.filter(x => typeof x === "string") : kind === "setup" ? ["Complete the configuration described in Full instructions.", "Check the runtime status after setup."] : kind === "input" ? [] : [invocation.agent.split(".").at(-1)?.toLowerCase() === "chatgpt" ? "Complete this step in ChatGPT. OMAR does not run ChatGPT automatically." : "Complete this manual step using the full instructions below.", "Return here and submit the requested result, or describe what prevents completion."],
     next: setupOnly ? "Production remains on hold. Update the workflow requirements before continuing; this does not submit a production packet."
-      : typeof explicit.next === "string" ? explicit.next : "Submitting completes this step. The workflow continues along the selected output connection.",
+      : typeof explicit.next === "string" ? explicit.next : question ? "" : "Submitting completes this step. The workflow continues along the selected output connection.",
     setupOnly, blocked, outcomes: explicit.outcomes || {},
   };
 }

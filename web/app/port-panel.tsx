@@ -1,14 +1,14 @@
 "use client";
 
-import { type FormEvent, useState } from "react";
+import { type ChangeEvent, type FormEvent, useId, useState } from "react";
 import { parseInputValue, type DiagramSnapshot, type PendingInvocation } from "./lib/protocol";
 import { approvalFor, exclusiveOutputs, fieldLabel, nextSteps, prettyValue, responseGuide, type ResponseGuide } from "./lib/response-guide";
 
 export type Answer = (invocation: PendingInvocation, values: Record<string, unknown>, receipt: string) => Promise<void>;
 
 /** The selected workflow step owns its controls. No separate modal or focus trap. */
-export function StepResponse({ invocation, snapshot, sending, guide = {}, onAnswer, onCheck, onConfigure }: {
-  invocation: PendingInvocation; snapshot: DiagramSnapshot; sending: boolean; guide?: ResponseGuide;
+export function StepResponse({ invocation, snapshot, sending, guide = {}, showQuestion, onAnswer, onCheck, onConfigure }: {
+  invocation: PendingInvocation; snapshot: DiagramSnapshot; sending: boolean; guide?: ResponseGuide; showQuestion: boolean;
   onAnswer: Answer; onCheck: () => Promise<boolean>; onConfigure: () => void;
 }) {
   const copy = responseGuide(invocation, guide);
@@ -22,8 +22,9 @@ export function StepResponse({ invocation, snapshot, sending, guide = {}, onAnsw
   }
   return <section className="step-response" aria-label={copy.label}>
     <span className="interaction-kind" data-kind={copy.kind}>{copy.label}</span>
-    <p className="port-response-summary">{copy.summary}</p>
-    <p className="response-required">{copy.required}</p>
+    {showQuestion && copy.question && <h4>{copy.question}</h4>}
+    {copy.summary && copy.summary !== copy.question && <p className="port-response-summary">{copy.summary}</p>}
+    {copy.required && copy.required !== copy.question && <p className="response-required">{copy.required}</p>}
     {copy.kind === "setup" ? <>
       <ol className="port-instructions">{copy.instructions.map((line, i) => <li key={i}>{line}</li>)}</ol>
       <div className="response-actions">
@@ -33,8 +34,8 @@ export function StepResponse({ invocation, snapshot, sending, guide = {}, onAnsw
       <p className="response-next">Checking reads the runtime status. The step continues only when its requirements are resolved.</p>
       {checkResult ? <p role="status">{checkResult}</p> : null}
     </> : copy.kind === "approval" ? <Approval invocation={invocation} snapshot={snapshot} sending={sending} guide={guide} onAnswer={onAnswer} onConfigure={onConfigure} />
-      : <ResponseFields invocation={invocation} snapshot={snapshot} sending={sending} guide={guide} onAnswer={onAnswer} />}
-    <details className="port-details"><summary>Full instructions</summary><p className="port-waiting-prompt">{invocation.prompt}</p></details>
+      : <ResponseFields invocation={invocation} snapshot={snapshot} sending={sending} copy={copy} onAnswer={onAnswer} />}
+    {copy.showFullInstructions && <details className="port-details"><summary>Full instructions</summary><p className="port-waiting-prompt">{invocation.prompt}</p></details>}
     <details className="port-details"><summary>Technical details</summary>
       <p>Step: <code>{invocation.agent}</code></p>
       {Object.entries(invocation.trigger_values).map(([name, value]) => <div className="port-row" key={name}><span className="port-row-name">{name}</span><pre className="port-row-value">{prettyValue(value)}</pre></div>)}
@@ -80,10 +81,10 @@ function Approval({ invocation, snapshot, sending, guide, onAnswer, onConfigure 
   </div>;
 }
 
-function ResponseFields({ invocation, snapshot, sending, guide, onAnswer }: {
-  invocation: PendingInvocation; snapshot: DiagramSnapshot; sending: boolean; guide: ResponseGuide; onAnswer: Answer;
+function ResponseFields({ invocation, snapshot, sending, copy, onAnswer }: {
+  invocation: PendingInvocation; snapshot: DiagramSnapshot; sending: boolean; copy: ReturnType<typeof responseGuide>; onAnswer: Answer;
 }) {
-  const copy = responseGuide(invocation, guide);
+  const formId = useId();
   const alternatives = exclusiveOutputs(invocation);
   const [selected, setSelected] = useState(alternatives?.find(p => p !== copy.blocked) || "");
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -91,6 +92,7 @@ function ResponseFields({ invocation, snapshot, sending, guide, onAnswer }: {
   const [error, setError] = useState("");
   const [submitted, setSubmitted] = useState(false);
   const effects = Object.entries(invocation.allowed_effects).filter(([port]) => !alternatives || port === selected);
+  const fieldQuestion = !alternatives && effects.length === 1 ? copy.question : "";
   const bad: string[] = [];
   const values: Record<string, unknown> = {};
   for (const [port, type] of effects) {
@@ -117,13 +119,35 @@ function ResponseFields({ invocation, snapshot, sending, guide, onAnswer }: {
     {alternatives ? <fieldset className="port-outcomes"><legend>What are you submitting?</legend>{alternatives.map(port => <label key={port}>
       <input type="radio" name={`outcome-${invocation.task_id}`} value={port} checked={selected === port} disabled={sending || submitted} onChange={() => { setSelected(port); setError(""); }} />{copy.outcomes[port]?.label || fieldLabel(port)}
     </label>)}</fieldset> : null}
-    {effects.map(([port, type]) => <label className={`port-field${bad.includes(port) ? " invalid" : ""}`} key={port}>
-      <span className="port-field-name">{copy.outcomes[port]?.label || fieldLabel(port)}</span>
-      <span className="port-field-help">{copy.outcomes[port]?.help || (type === "signal" ? "Check to send this signal." : `Enter the requested ${type === "string" ? "text" : type} value.`)}</span>
-      {type === "signal" ? <input type="checkbox" checked={!!signals[port]} onChange={e => setSignals(v => ({ ...v, [port]: e.target.checked }))} disabled={sending || submitted} /> : <textarea rows={3} value={draft[port] ?? ""} disabled={sending || submitted} onChange={e => { setDraft(v => ({ ...v, [port]: e.target.value })); setError(""); }} aria-invalid={bad.includes(port) || undefined} placeholder="Enter your response…" />}
-      {bad.includes(port) ? <span className="port-field-problem" role="alert">{copy.outcomes[port]?.format === "json" ? "Enter valid JSON." : `Enter a valid ${type} value.`}</span> : null}
-    </label>)}
-    <p className="response-next">{copy.next}</p>
+    {effects.map(([port, type]) => {
+      const numeric = type === "int" || type === "float";
+      const outcome = copy.outcomes[port];
+      const label = outcome?.label || fieldLabel(port);
+      const help = outcome?.help || (numeric ? "" : type === "signal" ? "Check to send this signal." : `Enter the requested ${type === "string" ? "text" : type} value.`);
+      const invalid = bad.includes(port);
+      const id = `${formId}-${port}`;
+      const valueProps = {
+        value: draft[port] ?? "",
+        disabled: sending || submitted,
+        "aria-label": fieldQuestion || label,
+        "aria-describedby": [help && `${id}-help`, invalid && `${id}-error`].filter(Boolean).join(" ") || undefined,
+        "aria-invalid": invalid || undefined,
+        onChange(event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
+          const value = event.target.value;
+          setDraft(current => ({ ...current, [port]: value }));
+          setError("");
+        },
+      };
+      return <label className={`port-field${invalid ? " invalid" : ""}`} key={port}>
+        {(!fieldQuestion || type === "signal" || outcome?.label) && <span className="port-field-name">{label}</span>}
+        {help && <span id={`${id}-help`} className="port-field-help">{help}</span>}
+        {type === "signal" ? <input type="checkbox" checked={!!signals[port]} onChange={e => setSignals(v => ({ ...v, [port]: e.target.checked }))} disabled={sending || submitted} />
+          : numeric ? <input {...valueProps} inputMode={type === "int" ? "numeric" : "decimal"} placeholder={type === "int" ? "Whole number" : "Number"} />
+          : <textarea {...valueProps} rows={3} placeholder="Enter your response…" />}
+        {invalid && <span id={`${id}-error`} className="port-field-problem" role="alert">{outcome?.format === "json" ? "Enter valid JSON." : type === "int" ? "Enter a whole number." : type === "float" ? "Enter a number." : `Enter a valid ${type} value.`}</span>}
+      </label>;
+    })}
+    {copy.next && <p className="response-next">{copy.next}</p>}
     {error ? <p role="alert" className="port-field-problem">{error}</p> : null}
     <button className="primary-button" type="submit" disabled={sending || submitted || !valid}>{sending ? "Submitting…" : button}</button>
   </form>;

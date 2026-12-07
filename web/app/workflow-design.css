@@ -495,6 +495,8 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .step-response .port-field-problem { color: #a02d3c; }
 .step-response .port-waiting-prompt { color: var(--muted); }
 .step-response .port-waiting { margin: 0; }
+.step-response .port-field input[inputmode] { min-width: 0; padding: 9px 10px; border-color: var(--line); background: var(--bg); color: var(--text); font: inherit; }
+.step-response .port-field.invalid input[inputmode] { border-color: #a02d3c; }
 .step-response .port-field textarea { min-height: 80px; }
 .approval-response, .revision-feedback { display: grid; gap: 12px; min-width: 0; }
 .approval-response h4 { margin: 0; font-size: .8125rem; font-weight: 650; }

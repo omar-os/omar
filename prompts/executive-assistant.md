@@ -206,7 +206,14 @@ Choose the interaction explicitly:
   terminal blocker report for a revision path. Other output shapes need a
   manual guide until an explicit decision binding is supported.
 - `input`: ask for specific missing information, with `outcomes` keyed by qualified
-  output name and containing `label`, `help`, and optional `format: "json"`.
+  output name and containing `label`, `help`, and optional `format: "json"`. Start
+  the Web task prompt with the exact question the person should see and use it
+  as the guide title. Name the workflow's item, unit, and relevant time frame.
+  Distinguish an observation (“How many notebooks are on the shelf right now?”)
+  from a preference (“How many notebooks would you like on the shelf after
+  restocking?”). When both are needed, make each question clear on its own.
+  Follow the question with any actual format or range. Label sample values as
+  examples and leave the answer empty for the person to choose.
 - `manual`: work a person must actually perform. Include `instructions` (short
   ordered actions), `outcomes` describing the expected result, and `next` stating
   where submission goes. Do not ask a person to repeat automated work.

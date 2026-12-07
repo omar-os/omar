@@ -9,8 +9,9 @@ import { taskCopy } from "./lib/task-copy";
 import { WorkflowIcon } from "./workflow-icon";
 
 /** Details come from the compiled topology, never from prototype sample data. */
-export function StepInspector({ component, snapshot, source, editable, readOnly = false, children, onApply, onClose, onEdit, onAsk }: {
+export function StepInspector({ component, snapshot, source, editable, readOnly = false, children, onApply, onClose, onEdit, onAsk, responseTitle }: {
   children?: ReactNode;
+  responseTitle?: string;
   source: string;
   editable: boolean;
   /** Details only: nothing here may lead to a change. */
@@ -36,7 +37,7 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
   return (
     <aside className={`step-inspector${children ? " has-response" : ""}${expanded ? " expanded" : ""}`} aria-label="Step details">
       <header><span className="inspector-type">{reaction ? "TASK" : timer ? "TIMER" : port?.kind === "action" ? "ACTION" : "CONNECTION"}</span><div className="step-inspector-actions">{children ? <button type="button" aria-label={expanded ? "Collapse step" : "Expand step"} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><WorkflowIcon name={expanded ? "chevron" : "plus"} size={16} /></button> : null}<button type="button" aria-label="Close step details" onClick={onClose}><WorkflowIcon name="close" size={16} /></button></div></header>
-      <h3>{name}</h3>
+      <h3>{responseTitle || name}</h3>
       {children ? null : <p className="inspector-description">{copy?.description ?? component}</p>}
       {children}
       {reaction ? <details className="step-configuration" open={children ? undefined : true}><summary>Step configuration</summary>

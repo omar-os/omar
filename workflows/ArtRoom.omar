@@ -1,0 +1,20 @@
+team Supplies[clerk : Web] {
+    timer start(1ms, 0)
+    action counted : int
+    action ask_target : int
+    action wanted : int
+    state on_shelf : int = 0
+    output to_buy : int
+    task clerk(start) -> counted
+    "How many glue sticks are currently on the shelf?"
+    reaction(counted) -> ask_target {=
+        self.on_shelf = counted.unwrap();
+        ask_target = Some(self.on_shelf);
+    =}
+    task clerk(ask_target) -> wanted
+    "What should the total number of glue sticks be after restocking?"
+    reaction(wanted) -> to_buy {=
+        to_buy = Some((wanted.unwrap() - self.on_shelf).max(0));
+    =}
+}
+main ArtRoom { supply = Supplies() }

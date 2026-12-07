@@ -46,6 +46,27 @@ test('setup links only accept credential-free HTTPS navigation', () => {
   assert.equal(guideForFiles({'omar.response.json':JSON.stringify({steps:{s:{kind:'setup',setupUrl:'https://example.com/setup'}}})}).s.setupUrl, 'https://example.com/setup');
 });
 
+test('a single input uses the authored question and keeps the answer guidance', () => {
+  const count = {...invocation, allowed_effects:{'order.count':'int'}, contract:'order.count'};
+  for (const question of ['How many notebooks are on the shelf right now?', 'How many notebooks would you like after restocking?']) {
+    const details = 'Enter the number of individual notebooks. Include opened packs.';
+    const request = {...count, prompt: question + '\n' + details};
+    const copy = responseGuide(request);
+    assert.equal(copy.kind, 'input');
+    assert.equal(copy.title, question);
+    assert.equal(copy.summary, details);
+    assert.equal(copy.required, '');
+    assert.equal(copy.showFullInstructions, false);
+    assert.equal(responseGuide(request, {kind:'input', title:'Provide quantity'}).title, question);
+    assert.equal(responseGuide(request, {kind:'input', summary:'Count each notebook once.'}).showFullInstructions, true);
+    for (const kind of ['manual', 'setup', 'approval']) {
+      assert.equal(responseGuide(request, {kind}).question, '');
+    }
+  }
+  assert.equal(responseGuide({...count, prompt:'Read the inventory. Is it up to date?'}).kind, 'manual');
+  assert.equal(responseGuide({...count, prompt:'Count the supplies.'}, {kind:'input', title:'How many did you count?'}).question, 'How many did you count?');
+});
+
 test('approval returns exactly the artifact for this invocation and requires two valid decision outputs', async () => {
   const {approvalFor} = await import('../app/lib/response-guide.ts');
   const request = {...invocation, contract:'( review.approved | review.changes )', allowed_effects:{'review.approved':'string','review.changes':'string'}, trigger_values:{'review.draft':'Original artifact'}};
