@@ -117,6 +117,7 @@ test("the client accepts every run status the daemon can send", async () => {
   // A stop is an ending; asking for one is not.
   assert.ok(isRunFinished("stopped"), "a stopped run has ended");
   assert.ok(!isRunFinished("stopping"), "a stopping run has not ended yet");
+  assert.ok(isRunFinished("hard_stopped"), "a hard-stopped run has ended");
 });
 
 test("run admission accepts a program and reports where to observe it", async () => {
@@ -373,5 +374,32 @@ test("an agent attempt lands on the agent it names and no other", () => {
   assert.deepEqual(grown.agents[0].attempts.map((item) => item.outcome), ["open", "completed"]);
   for (const [index, other] of others.entries()) {
     assert.equal(next.agents[index + 1], other);
+  }
+});
+
+test("a hard stop leaves the abandoned reaction idle, not completed", () => {
+  const [first, ...others] = golden.reactions;
+  const base = { ...golden, status: "running", reactions: [{ ...first, status: "running", invocation_id: "7" }, ...others] };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag: null,
+    kind: "run_hard_stopped", payload: { outputs: {} },
+  });
+  assert.equal(next.status, "hard_stopped");
+  assert.equal(next.reactions[0].status, "idle");
+  assert.equal(next.reactions[0].invocation_id, null);
+});
+
+test("a tag's port values land on the picture without a refetch", () => {
+  const [port, ...others] = golden.ports;
+  const base = { ...golden, timers: [] };
+  const tag = { timestamp: 7, microstep: 0 };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag,
+    kind: "tag_advanced", payload: { ports: { [port.name]: "fresh" }, lag: 0 },
+  });
+  assert.equal(next.ports[0].value, "fresh");
+  assert.deepEqual(next.ports[0].last_tag, tag);
+  for (const [index, other] of others.entries()) {
+    if (other.name !== port.name) assert.equal(next.ports[index + 1], other);
   }
 });

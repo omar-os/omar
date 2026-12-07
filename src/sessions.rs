@@ -1153,6 +1153,12 @@ fn handle_operation(
             target.id,
             operation["run"].as_str().context("run id required")?,
         ),
+        // Its own op, not a flag on "stop": a daemon that predates it refuses
+        // it, where it would ignore a flag and stop gracefully instead.
+        "hard_stop" => server.session_hard_stop(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
+        ),
         "pause" => server.session_pause(
             target.id,
             operation["run"].as_str().context("run id required")?,
@@ -1812,8 +1818,9 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                     return Ok(());
                 }
                 let state=rpc(&s,json!({"op":"status","ea":ea,"run":run["run_id"]}),Duration::from_secs(5))?;
-                match state["status"].as_str() {
-                    Some("completed"|"stopped"|"failed"|"paused") => break state,
+                // Any ending, hard_stopped included, not a list that drifts.
+                match serde_json::from_value::<crate::serve::RunStatus>(state["status"].clone()) {
+                    Ok(status) if !status.is_active() => break state,
                     _ => std::thread::sleep(Duration::from_millis(200)),
                 }
             };
@@ -1841,7 +1848,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             rpc(&s, json!({"op":"memory","ea":ea_selector(cli),"key":key,"request":request}), Duration::from_secs(10)))) ,
         Some(Commands::Runs { all_eas }) => target(cli).and_then(|s|rpc(&s,json!({"op":"runs","ea":ea_selector(cli),"all_eas":all_eas}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Status { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"status","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
-        Some(Commands::Stop { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"stop","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
+        Some(Commands::Stop { deployment, hard }) => target(cli).and_then(|s|rpc(&s,json!({"op":if *hard {"hard_stop"} else {"stop"},"ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;
