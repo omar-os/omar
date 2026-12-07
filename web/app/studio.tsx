@@ -929,7 +929,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           // A live run's observer refetches its snapshot itself; a parked one has none.
           if (cached && parkedRun) {
             void fetchSnapshot().then((next) => {
-              if (next && connected && currentRevision === revision && runRef.current?.run_id === runId) setSnapshot(next);
+              if (next && connected && currentRevision === revision && runRef.current?.run_id === runId && runRef.current?.status === "paused") setSnapshot(next);
             });
           }
           setAssistantBusy(conversation.busy);

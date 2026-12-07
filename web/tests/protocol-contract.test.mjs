@@ -375,3 +375,18 @@ test("an agent attempt lands on the agent it names and no other", () => {
     assert.equal(next.agents[index + 1], other);
   }
 });
+
+test("a tag's port values land on the picture without a refetch", () => {
+  const [port, ...others] = golden.ports;
+  const base = { ...golden, timers: [] };
+  const tag = { timestamp: 7, microstep: 0 };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag,
+    kind: "tag_advanced", payload: { ports: { [port.name]: "fresh" }, lag: 0 },
+  });
+  assert.equal(next.ports[0].value, "fresh");
+  assert.deepEqual(next.ports[0].last_tag, tag);
+  for (const [index, other] of others.entries()) {
+    if (other.name !== port.name) assert.equal(next.ports[index + 1], other);
+  }
+});
