@@ -49,11 +49,12 @@ qualified   = identifier, ".", identifier ;
 
 setup       = "setup", bash-block ;
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, string, [ check ], [ deadline ] ;
+              "->", effects, string, [ task-clauses ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
 code-body   = "{=", [ "rust" ], rust, "=}" ;
 bash-block  = "{=bash", bash, "=}" ;
+task-clauses = check, [ deadline ] | deadline, [ check ] ;
 deadline    = "within", "(", duration, ")", [ code-body ] ;
 check       = "check", bash-block ;
 delay       = duration | "0" ;
@@ -464,9 +465,9 @@ stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-`within` follows the prompt or body (and a task's `check`), and a deadline
-handler may follow it, as in Lingua Franca, where the deadline is a reaction's
-last clause:
+`within` follows the prompt or body, and a deadline handler may follow it, as
+in Lingua Franca, where the deadline is a reaction's last clause. On a task,
+`within` and `check` may come in either order:
 
 ```
 task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
@@ -500,8 +501,9 @@ Without a handler, what expiry does is read off the effect contract:
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
 
-A task may have `check {=bash … =}` after its prompt, before any `within`: a
-bash script its completion must pass (§4.2), bounded by that deadline. A script
+A task may have `check {=bash … =}` after its prompt, before or after its
+`within`, each at most once: a bash script its completion must pass (§4.2),
+bounded by that deadline wherever it is written. A script
 must not be empty, and a code reaction has no completion to check, so it takes
 none. `check` stays an ordinary port name; only a block after it makes the
 clause.

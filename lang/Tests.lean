@@ -591,8 +591,8 @@ def testRejection (label : String) (source : String) (expected : String) : IO Un
       else throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
 
 /-- A task's check is the bash block `omar_complete` runs before accepting. It
-    follows the prompt, before the deadline that bounds it, and reaches the
-    bytecode in its own field. -/
+    follows the prompt, before or after the deadline that bounds it, and
+    reaches the bytecode in its own field. -/
 def testCheck : IO Unit := do
   let team (clauses : String) : String :=
     "team Desk[a : Codex] { input req : string output res : string
@@ -664,10 +664,23 @@ def testCheck : IO Unit := do
     "team Desk[a : Codex] { input req : string output res : string
        task a(req) -> res \"do it\" within(2h) {=bash true =} } main { d = Desk() }"
     "a deadline handler is Rust"
-  testRejection "check after the deadline"
+  -- The deadline bounds the check wherever it is written: either order
+  -- compiles to the same bytecode.
+  let ordered (clauses : String) :=
     "team Desk[a : Codex] { input req : string output res : string
-       task a(req) -> res \"do it\" within(2h) check {=bash true =} } main { d = Desk() }"
-    "goes before `within(...)`"
+       task a(req) -> res \"do it\" " ++ clauses ++ " } main { d = Desk() }"
+  match compileSource "Desk" (ordered "check {=bash true =} within(2h) {= res = None; =}"),
+      compileSource "Desk" (ordered "within(2h) {= res = None; =} check {=bash true =}") with
+  | .ok before, .ok after =>
+      assertEqual "check before or after the deadline" after before
+      assertEqual "both clauses kept"
+        (mentions after "\"check\": \"true\"" && mentions after "\"within\": 7200000000000") true
+  | .error message, _ | _, .error message =>
+      throw (IO.userError s!"check after the deadline: {message}")
+  testRejection "two checks"
+    (ordered "check {=bash true =} within(2h) {= =} check {=bash false =}") "more than one check"
+  testRejection "two deadlines"
+    (ordered "within(2h) {= =} check {=bash true =} within(1h) {= =}") "more than one `within(...)`"
   -- A check, then the deadline and its handler: all three kept.
   match lex "team Desk[a : Codex] { input req : string output res : string
       task a(req) -> res \"go\" check {=bash true =} within(1h) {= res = Some(String::new()); =} }

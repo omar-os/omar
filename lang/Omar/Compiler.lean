@@ -723,6 +723,26 @@ private def deadlineClause : Parser (Option Nat × Option String)
       | _ => pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
+/-- A task's `check {=bash ... =}` and `within(...)`, in either
+    order, each at most once. `check -> x` is still a connection from a port of
+    that name, so only a block makes it a clause. -/
+private partial def taskClauses (check : Option String) (deadline : Option Nat × Option String) :
+    Parser (Option String × (Option Nat × Option String))
+  | Token.word "check" :: Token.shell script :: tail =>
+      if check.isSome then throw "the task declares more than one check; combine the scripts in one"
+      else if script.trimAscii.isEmpty then throw "the task's check is empty"
+      else taskClauses (some script) deadline tail
+  | Token.word "check" :: Token.code _ :: _ =>
+      throw "a check runs bash: write `check {=bash ... =}`"
+  | Token.word "check" :: Token.text _ :: _ =>
+      throw "a check is a bash block, not a string: write `check {=bash ... =}`"
+  | tokens@(Token.word "within" :: _) =>
+      if deadline.1.isSome then throw "the task declares more than one `within(...)`"
+      else do
+        let (deadline, rest) ← deadlineClause tokens
+        taskClauses check deadline rest
+  | tokens => pure ((check, deadline), tokens)
+
 /-- `port`, or `instance.port` written as one dotted name. -/
 private def qualifiedTail (head : String) : Parser String
   | Token.sym "." :: rest => do
@@ -879,26 +899,10 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `check {=bash ... =}` follows the prompt. `check -> x` is still a
-      -- connection from a port of that name, so only a block makes it a clause.
-      let (check, rest) ← match rest with
-        | Token.word "check" :: Token.shell script :: tail =>
-            if script.trimAscii.isEmpty then
-              throw "the task's check is empty"
-            else
-              pure (some script, tail)
-        | Token.word "check" :: Token.code _ :: _ =>
-            throw "a check runs bash: write `check {=bash ... =}`"
-        | Token.word "check" :: Token.text _ :: _ =>
-            throw "a check is a bash block, not a string: write `check {=bash ... =}`"
-        | _ => pure (none, rest)
-      -- `within(30s)` comes last, as a Lingua Franca deadline follows its
-      -- reaction's body and other clauses, so a handler can follow it in turn.
-      -- It bounds the check too. Without a handler, expiry is read off the
-      -- contract.
-      let ((within, handler), rest) ← deadlineClause rest
-      if let Token.word "check" :: Token.shell _ :: _ := rest then
-        throw "`check {=bash ... =}` goes before `within(...)`: the deadline bounds the check"
+      -- `check` and `within(30s)` follow the prompt in either order; the
+      -- deadline bounds the check wherever it is written. Without a handler,
+      -- expiry is read off the contract.
+      let ((check, (within, handler)), rest) ← taskClauses none (none, none) rest
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
