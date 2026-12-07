@@ -387,6 +387,44 @@ fn hard_stop_escalates_a_pending_graceful_stop() {
     assert_hard_stopped(&harness, asked, Duration::from_secs(15));
 }
 
+/// `omar run --fg` watches until the run ends, and a hard stop from another
+/// client is an ending: it reports it and returns rather than wait forever.
+#[test]
+fn a_foreground_run_returns_when_another_client_hard_stops_it() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("tmux not installed; skipping");
+        return;
+    }
+    let harness = Harness::with_program(STUCK);
+    let mut foreground = harness
+        .omar()
+        .args(["--json", "run", "--fg", harness.program.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run omar run --fg");
+    harness.wait_for_status("running", Duration::from_secs(30));
+    wait_for_agents(&harness);
+    std::thread::sleep(Duration::from_secs(2));
+    omar_stop(&harness, true);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = foreground.try_wait().expect("poll omar run --fg") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = foreground.kill();
+            panic!("omar run --fg kept watching a hard-stopped run");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut foreground.stdout.take().unwrap(), &mut stdout).unwrap();
+    let state: Value = serde_json::from_str(&stdout).expect("terminal record");
+    assert_eq!(state["status"], "hard_stopped");
+}
+
 #[test]
 fn forced_shutdown_sweeps_a_running_topology() {
     if Command::new("tmux").arg("-V").output().is_err() {

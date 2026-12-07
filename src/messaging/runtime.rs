@@ -272,10 +272,10 @@ impl Runtime for OmarRuntime {
     async fn wait(&self, mut run: Run) -> Result<Run> {
         let conversation = run.conversation_id.clone();
         let target = self.target(conversation.as_deref())?;
-        while matches!(
-            run.status.as_str(),
-            "starting" | "running" | "stopping" | "pausing"
-        ) {
+        let status = |run: &Run| {
+            serde_json::from_value::<crate::serve::RunStatus>(Value::from(run.status.as_str()))
+        };
+        while status(&run).is_ok_and(crate::serve::RunStatus::is_active) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut url = reqwest::Url::parse(&format!("{}/v1/runs/", target.base))?;
             url.path_segments_mut()
@@ -290,13 +290,8 @@ impl Runtime for OmarRuntime {
             run = serde_json::from_value(target.call(&path, None).await?)?;
             run.conversation_id = conversation.clone();
         }
-        anyhow::ensure!(
-            matches!(
-                run.status.as_str(),
-                "completed" | "failed" | "stopped" | "paused"
-            ),
-            "Unknown run status"
-        );
+        // Every ending the runtime has, hard_stopped included.
+        anyhow::ensure!(status(&run).is_ok(), "Unknown run status");
         Ok(run)
     }
 }
@@ -361,6 +356,32 @@ mod conversation_tests {
             .unwrap()
             .starts_with("answer\nWorkflow proposal"));
         assert_eq!(conversation_reply(&history, 5), None);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    #[tokio::test]
+    async fn every_ending_is_known_and_none_is_polled() {
+        // Nothing listens there: an ending must not be polled again.
+        let runtime = OmarRuntime::new("http://127.0.0.1:9".into()).unwrap();
+        for ending in ["completed", "failed", "stopped", "paused", "hard_stopped"] {
+            let run = Run {
+                run_id: "r".into(),
+                status: ending.into(),
+                outputs: Default::default(),
+                conversation_id: None,
+            };
+            assert_eq!(runtime.wait(run).await.unwrap().status, ending);
+        }
+        let unknown = Run {
+            run_id: "r".into(),
+            status: "exploded".into(),
+            outputs: Default::default(),
+            conversation_id: None,
+        };
+        assert!(runtime.wait(unknown).await.is_err());
     }
 }
 

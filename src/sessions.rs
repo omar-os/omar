@@ -1818,8 +1818,9 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                     return Ok(());
                 }
                 let state=rpc(&s,json!({"op":"status","ea":ea,"run":run["run_id"]}),Duration::from_secs(5))?;
-                match state["status"].as_str() {
-                    Some("completed"|"stopped"|"failed"|"paused") => break state,
+                // Any ending, hard_stopped included, not a list that drifts.
+                match serde_json::from_value::<crate::serve::RunStatus>(state["status"].clone()) {
+                    Ok(status) if !status.is_active() => break state,
                     _ => std::thread::sleep(Duration::from_millis(200)),
                 }
             };

@@ -3515,6 +3515,9 @@ fn state_writes_stay_in_instance(
 struct DispatchExecutor<'a, E: ReactionExecutor> {
     state: &'a VmState,
     code: Option<crate::reaction::Reactions>,
+    /// Set by an operator's hard stop: a topology-only request in flight is
+    /// abandoned and its process killed.
+    abort: Arc<AtomicBool>,
     agents: E,
     workspace_dirs: BTreeMap<String, (PathBuf, PathBuf)>,
 }
@@ -3610,6 +3613,7 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
                 deadline: invocation.within,
+                cancel: Some(&self.abort),
             });
             // Bounded by `within` like any agent, so its expiry means the same.
             let writes = match answer {
@@ -3831,6 +3835,7 @@ pub fn sandbox_worker() -> Result<()> {
         let executor = DispatchExecutor {
             state: &init.state,
             code,
+            abort: Arc::default(),
             workspace_dirs: BTreeMap::from([(
                 init.workspace.instance.clone(),
                 (worktree.clone(), init.workspace.temp(&init.root)),
@@ -4003,6 +4008,20 @@ fn fail_deployment(
     }
     let _ = deploy::clear_stop(dir);
     let _ = deploy::clear_hard_stop(dir);
+}
+
+/// A hard stop already killed the scoped workers, so one it could not see
+/// gone does not turn the operator's stop into a failure. It is still
+/// returned as unconfirmed: something may be writing, so the workspaces must
+/// not be finalized.
+fn excuse_cut_cleanup(outcome: &Result<LoopEnd>, cleanup: Result<()>) -> (Result<()>, Vec<String>) {
+    match (outcome, cleanup) {
+        (Ok(LoopEnd::Cut { .. }), Err(error)) => {
+            eprintln!("warning: after a hard stop: {error:#}");
+            (Ok(()), vec![format!("{error:#}")])
+        }
+        (_, cleanup) => (cleanup, Vec::new()),
+    }
 }
 
 /// The run's checkpoint controller: physical-time scheduling, each team
@@ -4464,9 +4483,10 @@ fn launch(
             bail!("deployment '{}' has an unconfirmed crashed run; use --replace to clean it up first", state.team);
         }
     }
-    // A stop left over from an earlier run must not end this one.
+    // A stop left over from an earlier run must not end this one. A hard stop
+    // is not cleared here: the daemon clears a stale one before it admits the
+    // run, so one found now was asked of this run while it was starting.
     deploy::clear_stop(&runtime_dir)?;
-    deploy::clear_hard_stop(&runtime_dir)?;
     let obsolete_invocations = runtime_dir.join("invocations");
     if obsolete_invocations.exists() {
         fs::remove_dir_all(&obsolete_invocations)?;
@@ -4673,9 +4693,10 @@ fn launch(
             });
         }
     }
-    // Set once a hard stop has abandoned the tag in flight: a code body still
-    // running is killed instead of waited for.
-    let abort = Arc::new(AtomicBool::new(false));
+    // Set once a hard stop has abandoned the tag in flight: a code body or
+    // topology-only request still running is killed instead of waited for,
+    // and no worker is started after it.
+    let abort = launcher.abort.clone();
     let executor = DispatchExecutor {
         workspace_dirs: workspaces
             .iter()
@@ -4688,6 +4709,7 @@ fn launch(
             .collect(),
         state: &state,
         code: reactions.map(|code| code.with_abort(abort.clone())),
+        abort: abort.clone(),
         agents: AgentReactionExecutor {
             client,
             team: state.team.clone(),
@@ -4764,8 +4786,10 @@ fn launch(
                             let _ = guard.save(&dir);
                         }
                     }
+                    // No worker starts from here on. The panes are captured
+                    // and killed before the waits are woken: a woken scoped
+                    // worker's own cleanup would kill its session uncaptured.
                     abort.store(true, Ordering::Release);
-                    registry.abort();
                     let sessions = record
                         .lock()
                         .map(|guard| guard.sessions.clone())
@@ -4773,6 +4797,7 @@ fn launch(
                     for failure in cleanup_recorded_sessions(&record, &sessions, &dir) {
                         eprintln!("warning: hard stop could not kill a session: {failure}");
                     }
+                    registry.abort();
                     return;
                 }
                 let request = match deploy::pending_request(&dir) {
@@ -4825,17 +4850,24 @@ fn launch(
         .scoped
         .as_ref()
         .map_or(Ok(()), ScopedWorkers::close_all);
-    // A hard stop already killed those workers; one it could not see gone is
-    // reported, and does not turn the operator's stop into a failure.
-    let cleanup = match (&outcome, cleanup) {
-        (Ok(LoopEnd::Cut { .. }), Err(error)) => {
-            eprintln!("warning: after a hard stop: {error:#}");
-            Ok(())
-        }
-        (_, cleanup) => cleanup,
-    };
+    let (cleanup, unconfirmed) = excuse_cut_cleanup(&outcome, cleanup);
     watcher_shutdown.store(true, Ordering::Release);
     let _ = watcher.join();
+    // A hard stop that landed while a pause was being captured outranks it:
+    // the watcher may already have killed the agents and marked the record
+    // stopping, so the run ends cut, between tags, not paused.
+    let outcome = match outcome {
+        Ok(LoopEnd::Paused(paused)) if deploy::hard_stop_requested(&runtime_dir) => {
+            Ok(LoopEnd::Cut {
+                settled: Settled {
+                    outputs: paused.outputs,
+                    state_vars: paused.state_vars,
+                },
+                at: None,
+            })
+        }
+        outcome => outcome,
+    };
     let end = match outcome.and_then(|end| cleanup.map(|()| end)) {
         Ok(end) => end,
         Err(error) => {
@@ -4891,8 +4923,9 @@ fn launch(
             guard.save(&runtime_dir)?;
             id
         };
+        // A hard stop that arrives now is left for the daemon, which gives
+        // the paused run up rather than lose the request.
         deploy::clear_stop(&runtime_dir)?;
-        deploy::clear_hard_stop(&runtime_dir)?;
         observer.run_paused(&checkpoint_id);
         let next = paused
             .next_tag()
@@ -4933,10 +4966,12 @@ fn launch(
         fail_deployment(&record, &runtime_dir, &sessions, &error);
         return Err(error);
     }
-    let cleanup_failures = cleanup_recorded_sessions(&record, &sessions, &runtime_dir);
+    let mut cleanup_failures = cleanup_recorded_sessions(&record, &sessions, &runtime_dir);
     for failure in &cleanup_failures {
         eprintln!("warning: session not cleaned up: {failure}");
     }
+    // A scoped worker a hard stop could not see gone may still be writing.
+    cleanup_failures.extend(unconfirmed);
     {
         let mut guard = record
             .lock()
@@ -5053,6 +5088,9 @@ struct AgentLauncher {
     workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
     /// What every agent of a resumed run is told; empty for a fresh run.
     resumed: String,
+    /// Set by an operator's hard stop: no worker is started after it, and a
+    /// running body or topology-only request is abandoned.
+    abort: Arc<AtomicBool>,
 }
 
 impl AgentLauncher {
@@ -5100,6 +5138,7 @@ impl AgentLauncher {
                 })
                 .collect(),
             resumed,
+            abort: Arc::default(),
         }
     }
 
@@ -5113,6 +5152,11 @@ impl AgentLauncher {
         agent: &AgentState,
         attempt: Option<&manager::TopologyAttempt>,
     ) -> Result<String> {
+        // A hard stop's teardown may already have run, so a worker started
+        // now would outlive it.
+        if self.abort.load(Ordering::Acquire) {
+            bail!("agent '{name}' not started: the run was hard stopped");
+        }
         let session = self.client.session_for(name);
         let agent_dir = self.runtime_dir.join("agents").join(name);
         fs::create_dir_all(&agent_dir)?;
@@ -5172,6 +5216,12 @@ impl AgentLauncher {
             Some(backend),
             &environment,
         )?;
+        // Raced the hard stop's teardown: either it saw this session, or this
+        // sees the stop and kills it.
+        if self.abort.load(Ordering::Acquire) {
+            let _ = crate::backend::kill_worker(&self.client, &session, true);
+            bail!("agent '{name}' stopped as it started: the run was hard stopped");
+        }
         Ok(command)
     }
 
@@ -11267,6 +11317,7 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
+                abort: Arc::default(),
                 agents: Unused,
             }
             .invoke(spec);
@@ -11333,6 +11384,7 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
+                abort: Arc::default(),
                 agents: Unused,
             };
             run_event_loop(&state, BTreeMap::new(), &executor)
@@ -11481,6 +11533,7 @@ mod tests {
             workspace_dirs: BTreeMap::new(),
             state: &state,
             code: Some(code),
+            abort: Arc::default(),
             agents: Unused,
         }
         .invoke(spec);
@@ -11523,6 +11576,7 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
+                abort: Arc::default(),
                 agents: Unused,
             }
             .invoke(spec)
@@ -11716,6 +11770,7 @@ mod tests {
             token: String::new(),
             workspaces: BTreeMap::new(),
             resumed: String::new(),
+            abort: Arc::default(),
         };
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
             &state.team,
@@ -11768,6 +11823,42 @@ mod tests {
             .iter()
             .all(|record| record["cleanup_status"] == "unconfirmed"));
         workers.close_all().unwrap();
+
+        // After a hard stop, no replacement worker is started: a relaunch or
+        // a new window is refused before anything is spawned.
+        workers.launcher.abort.store(true, Ordering::Release);
+        let agent = &state.agents["t.coder"];
+        let refused = workers.launcher.launch("t.coder", agent, None).unwrap_err();
+        assert!(refused.to_string().contains("hard stopped"), "{refused:#}");
+    }
+
+    #[test]
+    fn a_hard_stop_keeps_an_unconfirmed_worker_stop_as_a_cleanup_failure() {
+        let cut = || {
+            Ok(LoopEnd::Cut {
+                settled: Settled {
+                    outputs: BTreeMap::new(),
+                    state_vars: BTreeMap::new(),
+                },
+                at: None,
+            })
+        };
+        // Not a failure of the run, but not a clean teardown either: the
+        // workspaces must not be finalized while the worker may be writing.
+        let (cleanup, unconfirmed) =
+            excuse_cut_cleanup(&cut(), Err(anyhow::anyhow!("worker still running")));
+        assert!(cleanup.is_ok());
+        assert_eq!(unconfirmed, vec!["worker still running".to_string()]);
+        let (cleanup, unconfirmed) = excuse_cut_cleanup(&cut(), Ok(()));
+        assert!(cleanup.is_ok() && unconfirmed.is_empty());
+        // Any other ending keeps it the error it is.
+        let completed = Ok(LoopEnd::Completed(Settled {
+            outputs: BTreeMap::new(),
+            state_vars: BTreeMap::new(),
+        }));
+        let (cleanup, unconfirmed) =
+            excuse_cut_cleanup(&completed, Err(anyhow::anyhow!("worker still running")));
+        assert!(cleanup.is_err() && unconfirmed.is_empty());
     }
 
     #[test]
