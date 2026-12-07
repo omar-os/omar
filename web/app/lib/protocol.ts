@@ -429,6 +429,11 @@ export function applyDiagramEvent(
         reactions: snapshot.reactions.map((reaction) =>
           reaction.status === "idle" ? reaction : { ...reaction, status: "idle", invocation_id: null },
         ),
+        // As serve applies it: refetches are throttled, so the picture must
+        // not wait on one for the values a tag carries.
+        ports: snapshot.ports.map((port) =>
+          port.name in fired ? { ...port, value: fired[port.name], last_tag: event.tag } : port,
+        ),
         timers: snapshot.timers.map((timer) =>
           timer.name in fired ? { ...timer, last_tag: event.tag } : timer,
         ),
