@@ -388,3 +388,18 @@ test("a hard stop leaves the abandoned reaction idle, not completed", () => {
   assert.equal(next.reactions[0].status, "idle");
   assert.equal(next.reactions[0].invocation_id, null);
 });
+
+test("a tag's port values land on the picture without a refetch", () => {
+  const [port, ...others] = golden.ports;
+  const base = { ...golden, timers: [] };
+  const tag = { timestamp: 7, microstep: 0 };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag,
+    kind: "tag_advanced", payload: { ports: { [port.name]: "fresh" }, lag: 0 },
+  });
+  assert.equal(next.ports[0].value, "fresh");
+  assert.deepEqual(next.ports[0].last_tag, tag);
+  for (const [index, other] of others.entries()) {
+    if (other.name !== port.name) assert.equal(next.ports[index + 1], other);
+  }
+});
