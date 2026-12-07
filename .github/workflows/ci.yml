@@ -580,13 +580,14 @@ jobs:
                       ), (path, keys)
                   if instruction["op"] == "install_reaction":
                       # `within` is a deadline the reaction set for itself, and
-                      # is absent when it set none. `body` carries a code
-                      # reaction's Rust, and is absent for a prompt.
+                      # is absent when it set none; its handler always follows
+                      # it. `body` carries a code reaction's Rust, and is
+                      # absent for a prompt.
                       assert keys in (
                           reaction_order,
-                          reaction_order + ["within"],
+                          reaction_order + ["within", "deadline_handler"],
                           reaction_order + ["body"],
-                          reaction_order + ["body", "within"],
+                          reaction_order + ["body", "within", "deadline_handler"],
                       ), (path, keys)
                   # A program picks its own backends; what CI pins is that the
                   # bytecode spawns the one its source asked for. Instantiating
