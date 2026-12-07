@@ -263,6 +263,9 @@ pub enum RunStatus {
     Pausing,
     Paused,
     Failed,
+    /// Ended by an operator's hard stop, mid-tag if need be: the tag in
+    /// flight was abandoned and its writes dropped.
+    HardStopped,
 }
 
 impl RunStatus {
@@ -718,6 +721,13 @@ impl Serve {
         );
         let (context, id) = &matches[0];
         let (status, value) = stop_run(context, id);
+        anyhow::ensure!(status < 400, "{}", value["error"]);
+        Ok(value)
+    }
+
+    pub(crate) fn session_hard_stop(&self, ea: EaId, selector: &str) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let (status, value) = hard_stop_run(&context, &id);
         anyhow::ensure!(status < 400, "{}", value["error"]);
         Ok(value)
     }
@@ -2163,6 +2173,18 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 } else {
                     resume_run(&context, &id)
                 }
+            }
+        }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/hard-stop") => {
+            let id = rest
+                .trim_start_matches("/v1/runs/")
+                .trim_end_matches("/hard-stop")
+                .to_string();
+            if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "body too large"}))
+            } else {
+                let _ = read_body(content_length)?;
+                hard_stop_run(&context, &id)
             }
         }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/stop") => {
@@ -3818,6 +3840,9 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         if let Some(active) = find_active_run(&runs, &state.team) {
             return (409, team_held_error(active));
         }
+        if let Err(error) = clear_stale_hard_stop(context, &state.team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
     }
     let backends: Vec<&str> = state.agents.values().map(|a| a.backend.as_str()).collect();
     let notes;
@@ -4361,17 +4386,30 @@ fn team_held_error(active: &RunRecord) -> Value {
     json!({ "error": error, "run_id": active.run_id })
 }
 
+/// Remove a hard stop left from an earlier run of `team`, before a new run
+/// (or a resume) of it is published. Called under the runs lock, with the
+/// team free: `hard_stop_run` writes under that lock and only for a run
+/// still holding the team, so whatever is on disk now belongs to no run that
+/// is still going, and a request for the new run can only come after it.
+/// The runner itself never clears one at start: one it finds was asked of it
+/// while it was starting.
+fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
+    crate::deploy::clear_hard_stop(&crate::deploy::dir_for(
+        &context.omar_dir,
+        context.ea_id,
+        team,
+    ))
+}
+
 /// Ask a run to stop at its next tag boundary.
 ///
 /// The same request `omar stop` makes: a control file the running loop reads
 /// between tags, so no invocation is cut mid-contract and teardown persists
 /// state, logs and outputs before the sessions go.
 ///
-/// Graceful only. `omar kill` exists for a runner that has stopped answering,
-/// and that case cannot arise here -- the runner is this daemon, so a request
-/// that reaches this function is served by the very process being asked to
-/// stop. A force path from the UI would be a harder action sitting one click
-/// from deploy, and it has nothing to fix that this does not.
+/// Graceful only. A run whose tag will never close -- an agent out of credits
+/// or hung mid-invocation -- never reaches that boundary; `hard_stop_run` is
+/// for that, and the UI puts it behind a confirmation.
 ///
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
@@ -4415,6 +4453,44 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             record.activity_at = activity_now();
             persist_run(context, record);
             (202, json!(record))
+        }
+        Some(record) => (200, json!(record)),
+        None => (404, json!({"error": "unknown run"})),
+    }
+}
+
+/// End a run now, without waiting for the tag in flight: `omar stop --hard`.
+///
+/// For a run a graceful stop cannot reach, because the tag in flight will
+/// never close. It escalates a pending stop or pause. The runner abandons
+/// every waiting invocation, kills running bodies and the agents' sessions
+/// (their panes kept as logs), drops the cut tag's port and state writes so
+/// the run ends as of its last completed tag, and records it `hard_stopped`.
+/// Files agents already wrote in their workspaces are not rolled back; they
+/// are kept or removed with the workspace as for any other ending.
+///
+/// 202 with the record marked stopping until the runner answers; a paused run
+/// has nothing in flight, so it is given up as `stop_run` gives it up.
+fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
+    // The request names no run, only the team's directory, so it is written
+    // under the runs lock while this run still holds the team: it cannot end
+    // and a later run of the team cannot be admitted in between, and a stale
+    // one is cleared at that admission (`clear_stale_hard_stop`).
+    let mut runs = context.runs.lock().expect("serve runs poisoned");
+    match runs.get_mut(id) {
+        Some(record) if record.status.is_active() => {
+            let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+            if let Err(error) = crate::deploy::request_hard_stop(&dir) {
+                return (500, json!({"error": format!("{error:#}")}));
+            }
+            record.status = RunStatus::Stopping;
+            record.activity_at = activity_now();
+            persist_run(context, record);
+            (202, json!(record))
+        }
+        Some(record) if record.status == RunStatus::Paused => {
+            drop(runs);
+            stop_run(context, id)
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
@@ -5011,6 +5087,10 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         let Some(record) = runs.get_mut(id) else {
             return (404, json!({"error": "unknown run"}));
         };
+        // See `clear_stale_hard_stop`.
+        if let Err(error) = clear_stale_hard_stop(context, &team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
         record.status = RunStatus::Starting;
         record.activity_at = activity_now();
         record.diagram_address = None;
@@ -5160,7 +5240,6 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
             let deployment = crate::deploy::DeploymentRecord::load(&dir).ok().flatten();
             let state = deployment.as_ref().map(|d| d.state);
             let parked = state == Some(crate::deploy::DeploymentState::Paused);
-            let unfinished = state.is_some_and(|state| !state.is_terminal());
             match record.status {
                 RunStatus::Failed | RunStatus::Completed => {
                     // Finished runs can still owe their assistant a result handoff.
@@ -5171,7 +5250,9 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
                     record.status = RunStatus::Paused;
                     record.finished_at = Some(now_unix());
                 }
-                status if status.is_active() && unfinished => {
+                // Unfinished, or ended (hard stopped, say) just before the
+                // daemon could record it: the deployment says how.
+                status if status.is_active() => {
                     let mut deployment = deployment?;
                     if deployment.started_at < record.started_at {
                         // The deployment predates this run: it never got as
@@ -5291,7 +5372,15 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
+                    topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
+                // A hard stop accepted after the runner settled on pausing:
+                // the run is given up, as one asked of a paused run is.
+                let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                    record.status = RunStatus::Stopped;
+                    let _ = crate::deploy::clear_hard_stop(&dir);
+                }
                 record.outputs = outcome.outputs;
                 record.state = outcome.state;
                 if let (topology::RunEnd::Paused, Some(diagram)) = (outcome.end, &outcome.diagram) {
@@ -5393,7 +5482,21 @@ fn recovered_status(
     match record.state {
         DeploymentState::Paused => (RunStatus::Paused, None),
         DeploymentState::Failed => (RunStatus::Failed, record.error.clone()),
-        DeploymentState::Cancelled => (RunStatus::Stopped, None),
+        DeploymentState::Cancelled => {
+            let hard = record
+                .history
+                .last()
+                .and_then(|event| event.detail.as_deref())
+                .is_some_and(|detail| detail.starts_with(topology::HARD_STOPPED));
+            (
+                if hard {
+                    RunStatus::HardStopped
+                } else {
+                    RunStatus::Stopped
+                },
+                None,
+            )
+        }
         DeploymentState::Terminated => {
             let stopped = record
                 .history
@@ -6805,6 +6908,79 @@ mod tests {
         // A second chat on the same EA does not offer the runs twice.
         assert!(request(resumed.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
         assert_eq!(resumed.session_runs(None).len(), 2);
+    }
+
+    /// A hard stop accepted while the runner settled on pausing is not lost
+    /// to the pause: the run is given up, as one asked of a paused run is.
+    #[test]
+    fn a_hard_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut running = record("Racer", RunStatus::Running);
+        running.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(running.run_id.clone(), running);
+        assert_eq!(hard_stop_run(context, "racer").0, 202);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        assert!(crate::deploy::hard_stop_requested(&dir));
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+        // A stale request is gone before the team's next run is published.
+        crate::deploy::request_hard_stop(&dir).unwrap();
+        clear_stale_hard_stop(context, "Racer").unwrap();
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// The daemon died after the runner recorded a hard stop and before the
+    /// run record said so: the deployment settles it on restart, rather than
+    /// the run vanishing.
+    #[test]
+    fn a_hard_stop_the_daemon_never_recorded_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let mut cut = record("Cut", RunStatus::Stopping);
+        cut.run_id = "cut".to_string();
+        persist_run(&server.context, &cut);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cut", BTreeMap::new());
+        deployment
+            .advance(crate::deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        deployment
+            .advance(crate::deploy::DeploymentState::Running, None)
+            .unwrap();
+        deployment
+            .advance(
+                crate::deploy::DeploymentState::Cancelled,
+                Some(&format!("{} at tag (0, 0)", topology::HARD_STOPPED)),
+            )
+            .unwrap();
+        let cut_dir = crate::deploy::dir_for(dir.path(), 0, "Cut");
+        fs::create_dir_all(&cut_dir).unwrap();
+        deployment.save(&cut_dir).unwrap();
+        drop(server);
+        let resumed = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let response = request(resumed.address(), "GET", "/v1/runs/cut", None);
+        assert!(
+            response.contains(" 200 ") && response.contains("\"status\":\"hard_stopped\""),
+            "{response}"
+        );
     }
 
     /// The file viewer sees one run's workspaces, not every workspace the

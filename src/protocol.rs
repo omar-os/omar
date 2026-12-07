@@ -93,6 +93,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 RunStatus::Pausing,
                 RunStatus::Paused,
                 RunStatus::Failed,
+                RunStatus::HardStopped,
             ],
         ),
         vocabulary(
@@ -115,6 +116,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 DiagramStatus::Completed,
                 DiagramStatus::Failed,
                 DiagramStatus::Paused,
+                DiagramStatus::HardStopped,
             ],
         ),
         vocabulary(
@@ -157,6 +159,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 DiagramEventKind::RunCompleted,
                 DiagramEventKind::RunFailed,
                 DiagramEventKind::RunPaused,
+                DiagramEventKind::RunHardStopped,
                 DiagramEventKind::RunCheckpointed,
                 DiagramEventKind::ClockStarted,
                 DiagramEventKind::AgentAttempt,
@@ -275,7 +278,7 @@ mod tests {
     fn the_values_are_spelled_the_way_serde_spells_them() {
         let generated = generate();
         assert!(generated.contains(
-            r#"export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed"] as const;"#
+            r#"export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed", "hard_stopped"] as const;"#
         ));
         assert!(
             generated.contains(r#"export const CHAT_ROLES = ["operator", "assistant"] as const;"#)
