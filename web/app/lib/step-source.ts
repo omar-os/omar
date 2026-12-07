@@ -60,6 +60,15 @@ function tokens(source: string): Token[] {
       if (depth) throw new Error("Unclosed comment");
       continue;
     }
+    // A bash block (a task's `check`) is read verbatim to its `=}`, as omarc
+    // reads it, and kept whole: a step edit never touches it.
+    if (/^\{=bash\s/.test(source.slice(i, i + 7))) {
+      const close = source.indexOf("=}", i + 6);
+      if (close < 0) throw new Error("Unclosed code block");
+      result.push({ text: source.slice(i, close + 2), start: i, end: close + 2, string: false });
+      i = close + 2;
+      continue;
+    }
     // Rust code has its own lexer. Leave these programs to the source editor.
     if (source.startsWith("{=", i)) throw new Error("Code reaction");
     const start = i;
