@@ -613,7 +613,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         if (connected && !isRunFinished(runRef.current?.status ?? record.status)) setSnapshot(next);
       }, SNAPSHOT_REFRESH_MS);
       refresh.request(true);
+      // What the run's web agents already wait on; events keep it current.
       const panel = coalesce(() => loadPanel(record.run_id, signal), SNAPSHOT_REFRESH_MS);
+      if (!readOnly) panel.request(true);
 
       /**
        * The stream is authoritative for *that* the run ended; serve is
@@ -764,13 +766,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           if (latest.error) setError(latest.error);
         } else if (latest.diagram_address) {
           observe(latest);
-          void loadPanel(latest.run_id);
         }
       } catch { /* daemon health reports connectivity */ }
     };
     const timer = setInterval(() => void poll(), 500);
     return () => { abort.abort(); clearInterval(timer); };
-  }, [run, serveUrl, observe, loadPanel, switchingChat]);
+  }, [run, serveUrl, observe, switchingChat]);
 
   // The conversation is owned by the runtime, not this component: the stream
   // replays history on connect, so a reload rejoins rather than starting over.
@@ -923,7 +924,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setTab("events");
             if (!isRunFinished(record.status) && record.diagram_address) {
               observe(record);
-              void loadPanel(record.run_id);
             }
           }
           // A live run's observer refetches its snapshot itself; a parked one has none.
@@ -963,7 +963,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       disconnectRef.current?.();
       disconnectRef.current = null;
     };
-  }, [agent, restoreConversation, observe, loadPanel, serveUrl, historyUrl, onSelect, draftStore]);
+  }, [agent, restoreConversation, observe, serveUrl, historyUrl, onSelect, draftStore]);
 
   async function confirmDesign(options: DeployOptions) {
     if (!design || !["review", "finished", "failed"].includes(phase)) return;
