@@ -239,6 +239,27 @@ export async function startFakeServe({
     if (
       request.method === "POST" &&
       url.pathname.startsWith("/v1/runs/") &&
+      url.pathname.endsWith("/hard-stop")
+    ) {
+      const id = url.pathname.slice("/v1/runs/".length, -"/hard-stop".length);
+      const entry = chat.runs.get(id);
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      if (!["starting", "running", "stopping", "pausing"].includes(entry.record.status)) {
+        return json(response, 200, entry.record);
+      }
+      // As on the daemon: answered `stopping`, then ended without waiting for
+      // the tag in flight.
+      entry.record.status = "stopping";
+      setTimeout(() => {
+        entry.record.status = "hard_stopped";
+        entry.record.finished_at = Math.floor(Date.now() / 1000);
+        publish(entry, "run_hard_stopped", { outputs: {} });
+      }, 100);
+      return json(response, 202, entry.record);
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname.startsWith("/v1/runs/") &&
       url.pathname.endsWith("/stop")
     ) {
       const id = url.pathname.slice("/v1/runs/".length, -"/stop".length);
