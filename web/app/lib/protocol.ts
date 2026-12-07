@@ -303,7 +303,13 @@ export type RunRequest = {
  * failure. It was missing here for as long as the daemon could answer it.
  */
 export function isRunFinished(status: RunStatus): boolean {
-  return status === "completed" || status === "stopped" || status === "paused" || status === "failed";
+  return (
+    status === "completed" ||
+    status === "stopped" ||
+    status === "hard_stopped" ||
+    status === "paused" ||
+    status === "failed"
+  );
 }
 
 export function assertRunRecord(value: unknown): RunRecord {
@@ -431,6 +437,11 @@ export function applyDiagramEvent(
         reactions: snapshot.reactions.map((reaction) =>
           reaction.status === "idle" ? reaction : { ...reaction, status: "idle", invocation_id: null },
         ),
+        // As serve applies it: refetches are throttled, so the picture must
+        // not wait on one for the values a tag carries.
+        ports: snapshot.ports.map((port) =>
+          port.name in fired ? { ...port, value: fired[port.name], last_tag: event.tag } : port,
+        ),
         timers: snapshot.timers.map((timer) =>
           timer.name in fired ? { ...timer, last_tag: event.tag } : timer,
         ),
@@ -478,6 +489,18 @@ export function applyDiagramEvent(
         reactions: snapshot.reactions.map((reaction) =>
           reaction.status === "running"
             ? { ...reaction, status: "completed", invocation_id: null }
+            : reaction,
+        ),
+      };
+    case "run_hard_stopped":
+      // An operator's hard stop abandoned whatever was running: it did not
+      // complete, so it goes back to idle as a failure's does.
+      return {
+        ...snapshot,
+        status: "hard_stopped",
+        reactions: snapshot.reactions.map((reaction) =>
+          reaction.status === "running"
+            ? { ...reaction, status: "idle", invocation_id: null }
             : reaction,
         ),
       };

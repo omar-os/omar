@@ -53,6 +53,8 @@ pub enum DiagramStatus {
     Failed,
     /// Checkpointed and parked; `omar resume` continues it.
     Paused,
+    /// Ended by an operator's hard stop; the tag in flight did not complete.
+    HardStopped,
 }
 
 /// The name serde puts on the wire for a unit variant.
@@ -79,6 +81,10 @@ pub enum DiagramEventKind {
     RunCompleted,
     RunFailed,
     RunPaused,
+    /// An operator's hard stop ended the run mid-tag: what was running was
+    /// abandoned, not completed. The payload's `outputs` are the last
+    /// completed tag's.
+    RunHardStopped,
     /// A checkpoint was published at the tag the event carries.
     RunCheckpointed,
     /// The run's clock started: the payload's `clock_origin` is the unix
@@ -445,6 +451,9 @@ pub trait TopologyObserver: Send + Sync {
     /// The run checkpointed and parked at a tag boundary; nothing more
     /// happens until a resume.
     fn run_paused(&self, _checkpoint: &str) {}
+    /// An operator's hard stop ended the run without waiting for the tag in
+    /// flight; `outputs` are as of the last tag that completed.
+    fn run_hard_stopped(&self, _outputs: &BTreeMap<String, Value>) {}
     /// The loop started its clock: `origin_unix_millis` is where logical
     /// time zero stands on the wall clock (a resume puts it in the past by
     /// the time already spent). Nothing fires before this.
@@ -677,6 +686,24 @@ impl TopologyObserver for DiagramPublisher {
             DiagramEventKind::RunFailed,
             DiagramStatus::Failed,
             json!({ "message": message }),
+        );
+    }
+
+    fn run_hard_stopped(&self, outputs: &BTreeMap<String, Value>) {
+        self.publish_with(
+            DiagramEventKind::RunHardStopped,
+            None,
+            json!({ "outputs": outputs }),
+            |snapshot| {
+                snapshot.status = DiagramStatus::HardStopped;
+                // Abandoned, so idle rather than claiming a result.
+                for item in &mut snapshot.reactions {
+                    if item.status == ReactionStatus::Running {
+                        item.status = ReactionStatus::Idle;
+                        item.invocation_id = None;
+                    }
+                }
+            },
         );
     }
 

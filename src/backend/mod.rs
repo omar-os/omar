@@ -249,6 +249,9 @@ pub struct TopologyInvocation<'a> {
     pub retries: u32,
     /// The agent's `model`, when its program named one.
     pub model: Option<&'a str>,
+    /// Set by an operator's hard stop: the request is abandoned, and what
+    /// the backend started for it is killed.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// A topology-only backend's answer when the invocation's `within` passed:

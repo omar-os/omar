@@ -908,7 +908,7 @@ test("a run's controls wait while the runtime is offline", async ({ page }) => {
   await actions.getByRole("button", { name: "Pause" }).click();
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(resume).toBeEnabled();
 
   const down = (route: import("@playwright/test").Route) => route.abort("connectionrefused");
@@ -942,14 +942,14 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   // button has to say it was heard.
   await expect(actions.getByRole("button", { name: "Pausing…" })).toBeDisabled();
   // A stop still outranks it, in case the capture never lands.
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
 
   // Parked: the picture stays, labelled paused, and what is left to offer is
   // to continue, or to give the run up (a paused run holds its team).
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
   await expect(resume).toBeVisible();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Pause" })).toHaveCount(0);
 
   // A reload finds the parked run as it was: its diagram server is gone,
@@ -984,7 +984,7 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   await resume.click();
   // Back to a live run, with its controls beside the open timeline.
   await expect(actions.getByRole("button", { name: "Pause" })).toBeEnabled();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Resume" })).toHaveCount(0);
 });
 
@@ -1160,6 +1160,31 @@ test("the file viewer shows the current run's instances only", async ({ page }) 
   await expect(viewer.getByRole("navigation", { name: "Workspace files" })).toContainText("notes.txt");
 });
 
+test("a run stuck mid-tag can be hard stopped, after a confirmation", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  await deploy(page);
+  const actions = page.getByRole("group", { name: "Run controls" });
+  const hard = actions.getByRole("button", { name: "Hard stop" });
+  await expect(hard).toBeEnabled();
+
+  // Destructive, so it asks; declining leaves the run alone.
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await hard.click();
+  await expect(page.locator(".run-stats")).toContainText("running");
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain("writes are dropped");
+    void dialog.accept();
+  });
+  await hard.click();
+  // An ending the operator asked for, not a failure.
+  await expect(page.locator(".run-stats")).toContainText("hard_stopped", { timeout: 5000 });
+  await expect(page.locator(".connection")).toContainText("finished", { timeout: 5000 });
+  await expect(page.locator(".connection-error")).toHaveCount(0);
+  await expect(hard).toHaveCount(0);
+});
+
 test("a run can be stopped from the panel that shows it", async ({ page }) => {
   // Until now the only way to end a run started from the UI was to leave the
   // UI and type `omar stop` in a terminal.
@@ -1170,12 +1195,12 @@ test("a run can be stopped from the panel that shows it", async ({ page }) => {
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("PROPOSED TOPOLOGY");
   // Stop belongs to the run's timeline, where a stop lands on a tag.
   const actions = page.getByRole("group", { name: "Run controls" });
-  await expect(actions.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
 
   await deploy(page);
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("WORKFLOW TOPOLOGY");
 
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(stop).toBeEnabled();
   await stop.click();
 

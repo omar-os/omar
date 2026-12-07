@@ -23,6 +23,23 @@ const PROGRAM: &str = r#"{
   ]
 }"#;
 
+/// The same team, but its agent never answers: `stub-ignore` has the stub
+/// play an agent stuck mid-invocation (out of credits, say), and the retry
+/// period is far longer than any test. Its first tag never closes, so a
+/// graceful stop never lands.
+const STUCK: &str = r#"{
+  "version": 1,
+  "team": "Pulse",
+  "instructions": [
+    {"op":"begin_plan","team":"Pulse"},
+    {"op":"spawn_agent","name":"w","backend":"stub"},
+    {"op":"declare_timer","name":"t","offset":0,"period":300000000},
+    {"op":"define_port","kind":"output","name":"beat","type":"string"},
+    {"op":"install_reaction","id":"reaction.0","agent":"w","triggers":["t"],"effects":["beat"],"contract":"beat","prompt":"Beat stub-ignore: 1000"},
+    {"op":"commit_plan"}
+  ]
+}"#;
+
 struct Harness {
     home: tempfile::TempDir,
     program: PathBuf,
@@ -32,9 +49,13 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_program(PROGRAM)
+    }
+
+    fn with_program(source: &str) -> Self {
         let home = tempfile::tempdir().expect("tempdir");
         let program = home.path().join("Pulse.omar");
-        std::fs::write(&program, PROGRAM).expect("write program");
+        std::fs::write(&program, source).expect("write program");
         // omarc is the Lean compiler, which a cargo test run does not build.
         // The program above is already bytecode, so a copy stands in.
         let omarc = home.path().join("omarc");
@@ -276,6 +297,132 @@ fn stop_terminates_gracefully_and_leaves_no_orphans() {
         "{}",
         String::from_utf8_lossy(&down.stderr)
     );
+}
+
+/// Start the stuck program and wait until its first invocation is in flight.
+fn start_stuck(harness: &Harness) {
+    harness.start_run();
+    harness.wait_for_status("running", Duration::from_secs(30));
+    wait_for_agents(harness);
+    // The tag at 0 fires at once; give its delivery a moment to land.
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+fn omar_stop(harness: &Harness, hard: bool) -> Value {
+    let mut cmd = harness.omar();
+    cmd.arg("stop");
+    if hard {
+        cmd.arg("--hard");
+    }
+    let output = cmd.arg(TEAM).output().expect("run omar stop");
+    assert!(
+        output.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("run record")
+}
+
+/// After a hard stop: the run ended as hard-stopped, cut at the tag it was
+/// stuck in, within `limit` of being asked, with its agents gone and their
+/// panes kept as logs.
+fn assert_hard_stopped(harness: &Harness, asked: Instant, limit: Duration) {
+    harness.wait_for_status("hard_stopped", limit);
+    assert!(
+        asked.elapsed() < limit,
+        "hard stop took {:?}",
+        asked.elapsed()
+    );
+    let record = harness.record();
+    assert!(record.contains("CANCELLED"), "{record}");
+    assert!(
+        record.contains("hard stopped by operator at tag (0, 0)"),
+        "{record}"
+    );
+    assert!(agent_sessions(harness).is_empty(), "orphan agent session");
+    let dir = harness.deployment_dir();
+    assert_dir_has(&dir, "outputs.json");
+    assert_dir_has(&dir.join("logs"), "w.txt");
+    assert!(
+        !dir.join("hard-stop.json").exists(),
+        "hard stop left behind"
+    );
+    // The cut tag's write never happened, so nothing was output.
+    let outputs: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(outputs, serde_json::json!({}));
+}
+
+#[test]
+fn hard_stop_ends_a_run_stuck_mid_tag_promptly() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("tmux not installed; skipping");
+        return;
+    }
+    let harness = Harness::with_program(STUCK);
+    start_stuck(&harness);
+    let asked = Instant::now();
+    let answered = omar_stop(&harness, true);
+    assert_eq!(answered["status"], "stopping");
+    assert_hard_stopped(&harness, asked, Duration::from_secs(15));
+    // The team is free again: a new run of it is admitted.
+    harness.start_run();
+}
+
+#[test]
+fn hard_stop_escalates_a_pending_graceful_stop() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("tmux not installed; skipping");
+        return;
+    }
+    let harness = Harness::with_program(STUCK);
+    start_stuck(&harness);
+    assert_eq!(omar_stop(&harness, false)["status"], "stopping");
+    // The graceful stop waits for a tag that will never close.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(harness.status()["status"], "stopping");
+    assert!(harness.record().contains("STOPPING"));
+    let asked = Instant::now();
+    omar_stop(&harness, true);
+    assert_hard_stopped(&harness, asked, Duration::from_secs(15));
+}
+
+/// `omar run --fg` watches until the run ends, and a hard stop from another
+/// client is an ending: it reports it and returns rather than wait forever.
+#[test]
+fn a_foreground_run_returns_when_another_client_hard_stops_it() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("tmux not installed; skipping");
+        return;
+    }
+    let harness = Harness::with_program(STUCK);
+    let mut foreground = harness
+        .omar()
+        .args(["--json", "run", "--fg", harness.program.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run omar run --fg");
+    harness.wait_for_status("running", Duration::from_secs(30));
+    wait_for_agents(&harness);
+    std::thread::sleep(Duration::from_secs(2));
+    omar_stop(&harness, true);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = foreground.try_wait().expect("poll omar run --fg") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = foreground.kill();
+            panic!("omar run --fg kept watching a hard-stopped run");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut foreground.stdout.take().unwrap(), &mut stdout).unwrap();
+    let state: Value = serde_json::from_str(&stdout).expect("terminal record");
+    assert_eq!(state["status"], "hard_stopped");
 }
 
 #[test]
