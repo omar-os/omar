@@ -58,6 +58,10 @@ export async function startFakeServe({
   webFailure = /** @type {string | null} */ (null),
   /** Also serve a view-only port over the same state, as `omar serve` can. */
   viewPort = /** @type {number | null} */ (null),
+  /** Extra reaction events a second, as a busy real run streams them. */
+  eventFlood = 0,
+  /** Hold each relayed diagram snapshot this long, as a flooded serve does. */
+  diagramDelayMs = 0,
 } = {}) {
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
@@ -86,7 +90,9 @@ export async function startFakeServe({
     if (request.method === "GET" && relay) {
       const entry = runs.get(decodeURIComponent(relay[1]));
       if (!entry) return json(response, 404, { error: "unknown run" });
-      return relay[2] === "/v1/diagram" ? json(response, 200, entry.snapshot) : subscribe(response, entry);
+      if (relay[2] === "/v1/events") return subscribe(response, entry);
+      if (diagramDelayMs) await new Promise((resolve) => setTimeout(resolve, diagramDelayMs));
+      return json(response, 200, entry.snapshot);
     }
     if (request.method === "POST" && url.pathname === "/v1/programs/check") {
       return readBody(request).then((body) => checkProgram(body, response));
@@ -235,6 +241,27 @@ export async function startFakeServe({
       publish(entry, "run_started", {});
       startClock(entry);
       return json(response, 200, entry.record);
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname.startsWith("/v1/runs/") &&
+      url.pathname.endsWith("/hard-stop")
+    ) {
+      const id = url.pathname.slice("/v1/runs/".length, -"/hard-stop".length);
+      const entry = chat.runs.get(id);
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      if (!["starting", "running", "stopping", "pausing"].includes(entry.record.status)) {
+        return json(response, 200, entry.record);
+      }
+      // As on the daemon: answered `stopping`, then ended without waiting for
+      // the tag in flight.
+      entry.record.status = "stopping";
+      setTimeout(() => {
+        entry.record.status = "hard_stopped";
+        entry.record.finished_at = Math.floor(Date.now() / 1000);
+        publish(entry, "run_hard_stopped", { outputs: {} });
+      }, 100);
+      return json(response, 202, entry.record);
     }
     if (
       request.method === "POST" &&
@@ -1076,6 +1103,20 @@ export async function startFakeServe({
   /** Walk the captured topology the way a real run would. */
   async function driveRun(entry) {
     const wait = () => new Promise((resolve) => setTimeout(resolve, stepMs));
+    if (eventFlood) {
+      // Noise on the first reaction, ten batches a second, from the first
+      // subscriber until the run ends: however slowly the walk itself goes.
+      const [noisy] = entry.snapshot.reactions;
+      let started = false;
+      entry.flood = setInterval(() => {
+        if (["completed", "stopped", "failed"].includes(entry.record.status)) return clearInterval(entry.flood);
+        if (entry.record.status !== "running") return;
+        for (let i = 0; i < eventFlood / 10; i += 1) {
+          started = !started;
+          publish(entry, started ? "reaction_started" : "reaction_completed", { reaction: noisy.id }, entry.snapshot.current_tag ?? null);
+        }
+      }, 100);
+    }
     await wait();
     publish(entry, "run_started", {});
     // A sandboxed run's teams each come up in a sandbox named the way the
@@ -1087,7 +1128,6 @@ export async function startFakeServe({
       }
     }
     startClock(entry);
-
     // A pause lands at a tag boundary: nothing in flight, a checkpoint
     // announced, and the walk parked until a resume sets the run going.
     const boundary = async () => {
@@ -1182,6 +1222,7 @@ export async function startFakeServe({
       for (const client of terminals.clients) client.terminate();
       terminals.close();
       for (const entry of runs.values()) {
+        clearInterval(entry.flood);
         for (const subscriber of entry.subscribers) subscriber.end();
         entry.diagramServer.closeAllConnections();
         await new Promise((resolve) => entry.diagramServer.close(resolve));

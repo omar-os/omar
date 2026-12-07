@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -119,6 +120,7 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         deadline,
         retries,
         model: agent_model,
+        cancel,
     } = invocation;
     let mut decision = None;
     let mut evidence = None;
@@ -165,7 +167,7 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         "decision": {"type": "choice", "instructions": instructions, "criteria": criteria},
         "sufficient_context": {"type": "noul", "instructions": context_instructions}
     }});
-    let result = evaluate(&request, *deadline).and_then(|response| {
+    let result = evaluate(&request, *deadline, *cancel).and_then(|response| {
         let choice = validate(&response, &options, &model).map_err(|_| {
             Failure::new(
                 "invalid_response",
@@ -179,6 +181,8 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
         // The program's `within` passed: its handler or contract decides, not
         // the error policy, which is for the provider failing.
         Err(error) if error.kind == "deadline" => return Err(super::DeadlineExpired.into()),
+        // Abandoned by a hard stop: the run is ending, so nothing is deferred.
+        Err(error) if error.kind == "cancelled" => return Err(error.into()),
         Err(error)
             if *retries < crate::topology::MAX_TASK_RETRIES
                 && matches!(error.kind, "transport" | "service") =>
@@ -206,8 +210,20 @@ fn invoke(invocation: &TopologyInvocation<'_>) -> Result<BTreeMap<String, Value>
     Ok(writes)
 }
 
-fn evaluate(request: &Value, deadline: Option<Duration>) -> std::result::Result<Value, Failure> {
+fn evaluate(
+    request: &Value,
+    deadline: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<Value, Failure> {
     let budget = deadline.unwrap_or(HTTP_TIMEOUT);
+    let cancelled = || {
+        cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            .then(|| Failure::new("cancelled", "Jev request abandoned by a hard stop"))
+    };
+    if let Some(cancelled) = cancelled() {
+        return Err(cancelled);
+    }
     // Past the program's `within` is its deadline; past the default is a
     // request that took too long, which the error policy covers.
     let expired = || match deadline {
@@ -275,6 +291,10 @@ fn evaluate(request: &Value, deadline: Option<Duration>) -> std::result::Result<
     let transport = (|| loop {
         if started.elapsed() >= budget {
             return Err(expired());
+        }
+        // An error here kills the request's process group, below.
+        if let Some(cancelled) = cancelled() {
+            return Err(cancelled);
         }
         if !written {
             match written_rx.try_recv() {
@@ -453,9 +473,39 @@ mod tests {
         let start = Instant::now();
         // The program's `within` is reported as its deadline, for the program
         // to handle; the error policy never sees it.
-        let error = evaluate(&json!({}), Some(Duration::ZERO)).unwrap_err();
+        let error = evaluate(&json!({}), Some(Duration::ZERO), None).unwrap_err();
         assert_eq!(error.kind, "deadline");
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_hard_stop_abandons_the_request_and_is_never_deferred() {
+        let cancel = AtomicBool::new(true);
+        let error =
+            evaluate(&json!({}), Some(Duration::from_secs(600)), Some(&cancel)).unwrap_err();
+        assert_eq!(error.kind, "cancelled");
+        // Not the `defer` policy's to answer: the run is ending.
+        let effects = BTreeMap::from([
+            (
+                "review.decision".into(),
+                "string in [\"go\",\"defer\"]".into(),
+            ),
+            ("review.evidence".into(), "string".into()),
+        ]);
+        let triggers = BTreeMap::new();
+        let request = TopologyInvocation {
+            effects: &effects,
+            triggers: &triggers,
+            instructions: "not sent",
+            deadline: Some(Duration::from_secs(600)),
+            retries: 0,
+            model: None,
+            cancel: Some(&cancel),
+        };
+        std::env::set_var("OMAR_JEV_ON_ERROR", "defer");
+        let answer = Jev.invoke_topology(&request);
+        std::env::remove_var("OMAR_JEV_ON_ERROR");
+        assert!(answer.unwrap_err().to_string().contains("hard stop"));
     }
 
     #[test]
@@ -476,6 +526,7 @@ mod tests {
                 deadline: Some(Duration::from_secs(1)),
                 retries: 0,
                 model: None,
+                cancel: None,
             };
             assert!(Jev.invoke_topology(&request).is_err());
         }
