@@ -1538,6 +1538,8 @@ struct InvocationEntry {
 #[derive(Clone, Default)]
 struct InvocationRegistry {
     entries: Arc<Mutex<BTreeMap<u64, InvocationEntry>>>,
+    /// A hard stop ended the run: nothing more may be invoked.
+    aborted: Arc<AtomicBool>,
 }
 
 /// The effect a `set_port` call names, and its type.
@@ -1590,6 +1592,11 @@ impl InvocationRegistry {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        // Checked under the lock `abort` drains, so no invocation slips in
+        // after it and waits on an agent that is being killed.
+        if self.aborted.load(Ordering::Acquire) {
+            bail!("invocation {id} abandoned by a hard stop");
+        }
         if entries.contains_key(&id) {
             bail!("duplicate invocation '{id}'");
         }
@@ -1607,6 +1614,18 @@ impl InvocationRegistry {
         if let Ok(mut entries) = self.entries.lock() {
             entries.remove(task_id);
         }
+    }
+
+    /// An operator's hard stop: every waiting invocation is dropped, which
+    /// disconnects its completion so the wait for it ends now with an error,
+    /// and none may be registered after.
+    fn abort(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.aborted.store(true, Ordering::Release);
+        entries.clear();
     }
 
     /// A retry replaced the invocation's worker: what the old one buffered
@@ -3907,7 +3926,14 @@ pub enum RunEnd {
     Stopped,
     /// Ended at a checkpoint it can continue from.
     Paused,
+    /// Ended by an operator's hard stop, without waiting for the tag in
+    /// flight; that tag's writes are dropped.
+    HardStopped,
 }
+
+/// How a hard-stopped run's record history begins its last entry, which is
+/// how a recovered record is told apart from any other CANCELLED one.
+pub const HARD_STOPPED: &str = "hard stopped by operator";
 
 /// How a run ended, with the output ports and state variables it ended with.
 pub struct RunOutcome {
@@ -3976,6 +4002,7 @@ fn fail_deployment(
         let _ = guard.save(dir);
     }
     let _ = deploy::clear_stop(dir);
+    let _ = deploy::clear_hard_stop(dir);
 }
 
 /// The run's checkpoint controller: physical-time scheduling, each team
@@ -4439,6 +4466,7 @@ fn launch(
     }
     // A stop left over from an earlier run must not end this one.
     deploy::clear_stop(&runtime_dir)?;
+    deploy::clear_hard_stop(&runtime_dir)?;
     let obsolete_invocations = runtime_dir.join("invocations");
     if obsolete_invocations.exists() {
         fs::remove_dir_all(&obsolete_invocations)?;
@@ -4645,6 +4673,9 @@ fn launch(
             });
         }
     }
+    // Set once a hard stop has abandoned the tag in flight: a code body still
+    // running is killed instead of waited for.
+    let abort = Arc::new(AtomicBool::new(false));
     let executor = DispatchExecutor {
         workspace_dirs: workspaces
             .iter()
@@ -4656,7 +4687,7 @@ fn launch(
             })
             .collect(),
         state: &state,
-        code: reactions,
+        code: reactions.map(|code| code.with_abort(abort.clone())),
         agents: AgentReactionExecutor {
             client,
             team: state.team.clone(),
@@ -4704,14 +4735,47 @@ fn launch(
     // Flip RUNNING to STOPPING or PAUSING the moment a request lands, even
     // while the loop is blocked mid-tag, so an operator polling status sees
     // it acknowledged.
+    //
+    // A hard stop is acted on here, not at a boundary: the loop may be
+    // blocked on an agent that will never answer. Every waiting invocation
+    // is abandoned, a running body killed, and the agents' panes captured
+    // and killed so they stop working (and spending) now. The loop then sees
+    // the hard stop as soon as the tag's reactions return, and ends the run.
     let watcher_shutdown = Arc::new(AtomicBool::new(false));
     let watcher = {
         let record = record.clone();
         let dir = runtime_dir.clone();
         let shutdown = watcher_shutdown.clone();
+        let registry = invocation_server.registry.clone();
+        let abort = abort.clone();
         thread::spawn(move || {
+            let mut acknowledged = false;
             while !shutdown.load(Ordering::Acquire) {
-                let acknowledged = match deploy::pending_request(&dir) {
+                if deploy::hard_stop_requested(&dir) {
+                    if let Ok(mut guard) = record.lock() {
+                        if matches!(
+                            guard.state,
+                            DeploymentState::Running | DeploymentState::Pausing
+                        ) {
+                            let _ = guard.advance(
+                                DeploymentState::Stopping,
+                                Some("hard stop requested; abandoning the current tag"),
+                            );
+                            let _ = guard.save(&dir);
+                        }
+                    }
+                    abort.store(true, Ordering::Release);
+                    registry.abort();
+                    let sessions = record
+                        .lock()
+                        .map(|guard| guard.sessions.clone())
+                        .unwrap_or_default();
+                    for failure in cleanup_recorded_sessions(&record, &sessions, &dir) {
+                        eprintln!("warning: hard stop could not kill a session: {failure}");
+                    }
+                    return;
+                }
+                let request = match deploy::pending_request(&dir) {
                     Some(ControlOp::Stop) => Some((
                         DeploymentState::Stopping,
                         "stop requested; waiting for the current tag to close",
@@ -4722,7 +4786,7 @@ fn launch(
                     )),
                     _ => None,
                 };
-                if let Some((next, detail)) = acknowledged {
+                if let (false, Some((next, detail))) = (acknowledged, request) {
                     if let Ok(mut guard) = record.lock() {
                         if guard.state == DeploymentState::Running
                             || (guard.state == DeploymentState::Pausing
@@ -4732,7 +4796,9 @@ fn launch(
                             let _ = guard.save(&dir);
                         }
                     }
-                    return;
+                    // Kept watching: a pending stop or pause can still be
+                    // escalated to a hard stop.
+                    acknowledged = true;
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -4759,6 +4825,15 @@ fn launch(
         .scoped
         .as_ref()
         .map_or(Ok(()), ScopedWorkers::close_all);
+    // A hard stop already killed those workers; one it could not see gone is
+    // reported, and does not turn the operator's stop into a failure.
+    let cleanup = match (&outcome, cleanup) {
+        (Ok(LoopEnd::Cut { .. }), Err(error)) => {
+            eprintln!("warning: after a hard stop: {error:#}");
+            Ok(())
+        }
+        (_, cleanup) => cleanup,
+    };
     watcher_shutdown.store(true, Ordering::Release);
     let _ = watcher.join();
     let end = match outcome.and_then(|end| cleanup.map(|()| end)) {
@@ -4817,6 +4892,7 @@ fn launch(
             id
         };
         deploy::clear_stop(&runtime_dir)?;
+        deploy::clear_hard_stop(&runtime_dir)?;
         observer.run_paused(&checkpoint_id);
         let next = paused
             .next_tag()
@@ -4836,16 +4912,23 @@ fn launch(
             diagram: diagram_server.as_ref().map(DiagramServer::snapshot),
         });
     }
-    let (settled, stopped) = match end {
-        LoopEnd::Completed(settled) => (settled, false),
-        LoopEnd::Stopped(settled) => (settled, true),
+    // A hard stop ends the run as a stop does, but recorded CANCELLED, as
+    // the cut it is: the tag it interrupted did not complete.
+    let (settled, stopped, cut) = match end {
+        LoopEnd::Completed(settled) => (settled, false, None),
+        LoopEnd::Stopped(settled) => (settled, true, None),
+        LoopEnd::Cut { settled, at } => (settled, true, Some(at)),
         LoopEnd::Paused(_) => unreachable!("handled above"),
     };
     let Settled {
         outputs,
         state_vars,
     } = settled;
-    observer.run_completed(&outputs);
+    if cut.is_some() {
+        observer.run_hard_stopped(&outputs);
+    } else {
+        observer.run_completed(&outputs);
+    }
     if let Err(error) = write_json_atomic(&deploy::outputs_path(&runtime_dir), &outputs) {
         fail_deployment(&record, &runtime_dir, &sessions, &error);
         return Err(error);
@@ -4858,26 +4941,36 @@ fn launch(
         let mut guard = record
             .lock()
             .map_err(|_| anyhow::anyhow!("deployment record lock poisoned"))?;
-        if stopped && guard.state == DeploymentState::Running {
+        if stopped && cut.is_none() && guard.state == DeploymentState::Running {
             guard.advance(
                 DeploymentState::Stopping,
                 Some("stop honoured at a tag boundary"),
             )?;
         }
-        let detail = if stopped {
-            "stopped by request"
-        } else {
-            "run completed"
+        let (next, detail) = match cut {
+            Some(Some((timestamp, microstep))) => (
+                DeploymentState::Cancelled,
+                format!(
+                    "{HARD_STOPPED} at tag ({timestamp}, {microstep}); that tag's port and state writes were dropped"
+                ),
+            ),
+            Some(None) => (
+                DeploymentState::Cancelled,
+                format!("{HARD_STOPPED} between tags"),
+            ),
+            None if stopped => (DeploymentState::Terminated, "stopped by request".into()),
+            None => (DeploymentState::Terminated, "run completed".into()),
         };
         // The record keeps the state a run ended with, the way it keeps
         // the outputs, so a stopped run can be read back.
         guard.sessions_cleaned = cleanup_failures.is_empty();
         guard.state_vars = state_vars.clone();
         guard.next_checkpoint_at = None;
-        guard.advance(DeploymentState::Terminated, Some(detail))?;
+        guard.advance(next, Some(&detail))?;
         guard.save(&runtime_dir)?;
     }
     deploy::clear_stop(&runtime_dir)?;
+    deploy::clear_hard_stop(&runtime_dir)?;
     if !cleanup_failures.is_empty() {
         // Something may still be writing: neither a final version nor a
         // removal can be trusted.
@@ -4913,7 +5006,9 @@ fn launch(
             }
         }
     }
-    if stopped {
+    if cut.is_some() {
+        println!("Topology '{}' hard stopped", state.team);
+    } else if stopped {
         println!("Topology '{}' stopped", state.team);
     } else {
         println!("Topology '{}' completed", state.team);
@@ -4925,7 +5020,9 @@ fn launch(
         println!("State {name} = {value}");
     }
     Ok(RunOutcome {
-        end: if stopped {
+        end: if cut.is_some() {
+            RunEnd::HardStopped
+        } else if stopped {
             RunEnd::Stopped
         } else {
             RunEnd::Completed
@@ -5607,6 +5704,13 @@ enum LoopEnd {
     Completed(Settled),
     Stopped(Settled),
     Paused(ExecutionState),
+    /// An operator's hard stop ended the run, mid-tag if a tag was running:
+    /// `at` is that tag, whose writes are dropped; what settled is as of the
+    /// last tag that completed.
+    Cut {
+        settled: Settled,
+        at: Option<(u64, u64)>,
+    },
 }
 
 /// Where a loop begins: the start tag seeded with the run's inputs, or the
@@ -5635,6 +5739,8 @@ enum Boundary {
     Continue,
     Stop,
     Pause(ExecutionState),
+    /// A hard stop: nothing is in flight here, so nothing is cut short.
+    Cut,
 }
 
 /// Bounded internal retries before a failed capture holds the run for an
@@ -5650,6 +5756,10 @@ fn settle_boundary(
     observer: &dyn TopologyObserver,
     snapshot: &dyn Fn() -> ExecutionState,
 ) -> Result<Boundary> {
+    // Outranks every request, a stop or pause waiting here included.
+    if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+        return Ok(Boundary::Cut);
+    }
     let request = deployment_dir.and_then(deploy::pending_request);
     let mut trigger = match request {
         Some(ControlOp::Stop) => return Ok(Boundary::Stop),
@@ -5710,6 +5820,9 @@ fn settle_boundary(
         }
         loop {
             thread::sleep(Duration::from_millis(250));
+            if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+                return Ok(Boundary::Cut);
+            }
             match deployment_dir.and_then(deploy::pending_request) {
                 Some(ControlOp::Stop) => return Ok(Boundary::Stop),
                 Some(ControlOp::Pause) => {
@@ -5763,7 +5876,9 @@ fn run_event_loop<E: ReactionExecutor>(
         Pace::Fast,
         None,
     )? {
-        LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) => Ok(settled.outputs),
+        LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) | LoopEnd::Cut { settled, .. } => {
+            Ok(settled.outputs)
+        }
         LoopEnd::Paused(state) => Ok(state.outputs),
     }
 }
@@ -5908,6 +6023,15 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                 }))
             }
             Boundary::Pause(state) => return Ok(LoopEnd::Paused(state)),
+            Boundary::Cut => {
+                return Ok(LoopEnd::Cut {
+                    settled: Settled {
+                        outputs,
+                        state_vars: store,
+                    },
+                    at: None,
+                })
+            }
         }
         let Some((&tag, next_events)) = queue.first_key_value() else {
             // Nothing left to happen is an end too, and `shutdown` hears of it.
@@ -5957,6 +6081,15 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                         }))
                     }
                     Boundary::Pause(state) => return Ok(LoopEnd::Paused(state)),
+                    Boundary::Cut => {
+                        return Ok(LoopEnd::Cut {
+                            settled: Settled {
+                                outputs,
+                                state_vars: store,
+                            },
+                            at: None,
+                        })
+                    }
                 }
                 thread::sleep(remaining.min(Duration::from_millis(250)));
             }
@@ -5964,6 +6097,10 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
         let Some((tag, events)) = queue.pop_first() else {
             break;
         };
+        // State as the last completed tag left it. A hard stop drops what
+        // this tag wrote, so the run ends exactly at a completed tag: the
+        // Lean model's `cut` says a cut tag does not complete.
+        let store_at_boundary = store.clone();
         // Everything this tag knows. It grows as the tag settles: an
         // instantaneous connection or a reaction's effect joins it rather than
         // landing on a later tag, and the reactions downstream read it before
@@ -6080,6 +6217,17 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                 .into_iter()
                 .flatten()
                 .collect();
+            // Before the results are read: a hard stop failed whatever it
+            // abandoned, and that is its ending, not an error of the run's.
+            if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+                return Ok(LoopEnd::Cut {
+                    settled: Settled {
+                        outputs,
+                        state_vars: store_at_boundary,
+                    },
+                    at: Some((tag.timestamp, tag.microstep)),
+                });
+            }
             results.sort_by_key(|(index, _)| *index);
             let results = results
                 .into_iter()
@@ -6653,7 +6801,9 @@ mod tests {
     /// The outputs however the loop ended; these tests never request a stop.
     fn loop_outputs(end: LoopEnd) -> BTreeMap<String, Value> {
         match end {
-            LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) => settled.outputs,
+            LoopEnd::Completed(settled)
+            | LoopEnd::Stopped(settled)
+            | LoopEnd::Cut { settled, .. } => settled.outputs,
             LoopEnd::Paused(state) => state.outputs,
         }
     }
@@ -10250,9 +10400,80 @@ mod tests {
             LoopEnd::Completed(settled) => {
                 assert_eq!(settled.outputs.get("out"), Some(&json!("ping")))
             }
-            LoopEnd::Stopped(_) | LoopEnd::Paused(_) => panic!("nothing requested a stop"),
+            LoopEnd::Stopped(_) | LoopEnd::Paused(_) | LoopEnd::Cut { .. } => {
+                panic!("nothing requested a stop")
+            }
         }
         assert_eq!(*executor.calls.lock().unwrap(), 2);
+    }
+
+    /// Answers the first invocation; the second is "stuck": an operator's
+    /// hard stop lands while it waits, and it is abandoned with an error.
+    struct HardStopMidTagExecutor {
+        dir: std::path::PathBuf,
+        calls: Mutex<usize>,
+    }
+
+    impl ReactionExecutor for HardStopMidTagExecutor {
+        fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let port = invocation.allowed_effects.keys().next().unwrap().clone();
+            if *calls == 1 {
+                return Ok(BTreeMap::from([(port, json!("ping"))]));
+            }
+            // A graceful stop is already pending, and cannot land: this tag
+            // never closes on its own.
+            crate::deploy::request_stop(&self.dir).unwrap();
+            crate::deploy::request_hard_stop(&self.dir).unwrap();
+            bail!("invocation abandoned by a hard stop")
+        }
+    }
+
+    #[test]
+    fn a_hard_stop_cuts_the_tag_in_flight_and_drops_its_writes() {
+        let state = verify(&two_tag_bytecode()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executor = HardStopMidTagExecutor {
+            dir: dir.path().to_path_buf(),
+            calls: Mutex::new(0),
+        };
+        let end = run_event_loop_observed(
+            &state,
+            BTreeMap::from([("a".to_string(), json!("go"))]),
+            &executor,
+            &NoopTopologyObserver,
+            Pace::Fast,
+            Some(dir.path()),
+        )
+        .unwrap();
+        // The abandoned invocation is the hard stop's doing, not a failure of
+        // the run, and outranks the pending graceful stop.
+        match end {
+            LoopEnd::Cut { settled, at } => {
+                assert_eq!(at, Some((0, 1)), "cut at the second tag");
+                assert!(settled.outputs.is_empty(), "the cut tag wrote nothing");
+            }
+            _ => panic!("a hard stop must cut the run"),
+        }
+        assert_eq!(*executor.calls.lock().unwrap(), 2);
+
+        // Between tags it cuts nothing short.
+        let executor = HardStopMidTagExecutor {
+            dir: dir.path().to_path_buf(),
+            calls: Mutex::new(0),
+        };
+        let end = run_event_loop_observed(
+            &state,
+            BTreeMap::from([("a".to_string(), json!("go"))]),
+            &executor,
+            &NoopTopologyObserver,
+            Pace::Fast,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(matches!(end, LoopEnd::Cut { at: None, .. }));
+        assert_eq!(*executor.calls.lock().unwrap(), 0);
     }
 
     /// A program of one instance whose reaction keeps a count in state. It
