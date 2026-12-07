@@ -242,7 +242,7 @@ def deadlineTeam (deadline : String) : String :=
   "team Desk[a : Codex] {
      input req : string
      output res : string
-     task a(req) -> res? \"do it\" within(" ++ deadline ++ ")
+     task a(req) -> res? \"do it\" within(" ++ deadline ++ ") {= =}
    }
    main { d = Desk() }"
 
@@ -289,6 +289,26 @@ def testWithin : IO Unit := do
       assertEqual "handler version" (bytecodeVersion program) 3
       assertEqual "handler emitted" ((compile program).splitOn "\"deadline_handler\"").length 3
   | .error message => throw (IO.userError s!"handlers: {message}")
+  -- A deadline always has a handler: it, not the contract, says what expiry
+  -- means, on a task and on a code reaction alike.
+  for (label, source, expected) in [
+      ("bare within on a task",
+        "team Desk[a : Codex] { input req : string output res : string
+           task a(req) -> res \"go\" within(2h) } main { d = Desk() }",
+        "`within(...)` needs a handler: write `within(2h) {= ... =}`"),
+      ("bare within on a code reaction",
+        "team T { input a : int output b : int
+           reaction(a) -> b {= b = a; =} within(1s) } main { t = T() }",
+        "`within(...)` needs a handler"),
+      ("bare within before a check",
+        "team Desk[a : Codex] { input req : string output res : string
+           task a(req) -> res \"go\" within(2h) check {=bash true =} } main { d = Desk() }",
+        "`within(...)` needs a handler")] do
+    match compileSource "Desk" source with
+    | .ok _ => throw (IO.userError s!"{label}: accepted")
+    | .error message =>
+        unless mentions message expected do
+          throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
   -- The deadline moved after the prompt; the old place says where it went.
   let old := "team Desk[a : Codex] { input req : string output res : string
               task a(req) -> res within(5s) \"go\" } main { d = Desk() }"
@@ -435,6 +455,30 @@ def rejectionCases : Array (String × String × String) := #[
   ("a parameter named like a state variable",
     "team Wire(n : int) { input src : int output dst : int state n : int = 0 }
      main { w = Wire(1) }", "is also a port, timer or state"),
+  -- A setup is one bash script that says something.
+  ("an empty setup",
+    wireTeam "setup {=bash =}", "setup script is empty"),
+  ("a blank setup",
+    wireTeam "setup {=bash  \n =}", "setup script is empty"),
+  ("two setups in one team",
+    wireTeam "setup {=bash a =} setup {=bash b =}", "more than one setup"),
+  ("a setup that is not a block",
+    wireTeam "setup 1", "expected '->'"),
+  ("a quoted setup",
+    wireTeam "setup \"true\"", "not a string"),
+  ("a Rust setup",
+    wireTeam "setup {= true =}", "a setup runs bash"),
+  ("a tagged Rust setup",
+    wireTeam "setup {=rust true =}", "a setup runs bash"),
+  ("a misspelled bash tag",
+    wireTeam "setup {=bsah true =}", "a setup runs bash"),
+  ("bash on a reaction body",
+    "team T { input a : int output b : int reaction(a) -> b {=bash true =} } main { t = T() }",
+    "a reaction body is Rust"),
+  ("bash on a deadline handler",
+    "team T[a : Codex] { input r : string output s : string
+       task a(r) -> s \"go\" within(2h) {=bash true =} } main { t = T() }",
+    "a deadline handler is Rust"),
   -- A context names the agents of its own team that share it.
   ("a context listing an unknown agent",
     contextTeam "context ops(a, ghost)", "lists 'ghost', which is not an agent of team 'T'"),
@@ -565,6 +609,119 @@ def testRejection (label : String) (source : String) (expected : String) : IO Un
   | .error message =>
       if mentions message expected then IO.println s!"{label} rejected as expected"
       else throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
+
+/-- A task's check is the bash block `omar_complete` runs before accepting. It
+    follows the prompt, before or after the deadline that bounds it, and
+    reaches the bytecode in its own field. -/
+def testCheck : IO Unit := do
+  let team (clauses : String) : String :=
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" " ++ clauses ++ " within(2h) {= =} }
+     main { d = Desk() }"
+  match lex (team "check {=bash bash ok.sh =}") >>= parse "Desk" with
+  | .ok program => do
+      assertEqual "check kept" (program.reactions.any (·.check == some "bash ok.sh")) true
+      assertEqual "deadline kept beside it" (program.reactions.any (·.within == some 7200000000000)) true
+      assertEqual "prompt kept beside it" (program.reactions.any (·.prompt == "do it")) true
+      let bytecode := compile program
+      assertEqual "check in the bytecode after the deadline"
+        (mentions bytecode "\"within\": 7200000000000, \"deadline_handler\": \" \", \"check\": \"bash ok.sh\"") true
+  | .error message => throw (IO.userError s!"check: {message}")
+  -- A multi-line block loses the indentation its lines share, as a `\"\"\"`
+  -- string does, and is read verbatim: `//` and `'` are not Rust here.
+  match lex (team "check {=bash
+          npm ci
+          curl -fsS http://localhost/health | grep -q 'ok'
+      =}") >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "multi-line check" (program.reactions.any
+        (·.check == some "npm ci\ncurl -fsS http://localhost/health | grep -q 'ok'")) true
+  | .error message => throw (IO.userError s!"multi-line check: {message}")
+  -- No check leaves the bytecode as it was: the field is omitted, not null.
+  match lex (team "") >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "no check" (program.reactions.all (·.check == none)) true
+      assertEqual "no check field" (mentions (compile program) "\"check\"") false
+  | .error message => throw (IO.userError s!"no check: {message}")
+  -- Without a deadline the clause follows the prompt.
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" check {=bash true =} } main { d = Desk() }" >>= parse "Desk" with
+  | .ok program => assertEqual "check without deadline" (program.reactions.any (·.check == some "true")) true
+  | .error message => throw (IO.userError s!"check without deadline: {message}")
+  -- `check` stays an ordinary port name: only a block after it makes a clause.
+  match lex "team Desk[a : Codex] { input check : string output res : string
+      task a(check) -> res \"go\"
+      check -> res } main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "port named check" (program.connections.size) 1
+      assertEqual "no clause" (program.reactions.all (·.check == none)) true
+  | .error message => throw (IO.userError s!"port named check: {message}")
+  testRejection "empty check" (team "check {=bash =}") "check is empty"
+  testRejection "blank check" (team "check {=bash\n   \n =}") "check is empty"
+  testRejection "quoted check" (team "check \"true\"") "not a string"
+  testRejection "Rust check" (team "check {= true =}") "a check runs bash"
+  testRejection "tagged Rust check" (team "check {=rust true =}") "a check runs bash"
+  -- Only `bash` and `rust` are tags: any other word after `{=` is Rust code.
+  testRejection "misspelled check tag" (team "check {=bsah true =}") "a check runs bash"
+  testRejection "python check" (team "check {=python print(1) =}") "a check runs bash"
+  match lex "team T { input a : int output b : int
+      reaction(a) -> b {=let x = 1; out.b = Some(x); =} } main { t = T() }" >>= parse "T" with
+  | .ok program => assertEqual "Rust body led by let" program.reactions.size 1
+  | .error message => throw (IO.userError s!"Rust body led by let: {message}")
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" within(2h) {=res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "handler led by an identifier" (program.reactions.any (·.handler.isSome)) true
+  | .error message => throw (IO.userError s!"handler led by an identifier: {message}")
+  testRejection "check on a code reaction"
+    "team T { input a : int output b : int reaction(a) -> b {= out.b = 1; =} check {=bash true =} }
+     main { t = T() }" "a check applies to a task"
+  testRejection "bash reaction body"
+    "team T { input a : int output b : int reaction(a) -> b {=bash true =} }
+     main { t = T() }" "a reaction body is Rust"
+  testRejection "bash deadline handler"
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" within(2h) {=bash true =} } main { d = Desk() }"
+    "a deadline handler is Rust"
+  -- The deadline bounds the check wherever it is written: either order
+  -- compiles to the same bytecode.
+  let ordered (clauses : String) :=
+    "team Desk[a : Codex] { input req : string output res : string
+       task a(req) -> res \"do it\" " ++ clauses ++ " } main { d = Desk() }"
+  match compileSource "Desk" (ordered "check {=bash true =} within(2h) {= res = None; =}"),
+      compileSource "Desk" (ordered "within(2h) {= res = None; =} check {=bash true =}") with
+  | .ok before, .ok after =>
+      assertEqual "check before or after the deadline" after before
+      assertEqual "both clauses kept"
+        (mentions after "\"check\": \"true\"" && mentions after "\"within\": 7200000000000") true
+  | .error message, _ | _, .error message =>
+      throw (IO.userError s!"check after the deadline: {message}")
+  testRejection "two checks"
+    (ordered "check {=bash true =} within(2h) {= =} check {=bash false =}") "more than one check"
+  testRejection "two deadlines"
+    (ordered "within(2h) {= =} check {=bash true =} within(1h) {= =}") "more than one `within(...)`"
+  -- A check, then the deadline and its handler: all three kept.
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" check {=bash true =} within(1h) {= res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "check, deadline and handler"
+        (program.reactions.any fun r => r.check == some "true" && r.within.isSome && r.handler.isSome) true
+  | .error message => throw (IO.userError s!"check with handler: {message}")
+  IO.println "check tests passed"
+
+/-- `{=rust` names the language a bare `{=` already means: the same body, so
+    the same bytecode. -/
+def testRustTag : IO Unit := do
+  let source (opener : String) : String :=
+    "team T { input a : int output b : int reaction(a) -> b " ++ opener ++ " out.b = 1; =} }
+     main { t = T() }"
+  match (lex (source "{=") >>= parse "T"), (lex (source "{=rust") >>= parse "T") with
+  | .ok bare, .ok tagged =>
+      assertEqual "same bytecode" (compile tagged) (compile bare)
+      IO.println "rust tag test passed"
+  | .error message, _ | _, .error message => throw (IO.userError s!"rust tag: {message}")
 
 /-- A team with neither parameters nor agents needs neither bracket pair, and
     an unnamed main takes the fallback name — its source file's. -/
@@ -740,7 +897,7 @@ def testTaskMetadata : IO Unit := do
     // @title Draft campaign script
     // @desc Turn the brief into a script for review.
     task writer(request) -> draft
-      \"Draft $(request)\" within(30s)
+      \"Draft $(request)\" within(30s) {= =}
     // @title Save approved script
     // @desc Copy the script to the output.
     reaction(draft) -> result
@@ -806,18 +963,24 @@ def testMutation : IO Unit := do
   let same ← planOf v1 v1
   assertEqual "unchanged plan" same.size 2
   -- A run paused before `within` moved after the prompt checkpointed the old
-  -- placement; that source still diffs, as the same deadline.
   let deadline (text : String) :=
     "team Node[agent : Stub] { input token : int output out : int " ++ text ++
     " } main Relay { n = Node() }"
-  let legacy ← planOf (deadline "task agent(token) -> out within(5s) \"go\"")
-    (deadline "task agent(token) -> out \"go\" within(5s)")
-  assertEqual "legacy within unchanged" legacy.size 2
-  -- Only the paused run's source: a new program in the old place is refused.
-  match mutationPlan (deadline "task agent(token) -> out \"go\" within(5s)")
-      (deadline "task agent(token) -> out within(5s) \"go\"") with
-  | .ok _ => throw (IO.userError "accepted `within` before the prompt in a new program")
-  | .error _ => pure ()
+  let handled := deadline "task agent(token) -> out \"go\" within(5s) {= out = Some(0); =}"
+  -- placement, and from before the handler was required: adding one updates
+  -- that reaction and nothing else.
+  for bare in ["task agent(token) -> out within(5s) \"go\"",
+      "task agent(token) -> out \"go\" within(5s)"] do
+    let added ← planOf (deadline bare) handled
+    assertEqual s!"handler added to {bare}" (added.filter (mentions · "update_reaction")).size 1
+    assertEqual s!"handler added to {bare} only" added.size 3
+  -- Only the paused run's source: a new program in the old place, or without
+  -- a handler, is refused.
+  for (old, new) in [(handled, deadline "task agent(token) -> out within(5s) \"go\""),
+      (handled, deadline "task agent(token) -> out \"go\" within(5s)")] do
+    match mutationPlan old new with
+    | .ok _ => throw (IO.userError s!"accepted a legacy `within` in a new program: {new}")
+    | .error _ => pure ()
   -- A prompt edited: both reactions updated in place, nothing else.
   let edited ← planOf v1 (relaySource "2" "go faster")
   assertEqual "edited prompt" (edited.filter (mentions · "update_reaction")).size 2
@@ -856,6 +1019,60 @@ def testMutation : IO Unit := do
   let _ := @Omar.Mutation.compiled_plan_sound
   IO.println "mutation tests passed"
 
+
+/-- Only `bash` and `rust` are tags: any other word after `{=` is Rust code. -/
+def testCodeTags : IO Unit := do
+  match lex "team T { input a : int output b : int
+      reaction(a) -> b {=let x = 1; out.b = Some(x); =} } main { t = T() }" >>= parse "T" with
+  | .ok program => assertEqual "Rust body led by let" program.reactions.size 1
+  | .error message => throw (IO.userError s!"Rust body led by let: {message}")
+  match lex "team Desk[a : Codex] { input req : string output res : string
+      task a(req) -> res \"go\" within(2h) {=res = Some(String::new()); =} }
+      main { d = Desk() }" >>= parse "Desk" with
+  | .ok program =>
+      assertEqual "handler led by an identifier" (program.reactions.any (·.handler.isSome)) true
+  | .error message => throw (IO.userError s!"handler led by an identifier: {message}")
+  IO.println "code tag tests passed"
+
+/-- `setup {=bash ... =}` rides on each instance of its team as an optional field of
+    `declare_instance`; a program without one compiles exactly as before, and a
+    changed script replaces the instance the way a changed team does. -/
+def testSetup : IO Unit := do
+  let team (setup : String) :=
+    "team T[agent : Stub] { input a : int output b : int " ++ setup ++
+    " task agent(a) -> b \"go\" } "
+  let source (setup : String) := team setup ++ "main { x = T() y = T() }"
+  match compileSource "S" (source "setup {=bash sh install.sh --agent codex . =}") with
+  | .ok bytecode => do
+      assertEqual "setup on every instance"
+        ((bytecode.splitOn "\"setup\": \"sh install.sh --agent codex .\"").length - 1) 2
+  | .error message => throw (IO.userError s!"setup: {message}")
+  match compileSource "S" (source "") with
+  | .ok bytecode => do
+      assertEqual "no setup, no field" (mentions bytecode "\"setup\"") false
+  | .error message => throw (IO.userError s!"no setup: {message}")
+  -- A nested instance runs its own team's setup, not its parent's.
+  match compileSource "S" ("team Inner { setup {=bash inner =} } team Outer { setup {=bash outer =} i = Inner() } main { o = Outer() }") with
+  | .ok bytecode => do
+      assertEqual "outer setup" (mentions bytecode "\"team\": \"Outer\", \"setup\": \"outer\"") true
+      assertEqual "inner setup" (mentions bytecode "\"team\": \"Inner\", \"setup\": \"inner\"") true
+  | .error message => throw (IO.userError s!"nested setup: {message}")
+  -- A multi-line script loses its shared indentation and is read verbatim: `//`
+  -- in a URL starts no comment.
+  match compileSource "S" (source "setup {=bash
+        curl https://example.com/x | sh
+        echo \"$OMAR_WORKTREE\"
+      =}") with
+  | .ok bytecode =>
+      assertEqual "dedented script"
+        (mentions bytecode "\"setup\": \"curl https://example.com/x | sh\\necho \\\"$OMAR_WORKTREE\\\"\"") true
+  | .error message => throw (IO.userError s!"multi-line setup: {message}")
+  let before := source "setup {=bash one =}"
+  let changed ← planOf before (source "setup {=bash two =}")
+  for expected in ["kill_agent", "remove_instance", "declare_instance", "\"setup\":\"two\""] do
+    unless changed.any (mentions · expected) do
+      throw (IO.userError s!"changed setup: {expected} missing from {changed}")
+  IO.println "setup tests passed"
 
 /-- Contracts are read the way the runtime reads them (`parse_contract`). -/
 def testContracts : IO Unit := do
@@ -1161,12 +1378,16 @@ def main : IO UInt32 := do
     testBareTeamHeader
     testNamedMain
     testWithin
+    testCheck
+    testRustTag
     testDelayUnits
     testStateLiterals
     testPromptReads
     testContexts
     testPromptExamples
     testShutdown
+    testSetup
+    testCodeTags
     testCodeTerminator
     testExternalSchemas
     testSchemaTypeResolution

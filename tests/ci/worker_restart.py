@@ -29,7 +29,7 @@ OMARC = Path(os.environ.get('OMARC_BIN', DEFAULT_OMARC)).resolve()
 PROGRAM = '''team Work[coder : BACKENDLIFETIME] {
     input start : string
     output result : string
-    task coder(start) -> result "PROMPT" within(BUDGETs)
+    task coder(start) -> result "PROMPT" within(BUDGETs) {= panic!("no answer within BUDGETs"); =}
 }
 main Restart {
     p = Work()
@@ -191,6 +191,9 @@ def isolated_environment(root):
                TMUX_TMPDIR=str(root / 'tmux'), OMARC_BIN=str(OMARC),
                XDG_CONFIG_HOME=str(home / '.config'), XDG_DATA_HOME=str(home / '.local/share'),
                XDG_STATE_HOME=str(home / '.local/state'), XDG_CACHE_HOME=str(home / '.cache'))
+    # Deadline handlers are Rust that OMAR compiles; keep the real toolchain.
+    env.update(CARGO_HOME=os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')),
+               RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
     return home, env
 
 
@@ -524,7 +527,7 @@ def execute_jev(deaths):
 team Work[coder : Jev] {
     input start : string
     output result : Decision
-    task coder(start) -> result "Choose ok." within(30s)
+    task coder(start) -> result "Choose ok." within(30s) {= panic!("no answer within 30s"); =}
 }
 main Restart { p = Work() }
 ''')

@@ -33,6 +33,11 @@ pub(crate) mod stub;
 /// reading. A timeout reports failure; it never enables terminal-input delivery.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a backend's MCP client waits on one omar tool call, seconds (a
+/// day: never the binding bound). `omar_complete` runs the task's check, so
+/// only the task's within(...) or the run timeout may cut it short.
+pub(crate) const MCP_TOOL_TIMEOUT_SEC: u32 = 86400;
+
 /// How a window's conversation is shown to be new.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {

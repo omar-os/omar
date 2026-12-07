@@ -283,6 +283,9 @@ pub(crate) fn opencode_config_env(
             "omar": {
                 "type": "local",
                 "enabled": true,
+                // Per-call request timeout in ms; opencode's default is 5 s,
+                // which would cut omar_complete off while its check runs.
+                "timeout": u64::from(super::MCP_TOOL_TIMEOUT_SEC) * 1000,
                 // opencode lists MCP tools as `<server>_<tool>`. Bare names
                 // make that `omar_set_port`, the name OMAR's prompts use,
                 // rather than `omar_omar_set_port`, which literal-minded
@@ -1146,6 +1149,17 @@ mod tests {
         // This process listens, so as its own worker it passes.
         prove(std::process::id()).unwrap();
         server.join().unwrap();
+    }
+
+    /// opencode times each call out at 5 s unless the server says otherwise;
+    /// omar_complete waits on a task's check.
+    #[test]
+    fn the_omar_server_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::manager::tests::test_mcp_context(dir.path());
+        let config: serde_json::Value =
+            serde_json::from_str(&opencode_config_env(&context, None).unwrap()).unwrap();
+        assert_eq!(config["mcp"]["omar"]["timeout"], 86_400_000);
     }
 
     /// An attempt's launch names its session only to `provision`, which

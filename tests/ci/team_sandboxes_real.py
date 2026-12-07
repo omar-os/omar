@@ -63,14 +63,18 @@ out = Some("isolated".to_string());
         instructions = [{"op": "begin_plan", "team": "IsolationSmoke"}]
         for instance, parent in [("parent", ""), ("parent.child", "parent")]:
             instructions += [
-                dict(op="declare_instance", name=instance, parent=parent, team="Writer"),
+                # A sandboxed team's setup runs in its VM, before its agents.
+                dict(op="declare_instance", name=instance, parent=parent, team="Writer",
+                     **({"setup": 'echo "$HOME" > setup-home'} if instance == "parent.child" else {})),
                 dict(op="define_port", instance=instance, kind="input", name=instance+".tick", type="int"),
                 dict(op="define_port", instance=instance, kind="output", name=instance+".out", type="string"),
                 dict(op="spawn_agent", instance=instance, name=instance+".agent", backend="stub"),
                 dict(op="install_reaction", instance=instance, id=instance+".write", agent="",
                      triggers=[instance+".tick"], effects=[instance+".out"], contract=instance+".out", prompt="", body=body),
+                # Its completion check runs in the VM; refuses once, then accepts.
                 dict(op="install_reaction", instance=instance, id=instance+".prompt", agent=instance+".agent",
-                     triggers=[instance+".tick"], effects=[instance+".out"], contract=instance+".out", prompt="Return a string."),
+                     triggers=[instance+".tick"], effects=[instance+".out"], contract=instance+".out", prompt="Return a string.",
+                     check="test -e checked || { touch checked; echo 'not yet' >&2; exit 1; }"),
             ]
         instructions.append({"op": "commit_plan"})
         bytecode = root / "program.json"
@@ -124,13 +128,22 @@ out = Some("isolated".to_string());
                 assert (tree/"boundary-probe").read_text() == "untouched"
                 assert (tree/"artifact").read_text() == "inside sandbox"
                 assert len(list((state_root/"workspace-history"/ws/"snapshots").glob("*.json"))) == 2
+            homes = [(t/"setup-home").read_text().strip() for t in (state_root/"workspaces"/ws/"worktree" for ws in record["workspaces"].values())
+                     if (t/"setup-home").exists()]
+            assert len(homes) == 1 and homes[0] and homes[0] not in (str(home), os.environ["HOME"]), homes
+            # Check runs made in the VMs reach the host's check log.
+            checks = [json.loads(line) for line in (next(state_root.rglob("deployment.json")).parent/"checks.jsonl").read_text().splitlines()]
+            for instance in ("parent", "parent.child"):
+                runs = [c for c in checks if c["reaction"] == instance+".prompt"]
+                assert [c["outcome"] for c in runs] == ["failed", "passed"], checks
+                assert "not yet" in runs[0]["output"], runs
             creates = lambda: [c for c in map(json.loads, calls.read_text().splitlines()) if c[:1] == ["create"]]
             before = len(creates())
             refused = subprocess.run([str(BIN), "-s", runtime["name"], "run", str(source / "scoped.omar"), "--sandbox-template", template,
                 "--fast", "--fg"], cwd=source, env=env, text=True, capture_output=True, timeout=120)
             assert refused.returncode != 0 and "`per` lifetime, which does not run in a sandbox yet" in refused.stdout + refused.stderr, refused
             assert len(creates()) == before, creates()
-            print("PASS: real Docker Sandbox execution, parent/child separation, denied host/history access, native backend, snapshots, egress; `per` agent refused before any VM")
+            print("PASS: real Docker Sandbox execution, parent/child separation, denied host/history access, native backend, snapshots, egress, team setup and completion checks in the VM; `per` agent refused before any VM")
         finally:
             subprocess.run([str(BIN), "down", "-s", runtime["name"], "--force", "--timeout", "5"], env=env, capture_output=True)
             subprocess.run(["tmux", "-L", runtime["tmux_server"], "kill-server"], capture_output=True)
