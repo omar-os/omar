@@ -6,17 +6,18 @@ import { QuoteSelection, withQuote } from "./quote-selection";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
-import { responseGuide } from "./lib/response-guide";
+import { guideForFiles, responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
+import { ApprovalBadge, ApprovalPanel, useApprovals } from "./approvals";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
 import { MemoryManager } from "./memory-manager";
 import { SettingsMenu } from "./settings-menu";
-import { DiagramCanvas } from "./diagram/diagram-canvas";
+import { DiagramCanvas, componentName } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
-import { PortPanel } from "./port-panel";
+import { StepResponse } from "./port-panel";
 import { WorkflowDraftStore } from "./lib/workflow-state";
 import { PropertiesPanel } from "./properties";
 import { Resizer } from "./resizer";
@@ -42,6 +43,7 @@ import {
   type PendingInvocation,
   type ProposedDesign,
   type RunRecord,
+  type PendingApproval,
 } from "./lib/protocol";
 import type { TimelineStep } from "./lib/runtime-client";
 import {
@@ -260,6 +262,20 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [selection, setSelection] = useState<string[]>([]);
   /** The agent whose terminal is open, if any. */
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
+  const approvalFeed = useApprovals(serveUrl);
+  const [reviewingApproval, setReviewingApproval] = useState<PendingApproval | null>(null);
+  const approvals = approvalFeed.snapshot.requests;
+  const assistantApproval = approvals.find((r) => r.agent_id === "assistant");
+  const runApprovals = approvals.filter((r) => r.run_id === run?.run_id);
+  const approvalConnectionLost = !approvalFeed.connected || approvalFeed.snapshot.monitors.some((m) => m.state === "disconnected" && approvals.some((r) => r.agent_id === m.agent_id && r.run_id === m.run_id));
+  function reviewApproval(request: PendingApproval) {
+    setReviewingApproval(request);
+    if (request.agent_id === "assistant") setBuilderWidth((width) => width || DEFAULT_BUILDER);
+    else {
+      const reaction = snapshot?.reactions.find((r) => r.agent === request.agent_id && (!request.invocation_id || r.invocation_id === request.invocation_id));
+      if (reaction && request.run_id === run?.run_id) setSelection([reaction.id.replace(/^.*?::/, "")]);
+    }
+  }
   const [backendsOpen, setBackendsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -291,10 +307,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [conversationId, setConversationId] = useState("");
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
-  /** The web agent whose port panel is open. A program may declare several,
-      each with its own ports and prompts, so this names one rather than
-      merging them into a shared view. */
-  const [panelAgent, setPanelAgent] = useState<string | null>(null);
+  const submittedResponse = useRef<{ run: string; invocation: PendingInvocation; text: string } | null>(null);
+  // An older panel fetch must not clear a newer prompt or reopen one already answered.
+  const panelRequest = useRef(0);
+  const [responseReceipt, setResponseReceipt] = useState<{ run: string; text: string } | null>(null);
 
   /**
    * Which inputs the projection should treat as arriving.
@@ -497,7 +513,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setQuote("");
     setError("");
     setTerminalAgent(null);
-    setPanelAgent(null);
+    submittedResponse.current = null;
+    setResponseReceipt(null);
+    setReviewingApproval(null);
     setSteps([]);
     setStepIndex(0);
     setTimelineOpen(false);
@@ -535,26 +553,45 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  const updateResponses = useCallback((runId: string, next: PendingInvocation[]) => {
+    setPending(next);
+    if (next.length) setResponseReceipt(null);
+    const submitted = submittedResponse.current;
+    if (!submitted || submitted.run !== runId) return;
+    const { invocation, text } = submitted;
+    if (next.some(item => item.agent === invocation.agent && item.task_id === invocation.task_id)) return;
+
+    submittedResponse.current = null;
+    const answeredStep = componentName(invocation.reaction);
+    const following = next.find(item => componentName(item.reaction) === answeredStep) ?? next[0];
+    const nextStep = following ? componentName(following.reaction) : null;
+    setInspected(current => current === answeredStep ? nextStep : current);
+    if (nextStep) setSelection(current => current.length === 1 && current[0] === answeredStep ? [nextStep] : current);
+    if (!following) setResponseReceipt({ run: runId, text });
+  }, []);
+
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
     async (runId: string) => {
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
+      const request = ++panelRequest.current;
       try {
         const next = await fetchPanel(serveUrl, runId);
-        if (runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) setPending(next);
+        if (request === panelRequest.current && runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) updateResponses(runId, next);
       } catch {
         // A panel that cannot be read is not a run that has failed. The next
         // event asks again.
       }
     },
-    [serveUrl, readOnly],
+    [serveUrl, readOnly, updateResponses],
   );
 
   /** Answer one invocation, as one completion. */
   async function answer(
     invocation: PendingInvocation,
     values: Record<string, unknown>,
+    receipt: string,
   ) {
     if (readOnly) throw new Error("This view cannot submit responses.");
     if (!run) throw new Error("This run is no longer waiting for a response.");
@@ -567,8 +604,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         agent: invocation.agent,
         values,
       });
-      if (scope !== scopeRef.current) return;
-      await loadPanel(run.run_id);
+      const current = runRef.current;
+      if (scope !== scopeRef.current || current?.run_id !== run.run_id) return;
+      if (current.status === "completed" || !isRunFinished(current.status)) {
+        submittedResponse.current = { run: run.run_id, invocation, text: receipt };
+        if (current.status === "completed") updateResponses(run.run_id, []);
+        else await loadPanel(run.run_id);
+      }
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -609,8 +651,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // finished; only `failed` is a failure. A still-running record
             // must not undo a terminal event while persistence catches up.
             setPhase(latest.status === "failed" ? "failed" : "finished");
-            setPending([]);
-            if (latest.status === "failed") setPanelAgent(null);
+            if (latest.status === "completed") updateResponses(latest.run_id, []);
+            else {
+              submittedResponse.current = null;
+              setResponseReceipt(null);
+              setPending([]);
+            }
             if (latest.error) setError(latest.error);
             return;
           }
@@ -660,7 +706,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setPhase("finished");
             // The run's invocation service goes with it, so nothing is owed
             // any more whatever the last fetch saw.
-            setPending([]);
+            updateResponses(record.run_id, []);
             void settle();
           }
           if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
@@ -679,7 +725,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setRun(runRef.current);
             setPhase("failed");
             setPending([]);
-            setPanelAgent(null);
+            setResponseReceipt(null);
             const message = (event.payload as { message?: unknown }).message;
             setError(typeof message === "string" ? message : "The run failed.");
             void settle();
@@ -694,7 +740,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         unsubscribe();
       };
     },
-    [serveUrl, loadPanel],
+    [serveUrl, loadPanel, updateResponses],
   );
 
   // A chat can be reopened during admission, before its diagram binds.
@@ -773,7 +819,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         setRun(null);
         setEvents([]);
         setPending([]);
-        setPanelAgent(null);
+        setResponseReceipt(null);
         setSelection([]);
         setTab("source");
         setError("");
@@ -899,6 +945,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   async function confirmDesign(options: DeployOptions) {
     if (!design || !["review", "finished", "failed"].includes(phase)) return;
     setConfirming(false);
+    setResponseReceipt(null);
     setPhase("spawning");
     const scope = scopeRef.current;
     setError("");
@@ -1217,7 +1264,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const failedRun = run?.status === "failed";
   const failureDetails = failedRun ? (run.error || error || "The run failed.") : "";
   const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? []) : null;
-  const waiting = phase === "observing" ? pending : [];
+  const manualStep = phase === "observing" ? pending.find(item => componentName(item.reaction) === inspected) ?? pending[0] : undefined;
+  const responseGuides = guideForFiles(design?.files);
+  const manualCopy = manualStep ? responseGuide(manualStep, (responseGuides[componentName(manualStep.reaction)] ?? responseGuides[manualStep.agent])) : null;
+  const receipt = responseReceipt?.run === run?.run_id ? responseReceipt : null;
+  const stepResponses = readOnly ? [] : pending.filter(item => componentName(item.reaction) === inspected);
+  function openResponse(agent: string) {
+    const invocation = pending.find(item => item.agent === agent);
+    const reaction = snapshot?.reactions.find(item => item.agent === `agent::${agent}` || item.agent === agent);
+    const component = invocation?.reaction ?? reaction?.id;
+    if (component) { setInspected(componentName(component)); setSelection([componentName(component)]); }
+  }
+  async function checkRequirement(invocation: PendingInvocation) {
+    if (!run || readOnly) throw new Error("No active run.");
+    const scope = scopeRef.current;
+    const next = await fetchPanel(serveUrl, run.run_id);
+    if (scope !== scopeRef.current) throw new Error("The workflow changed.");
+    if (runRef.current?.run_id === run.run_id && !isRunFinished(runRef.current.status)) updateResponses(run.run_id, next);
+    return next.some(item => item.task_id === invocation.task_id && item.agent === invocation.agent);
+  }
+
   // The compiler answers on every pause in typing. Debounced because a check
   // compiles a real program on disk, and aborted on the next keystroke so a
   // stale answer cannot land after a newer one.
@@ -1487,9 +1553,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         </span>
         <span className="connection" data-phase={phase}>{phase}</span>
       </div>
+          {approvals.length > 0 ? (
+            <button type="button" className="approval-count" onClick={() => reviewApproval(approvals[0])}>
+              <i aria-hidden="true" />{approvals.length} approval{approvals.length === 1 ? "" : "s"} needed
+              {approvalConnectionLost ? " · Connection lost" : ""}
+            </button>
+          ) : null}
 
       <div className="studio-content">
-        {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><div><span className="eyebrow">WORKSPACE</span><h2>Workflows</h2></div><span className="workflow-count">1</span></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
+        {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><div><span className="eyebrow">WORKSPACE</span><h2>Agents</h2></div><span className="workflow-count">1</span></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
@@ -1541,9 +1613,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             .join(" ")}
         >
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
+          {assistantApproval ? <ApprovalBadge request={assistantApproval} lost={!approvalFeed.connected || approvalFeed.snapshot.monitors.some((m) => m.agent_id === "assistant" && m.state === "disconnected")} onReview={() => reviewApproval(assistantApproval)} /> : null}
+          {!assistantApproval && !readOnly && approvalFeed.snapshot.monitors.some((m) => m.agent_id === "assistant" && m.state === "unsupported") ? <p className="approval-help">Approval status unavailable for this session. <button type="button" className="waiting-inspect" onClick={() => setTerminalAgent(ASSISTANT)}>Open agent terminal</button></p> : null}
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
-            <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
+            <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New agent")}</strong></div>
             <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{snapshot ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
@@ -1569,7 +1643,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {messages.map((message) => (
               <ChatMessageView key={message.sequence} message={message} />
             ))}
-            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
+            {assistantBusy && !assistantApproval ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(text) => { setQuote(text); composerRef.current?.focus(); }} />}
@@ -1711,7 +1785,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <h2>{snapshot?.team}</h2>
             </div>
             <div className="run-stats">
-              <span><small>{phase === "review" && failedRun ? "LAST RUN" : "STATUS"}</small>{waiting.length ? "Needs your response" : run?.status ?? snapshot?.status}</span>
+              <span><small>{phase === "review" && failedRun ? "LAST RUN" : "STATUS"}</small>{manualCopy ? manualCopy.label : run?.status ?? snapshot?.status}</span>
               <span><small>TAG</small>{tag}</span>
               <span><small>LAG</small>{lag}</span>
             </div>
@@ -1750,12 +1824,23 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <details><summary>Error details</summary><pre>{failureDetails}</pre></details>
             </div>
           ) : null}
+          {manualStep && manualCopy ? (
+            <div className="workflow-notice run-waiting" role="status">
+              <span className="notice-indicator" aria-hidden="true" />
+              <div className="workflow-notice-copy"><strong>{manualCopy.label} · {manualCopy.title}</strong>{(manualCopy.summary || manualCopy.required) && <p>{manualCopy.summary} {manualCopy.required}</p>}</div>
+              {pending.length > 1 ? <select aria-label="Waiting steps" value={manualStep.task_id} onChange={event => { const item = pending.find(item => item.task_id === Number(event.target.value)); if (item) { setInspected(componentName(item.reaction)); setSelection([componentName(item.reaction)]); } }}>{pending.map(item => <option key={item.task_id} value={item.task_id}>{responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).title}</option>)}</select> : null}
+              <button type="button" className="notice-action" onClick={() => { setInspected(componentName(manualStep.reaction)); setSelection([componentName(manualStep.reaction)]); }}>{manualCopy.action}</button>
+            </div>
+          ) : null}
           {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus}
             {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>Retry save</button><button onClick={() => void restoreSavedDraft()}>Use saved version</button></> : null}
           </div> : null}
           <div className="topology-body">
           <DiagramCanvas
             snapshot={snapshot}
+            approvals={runApprovals}
+            onReviewApproval={reviewApproval}
+            focusApproval={reviewingApproval?.run_id === run?.run_id ? reviewingApproval : null}
             selection={selection}
             onToggleComponent={toggleComponent}
             onInspectComponent={(component) => setInspected((current) => current === component ? null : component)}
@@ -1764,11 +1849,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             highlight={timelineOpen ? highlighted : undefined}
             focus={shownTab === "properties" ? propertyFocus : undefined}
             onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
-            // A web agent has no pane; double-clicking it opens the panel it is
-            // answered through instead, which is the only thing there is.
-            onOpenPanel={run ? setPanelAgent : undefined}
+            // Web tasks use the same step inspector as the rest of the workflow.
+            onOpenPanel={run ? openResponse : undefined}
           />
-          {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep} /> : null}
+          {inspected ? <StepInspector responseTitle={stepResponses.length === 1 ? manualCopy?.question : undefined} key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep}>
+            {stepResponses.length ? stepResponses.map(item => <StepResponse showQuestion={stepResponses.length > 1} key={`${run?.run_id}:${item.task_id}`} invocation={item} snapshot={snapshot} sending={answering} guide={(responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])} onAnswer={answer} onCheck={() => checkRequirement(item)} onConfigure={() => askAboutStep(`Resolve the ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).kind} requirements for ${componentName(item.reaction)}. ${responseGuide(item, (responseGuides[componentName(item.reaction)] ?? responseGuides[item.agent])).required} Explain the exact configuration steps and verify readiness before continuing. `)} />)
+              : null}
+          </StepInspector> : null}
           </div>
           {timelineOpen ? (
             <Timeline
@@ -1935,6 +2022,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       </section>
       </div>
 
+      {receipt && !pending.length && !failedRun ? (
+        <div className="response-receipt">
+          <span className="response-check" aria-hidden="true">✓</span>
+          <div role="status"><strong>{runApprovals.length || assistantApproval ? "Response received" : "No more input needed right now"}</strong><p>{receipt.text}</p></div>
+          <button type="button" className="notice-action" aria-label="Dismiss response confirmation" onClick={() => setResponseReceipt(null)}><WorkflowIcon name="close" size={16} /></button>
+        </div>
+      ) : null}
       {confirming && canConfirm ? (
         <DeployConfirmation
           serveUrl={serveUrl}
@@ -1949,33 +2043,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         />
       ) : null}
 
-      {/* Stays on top until every waiting step is answered; each row leaves once handled. */}
-      {waiting.length ? (
-        <aside className="response-notice" role="status" aria-label="Responses needed">
-          <strong>{waiting.length === 1 ? "A step needs your response" : `${waiting.length} steps need your response`}</strong>
-          <ul>
-            {waiting.map((item) => (
-              <li key={item.task_id}>
-                <span>{responseGuide(item).title} · {item.agent}</span>
-                <button type="button" className="primary-button" onClick={() => setPanelAgent(item.agent)}>Review</button>
-              </li>
-            ))}
-          </ul>
-        </aside>
-      ) : null}
-
-      {panelAgent && snapshot ? (
-        <PortPanel
-          agent={panelAgent}
-          snapshot={snapshot}
-          pending={pending.filter((item) => item.agent === panelAgent)}
-          next={waiting.find((item) => item.agent !== panelAgent)}
-          sending={answering}
-          onAnswer={answer}
-          onOpen={setPanelAgent}
-          onClose={() => setPanelAgent(null)}
-        />
-      ) : null}
+      {reviewingApproval ? <ApprovalPanel request={reviewingApproval} feed={approvalFeed} onReview={reviewApproval} onClose={() => setReviewingApproval(null)} onTerminal={() => {
+        setTerminalAgent(reviewingApproval.agent_id === "assistant" ? ASSISTANT : reviewingApproval.agent_name);
+        setReviewingApproval(null);
+      }} /> : null}
 
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} /> : null}
       {backendsOpen && !readOnly ? (

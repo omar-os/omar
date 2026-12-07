@@ -2557,6 +2557,7 @@ struct AgentReactionExecutor {
     /// Agents with a `per` lifetime, whose workers this executor starts and
     /// stops. `None` for a program with none.
     scoped: Option<ScopedWorkers>,
+    approvals: Option<crate::approvals::ApprovalRun>,
 }
 
 impl ReactionExecutor for AgentReactionExecutor {
@@ -2579,6 +2580,11 @@ impl ReactionExecutor for AgentReactionExecutor {
         let attempt = admitted.as_ref().map(|(attempt, _)| attempt);
         let mut record = invocation_record(&self.team, &invocation)?;
         record.attempt = attempt.map(|attempt| attempt.key.clone());
+        let invocation_id = invocation.id.to_string();
+        let _approval_invocation = self
+            .approvals
+            .as_ref()
+            .map(|run| run.invocation(&invocation.agent, &invocation_id));
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
         let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
@@ -3774,6 +3780,7 @@ pub fn sandbox_worker() -> Result<()> {
     let runtime_dir = local_root.join("runtime");
     let worktree = init.workspace.worktree(&init.root);
     let config = TopologyRunConfig {
+        approvals: None,
         ea_id: 0,
         omar_dir: &local_root,
         generated: &generated,
@@ -3808,7 +3815,7 @@ pub fn sandbox_worker() -> Result<()> {
             (&workspaces, &init.root),
             init.resumed_from.as_ref(),
         );
-        spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
+        spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions, None)?;
         let executor = DispatchExecutor {
             state: &init.state,
             code,
@@ -3817,6 +3824,7 @@ pub fn sandbox_worker() -> Result<()> {
                 (worktree.clone(), init.workspace.temp(&init.root)),
             )]),
             agents: AgentReactionExecutor {
+                approvals: None,
                 client: client.clone(),
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
@@ -3875,6 +3883,7 @@ pub struct TopologyRunConfig<'a> {
     /// this the daemon cannot answer on a client's behalf, and a web-backed
     /// reaction would always sit until its deadline.
     pub panel_ready: Option<mpsc::Sender<PanelAccess>>,
+    pub approvals: Option<crate::approvals::ApprovalRun>,
     /// How often the run checkpoints on its own; `None` is the default hour.
     pub checkpoint_policy: Option<checkpoint::Policy>,
     /// Keep the instances' workspaces when the run ends; otherwise they go
@@ -4598,11 +4607,24 @@ fn launch(
                     resumed_from: resumed_from.clone(),
                 };
                 worker.request(serde_json::to_value(init)?, Duration::from_secs(180))?;
+                if let Some(approvals) = &config.approvals {
+                    for (id, agent) in &state.agents {
+                        if agent.instance == *instance && needs_agent_process(&agent.backend) {
+                            approvals.watch_sandbox(id);
+                        }
+                    }
+                }
                 observer.sandbox_started(instance, &name);
                 workers.insert(instance.clone(), worker);
             }
         } else {
-            spawn_topology_agents(&state, &launcher, config.replace, &mut spawned)?;
+            spawn_topology_agents(
+                &state,
+                &launcher,
+                config.replace,
+                &mut spawned,
+                config.approvals.as_ref(),
+            )?;
         }
         // A resumed run's inputs were consumed at its start tag; what it
         // continues with is in the checkpoint's queue.
@@ -4671,6 +4693,7 @@ fn launch(
                 record.clone(),
                 diagram_publisher.clone(),
             )?,
+            approvals: config.approvals.clone(),
         },
     };
     let executor = SandboxExecutor {
@@ -5102,6 +5125,7 @@ fn spawn_topology_agents(
     launcher: &AgentLauncher,
     replace: bool,
     spawned: &mut BTreeMap<String, String>,
+    approvals: Option<&crate::approvals::ApprovalRun>,
 ) -> Result<()> {
     let client = &launcher.client;
     // The line each agent was launched with, which is what says how it
@@ -5124,6 +5148,11 @@ fn spawn_topology_agents(
             }
             client.ensure_session_not_attached(&session)?;
             crate::backend::kill_worker(client, &session, true)?;
+        }
+        // A logical agent keeps the same tmux session name across worker
+        // restarts and lifetime windows. Observe it once for the whole run.
+        if let Some(approvals) = approvals {
+            approvals.watch(&session, name, canonical_backend(&agent.backend));
         }
         // An agent with a lifetime has no worker until an invocation starts
         // its window.
@@ -8076,6 +8105,7 @@ mod tests {
             agents: state.agents.clone(),
             web: BTreeSet::from(["panel".to_string()]),
             scoped: None,
+            approvals: None,
         };
         let context = TopologyMcpContext {
             team: state.team.clone(),

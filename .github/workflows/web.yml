@@ -110,6 +110,12 @@ jobs:
       - name: Build the runtime with the UI in it
         run: cargo build --bin omar --features ui
         working-directory: .
+      - name: Build the compiler for the live workflow test
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lang
+          build: true
+          test: false
       # `--with-deps` shells out to apt for the browser's shared libraries, and
       # that apt is the one that has hung this job to its ceiling twice. It
       # takes no flags from us, so the bound goes on the runner.

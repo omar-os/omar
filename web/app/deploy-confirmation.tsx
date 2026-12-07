@@ -124,7 +124,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
         </select>
       </label>
       <p>An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or its deadline in the workflow passes.</p>
-      {manual ? <p>This workflow includes manual Web steps. They wait for you to submit a result in the response panel; OMAR does not contact ChatGPT automatically.</p> : null}
+      {manual ? <p>This workflow includes steps that need your input. Open a waiting step to review its result or provide what is needed.</p> : null}
       <fieldset className="deploy-options">
         <legend>Workspaces</legend>
         <label className="deploy-check">

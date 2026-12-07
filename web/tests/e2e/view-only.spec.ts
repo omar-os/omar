@@ -46,7 +46,7 @@ test("a view port watches conversations and runs without offering a write", asyn
   // Nothing that writes is offered.
   await expect(page.getByLabel("Describe a workflow")).toHaveCount(0);
   await expect(page.getByLabel("Draft workflow")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "New workflow" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "New agent" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Files & versions" })).toHaveCount(0);
   await expect(page.locator(".backend-menu")).toHaveCount(0);
 

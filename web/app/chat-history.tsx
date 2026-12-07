@@ -213,11 +213,11 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
       <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
     </header>
     <div className="sidebar-heading">
-      <div><span className="eyebrow">WORKSPACE</span><h2 id="chat-history-title">Workflows</h2></div>
+      <div><span className="eyebrow">WORKSPACE</span><h2 id="chat-history-title">Agents</h2></div>
       <span className="workflow-count">{showArchive ? archivedChats.length : chats.length}</span>
     </div>
     <div className="history-actions">
-      {readOnly ? null : <button className="new-workflow" type="button" disabled={loading || switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New workflow</button>}
+      {readOnly ? null : <button className="new-workflow" type="button" disabled={loading || switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New agent</button>}
       <label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label="Search workflows" placeholder="Search workflows…" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
     </div>
     <div className="history-label"><span>{showArchive ? "ARCHIVE" : sort === "recent" ? "RECENT" : sort === "name" ? "NAME" : "STATUS"}</span><div className="history-view-actions">
