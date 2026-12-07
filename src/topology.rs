@@ -2654,7 +2654,11 @@ pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// What an expired deadline means, which the effect contract decides.
 ///
-/// A contract that writing nothing already satisfies is one the program said
+/// The compiler now requires a handler with every `within`, so only bytecode
+/// from an older compiler reaches the contract path: a checkpoint of a run
+/// paused before the change, or `program.json` compiled before it. It is kept
+/// rather than refused at load so those runs still resume with the meaning
+/// they were compiled with. A contract that writing nothing already satisfies is one the program said
 /// may stay silent, so the tag completes with no writes and whatever those
 /// ports feed simply does not fire. A contract that requires an effect has not
 /// been honoured and there is no value to invent, so the run stops rather than

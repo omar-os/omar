@@ -55,7 +55,7 @@ reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
 code-body   = "{=", [ "rust" ], rust, "=}" ;
 bash-block  = "{=bash", bash, "=}" ;
 task-clauses = check, [ deadline ] | deadline, [ check ] ;
-deadline    = "within", "(", duration, ")", [ code-body ] ;
+deadline    = "within", "(", duration, ")", code-body ;
 check       = "check", bash-block ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
@@ -465,9 +465,9 @@ stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-`within` follows the prompt or body, and a deadline handler may follow it, as
-in Lingua Franca, where the deadline is a reaction's last clause. On a task,
-`within` and `check` may come in either order:
+`within` follows the prompt or body, and a deadline handler always follows
+it, as in Lingua Franca, where the deadline is a reaction's last clause. On a
+task, `within` and `check` may come in either order:
 
 ```
 task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
@@ -490,13 +490,10 @@ handler decides what expiry means:
 A handler may write an enum port; its value is checked against the enum. It
 has no deadline of its own.
 
-Without a handler, what expiry does is read off the effect contract:
-
-- a contract that writing nothing already satisfies — `a?`, or no effects at
-  all — completes the tag with no writes. The ports it would have written are
-  absent, so whatever they feed does not fire.
-- a contract requiring an effect — `a`, `(a | b)` — has not been honoured.
-  There is no value to invent, so the run fails.
+The handler is required: `within(2h)` alone is a compile error. Expiry is a
+decision, and the program says what it is rather than leaving it to be read
+off the contract. A handler that writes nothing completes the tag only when
+the contract allows silence (`a?`, or no effects); otherwise the run fails.
 
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
@@ -514,7 +511,7 @@ task coder(job) -> impl "Implement the job."
         npm ci
         cargo test --quiet
     =}
-    within(2h)
+    within(2h) {= panic!("coder took over 2h"); =}
 ```
 
 ### 2.5 Durations
@@ -804,8 +801,8 @@ slow agent, and the runtime does not distinguish them:
   invocation carries;
 - it may write exactly its reaction's effects, because `omar_set_port` refuses
   anything else;
-- it is bound by `within` like any other reaction, and an expired deadline is
-  read off the contract as in §2.4.
+- it is bound by `within` like any other reaction, and an expired deadline
+  runs its handler as in §2.4.
 
 An operator's decision is therefore recorded dataflow rather than a side effect
 on the run: it flows through the same completion path as a model's, so a run
@@ -946,8 +943,11 @@ op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handl
 bash script, dedented, and is omitted when it declares none.
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
-declares no deadline. `deadline_handler` is the handler's Rust, omitted when
-there is none; a reaction with one also has a `within`. `check` is the task's
+declares no deadline. `deadline_handler` is the handler's Rust; a reaction with one also has a
+`within`, and the compiler emits one with every `within`. Bytecode from before
+the handler was required may carry a `within` without one; the VM still runs
+it, reading expiry off the contract: one that writing nothing satisfies
+completes the tag with no writes, and one requiring an effect fails the run. `check` is the task's
 bash script, dedented, omitted when it has none.
 
 The VM verifies the complete plan before performing effects. Unknown

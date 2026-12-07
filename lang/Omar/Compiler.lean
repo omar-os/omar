@@ -707,11 +707,11 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` or a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
-        `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
+        `task a(x) -> y \"...\" within(30s) {= ... =}`"
   | token :: rest => takeContract (token :: acc) rest
 
-/-- `within(30s)`, and the deadline handler that may follow it, after a
-    task's prompt or a reaction's body. -/
+/-- `within(30s) {= ... =}` after a task's prompt or a reaction's body. The
+    handler is required: it, not the contract, says what expiry means. -/
 private def deadlineClause : Parser (Option Nat × Option String)
   | Token.word "within" :: tail => do
       let (_, tail) ← expectSym "(" tail
@@ -720,10 +720,17 @@ private def deadlineClause : Parser (Option Nat × Option String)
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
       | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` or a team's `setup` runs bash"
-      | _ => pure ((some value, none), tail)
+      | _ => throw "`within(...)` needs a handler: write `within(2h) {= ... =}`"
+  -- A paused run's checkpointed source may predate the required handler;
+  -- `markBareWithin` marks its bare deadlines so the diff still reads them.
+  | Token.word "bare within" :: tail => do
+      let (_, tail) ← expectSym "(" tail
+      let (value, tail) ← duration tail
+      let (_, tail) ← expectSym ")" tail
+      pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
 
-/-- A task's `check {=bash ... =}` and `within(...)`, in either
+/-- A task's `check {=bash ... =}` and `within(...) {= ... =}`, in either
     order, each at most once. `check -> x` is still a connection from a port of
     that name, so only a block makes it a clause. -/
 private partial def taskClauses (check : Option String) (deadline : Option Nat × Option String) :
@@ -736,7 +743,7 @@ private partial def taskClauses (check : Option String) (deadline : Option Nat �
       throw "a check runs bash: write `check {=bash ... =}`"
   | Token.word "check" :: Token.text _ :: _ =>
       throw "a check is a bash block, not a string: write `check {=bash ... =}`"
-  | tokens@(Token.word "within" :: _) =>
+  | tokens@(Token.word "within" :: _) | tokens@(Token.word "bare within" :: _) =>
       if deadline.1.isSome then throw "the task declares more than one `within(...)`"
       else do
         let (deadline, rest) ← deadlineClause tokens
@@ -899,9 +906,8 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `check` and `within(30s)` follow the prompt in either order; the
-      -- deadline bounds the check wherever it is written. Without a handler,
-      -- expiry is read off the contract.
+      -- `check` and `within(30s) {= ... =}` follow the prompt in either
+      -- order; the deadline bounds the check wherever it is written.
       let ((check, (within, handler)), rest) ← taskClauses none (none, none) rest
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
@@ -919,8 +925,8 @@ private partial def parseDeclarations
       let (body, rest) ← match rest with
         | Token.code body :: tail => pure (body, tail)
         | _ => throw "expected code block after production contract"
-      -- `within(30s)` bounds a body the way it bounds an agent: an expired
-      -- body is killed unwritten, and its handler, or the contract, decides.
+      -- `within(30s) {= ... =}` bounds a body the way it bounds an agent: an
+      -- expired body is killed unwritten, and its handler decides.
       let ((within, handler), rest) ← deadlineClause rest
       -- A body completes by returning; there is no `omar_complete` to check.
       if let Token.word "check" :: Token.shell _ :: _ := rest then
@@ -1594,10 +1600,22 @@ where
     | token :: rest => contract (token :: acc) clause rest
     | [] => acc.reverse ++ clause
 
+/-- `within(...)` used to need no handler. A run paused before that keeps the
+    bare deadline in its checkpointed source, which a mutation must still
+    read: there, each one is marked with a word no source can spell. -/
+private partial def markBareWithin : List Token → List Token
+  | Token.word "within" :: Token.sym "(" :: d :: Token.sym ")" :: rest =>
+      let marked := match rest with
+        | Token.code _ :: _ => "within"
+        | _ => "bare within"
+      Token.word marked :: Token.sym "(" :: d :: Token.sym ")" :: markBareWithin rest
+  | token :: rest => token :: markBareWithin rest
+  | [] => []
+
 def elaborateSourceWithSchemas (programName source : String)
     (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
   let tokens ← lex source
-  let tokens := if legacyWithin then moveLegacyWithin tokens else tokens
+  let tokens := if legacyWithin then markBareWithin (moveLegacyWithin tokens) else tokens
   let (imports, tokens) ← parseSchemaImports #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
@@ -1721,7 +1739,7 @@ def compileDiffSourcesWithSchemas
     (newName newSource : String) (newSchemas : Array (String × String)) :
     Except String String := do
   -- The old program is a paused run's checkpointed source, possibly from
-  -- before `within` moved after the prompt.
+  -- before `within` moved after the prompt or needed a handler.
   let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas (legacyWithin := true)).mapError (s!"old program: {·}")
   compileDiff old (← elaborateSourceWithSchemas newName newSource newSchemas)
 

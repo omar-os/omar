@@ -298,7 +298,7 @@ https://raw.githubusercontent.com/omar-os/omar/main/lang/spec.md
 
 Fetch it before proposing anything the summary does not cover: types beyond
 `int` and `string`, optional or alternative effects (`log?`, `(a | b)`),
-`within(...)` deadlines, `after` delays on connections, `action` ports, or
+`within(...) {= ... =}` deadlines (the handler is required), `after` delays on connections, `action` ports, or
 `state` and `context` beyond the example above. It
 is the same spec the compiler implements, so it settles what compiles.
 

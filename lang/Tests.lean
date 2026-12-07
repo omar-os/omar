@@ -242,7 +242,7 @@ def deadlineTeam (deadline : String) : String :=
   "team Desk[a : Codex] {
      input req : string
      output res : string
-     task a(req) -> res? \"do it\" within(" ++ deadline ++ ")
+     task a(req) -> res? \"do it\" within(" ++ deadline ++ ") {= =}
    }
    main { d = Desk() }"
 
@@ -289,6 +289,26 @@ def testWithin : IO Unit := do
       assertEqual "handler version" (bytecodeVersion program) 3
       assertEqual "handler emitted" ((compile program).splitOn "\"deadline_handler\"").length 3
   | .error message => throw (IO.userError s!"handlers: {message}")
+  -- A deadline always has a handler: it, not the contract, says what expiry
+  -- means, on a task and on a code reaction alike.
+  for (label, source, expected) in [
+      ("bare within on a task",
+        "team Desk[a : Codex] { input req : string output res : string
+           task a(req) -> res \"go\" within(2h) } main { d = Desk() }",
+        "`within(...)` needs a handler: write `within(2h) {= ... =}`"),
+      ("bare within on a code reaction",
+        "team T { input a : int output b : int
+           reaction(a) -> b {= b = a; =} within(1s) } main { t = T() }",
+        "`within(...)` needs a handler"),
+      ("bare within before a check",
+        "team Desk[a : Codex] { input req : string output res : string
+           task a(req) -> res \"go\" within(2h) check {=bash true =} } main { d = Desk() }",
+        "`within(...)` needs a handler")] do
+    match compileSource "Desk" source with
+    | .ok _ => throw (IO.userError s!"{label}: accepted")
+    | .error message =>
+        unless mentions message expected do
+          throw (IO.userError s!"{label}: expected '{expected}', got '{message}'")
   -- The deadline moved after the prompt; the old place says where it went.
   let old := "team Desk[a : Codex] { input req : string output res : string
               task a(req) -> res within(5s) \"go\" } main { d = Desk() }"
@@ -596,7 +616,7 @@ def testRejection (label : String) (source : String) (expected : String) : IO Un
 def testCheck : IO Unit := do
   let team (clauses : String) : String :=
     "team Desk[a : Codex] { input req : string output res : string
-       task a(req) -> res \"do it\" " ++ clauses ++ " within(2h) }
+       task a(req) -> res \"do it\" " ++ clauses ++ " within(2h) {= =} }
      main { d = Desk() }"
   match lex (team "check {=bash bash ok.sh =}") >>= parse "Desk" with
   | .ok program => do
@@ -605,7 +625,7 @@ def testCheck : IO Unit := do
       assertEqual "prompt kept beside it" (program.reactions.any (·.prompt == "do it")) true
       let bytecode := compile program
       assertEqual "check in the bytecode after the deadline"
-        (mentions bytecode "\"within\": 7200000000000, \"check\": \"bash ok.sh\"") true
+        (mentions bytecode "\"within\": 7200000000000, \"deadline_handler\": \" \", \"check\": \"bash ok.sh\"") true
   | .error message => throw (IO.userError s!"check: {message}")
   -- A multi-line block loses the indentation its lines share, as a `\"\"\"`
   -- string does, and is read verbatim: `//` and `'` are not Rust here.
@@ -877,7 +897,7 @@ def testTaskMetadata : IO Unit := do
     // @title Draft campaign script
     // @desc Turn the brief into a script for review.
     task writer(request) -> draft
-      \"Draft $(request)\" within(30s)
+      \"Draft $(request)\" within(30s) {= =}
     // @title Save approved script
     // @desc Copy the script to the output.
     reaction(draft) -> result
@@ -943,18 +963,24 @@ def testMutation : IO Unit := do
   let same ← planOf v1 v1
   assertEqual "unchanged plan" same.size 2
   -- A run paused before `within` moved after the prompt checkpointed the old
-  -- placement; that source still diffs, as the same deadline.
   let deadline (text : String) :=
     "team Node[agent : Stub] { input token : int output out : int " ++ text ++
     " } main Relay { n = Node() }"
-  let legacy ← planOf (deadline "task agent(token) -> out within(5s) \"go\"")
-    (deadline "task agent(token) -> out \"go\" within(5s)")
-  assertEqual "legacy within unchanged" legacy.size 2
-  -- Only the paused run's source: a new program in the old place is refused.
-  match mutationPlan (deadline "task agent(token) -> out \"go\" within(5s)")
-      (deadline "task agent(token) -> out within(5s) \"go\"") with
-  | .ok _ => throw (IO.userError "accepted `within` before the prompt in a new program")
-  | .error _ => pure ()
+  let handled := deadline "task agent(token) -> out \"go\" within(5s) {= out = Some(0); =}"
+  -- placement, and from before the handler was required: adding one updates
+  -- that reaction and nothing else.
+  for bare in ["task agent(token) -> out within(5s) \"go\"",
+      "task agent(token) -> out \"go\" within(5s)"] do
+    let added ← planOf (deadline bare) handled
+    assertEqual s!"handler added to {bare}" (added.filter (mentions · "update_reaction")).size 1
+    assertEqual s!"handler added to {bare} only" added.size 3
+  -- Only the paused run's source: a new program in the old place, or without
+  -- a handler, is refused.
+  for (old, new) in [(handled, deadline "task agent(token) -> out within(5s) \"go\""),
+      (handled, deadline "task agent(token) -> out \"go\" within(5s)")] do
+    match mutationPlan old new with
+    | .ok _ => throw (IO.userError s!"accepted a legacy `within` in a new program: {new}")
+    | .error _ => pure ()
   -- A prompt edited: both reactions updated in place, nothing else.
   let edited ← planOf v1 (relaySource "2" "go faster")
   assertEqual "edited prompt" (edited.filter (mentions · "update_reaction")).size 2
