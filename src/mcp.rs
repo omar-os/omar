@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -741,6 +741,9 @@ impl OmarMcpServer {
                     }
                     tools
                 };
+                if let Some(topology) = &self.context.topology {
+                    forward_effect_schemas(&mut tools, &topology.effect_schemas);
+                }
                 if self.hold {
                     tools.retain(|tool| HOLD_TOOLS.contains(&tool["name"].as_str().unwrap_or("")));
                     for tool in &mut tools {
@@ -2996,6 +2999,21 @@ fn serve_tool_call(
     })
 }
 
+/// Keep the protocol and tool names unchanged. A harness can use these input
+/// schemas for generation; whether it samples strictly is the harness's choice.
+fn forward_effect_schemas(tools: &mut [Value], schemas: &BTreeMap<String, Value>) {
+    if schemas.is_empty() {
+        return;
+    }
+    for tool in tools {
+        if tool["name"] == "omar_complete" {
+            tool["inputSchema"]["properties"]["effects"]["properties"] = json!(schemas);
+            // Optional/alternative outputs and ambiguous short names still
+            // work; the current invocation's contract decides what is owed.
+        }
+    }
+}
+
 fn topology_tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -3203,6 +3221,7 @@ mod tests {
                     agent: "worker".into(),
                     endpoint: "127.0.0.1:1".into(),
                     token: "test".into(),
+                    effect_schemas: Default::default(),
                     attempt: None,
                 });
             }
@@ -3641,6 +3660,7 @@ mod tests {
                 agent: "a".to_string(),
                 endpoint: "127.0.0.1:1".to_string(),
                 token: "t".to_string(),
+                effect_schemas: Default::default(),
                 attempt: None,
             }),
             ..test_context()
@@ -3693,6 +3713,7 @@ mod tests {
                     agent: "a".to_string(),
                     endpoint: "127.0.0.1:1".to_string(),
                     token: "t".to_string(),
+                    effect_schemas: Default::default(),
                     attempt: None,
                 }),
                 ..test_context()
@@ -3783,6 +3804,7 @@ mod tests {
                 agent: "a".to_string(),
                 endpoint: "127.0.0.1:1".to_string(),
                 token: "t".to_string(),
+                effect_schemas: Default::default(),
                 attempt: None,
             }),
             ..test_context()
@@ -3892,6 +3914,62 @@ mod tests {
                 .unwrap()
                 .contains(&json!("task_id")));
         }
+    }
+
+    #[test]
+    fn tools_list_carries_effect_contracts_without_changing_the_protocol() {
+        let report = json!({"type":"array","maxItems":5,"items":{"type":"object","required":["score"],
+            "properties":{"score":{"type":"number","maximum":1}},"additionalProperties":false}});
+        let mut context = test_context();
+        context.topology = Some(
+            serde_json::from_value(json!({"team":"Demo","agent":"r.writer",
+            "endpoint":"127.0.0.1:1","token":"test",
+            "effect_schemas":{"r.report":report,"report":report}}))
+            .unwrap(),
+        );
+        for bare in [false, true] {
+            let server = OmarMcpServer::new(context.clone()).with_bare_tool_names(bare);
+            let tools = tool_list(&server);
+            assert_eq!(tools.len(), 4);
+            let name = if bare { "complete" } else { "omar_complete" };
+            let complete = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let schema = &complete["inputSchema"];
+            assert_eq!(
+                schema["properties"]["effects"]["properties"]["r.report"],
+                report
+            );
+            let validator = jsonschema::validator_for(schema).unwrap();
+            assert!(
+                validator.is_valid(&json!({"task_id":1,"effects":{"r.report":[{"score":0.5}]}}))
+            );
+            assert!(!validator.is_valid(&json!({"task_id":1,"effects":{"r.report":[{"score":2}]}})));
+            // What is required and allowed still depends on the invocation.
+            assert!(validator.is_valid(&json!({"task_id":1})));
+            let set_name = if bare { "set_port" } else { "omar_set_port" };
+            let set_port = tools.iter().find(|tool| tool["name"] == set_name).unwrap();
+            assert!(set_port["inputSchema"]["properties"]["value"]
+                .get("anyOf")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn old_contexts_keep_generic_tools_and_need_no_schema_files() {
+        let mut context = test_context();
+        context.topology = Some(
+            serde_json::from_value(json!({"team":"Demo","agent":"r.writer",
+            "endpoint":"127.0.0.1:1","token":"test"}))
+            .unwrap(),
+        );
+        assert!(context.topology.as_ref().unwrap().effect_schemas.is_empty());
+        let tools = tool_list(&OmarMcpServer::new(context));
+        let complete = tools
+            .iter()
+            .find(|tool| tool["name"] == "omar_complete")
+            .unwrap();
+        assert!(complete["inputSchema"]["properties"]["effects"]
+            .get("properties")
+            .is_none());
     }
 
     #[test]

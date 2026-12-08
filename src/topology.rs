@@ -2252,6 +2252,7 @@ fn panel_context(access: &PanelAccess, team: &str, agent: &str) -> TopologyMcpCo
         agent: agent.to_string(),
         endpoint: access.endpoint.clone(),
         token: access.token.clone(),
+        effect_schemas: Default::default(),
         attempt: None,
     }
 }
@@ -5547,7 +5548,69 @@ fn run_setups(
     Ok(())
 }
 
-const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, use omar_set_port only for the invocation's allowed output ports, and omar_set_state for your team's state, then call omar_complete to finish. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
+/// Static generation hints cover all this agent's tasks, because harnesses may
+/// cache MCP tools at launch. Actual write permissions remain invocation-local.
+fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value> {
+    let types: BTreeMap<_, _> = state
+        .reactions
+        .values()
+        .filter(|reaction| reaction.agent == agent)
+        .flat_map(|reaction| reaction.effects.iter())
+        .map(|name| (name.clone(), state.ports[name].ty.clone()))
+        .collect();
+    let mut schemas = BTreeMap::new();
+    for (name, ty) in &types {
+        if let Some(schema) = port_json_schema(ty) {
+            schemas.insert(name.clone(), schema.clone());
+            if let Some((_, short)) = name.rsplit_once('.') {
+                if resolve_name(&types, short).is_some_and(|(full, _)| full == name) {
+                    schemas.insert(short.to_string(), schema);
+                }
+            }
+        }
+    }
+    schemas
+}
+
+/// The schema sent to a harness is a hint; the VM still validates every write.
+fn port_json_schema(ty: &str) -> Option<Value> {
+    if let Some(source) = ty.strip_prefix("json schema ") {
+        let mut schema: Value = serde_json::from_str(source).ok()?;
+        strip_schema_dialects(&mut schema);
+        return Some(schema);
+    }
+    if let Some(values) = string_enum(ty) {
+        return Some(json!({"type":"string","enum":values}));
+    }
+    if let Some(inner) = generic_inner(ty, "list") {
+        return Some(json!({"type":"array","items":port_json_schema(inner)?}));
+    }
+    if let Some(inner) = generic_inner(ty, "option") {
+        return Some(json!({"anyOf":[port_json_schema(inner)?,{"type":"null"}]}));
+    }
+    Some(json!({"type":match ty {
+        "bool" => "boolean", "int" => "integer", "float" => "number",
+        "string" | "path" | "bytes" => "string", "" => "null", _ => return None,
+    }}))
+}
+
+// Only schema nodes are traversed: an enum value or property named `$schema`
+// is user data. Draft 7 and 2020-12 agree on OMAR's supported keywords.
+fn strip_schema_dialects(schema: &mut Value) {
+    if let Some(fields) = schema.as_object_mut() {
+        fields.remove("$schema");
+        if let Some(properties) = fields.get_mut("properties").and_then(Value::as_object_mut) {
+            for child in properties.values_mut() {
+                strip_schema_dialects(child);
+            }
+        }
+        if let Some(items) = fields.get_mut("items") {
+            strip_schema_dialects(items);
+        }
+    }
+}
+
+const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, finish with omar_complete, passing output values in its effects object using the advertised port schemas. You may also buffer individual values with omar_set_port. Only write the invocation's allowed output ports; use omar_set_state for your team's state. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
 
 /// What it takes to start one topology agent's worker. Kept for the whole
 /// run, because an agent with a `per` lifetime is started again for every
@@ -5563,6 +5626,7 @@ struct AgentLauncher {
     health_idle_warning: i64,
     endpoint: String,
     token: String,
+    effect_schemas: BTreeMap<String, BTreeMap<String, Value>>,
     /// Each instance's worktree and temp directory.
     workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
     /// What every agent of a resumed run is told; empty for a fresh run.
@@ -5613,6 +5677,11 @@ impl AgentLauncher {
             health_idle_warning: config.health_idle_warning,
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
+            effect_schemas: state
+                .agents
+                .keys()
+                .map(|agent| (agent.clone(), agent_effect_schemas(state, agent)))
+                .collect(),
             workspaces: workspaces
                 .iter()
                 .map(|(name, ws)| {
@@ -5696,6 +5765,7 @@ impl AgentLauncher {
                 agent: name.to_string(),
                 endpoint: self.endpoint.clone(),
                 token: self.token.clone(),
+                effect_schemas: self.effect_schemas.get(name).cloned().unwrap_or_default(),
                 attempt: attempt.cloned(),
             }),
         };
@@ -8790,6 +8860,7 @@ mod tests {
             agent: "panel".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
 
@@ -10668,6 +10739,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         let record = InvocationRecord {
@@ -10709,6 +10781,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         let completion = server
@@ -10755,6 +10828,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         let completion = server
@@ -10830,6 +10904,61 @@ mod tests {
     }
 
     #[test]
+    fn port_schemas_forward_contracts_without_rewriting_enum_data() {
+        let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
+            "type":"object","required":["$schema","items"],"additionalProperties":false,
+            "enum":[{"$schema":"data","items":[]}],
+            "properties":{"$schema":{"type":"string"},"items":{"type":"array","maxItems":5,
+                "items":{"$schema":"http://json-schema.org/draft-07/schema#","type":"string","minLength":1}}}});
+        let ty = format!("json schema {schema}");
+        let sent = port_json_schema(&ty).unwrap();
+        assert!(sent.get("$schema").is_none());
+        assert!(sent["properties"]["items"]["items"]
+            .get("$schema")
+            .is_none());
+        assert_eq!(sent["enum"], schema["enum"]);
+        assert_eq!(sent["properties"]["$schema"], json!({"type":"string"}));
+        assert_eq!(sent["properties"]["items"]["maxItems"], 5);
+        assert_eq!(sent["properties"]["items"]["items"]["minLength"], 1);
+        assert_eq!(
+            port_json_schema("list<option<int>>").unwrap(),
+            json!({"type":"array","items":{"anyOf":[{"type":"integer"},{"type":"null"}]}})
+        );
+        assert_eq!(
+            port_json_schema(r#"string in ["go","stop"]"#).unwrap(),
+            json!({"type":"string","enum":["go","stop"]})
+        );
+    }
+
+    #[test]
+    fn generation_schemas_are_agent_scoped_and_omit_ambiguous_short_names() {
+        let report = format!(
+            "json schema {}",
+            json!({"type":"array","maxItems":5,"items":{"type":"string"}})
+        );
+        let mut state: VmState = serde_json::from_value(json!({"version":1,"team":"Demo","agents":{},
+            "ports":{"a.report":{"kind":"output","type":report},"a.request":{"kind":"input","type":"string"},
+                "b.secret":{"kind":"output","type":"string"}},"connections":[],
+            "reactions":{"a.task":{"order":0,"agent":"a.worker","triggers":["a.request"],"effects":["a.report"],"contract":"a.report","prompt":"p"},
+                "b.task":{"order":1,"agent":"b.worker","triggers":[],"effects":["b.secret"],"contract":"b.secret","prompt":"p"}}
+        })).unwrap();
+        let schemas = agent_effect_schemas(&state, "a.worker");
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas["a.report"]["maxItems"], 5);
+        assert_eq!(schemas["report"], schemas["a.report"]);
+        assert!(agent_effect_schemas(&state, "unknown").is_empty());
+        state
+            .ports
+            .insert("nested.report".into(), state.ports["a.report"].clone());
+        let mut next = state.reactions["a.task"].clone();
+        next.effects = vec!["nested.report".into()];
+        state.reactions.insert("a.second".into(), next);
+        let schemas = agent_effect_schemas(&state, "a.worker");
+        assert_eq!(schemas.len(), 2);
+        assert!(!schemas.contains_key("report"));
+    }
+
+    #[test]
     fn rich_schema_wrappers_and_agent_contracts() {
         let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
         check_type("port", "report", ty).unwrap();
@@ -10866,6 +10995,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         let completion = server
@@ -10942,6 +11072,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         let record = InvocationRecord {
@@ -12923,6 +13054,7 @@ mod tests {
             health_idle_warning: 15,
             endpoint: String::new(),
             token: String::new(),
+            effect_schemas: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             resumed: String::new(),
             setups: BTreeSet::new(),

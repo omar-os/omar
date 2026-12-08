@@ -1102,7 +1102,14 @@ Existing string-enum imports retain their original bytecode and bare-text CLI
 inputs. They require a nonempty enum of unique strings and retain optional
 `$schema`, `title`, and `description` string metadata. Identical enums with the
 same value order remain compatible. Agent prompts include each named contract;
-no provider-native generation mode is selected automatically.
+worker MCP `omar_complete.effects` schemas also carry the port contracts,
+including unambiguous short names. Harnesses can use them to generate tool
+arguments. These are static hints for the agent's tasks, not permissions or a
+promise of strict token sampling: only the current invocation determines which
+ports may be written and which outputs are required. `omar_set_port` remains
+available with its generic value schema. Final-response JSON flags and a
+separate native-JSON execution mode are not enabled. Runtime validation remains
+authoritative even when a client ignores or transforms tool schemas.
 
 Rich-schema ports are not supported by native Rust reaction bodies or deadline
 handlers in this version. Use tasks and typed connections to carry these values.
