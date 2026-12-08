@@ -10820,8 +10820,13 @@ mod tests {
         server.registry.remove(&5);
     }
 
-    #[test]
-    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+    fn assert_port_write_recovery(
+        port: &str,
+        ty: &str,
+        invalid: &[Value],
+        valid: Value,
+        error_fragments: &[&str],
+    ) {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
             team: "Recovery".into(),
@@ -10837,70 +10842,60 @@ mod tests {
                 id: 4,
                 team: "Recovery".into(),
                 agent: "worker".into(),
-                reaction: "reaction.0".into(),
-                contract: "decision".into(),
-                allowed_effects: BTreeMap::from([(
-                    "decision".into(),
-                    r#"string in ["continue","stop"]"#.into(),
-                )]),
-                trigger_values: BTreeMap::new(),
-                prompt: "Choose a permitted decision.".into(),
-                writes: BTreeMap::new(),
-                completed: false,
+                contract: port.into(),
+                allowed_effects: BTreeMap::from([(port.into(), ty.into())]),
                 ..Default::default()
             })
             .unwrap();
 
-        // Exercise the real socket path, not just validate_value.
-        let error = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision",
-                "value": "this is a terminal record, not a forward"
-            }),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("decision"), "{error}");
-        assert!(error.contains("expected one of"), "{error}");
-        assert!(error.contains("\"continue\""), "{error}");
-        assert!(error.contains("\"stop\""), "{error}");
-
-        // Rejection must not satisfy the required output or release a result.
-        let error = mcp_complete(&context, json!({"task_id": 4}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("effect contract 'decision' is not satisfied"),
-            "{error}"
-        );
+        // Use the real socket. Every refusal must leave the task pending.
+        for value in invalid {
+            let error = mcp_set_port(&context, json!({"task_id":4,"port":port,"value":value}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(port), "{error}");
+            for &fragment in error_fragments {
+                assert!(error.contains(fragment), "{error}");
+            }
+            let error = mcp_complete(&context, json!({"task_id":4}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("effect contract '{port}' is not satisfied")),
+                "{error}"
+            );
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(!server.registry.answered(&4));
+        }
+        let response =
+            mcp_set_port(&context, json!({"task_id":4,"port":port,"value":valid})).unwrap();
+        assert_eq!(response["status"], "buffered");
         assert!(matches!(
             completion.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
-        assert!(!server.registry.answered(&4));
-
-        let response = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision", "value": "continue"
-            }),
-        )
-        .unwrap();
-        assert_eq!(response["status"], json!("buffered"));
-        assert!(matches!(
-            completion.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        let response = mcp_complete(&context, json!({"task_id": 4})).unwrap();
-        assert_eq!(response["status"], json!("complete"));
+        let response = mcp_complete(&context, json!({"task_id":4})).unwrap();
+        assert_eq!(response["status"], "complete");
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
-            BTreeMap::from([("decision".into(), json!("continue"))])
+            BTreeMap::from([(port.into(), valid)])
         );
         assert!(server.registry.answered(&4));
         server.registry.remove(&4);
+    }
+
+    #[test]
+    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+        assert_port_write_recovery(
+            "decision",
+            r#"string in ["continue","stop"]"#,
+            &[json!("this is a terminal record, not a forward")],
+            json!("continue"),
+            &["expected one of", "\"continue\"", "\"stop\""],
+        );
     }
 
     #[test]
@@ -10989,79 +10984,13 @@ mod tests {
 
     #[test]
     fn a_rejected_json_object_can_be_corrected_over_the_invocation_protocol() {
-        let server = InvocationServer::start().unwrap();
-        let context = TopologyMcpContext {
-            team: "Recovery".into(),
-            agent: "worker".into(),
-            endpoint: server.endpoint.clone(),
-            token: server.token.clone(),
-            effect_schemas: Default::default(),
-            attempt: None,
-        };
-        let completion = server
-            .registry
-            .register(InvocationRecord {
-                id: 4,
-                team: "Recovery".into(),
-                agent: "worker".into(),
-                reaction: "reaction.0".into(),
-                contract: "report".into(),
-                allowed_effects: BTreeMap::from([(
-                    "report".into(),
-                    r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string","minLength":1}},"additionalProperties":false}"#.into(),
-                )]),
-                trigger_values: BTreeMap::new(),
-                prompt: "Write a report with a string title.".into(),
-                writes: BTreeMap::new(),
-                completed: false,
-                ..Default::default()
-            })
-            .unwrap();
-
-        // Exercise the real socket path, not just validate_value.
-        for value in [json!({"title":42}), json!({"title":""})] {
-            let error = mcp_set_port(&context, json!({"task_id":4,"port":"report","value":value}))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("report"), "{error}");
-            assert!(error.contains("JSON Schema validation"), "{error}");
-        }
-
-        // Rejection must not satisfy the required output or release a result.
-        let error = mcp_complete(&context, json!({"task_id": 4}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("effect contract 'report' is not satisfied"),
-            "{error}"
+        assert_port_write_recovery(
+            "report",
+            r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string","minLength":1}},"additionalProperties":false}"#,
+            &[json!({"title":42}), json!({"title":""})],
+            json!({"title":"News"}),
+            &["JSON Schema validation"],
         );
-        assert!(matches!(
-            completion.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        assert!(!server.registry.answered(&4));
-
-        let response = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "report", "value": {"title": "News"}
-            }),
-        )
-        .unwrap();
-        assert_eq!(response["status"], json!("buffered"));
-        assert!(matches!(
-            completion.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        let response = mcp_complete(&context, json!({"task_id": 4})).unwrap();
-        assert_eq!(response["status"], json!("complete"));
-        assert_eq!(
-            completion.recv_timeout(Duration::from_secs(1)).unwrap(),
-            BTreeMap::from([("report".into(), json!({"title":"News"}))])
-        );
-        assert!(server.registry.answered(&4));
-        server.registry.remove(&4);
     }
 
     #[test]
