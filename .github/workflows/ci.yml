@@ -457,8 +457,7 @@ jobs:
             --input 'produce.request={"title":"News","items":[{"url":"https://example.com"}],"approved":true}' \
             --replace --fg)
           echo "$output"
-          grep -Fq 'Output receive.result = ' <<<"$output"
-          grep -Fq '"approved":false' <<<"$output"
+          grep -Fq 'Output receive.result = {"approved":false,"items":[],"title":"stub"}' <<<"$output"
           if output=$(cargo run --quiet --bin omar -- run \
               tests/topology/src/SchemaObject.omar \
               --input 'produce.request={"title":42,"items":[],"approved":true}' \
