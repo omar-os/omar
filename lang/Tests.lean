@@ -772,7 +772,7 @@ def testExternalSchemas : IO Unit := do
   assertEqual "schema name does not rewrite agent"
     (instructions.any (fun item => (item.getObjValAs? String "name").toOption == some "review.Decision")) true
   for invalid in [
-      "{}", "[]", "{\"type\":\"object\",\"enum\":[\"a\"]}",
+      "{}", "[]", "{\"type\":\"unknown\"}",
       "{\"type\":\"string\",\"enum\":[]}",
       "{\"type\":\"string\",\"enum\":[1]}",
       "{\"type\":\"string\",\"enum\":[\"a\",\"a\"]}",

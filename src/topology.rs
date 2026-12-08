@@ -2404,6 +2404,9 @@ pub(crate) fn rename_type(ty: &str, names: &BTreeMap<String, String>) -> String 
 }
 
 fn validate_value(ty: &str, value: &Value) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::validate(schema, value);
+    }
     if let Some(allowed) = string_enum(ty) {
         // The agent acts on this message, so it names every legal answer
         // rather than only reporting that this one was wrong.
@@ -2466,6 +2469,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
 /// the wrappers come off to has to be a type the VM knows: `list<string>>` is
 /// a list of nothing it can check.
 fn check_type(what: &str, name: &str, ty: &str) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::compile(schema)
+            .map(|_| ())
+            .with_context(|| format!("{what} {name:?}"));
+    }
     for outer in ["list", "option"] {
         if ty.starts_with(&format!("{outer}<")) {
             let Some(inner) = generic_inner(ty, outer) else {
@@ -7041,7 +7049,10 @@ fn describe_type(name: &str, declared: &TypeState) -> String {
             let options: Vec<String> = allowed.iter().map(|o| json!(o).to_string()).collect();
             format!("Type {name} is one of {}.", options.join(", "))
         }
-        None => format!("Type {name} is {}.", declared.ty),
+        None => match declared.ty.strip_prefix("json schema ") {
+            Some(schema) => format!("Type {name} must satisfy JSON Schema {schema}. Write a JSON value, not a JSON-encoded string."),
+            None => format!("Type {name} is {}.", declared.ty),
+        },
     };
     if let Some(title) = declared
         .title
@@ -10813,6 +10824,115 @@ mod tests {
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
             BTreeMap::from([("decision".into(), json!("continue"))])
+        );
+        assert!(server.registry.answered(&4));
+        server.registry.remove(&4);
+    }
+
+    #[test]
+    fn rich_schema_wrappers_and_agent_contracts() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        check_type("port", "report", ty).unwrap();
+        let wrapped = format!("list<option<{ty}>>");
+        check_type("port", "reports", &wrapped).unwrap();
+        validate_value(&wrapped, &json!([null, {"title":"雪"}])).unwrap();
+        assert!(validate_value(&wrapped, &json!([{"title":42}])).is_err());
+        assert!(validate_value(ty, &json!("{\"title\":\"x\"}")).is_err());
+        assert_eq!(
+            parse_input_value(ty, r#"{"title":"x"}"#).unwrap(),
+            json!({"title":"x"})
+        );
+        let declared = TypeState {
+            ty: ty.into(),
+            title: Some("Report".into()),
+            description: None,
+        };
+        let prompt = describe_type("Report", &declared);
+        assert!(prompt.contains("must satisfy JSON Schema"));
+        assert!(prompt.contains("not a JSON-encoded string"));
+        assert!(check_type(
+            "port",
+            "bad",
+            r#"json schema {"type":"object","$ref":"file:///etc/passwd"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_rejected_json_object_can_be_corrected_over_the_invocation_protocol() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            attempt: None,
+        };
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 4,
+                team: "Recovery".into(),
+                agent: "worker".into(),
+                reaction: "reaction.0".into(),
+                contract: "report".into(),
+                allowed_effects: BTreeMap::from([(
+                    "report".into(),
+                    r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string"}},"additionalProperties":false}"#.into(),
+                )]),
+                trigger_values: BTreeMap::new(),
+                prompt: "Write a report with a string title.".into(),
+                writes: BTreeMap::new(),
+                completed: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Exercise the real socket path, not just validate_value.
+        let error = mcp_set_port(
+            &context,
+            json!({
+                "task_id": 4, "port": "report",
+                "value": {"title": 42}
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("report"), "{error}");
+        assert!(error.contains("JSON Schema validation"), "{error}");
+
+        // Rejection must not satisfy the required output or release a result.
+        let error = mcp_complete(&context, json!({"task_id": 4}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("effect contract 'report' is not satisfied"),
+            "{error}"
+        );
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!server.registry.answered(&4));
+
+        let response = mcp_set_port(
+            &context,
+            json!({
+                "task_id": 4, "port": "report", "value": {"title": "News"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(response["status"], json!("buffered"));
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        let response = mcp_complete(&context, json!({"task_id": 4})).unwrap();
+        assert_eq!(response["status"], json!("complete"));
+        assert_eq!(
+            completion.recv_timeout(Duration::from_secs(1)).unwrap(),
+            BTreeMap::from([("report".into(), json!({"title":"News"}))])
         );
         assert!(server.registry.answered(&4));
         server.registry.remove(&4);

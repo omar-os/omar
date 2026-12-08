@@ -53,7 +53,6 @@ class SchemaImports(unittest.TestCase):
     def test_invalid_and_unsupported_schemas_fail(self):
         for schema in ["not json", "[]", "{}", '{"type":"string","enum":[]}',
             '{"type":"string","enum":[1]}', '{"type":"string","enum":["x","x"]}',
-            '{"type":"object","properties":{}}',
             '{"type":"string","enum":["x"],"minLength":2}',
             '{"type":"string","enum":["x"],"$ref":"remote.json"}']:
             with self.subTest(schema=schema):
@@ -62,6 +61,55 @@ class SchemaImports(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("schema type 'Decision'", result.stderr)
                 self.assertFalse(self.output.exists())
+
+    def test_rich_schema_and_wrappers_are_embedded(self):
+        schema = {"type":"object", "required":["items"], "additionalProperties":False,
+            "properties":{"items":{"type":"array", "items":{"type":"object",
+                "required":["title","kind"], "properties":{"title":{"type":"string"},
+                "kind":{"type":"string","enum":["paper","release"]}}}}}}
+        self.schema.write_text(json.dumps(schema))
+        self.source.write_text('type News from "schemas/decision.json" '
+            'team T { input report : News output all : list<option<News>> } main { t = T() }')
+        result = self.compile()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        instructions = json.loads(self.output.read_text())["instructions"]
+        definition = next(x for x in instructions if x["op"] == "define_type")
+        self.assertEqual(json.loads(definition["type"].removeprefix("json schema ")), schema)
+        self.assertTrue(any(x.get("type") == "list<option<"+definition["type"]+">>" for x in instructions))
+
+    def test_primitives_and_non_string_enums(self):
+        for schema in [{"type":kind} for kind in ["object","array","string","integer","number","boolean","null"]] + [
+            {"type":"integer","enum":[1,2]}, {"type":"boolean","enum":[True,False]},
+            {"type":"null","enum":[None]}, {"type":"object","enum":[{"x":1}]},
+        ]:
+            with self.subTest(schema=schema):
+                self.schema.write_text(json.dumps(schema))
+                result = self.compile()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rich_schema_cannot_enter_native_rust_body(self):
+        self.schema.write_text(json.dumps({"type":"object"}))
+        self.source.write_text('type Report from "schemas/decision.json" '
+            'team T { input report : Report output out : string '
+            'reaction(report) -> out {= out = None; =} } main { t = T() }')
+        result = self.compile()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot use port", result.stderr)
+
+    def test_nested_unsupported_keywords_and_bad_fields_fail(self):
+        for schema in [
+            {"type":"object","properties":{"title":{"type":"string","minLength":1}}},
+            {"type":"array","maxItems":5}, {"type":"object","required":["x","x"]},
+            {"type":"object","required":[1]}, {"type":"array","items":[]},
+            {"type":"object","additionalProperties":{}},
+            {"type":"object","properties":{"x":{"$ref":"https://example.com/schema"}}},
+            {"type":"object","$schema":"https://example.com/schema"},
+        ]:
+            with self.subTest(schema=schema):
+                self.schema.write_text(json.dumps(schema))
+                result = self.compile()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("schema type 'Decision'", result.stderr)
 
     def test_escaped_unicode_and_metadata_survive(self):
         values = ['a"b', "line\nend", "雪", ""]

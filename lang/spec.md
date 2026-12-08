@@ -1041,21 +1041,60 @@ Control's editor edits one file and sends no `files` yet, so a program typed
 there cannot import; the client API carries the map for callers that have the
 files.
 
-This version supports only a nonempty enum of unique strings. Optional
-`$schema`, `title`, and `description` string metadata is accepted. Other keywords
-are rejected, including `$ref` and object constraints, rather than ignored.
-Object schemas and general Pydantic-generated models are not yet supported.
+Imported schemas support a bounded subset of JSON Schema draft 2020-12 and
+draft 7: a single explicit `type` (`object`, `array`, `string`, `integer`,
+`number`, `boolean`, or `null`), `enum`, object `properties` and `required`,
+boolean `additionalProperties`, and a single schema in array `items`.
+Properties are optional unless listed in `required`. Additional object
+properties and arbitrary array items are allowed by default, as in JSON Schema.
+`title` and `description` annotations are retained. Schema nesting is limited
+to 64 levels. Unsupported keywords fail compilation and bytecode admission;
+this includes `$ref`, unions, formats, patterns, bounds, and tuple schemas.
+External schema references are never fetched. General Pydantic-generated
+schemas are not supported yet.
 
-Named types are aliases: connections compare their expanded type strings, as
-existing OMAR types do. Identical enums with the same value order are compatible;
-different enum orderings are not normalized. The compiler emits internal string
-refinements; schemas are declared externally, not with inline `string in [...]`
-syntax in an OMAR source file. Runtime writes remain ordinary
-strings, not JSON-encoded string documents. The agent is told each enum port's
-type by name, the values it admits, and the schema's title and description, as
-described below. Illegal writes return the allowed values and do not satisfy
-the output contract. This validates vocabulary, not the correctness of a
-decision or its routing.
+For example, `type Report from "report.json"` may import:
+
+```json
+{
+  "type": "object",
+  "required": ["items"],
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title", "url"],
+        "properties": {
+          "title": {"type": "string"},
+          "url": {"type": "string"}
+        }
+      }
+    }
+  }
+}
+```
+
+The agent writes an actual JSON object using `omar_set_port`, not a string
+containing serialized JSON. CLI inputs for these types are JSON too. The runtime
+validates writes before accepting them; a rejected write does not satisfy the
+output contract and can be corrected. Required fields and value types are
+checked, not truth, URL availability, or publication-date evidence.
+
+Named types remain aliases: connections compare their expanded contract
+strings. Rich schemas must have identical canonical JSON (including annotations
+and array order); structural subtyping and schema equivalence are not inferred.
+`list<Report>` and `option<Report>` work as ordinary wrappers.
+
+Existing string-enum imports retain their original bytecode and bare-text CLI
+inputs. They require a nonempty enum of unique strings and retain optional
+`$schema`, `title`, and `description` string metadata. Identical enums with the
+same value order remain compatible. Agent prompts include each named contract;
+no provider-native generation mode is selected automatically.
+
+Rich-schema ports are not supported by native Rust reaction bodies or deadline
+handlers in this version. Use tasks and typed connections to carry these values.
 
 A Rust code reaction may read an enum port: the value it receives was checked
 against the enum when it was written, and the body sees it as a `String`. It
