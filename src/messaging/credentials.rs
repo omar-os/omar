@@ -1,7 +1,11 @@
 //! Local messaging credentials. Secrets never enter workflow config or logs.
+//! Slack's tokens are in the vault; Discord's are still a private file.
+use crate::vault::{MasterKey, Vault};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Serialize, Deserialize)]
 pub struct Credentials {
@@ -23,24 +27,36 @@ impl Credentials {
     }
 }
 
-fn path() -> Result<PathBuf> {
-    Ok(dirs::config_dir()
-        .context("Cannot locate user configuration directory")?
-        .join("omar/credentials/slack.json"))
-}
+/// Slack's two tokens, as vault records: `omar secret ls` lists them too.
+const BOT: &str = "slack/bot_token";
+const APP: &str = "slack/app_token";
 
-fn save(path: &Path, credentials: &Credentials) -> Result<()> {
-    credentials.validate()?;
-    super::credential_store::save(path, credentials)
+fn token(vault: &Vault, key: &MasterKey, name: &str) -> Result<String> {
+    let value = vault
+        .get(key, name)?
+        .with_context(|| format!("no {name} in the vault"))?;
+    String::from_utf8(value.to_vec()).map_err(|_| anyhow::anyhow!("{name} is not text"))
 }
-fn read(path: &Path) -> Result<Credentials> {
-    let credentials: Credentials = super::credential_store::read(path)?;
+fn save(vault: &Vault, key: &MasterKey, credentials: &Credentials) -> Result<()> {
+    credentials.validate()?;
+    vault.set(key, BOT, credentials.bot_token.as_bytes())?;
+    vault.set(key, APP, credentials.app_token.as_bytes())
+}
+fn read(vault: &Vault, key: &MasterKey) -> Result<Credentials> {
+    let credentials = Credentials {
+        bot_token: token(vault, key, BOT)?,
+        app_token: token(vault, key, APP)?,
+    };
     credentials.validate()?;
     Ok(credentials)
 }
-fn resolve(path: &Path, bot: Option<String>, app: Option<String>) -> Result<Credentials> {
+fn resolve(
+    saved: impl FnOnce() -> Result<Credentials>,
+    bot: Option<String>,
+    app: Option<String>,
+) -> Result<Credentials> {
     let saved = if bot.is_none() || app.is_none() {
-        Some(read(path).with_context(|| "Configure Slack once with `omar messaging slack login`, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN")?)
+        Some(saved().with_context(|| "Configure Slack once with `omar messaging slack login`, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN")?)
     } else {
         None
     };
@@ -56,9 +72,29 @@ fn resolve(path: &Path, bot: Option<String>, app: Option<String>) -> Result<Cred
     Ok(credentials)
 }
 
+/// This process's key to the vault: derived from root's password, typed once
+/// per process (a connector reads the tokens more than once), never handed
+/// over by another process.
+fn with_vault<T>(use_vault: impl FnOnce(&Vault, &MasterKey) -> Result<T>) -> Result<T> {
+    static KEY: Mutex<Option<MasterKey>> = Mutex::new(None);
+    let vault = Vault::at(&crate::sessions::home_root());
+    let mut key = KEY.lock().unwrap();
+    if key.is_none() {
+        ensure!(vault.exists(), crate::vault::VaultError::Missing);
+        ensure!(
+            std::io::stdin().is_terminal(),
+            "Slack's tokens are in the vault, which needs root's password: run this in a terminal, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN"
+        );
+        crate::vault::harden_process();
+        let password = crate::vault::cli::read_password("Password for root (opens the vault): ")?;
+        *key = Some(vault.unlock(crate::vault::ROOT, &password)?);
+    }
+    use_vault(&vault, key.as_ref().unwrap())
+}
+
 pub fn load() -> Result<Credentials> {
     resolve(
-        &path()?,
+        || with_vault(read),
         std::env::var("SLACK_BOT_TOKEN").ok(),
         std::env::var("SLACK_APP_TOKEN").ok(),
     )
@@ -66,27 +102,27 @@ pub fn load() -> Result<Credentials> {
 
 pub fn login() -> Result<()> {
     eprintln!(
-        "Save Slack tokens locally (hidden input; file protected by Linux user permissions)."
+        "Save Slack tokens in the OMAR vault (hidden input; encrypted under root's password)."
     );
-    let credentials = Credentials {
-        bot_token: rpassword::prompt_password("Slack bot token (xoxb-): ")?,
-        app_token: rpassword::prompt_password("Slack app token (xapp-): ")?,
-    };
-    let path = path()?;
-    save(&path, &credentials)?;
-    println!(
-        "Saved Slack credentials to {}. Slack validates them when the connector starts.",
-        path.display()
-    );
+    with_vault(|vault, key| {
+        let credentials = Credentials {
+            bot_token: rpassword::prompt_password("Slack bot token (xoxb-): ")?,
+            app_token: rpassword::prompt_password("Slack app token (xapp-): ")?,
+        };
+        save(vault, key, &credentials)
+    })?;
+    println!("Saved Slack credentials in the vault as {BOT} and {APP}. Slack validates them when the connector starts.");
     println!("Environment variables override saved tokens. Run `omar messaging slack logout` to remove the saved copy.");
     Ok(())
 }
 
-fn remove(path: &Path) -> Result<()> {
-    super::credential_store::remove(path)
+fn remove(vault: &Vault) -> Result<()> {
+    vault.remove(BOT)?;
+    vault.remove(APP)?;
+    Ok(())
 }
 pub fn logout() -> Result<()> {
-    remove(&path()?)?;
+    remove(&Vault::at(&crate::sessions::home_root()))?;
     println!("Removed saved Slack credentials. Exported environment tokens and running connectors are unchanged; Slack tokens are not revoked.");
     Ok(())
 }
@@ -94,83 +130,78 @@ pub fn logout() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     fn tokens() -> Credentials {
         Credentials {
             bot_token: "xoxb-test-bot".into(),
             app_token: "xapp-test-app".into(),
         }
     }
-    fn location(dir: &tempfile::TempDir) -> PathBuf {
-        dir.path().join("credentials/slack.json")
+    fn vault() -> (tempfile::TempDir, Vault, MasterKey) {
+        let home = tempfile::tempdir().unwrap();
+        let vault = Vault::at(home.path());
+        let key = vault.create("pw").unwrap();
+        (home, vault, key)
     }
 
     #[test]
-    fn saved_credentials_roundtrip_and_rotation_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
-        save(&path, &tokens()).unwrap();
-        assert_eq!(read(&path).unwrap().bot_token, "xoxb-test-bot");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(path.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+    fn saved_credentials_roundtrip_and_rotation_are_sealed_in_the_vault() {
+        let (_home, vault, key) = vault();
+        save(&vault, &key, &tokens()).unwrap();
+        assert_eq!(read(&vault, &key).unwrap().bot_token, "xoxb-test-bot");
+        assert!(!std::fs::read_to_string(vault.path())
+            .unwrap()
+            .contains("xoxb-test-bot"));
         let rotated = Credentials {
             bot_token: "xoxb-rotated".into(),
             ..tokens()
         };
-        save(&path, &rotated).unwrap();
-        assert_eq!(read(&path).unwrap().bot_token, "xoxb-rotated");
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        save(&vault, &key, &rotated).unwrap();
+        assert_eq!(read(&vault, &key).unwrap().bot_token, "xoxb-rotated");
+        let names: Vec<_> = vault
+            .list(&key)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, [APP, BOT]);
     }
     #[test]
     fn environment_overrides_saved_tokens_individually_and_as_pair() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
+        let (_home, vault, key) = vault();
         let pair = resolve(
-            &path,
+            || panic!("the vault is not needed when both are set"),
             Some("xoxb-environment".into()),
             Some("xapp-environment".into()),
         )
         .unwrap();
         assert_eq!(pair.app_token, "xapp-environment");
-        save(&path, &tokens()).unwrap();
+        save(&vault, &key, &tokens()).unwrap();
         assert_eq!(
-            resolve(&path, Some("xoxb-override".into()), None)
+            resolve(|| read(&vault, &key), Some("xoxb-override".into()), None)
                 .unwrap()
                 .app_token,
             "xapp-test-app"
         );
         assert_eq!(
-            resolve(&path, None, Some("xapp-override".into()))
+            resolve(|| read(&vault, &key), None, Some("xapp-override".into()))
                 .unwrap()
                 .bot_token,
             "xoxb-test-bot"
         );
-        assert!(resolve(&path, Some("".into()), None).is_err());
+        assert!(resolve(|| read(&vault, &key), Some("".into()), None).is_err());
     }
     #[test]
     fn missing_credentials_explain_one_time_setup() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(resolve(&location(&dir), None, None)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("slack login"));
+        let (_home, vault, key) = vault();
+        assert!(format!(
+            "{:#}",
+            resolve(|| read(&vault, &key), None, None).err().unwrap()
+        )
+        .contains("slack login"));
     }
     #[test]
     fn invalid_or_multiline_tokens_are_not_saved_or_echoed_in_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
+        let (_home, vault, key) = vault();
         for token in [
             "private-invalid",
             "xoxb-",
@@ -181,50 +212,26 @@ mod tests {
                 bot_token: token.into(),
                 ..tokens()
             };
-            let error = save(&path, &credentials).unwrap_err();
+            let error = save(&vault, &key, &credentials).unwrap_err();
             assert!(!error.to_string().contains(token));
-            assert!(!path.exists());
+            assert!(vault.list(&key).unwrap().is_empty());
         }
     }
     #[test]
-    fn corrupt_store_errors_do_not_echo_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
-        save(&path, &tokens()).unwrap();
-        fs::write(&path, "secret malformed content").unwrap();
-        assert!(!format!("{:#}", read(&path).err().unwrap()).contains("secret malformed content"));
-    }
-    #[test]
-    fn refuses_symlink_directory_file_and_public_permissions() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
-        save(&path, &tokens()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read(&path).is_err());
-        fs::remove_file(&path).unwrap();
-        let other = dir.path().join("other");
-        fs::write(&other, "sentinel").unwrap();
-        symlink(&other, &path).unwrap();
-        assert!(read(&path).is_err());
-        remove(&path).unwrap();
-        assert_eq!(fs::read_to_string(&other).unwrap(), "sentinel");
-        fs::remove_dir(path.parent().unwrap()).unwrap();
-        symlink(dir.path(), path.parent().unwrap()).unwrap();
-        assert!(save(&path, &tokens()).is_err());
-    }
-    #[test]
-    fn logout_is_idempotent_and_does_not_remove_other_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = location(&dir);
-        remove(&path).unwrap();
-        save(&path, &tokens()).unwrap();
-        let other = path.parent().unwrap().join("other.json");
-        fs::write(&other, "other").unwrap();
-        remove(&path).unwrap();
-        remove(&path).unwrap();
-        assert!(!path.exists());
-        assert!(other.exists());
+    fn logout_is_idempotent_and_keeps_other_secrets() {
+        let (_home, vault, key) = vault();
+        remove(&vault).unwrap();
+        save(&vault, &key, &tokens()).unwrap();
+        vault.set(&key, "other", b"other-value").unwrap();
+        remove(&vault).unwrap();
+        remove(&vault).unwrap();
+        let names: Vec<_> = vault
+            .list(&key)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["other"]);
     }
 }
 
@@ -282,20 +289,13 @@ pub(super) fn discord_logout() -> Result<()> {
 mod discord_tests {
     use super::*;
     #[test]
-    fn discord_store_is_private_and_does_not_overwrite_slack() {
+    fn discord_store_is_private_and_does_not_overwrite_its_neighbours() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let slack = dir.path().join("credentials/slack.json");
+        let other = dir.path().join("credentials/other.json");
         let discord = dir.path().join("credentials/discord.json");
-        save(
-            &slack,
-            &Credentials {
-                bot_token: "xoxb-fixture".into(),
-                app_token: "xapp-fixture".into(),
-            },
-        )
-        .unwrap();
-        let original = std::fs::read(&slack).unwrap();
+        super::super::credential_store::save(&other, &serde_json::json!({"k": "v"})).unwrap();
+        let original = std::fs::read(&other).unwrap();
         super::super::credential_store::save(
             &discord,
             &DiscordCredentials {
@@ -310,7 +310,7 @@ mod discord_tests {
             0o600
         );
         super::super::credential_store::remove(&discord).unwrap();
-        assert_eq!(std::fs::read(&slack).unwrap(), original);
+        assert_eq!(std::fs::read(&other).unwrap(), original);
         for token in ["", "private token", "private\nsecret"] {
             let error = validate_discord(token).unwrap_err();
             if !token.is_empty() {
@@ -321,7 +321,6 @@ mod discord_tests {
 }
 
 pub(super) fn ensure(platform: &str) -> Result<()> {
-    use std::io::IsTerminal;
     let result = if platform == "slack" {
         load().map(|_| ())
     } else {
@@ -330,6 +329,8 @@ pub(super) fn ensure(platform: &str) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(error) if !std::io::stdin().is_terminal() => Err(error),
+        // A wrong password or missing vault is not missing tokens.
+        Err(error) if error.downcast_ref::<crate::vault::VaultError>().is_some() => Err(error),
         Err(_) => {
             if platform == "slack" {
                 login()?;

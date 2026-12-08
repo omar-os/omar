@@ -49,6 +49,17 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts"] }
 rpassword = "7"
 
+# The secrets vault (src/vault.rs), all RustCrypto: records sealed with
+# XChaCha20-Poly1305; the master key wrapped per user with ML-KEM-768 +
+# X25519; the wrap opened by a key Argon2id derives from the password.
+chacha20poly1305 = "0.10"
+ml-kem = { version = "0.2", features = ["zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+argon2 = "0.5"
+hkdf = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+
 [dev-dependencies]
 ctor = "1.0.14"
 tempfile = "3"
@@ -65,4 +76,11 @@ path = "src/omar.rs"
 
 # Fingerprinting pinned development binaries should not dominate session startup.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Unlocking runs Argon2id over 64 MiB; unoptimized, a debug build's unlock
+# (and every test of one) would take many seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
 opt-level = 3

@@ -538,6 +538,8 @@ pub struct Serve {
     #[cfg(test)]
     context: Arc<Context_>,
     workspaces: Arc<Workspaces>,
+    /// Locked until `omar unlock`; see `crate::vault::Holder`.
+    vault: Arc<crate::vault::Holder>,
 }
 
 impl Serve {
@@ -1029,6 +1031,9 @@ impl Serve {
             #[cfg(test)]
             context: shared,
             workspaces: shared_workspaces,
+            vault: Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+                &crate::sessions::home_root(),
+            ))),
         };
         // Before this returns, so that everything downstream of "the server
         // started" can rely on the context being there. It names this server,
@@ -1041,6 +1046,10 @@ impl Serve {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub(crate) fn vault(&self) -> &crate::vault::Holder {
+        &self.vault
     }
 
     /// Serve Mission Control read-only on a second address. It may be public:

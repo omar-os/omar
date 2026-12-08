@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise Rust login's hidden prompts and logout in a private pseudo-terminal."""
+"""Exercise Rust login's hidden prompts and logout in a private pseudo-terminal.
+Slack's tokens are saved in the vault, sealed under root's password."""
 import errno
 import json
 import os
@@ -16,7 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 
 
-def terminal_login(env, cancel=False):
+def terminal_login(env, cancel=False, password=b"vault-pw"):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(REPO)
@@ -28,7 +29,7 @@ def terminal_login(env, cancel=False):
             time.sleep(0.01)
 
     output = b""
-    sent_bot = sent_app = False
+    sent_password = sent_bot = sent_app = False
     deadline = time.monotonic() + 20
     finished = False
     try:
@@ -45,6 +46,10 @@ def terminal_login(env, cancel=False):
                     break
                 output += chunk
                 assert len(output) < 16384
+                if b"Password for root (opens the vault): " in output and not sent_password:
+                    wait_hidden()
+                    os.write(fd, password + b"\n")
+                    sent_password = True
                 if b"Slack bot token (xoxb-): " in output and not sent_bot:
                     # Check echo is already disabled before sending any value.
                     wait_hidden()
@@ -77,21 +82,26 @@ with tempfile.TemporaryDirectory(prefix="omar-slack-login-") as folder:
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("OMAR_", "SLACK_")) and key not in ("TMUX", "TMUX_PANE")}
     env.update(XDG_CONFIG_HOME=str(root / "config"), OMAR_HOME=str(root / "state"))
-    credentials = root / "config/omar/credentials/slack.json"
-    terminal_login(env)
-    assert credentials.is_file()
-    assert stat.S_IMODE(credentials.stat().st_mode) == 0o600
-    assert stat.S_IMODE(credentials.parent.stat().st_mode) == 0o700
-    saved = json.loads(credentials.read_text())
-    assert saved == {"bot_token": "xoxb-terminal-fixture", "app_token": "xapp-terminal-fixture"}
-    print("PASS: Rust login hides both tokens and saves private credentials outside the repository")
-    original = credentials.read_bytes()
+    vault = root / "state/vault"
+    subprocess.run([str(BIN), "passwd"], input="vault-pw\n", env=env, cwd=REPO,
+                   check=True, capture_output=True, text=True, timeout=30)
+    original = vault.read_bytes()
+    output = terminal_login(env)
+    assert b"vault" in output
+    assert vault.read_bytes() != original
+    assert stat.S_IMODE(vault.stat().st_mode) == 0o600
+    saved = json.loads(vault.read_text())
+    assert sorted(saved["records"]) == ["slack/app_token", "slack/bot_token"]
+    assert b"terminal-fixture" not in vault.read_bytes()
+    assert not (root / "config/omar/credentials/slack.json").exists()
+    print("PASS: Rust login hides both tokens and seals them in the vault, outside the repository")
+    original = vault.read_bytes()
     terminal_login(env, cancel=True)
-    assert credentials.read_bytes() == original
+    assert vault.read_bytes() == original
     print("PASS: cancelled login leaves existing credentials unchanged")
     for _ in range(2):
         result = subprocess.run([str(BIN), "messaging", "slack", "logout"], cwd=REPO,
                                 env=env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
-        assert not credentials.exists()
+        assert json.loads(vault.read_text())["records"] == {}
     print("PASS: Rust logout removes the saved copy and is safe to repeat")

@@ -46,6 +46,7 @@ mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod vault;
 mod web_assets;
 mod workspace;
 
@@ -144,6 +145,18 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
+    /// Set root's password. The first time, this makes the encrypted vault
+    /// (~/.omar/vault) it unlocks; after that it changes the password
+    Passwd,
+    /// Unlock the vault in a running session (`-s NAME`). Every session
+    /// starts locked, after any restart, so this asks each time
+    Unlock,
+    /// Keep secrets in the encrypted vault, through a running, unlocked
+    /// session (`-s NAME`). Values are never shown again, only their last 4
+    Secret {
+        #[command(subcommand)]
+        action: vault::cli::SecretAction,
+    },
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
@@ -661,7 +674,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Rollback { .. }
             | Commands::SessionDaemon { .. }
             | Commands::SessionExec { .. }
-            | Commands::Serve { .. },
+            | Commands::Serve { .. }
+            | Commands::Passwd
+            | Commands::Unlock
+            | Commands::Secret { .. },
         ) => unreachable!(),
         Some(Commands::Spawn {
             name,

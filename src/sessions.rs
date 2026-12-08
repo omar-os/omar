@@ -1069,6 +1069,24 @@ fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()>
     Ok(())
 }
 
+/// `omar unlock` and `omar secret`: only from this user, and never logged.
+fn vault_operation(
+    server: &Serve,
+    stream: &UnixStream,
+    operation: &Value,
+) -> Option<Result<Value>> {
+    let op = operation["op"].as_str()?;
+    if !crate::vault::cli::OPERATIONS.contains(&op) {
+        return None;
+    }
+    if !crate::vault::peer_is_owner(stream) {
+        return Some(Err(anyhow::anyhow!(
+            "vault operations are only for this machine user"
+        )));
+    }
+    crate::vault::cli::control(server.vault(), operation)
+}
+
 fn handle_operation(
     server: &Serve,
     scheduler: &crate::scheduler::Scheduler,
@@ -1247,6 +1265,8 @@ impl Drop for RuntimeCleanup {
     }
 }
 async fn daemon(directory: &Path) -> Result<()> {
+    // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
+    crate::vault::harden_process();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let mut session = launch.session;
     session.pid = std::process::id();
@@ -1339,6 +1359,10 @@ async fn daemon(directory: &Path) -> Result<()> {
                                 && request.incarnation == record.incarnation,
                             "session identity/protocol mismatch"
                         );
+                        if let Some(result) = vault_operation(&server, &stream, &request.operation)
+                        {
+                            return result;
+                        }
                         if request.operation["op"] == "down" {
                             let forced = request.operation["force"].as_bool().unwrap_or(false);
                             return begin_shutdown(&server, &session, &mut record, &force, forced);
@@ -1705,6 +1729,11 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             launch(cli, UpOptions { name: name.clone(), port: *port, no_ea: *no_ea, ..UpOptions::default() }, true).map(|_| ())
         },
         Some(Commands::SessionDaemon { directory }) => daemon(directory).await,
+        Some(Commands::Passwd) => crate::vault::cli::passwd(),
+        Some(Commands::Unlock) => target(cli).and_then(|s| crate::vault::cli::unlock(&s)),
+        Some(Commands::Secret { action }) => {
+            target(cli).and_then(|s| crate::vault::cli::secret(&s, action, cli.json))
+        }
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
         Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
