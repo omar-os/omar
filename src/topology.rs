@@ -9623,7 +9623,8 @@ mod tests {
 
     #[test]
     fn each_boundary_reports_a_changed_queue_as_the_pending_future() {
-        struct Queues(Mutex<Vec<Vec<(u64, u64, Vec<String>)>>>);
+        type Queued = Vec<(u64, u64, Vec<String>)>;
+        struct Queues(Mutex<Vec<Queued>>);
         impl TopologyObserver for Queues {
             fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
                 self.0.lock().unwrap().push(queued.to_vec());
