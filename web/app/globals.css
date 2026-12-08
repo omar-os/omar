@@ -2012,8 +2012,9 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 /* Files dragged over the conversation land here. */
 .prompt-box.dropping {
-  border-color: rgba(140, 99, 242, 0.9);
-  box-shadow: 0 0 0 3px var(--purple-soft);
+  outline: 2px dashed rgba(140, 99, 242, 0.9);
+  outline-offset: 4px;
+  background: var(--purple-soft);
 }
 
 .message-images {
