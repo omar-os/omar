@@ -95,3 +95,14 @@
   .trace-row { display:grid; grid-template-columns:16px minmax(0,1fr); }
   .trace-row time { grid-column:2; margin-left:0; }
 }
+
+/* Scheduled events: not yet realized, so drawn muted and not selectable. */
+.trace-future { margin-top:14px; padding-top:10px; border-top:1px dashed var(--line-2); }
+.trace-future h4 { display:flex; gap:7px; margin:0 4px 4px; font-size:12px; font-weight:600; color:var(--text-2); }
+.trace-future h4 small,.trace-future .trace-row small { color:var(--text-3); font-weight:400; }
+.trace-future .trace-tag,.trace-future .trace-row { cursor:default; opacity:.7; }
+.trace-future .trace-row { border-style:dashed; border-color:var(--line); }
+.trace-future .trace-row:hover { background:transparent; }
+.trace-future .trace-row small { margin-left:auto; flex-shrink:0; font-size:11px; }
+.trace-future .trace-symbol { color:var(--text-3); }
+.trace-more { display:block; margin:8px auto 0; border:1px solid var(--line); border-radius:5px; padding:5px 9px; background:transparent; color:var(--text-2); font-size:12px; cursor:pointer; }

@@ -1568,7 +1568,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView(true)}>Traces</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView(true)}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -1727,7 +1727,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         <section className="diagram-panel">
           <div className="trace-switch" role="group" aria-label="Workflow view">
             <button type="button" aria-pressed={!traceMode} onClick={() => changeView(false)}><WorkflowIcon name="workflow" size={15}/> Topology</button>
-            <button type="button" aria-pressed={traceMode} onClick={() => changeView(true)}><WorkflowIcon name="layers" size={15}/> Traces</button>
+            <button type="button" aria-pressed={traceMode} onClick={() => changeView(true)}><WorkflowIcon name="layers" size={15}/> Trace</button>
           </div>
           {traceMode ? <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}}/> : snapshot ? <>
           <div className="diagram-heading">

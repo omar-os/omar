@@ -90,6 +90,10 @@ pub enum DiagramEventKind {
     /// A team instance's Docker Sandbox is up: the payload names the
     /// `instance` and the `sandbox`.
     SandboxStarted,
+    /// At a tag boundary, the run's pending future changed: the payload's
+    /// `queued` lists the earliest scheduled tags, each with the events
+    /// (`name`, a timer's `period`, the `reactions` it triggers) due there.
+    QueueChanged,
 }
 
 impl std::fmt::Display for DiagramEventKind {
@@ -448,6 +452,9 @@ pub trait TopologyObserver: Send + Sync {
     fn checkpoint_published(&self, _checkpoint: &str, _trigger: &str, _tag: Option<(u64, u64)>) {}
     /// `instance` now runs in the Docker Sandbox `sandbox`.
     fn sandbox_started(&self, _instance: &str, _sandbox: &str) {}
+    /// At a tag boundary, the event queue differs from the last one reported:
+    /// `queued` is its earliest tags, each with the event names due there.
+    fn queue_changed(&self, _queued: &[(u64, u64, Vec<String>)]) {}
 }
 
 pub struct NoopTopologyObserver;
@@ -706,6 +713,43 @@ impl TopologyObserver for DiagramPublisher {
                 microstep,
             }),
             json!({ "checkpoint": checkpoint, "trigger": trigger }),
+            |_| {},
+        );
+    }
+
+    fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+        let snapshot = self.snapshot.read().expect("diagram snapshot poisoned");
+        let queued: Vec<Value> = queued
+            .iter()
+            .map(|(timestamp, microstep, names)| {
+                let events: Vec<Value> = names
+                    .iter()
+                    .map(|name| {
+                        let timer = snapshot.timers.iter().find(|timer| timer.name == *name);
+                        let id = if timer.is_some() {
+                            timer_id(name)
+                        } else {
+                            port_id(name)
+                        };
+                        let reactions: Vec<&str> = snapshot
+                            .reactions
+                            .iter()
+                            .filter(|reaction| reaction.triggers.contains(&id))
+                            .map(|reaction| reaction.id.as_str())
+                            .collect();
+                        json!({ "name": name, "period": timer.map(|timer| timer.period),
+                            "reactions": reactions })
+                    })
+                    .collect();
+                json!({ "tag": { "timestamp": timestamp, "microstep": microstep },
+                    "events": events })
+            })
+            .collect();
+        drop(snapshot);
+        self.publish_with(
+            DiagramEventKind::QueueChanged,
+            None,
+            json!({ "queued": queued }),
             |_| {},
         );
     }
@@ -1226,6 +1270,20 @@ mod tests {
                 timestamp: 30,
                 microstep: 0
             })
+        );
+
+        // The pending future names what is due and what it will wake, and a
+        // timer's period, so a client can project its repeats.
+        let (sender, receiver) = mpsc::sync_channel(4);
+        publisher.subscribers.lock().unwrap().push(sender);
+        publisher.queue_changed(&[(40, 0, vec!["beat".into()])]);
+        let event = receiver.try_recv().expect("published");
+        assert_eq!(event.kind, DiagramEventKind::QueueChanged);
+        assert_eq!(event.tag, None, "it describes the future, not this tag");
+        assert_eq!(
+            event.payload,
+            json!({ "queued": [{ "tag": { "timestamp": 40, "microstep": 0 },
+                "events": [{ "name": "beat", "period": 10, "reactions": ["reaction::respond"] }] }] })
         );
     }
 

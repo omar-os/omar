@@ -161,6 +161,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 DiagramEventKind::ClockStarted,
                 DiagramEventKind::AgentAttempt,
                 DiagramEventKind::SandboxStarted,
+                DiagramEventKind::QueueChanged,
             ],
         ),
         vocabulary(

@@ -5774,6 +5774,9 @@ fn settle_boundary(
     Ok(Boundary::Continue)
 }
 
+/// How many of the earliest queued tags a boundary reports to observers.
+const QUEUE_REPORT_LIMIT: usize = 100;
+
 fn queued(queue: &BTreeMap<Tag, BTreeMap<String, Value>>) -> Vec<QueuedTag> {
     queue
         .iter()
@@ -5911,8 +5914,27 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     let mut stop_requested = false;
     // The queue holds only the `shutdown` tag: the run ends once it is over.
     let mut shutting_down = false;
+    // The pending future last reported, so a boundary only reports a change.
+    let mut announced = None;
 
     loop {
+        // Bounded: a client reads the earliest few, and repeats of a periodic
+        // timer follow from its period.
+        let pending: Vec<_> = queue
+            .iter()
+            .take(QUEUE_REPORT_LIMIT)
+            .map(|(tag, events)| {
+                (
+                    tag.timestamp,
+                    tag.microstep,
+                    events.keys().cloned().collect(),
+                )
+            })
+            .collect();
+        if announced.as_ref() != Some(&pending) {
+            observer.queue_changed(&pending);
+            announced = Some(pending);
+        }
         // A tag boundary: nothing is in flight, so this is where an
         // operator's stop ends the run without abandoning any invocation's
         // contract, and where a checkpoint describes the run exactly. The
@@ -8890,6 +8912,42 @@ mod tests {
         assert_eq!(fired.len(), 1500, "kept its period the whole way");
         // Every firing is one period on from the last, all the way out.
         assert_eq!(*fired.last().unwrap(), 10 * 1499);
+    }
+
+    #[test]
+    fn each_boundary_reports_a_changed_queue_as_the_pending_future() {
+        struct Queues(Mutex<Vec<Vec<(u64, u64, Vec<String>)>>>);
+        impl TopologyObserver for Queues {
+            fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+                self.0.lock().unwrap().push(queued.to_vec());
+            }
+        }
+        let state = verify(&timer_bytecode(5, 10)).unwrap();
+        let executor = TimerExecutor {
+            fired: Mutex::new(Vec::new()),
+            stop_after: 3,
+        };
+        let observer = Queues(Mutex::new(Vec::new()));
+        let _ = run_event_loop_observed(
+            &state,
+            BTreeMap::new(),
+            &executor,
+            &observer,
+            Pace::Fast,
+            None,
+        );
+        let tick = |at| (at, 0, vec!["t".to_string()]);
+        // The empty start tag first, then each re-armed firing once: a
+        // boundary whose queue did not change reports nothing.
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                vec![(0, 0, vec![]), tick(5)],
+                vec![tick(5)],
+                vec![tick(15)],
+                vec![tick(25)],
+            ]
+        );
     }
 
     /// A clock that ticks every 10ns, and a reaction to `shutdown`.
