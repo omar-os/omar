@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSpans, extendFutureLimit, futureEvents, tagLabel } from "../app/lib/run-trace.ts";
+import { buildSpans, extendFutureLimit, firingComponents, futureEvents, stepSelection, tagLabel } from "../app/lib/run-trace.ts";
 
 test("interleaved invocations at one tag and resumed IDs retain their own values", () => {
   const row = (segment, id, kind, payload = {}) => ({
@@ -54,4 +54,40 @@ test("scrolling to the end grows the window by ten only while it is full", () =>
   assert.equal(extendFutureLimit(20, 20), 30);
   assert.equal(extendFutureLimit(10, 4), 10);
   assert.equal(futureEvents([queue(tick(0))], extendFutureLimit(10, 10)).length, 20);
+});
+
+test("a recorded event lights its reaction, its triggers and the trigger edges", () => {
+  const graph = {
+    reactions: [
+      { id: "reaction::flow.respond", name: "flow.respond", triggers: ["timer::flow.beat", "port::flow.request"] },
+      { id: "reaction::flow.other", name: "flow.other", triggers: ["port::flow.request"] },
+      { id: "reaction::team.task.0", name: "task.0", triggers: [] },
+    ],
+    edges: [
+      { id: "t1", kind: "trigger", source: "timer::flow.beat", target: "reaction::flow.respond" },
+      { id: "t2", kind: "trigger", source: "port::flow.request", target: "reaction::flow.respond" },
+      { id: "t3", kind: "trigger", source: "port::flow.request", target: "reaction::flow.other" },
+      { id: "e1", kind: "effect", source: "reaction::flow.respond", target: "port::flow.out" },
+    ],
+  };
+  assert.deepEqual([...firingComponents(graph, "flow.respond")].sort(),
+    ["port::flow.request", "reaction::flow.respond", "t1", "t2", "timer::flow.beat"]);
+  // The trace's prefixed name is the same reaction.
+  assert.ok(firingComponents(graph, "reaction::flow.other").has("t3"));
+  // An id that carries the instance the runtime's name does not.
+  assert.deepEqual([...firingComponents(graph, "reaction::task.0")], ["reaction::team.task.0"]);
+  // Another topology's reaction lights nothing rather than dimming everything.
+  assert.equal(firingComponents(graph, "gone").size, 0);
+});
+
+test("arrow traversal steps through displayed events and holds at the ends", () => {
+  const keys = ["a", "b", "c"];
+  assert.equal(stepSelection(keys, "b", 1), "c");
+  assert.equal(stepSelection(keys, "b", -1), "a");
+  assert.equal(stepSelection(keys, "c", 1), "c");
+  assert.equal(stepSelection(keys, "a", -1), "a");
+  // A selection that is no longer shown (filtered or collapsed) re-enters at an end.
+  assert.equal(stepSelection(keys, "x", 1), "a");
+  assert.equal(stepSelection(keys, "x", -1), "c");
+  assert.equal(stepSelection([], "x", 1), "x");
 });

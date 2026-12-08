@@ -89,3 +89,34 @@ export function futureEvents(rows: TraceRow[], limit: number): FutureEvent[] {
 export function extendFutureLimit(limit: number, shown: number): number {
   return shown >= limit ? limit + FUTURE_PAGE : limit;
 }
+
+type FiringGraph = {
+  reactions: { id: string; name: string; triggers: string[] }[];
+  edges: { id: string; kind: string; source: string; target: string }[];
+};
+
+/**
+ * Diagram ids a recorded event lights: its reaction, the ports and timers
+ * that trigger it, and the trigger edges between them. Empty when the
+ * diagram has no such reaction (another run's topology), so nothing is
+ * dimmed by a guess.
+ */
+export function firingComponents(graph: FiringGraph, reaction: string): Set<string> {
+  // The trace names a reaction as the runtime does; the diagram's id may
+  // also carry its instance, so the name is looked up, then the id.
+  const name = reaction.replace(/^reaction::/, "");
+  const found = graph.reactions.find(r => r.name === name) ?? graph.reactions.find(r => r.id === "reaction::" + name);
+  if (!found) return new Set();
+  const id = found.id;
+  const lit = new Set([id, ...found.triggers]);
+  for (const edge of graph.edges)
+    if (edge.kind === "trigger" && edge.target === id && lit.has(edge.source)) lit.add(edge.id);
+  return lit;
+}
+
+/** The key `delta` rows from `current` in `keys` (display order), held at the ends. */
+export function stepSelection(keys: string[], current: string, delta: number): string {
+  const at = keys.indexOf(current);
+  if (at < 0) return keys[delta < 0 ? keys.length - 1 : 0] ?? current;
+  return keys[Math.min(keys.length - 1, Math.max(0, at + delta))];
+}

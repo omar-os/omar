@@ -380,6 +380,27 @@ export async function startFakeServe({
       if (action === "browse") return json(response, 200, { entries: [{ name: "notes.txt", kind: "file", size: 12 }], truncated: false });
       return json(response, 404, { error: "unsupported in the fake" });
     }
+    // The trace explorer's reads: every reaction fires once, a tag apart.
+    if (request.method === "GET" && url.pathname === "/v1/traces") {
+      return json(response, 200, { runs: [...chat.runs.values()].map((entry) => entry.record) });
+    }
+    const trace = /^\/v1\/runs\/([^/]+)\/trace\/(\d+)$/.exec(url.pathname);
+    if (request.method === "GET" && trace) {
+      const entry = chat.runs.get(decodeURIComponent(trace[1]));
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      const rows = golden.reactions.flatMap((reaction, index) => {
+        const tag = { timestamp: index * 1_000_000_000, microstep: 0 };
+        const payload = { reaction: `reaction::${reaction.name}`, invocation_id: String(index + 1) };
+        return ["reaction_started", "reaction_completed"].map((kind, step) => ({
+          segment: "s0", elapsed_us: index * 1000 + step,
+          event: { sequence: index * 2 + step, kind, tag, payload: step ? { ...payload, writes: {} } : { ...payload, title: reaction.title ?? reaction.name, backend: "Code", inputs: {} } },
+        }));
+      });
+      return json(response, 200, { rows: Number(trace[2]) ? [] : rows, cursor: 1, more: false, truncated: false });
+    }
+    if (request.method === "GET" && /^\/v1\/runs\/[^/]+\/trace\/invocations\//.test(url.pathname)) {
+      return json(response, 404, { error: "no evidence recorded" });
+    }
     if (request.method === "GET" && url.pathname.startsWith("/v1/runs/") && url.pathname.endsWith("/snapshot")) {
       // The picture a paused run left behind, as serve keeps it.
       const entry = chat.runs.get(url.pathname.slice("/v1/runs/".length, -"/snapshot".length));

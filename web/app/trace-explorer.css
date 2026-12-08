@@ -106,3 +106,20 @@
 .trace-future .trace-row small { margin-left:auto; flex-shrink:0; font-size:11px; }
 .trace-future .trace-symbol { color:var(--text-3); }
 .trace-more { display:block; margin:8px auto 0; border:1px solid var(--line); border-radius:5px; padding:5px 9px; background:transparent; color:var(--text-2); font-size:12px; cursor:pointer; }
+
+/* Topology and trace side by side: the trace's picked event lit on the diagram. */
+.workspace-single,.workspace-single>.workspace-topology { display:contents; }
+.workspace-split { flex:1; min-height:0; display:flex; }
+.workspace-split>.workspace-topology { flex:1 1 55%; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
+.workspace-split>.trace-explorer { flex:1 1 45%; border-left:1px solid var(--line); }
+.at-tag>.omar-edge { stroke:var(--purple); stroke-width:2; opacity:1; }
+@container (max-width:640px) {
+  .workspace-split { flex-direction:column; }
+  .workspace-split>.trace-explorer { border-left:0; border-top:1px solid var(--line); }
+}
+/* A narrow trace beside the diagram keeps its list in view: it is what arrows step through. */
+@container (max-width:530px) {
+  .workspace-split .trace-split .trace-list { display:block; flex:0 0 42%; border-bottom:1px solid var(--line); }
+  .workspace-split .trace-split .trace-content { display:block; }
+  .workspace-split .trace-back { display:none; }
+}

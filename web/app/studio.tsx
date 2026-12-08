@@ -10,6 +10,7 @@ import { responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
 import { TraceExplorer } from "./trace-explorer";
+import { firingComponents } from "./lib/run-trace";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
@@ -217,14 +218,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [truncated, setTruncated] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const [timelineOpen, setTimelineOpen] = useState(false);
-  const [workspaceView, setWorkspaceView] = useState<"traces" | "topology" | null>(() =>
-    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "traces" ? "traces" : null);
+  const [workspaceView, setWorkspaceView] = useState<"traces" | "split" | "topology" | null>(() => {
+    const view = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("view");
+    return view === "traces" || view === "split" ? view : null;
+  });
   const traceMode = workspaceView === "traces";
-  function changeView(traces: boolean) {
-    setWorkspaceView(traces ? "traces" : "topology");
+  /** Topology and trace side by side, the trace's picked event lit on the diagram. */
+  const splitMode = workspaceView === "split";
+  function changeView(view: "traces" | "split" | "topology") {
+    setWorkspaceView(view);
     const url = new URL(window.location.href);
-    if (traces) {
-      url.searchParams.set("view", "traces");
+    if (view !== "topology") {
+      url.searchParams.set("view", view);
       if (selectedId) url.searchParams.set("chat", selectedId);
     }
     else { url.searchParams.delete("view"); url.searchParams.delete("run"); url.searchParams.delete("chat"); }
@@ -384,6 +389,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     mark(snapshot.reactions, step.reactions);
     return lit;
   }, [steps, stepIndex, snapshot]);
+  /** The trace's picked event, beside the diagram: the reaction that fired and what triggered it. */
+  const [traceReaction, setTraceReaction] = useState<string | null>(null);
+  const traceHighlight = useMemo(() => {
+    if (!splitMode || !traceReaction || !snapshot) return undefined;
+    const lit = firingComponents(snapshot, traceReaction);
+    return lit.size ? lit : undefined;
+  }, [splitMode, traceReaction, snapshot]);
   const properties = useMemo(() => design?.properties ?? [], [design]);
   const property = propertyPick && propertyPick.design === design ? propertyPick.name : null;
   const setProperty = (name: string | null) =>
@@ -1621,6 +1633,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     requestAnimationFrame(() => composerRef.current?.focus());
   }
 
+  const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? setTraceReaction : undefined}/>;
+
   return (
     <main className="studio-shell">
       <div className="visually-hidden" aria-live="polite">
@@ -1686,7 +1700,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView(true)}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView("traces")}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -1844,10 +1858,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         {showWorkflow ? (
         <section className="diagram-panel">
           <div className="trace-switch" role="group" aria-label="Workflow view">
-            <button type="button" aria-pressed={!traceMode} onClick={() => changeView(false)}><WorkflowIcon name="workflow" size={15}/> Topology</button>
-            <button type="button" aria-pressed={traceMode} onClick={() => changeView(true)}><WorkflowIcon name="layers" size={15}/> Trace</button>
+            <button type="button" aria-pressed={!traceMode && !splitMode} onClick={() => changeView("topology")}><WorkflowIcon name="workflow" size={15}/> Topology</button>
+            <button type="button" aria-pressed={traceMode} onClick={() => changeView("traces")}><WorkflowIcon name="layers" size={15}/> Trace</button>
+            <button type="button" aria-pressed={splitMode} onClick={() => changeView("split")}><WorkflowIcon name="columns" size={15}/> Side by side</button>
           </div>
-          {traceMode ? <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}}/> : snapshot ? <>
+          {traceMode ? traceExplorer : <div className={splitMode ? "workspace-split" : "workspace-single"}><div className="workspace-topology">{snapshot ? <>
           <div className="diagram-heading">
             <div>
               {/* The panel draws a proposal before a run and the run after it,
@@ -1908,7 +1923,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             onInspectComponent={(component) => setInspected((current) => current === component ? null : component)}
             // Agents outlive the run that spawned them, so a finished run can
             // still be opened; before a run there is nothing behind the node.
-            highlight={timelineOpen ? highlighted : undefined}
+            highlight={traceHighlight ?? (timelineOpen ? highlighted : undefined)}
             focus={shownTab === "properties" ? propertyFocus : undefined}
             onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
             // A web agent has no pane; double-clicking it opens the panel it is
@@ -1958,7 +1973,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {runControls}
             </div>
           )}
-          </> : <p className="trace-message">Propose a workflow to see its topology.</p>}
+          </> : <p className="trace-message">Propose a workflow to see its topology.</p>}</div>
+          {splitMode ? traceExplorer : null}</div>}
         </section>
         ) : null}
 

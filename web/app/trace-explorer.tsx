@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type DiagramEvent, type PendingInvocation, type RunRecord } from "./lib/protocol";
-import { buildSpans, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents, tagLabel, type FutureEvent, type TraceRow, type TraceSpan } from "./lib/run-trace";
+import { buildSpans, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents, stepSelection, tagLabel, type FutureEvent, type TraceRow, type TraceSpan } from "./lib/run-trace";
 import { WorkflowIcon } from "./workflow-icon";
 import { useEvidence, InvocationCalls, ReceiptDetails } from "./invocation-evidence";
 import "./trace-explorer.css";
@@ -60,7 +60,12 @@ function Details({ span, active, onBack, onRespond, url }: { onRespond?: () => v
 }
 
 type ResponsePanel = { pending: PendingInvocation[]; onOpen: (agent: string) => void };
-function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: ResponsePanel }) {
+/** Told the reaction of the event the operator picked, or null when none is. */
+type OnFocus = (reaction: string | null) => void;
+/** Where arrow keys belong to what has focus, not to the event list. */
+const typing = (target: EventTarget | null) =>
+  target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord; panel?: ResponsePanel; onFocus?: OnFocus }) {
   const [rows, setRows] = useState<TraceRow[]>([]);
   const [message, setMessage] = useState("Loading trace…");
   const [filter, setFilter] = useState("");
@@ -71,6 +76,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [futureLimit, setFutureLimit] = useState(FUTURE_PAGE);
   const live = ["starting", "running", "pausing", "stopping"].includes(run.status);
+  const listRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const abort = new AbortController();
     let cursor = 0;
@@ -117,6 +123,30 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
   const visibleEvents = rows.filter(({ event }) =>
     [event.kind, event.sequence, event.payload.reaction ?? ""].join(" ").toLowerCase().includes(eventFilter.trim().toLowerCase()));
   const current = visible.find(s => s.key === selected) ?? visible.find(s => s.start?.failed) ?? visible.at(-1);
+  // Only a row the operator picked lights the diagram, not the default one.
+  const focused = selected && current?.key === selected ? current.reaction : null;
+  useEffect(() => { onFocus?.(focused); }, [onFocus, focused]);
+  useEffect(() => () => onFocus?.(null), [onFocus]);
+  // Rows in the order they are drawn; a collapsed tag's are not drawn.
+  const shownKeys = [...groups].filter(([key]) => !collapsed.has(key)).flatMap(([, group]) => group.map(span => span.key));
+  const keysRef = useRef(shownKeys);
+  useEffect(() => { keysRef.current = shownKeys; });
+  useEffect(() => {
+    if (!selected || eventLog) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || typing(event.target)) return;
+      if (event.key === "Escape") { setSelected(""); return; }
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      const next = stepSelection(keysRef.current, selected, event.key === "ArrowUp" ? -1 : 1);
+      setSelected(next);
+      const row = [...listRef.current?.querySelectorAll<HTMLElement>("[data-span]") ?? []].find(el => el.dataset.span === next);
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected, eventLog]);
   const waiting = panel?.pending.find(item => String(item.task_id) === current?.invocation);
   const failureEvent = rows.findLast(({ event }) => event.kind === "run_failed");
   const errorMessage = run.error || failureEvent?.event.payload.message;
@@ -135,7 +165,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
           <Copy label={"event " + row.event.sequence} value={JSON.stringify(row.event,null,2)}/><pre>{JSON.stringify(row.event,null,2)}</pre></details>)}
       {!visibleEvents.length && <p>{eventFilter ? "No matching log entries." : "No log entries."}</p>}
     </div> : <div className={'trace-split' + (compactDetail && current ? ' detail-open' : '')}>
-      <nav className="trace-list" aria-label="Events" onScroll={e => {
+      <nav ref={listRef} className="trace-list" aria-label="Events" onScroll={e => {
         // Scrolled to the very bottom: reveal the next page of scheduled events.
         const list = e.currentTarget;
         if (list.scrollTop + list.clientHeight >= list.scrollHeight - 4) loadMore();
@@ -145,7 +175,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
           <button type="button" className="trace-tag" aria-expanded={!collapsed.has(key)} onClick={() => setCollapsed(old => {
             const next = new Set(old); if (next.has(key)) next.delete(key); else next.add(key); return next;
           })}><WorkflowIcon name="chevron" size={12} /><span>Logical tag</span><b>{tagLabel(group[0].tag)}</b><small>{group.length}</small></button>
-          {!collapsed.has(key) && <div className="trace-branches">{group.map(span => <button key={span.key} type="button" className="trace-row" aria-pressed={current?.key === span.key} onClick={() => { setSelected(span.key); setCompactDetail(true); }}>
+          {!collapsed.has(key) && <div className="trace-branches">{group.map(span => <button key={span.key} data-span={span.key} type="button" className="trace-row" aria-pressed={current?.key === span.key} onClick={() => { setSelected(span.key); setCompactDetail(true); }}>
             <span className="trace-symbol"><WorkflowIcon name={span.backend.toLowerCase() === "code" ? "command" : "workflow"} size={16}/></span><span><strong>{span.title}</strong><code>{span.reaction}</code>{span.start?.failed && <small className="trace-failure">Failed</small>}</span>{span.start && span.end && <time title="Dispatch to completion">{elapsedLabel(span)}</time>}
           </button>)}</div>}
         </section>)}
@@ -167,7 +197,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
   </>;
 }
 
-export function TraceExplorer({ base, team, current, panel }: { panel: ResponsePanel; base: string; team?: string; current: RunRecord | null }) {
+export function TraceExplorer({ base, team, current, panel, onFocus }: { panel: ResponsePanel; base: string; team?: string; current: RunRecord | null; onFocus?: OnFocus }) {
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [picked, setPicked] = useState(() => typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("run") ?? "");
   function selectRun(id: string) {
@@ -209,6 +239,6 @@ export function TraceExplorer({ base, team, current, panel }: { panel: ResponseP
       </span><Copy key={run.run_id} value={run.run_id} label="run ID" /></div>}
     </div>
     {error && <p role="status">{error}</p>}
-    {run ? <RunTrace key={run.run_id} base={base} run={run} panel={run.run_id === current?.run_id ? panel : undefined}/> : <p className="trace-message">Run this workflow to record a trace.</p>}
+    {run ? <RunTrace key={run.run_id} base={base} run={run} panel={run.run_id === current?.run_id ? panel : undefined} onFocus={onFocus}/> : <p className="trace-message">Run this workflow to record a trace.</p>}
   </div>;
 }
