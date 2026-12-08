@@ -15,9 +15,19 @@
 //! - Nothing is ever written in plain text. Writes go to a 0600 temp file
 //!   renamed into place, under an exclusive lock on `vault.lock`.
 //!
-//! An unlocked master key lives only in memory: mlock'd (best effort) and
-//! zeroized on drop. Each process derives it itself from the password; it is
-//! never handed from one process to another.
+//! An unlocked master key lives only in memory: on a page of its own,
+//! mlock'd (best effort) and zeroized on drop. Each process derives it itself
+//! from the password; it is never handed from one process to another.
+//!
+//! Known limits:
+//! - Each record is authenticated on its own, so the vault does not detect a
+//!   rollback to an earlier vault file (which revives an earlier password and
+//!   earlier values) or the removal of a whole record. Editing, swapping or
+//!   renaming a record is still refused.
+//! - Transient secrets (the Argon2id working memory, the decrypted private
+//!   keys) are zeroized after use; only the long-lived master key and the
+//!   private keys are reliably mlock'd. By-value stack copies that the
+//!   compiler makes (e.g. into `StaticSecret::from`) cannot be wiped.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -129,18 +139,90 @@ struct Store {
 
 // ---------------------------------------------------------------- key memory
 
-/// The unlocked master key: in its own heap allocation, mlock'd so it is not
-/// swapped to disk (best effort), zeroized and unlocked on drop.
+/// Bytes of key material on pages of their own: mlock'd so they are not
+/// swapped to disk (best effort), then zeroized, munlock'd and freed on drop.
+/// Pages of their own because mlock and munlock work on whole pages: freeing
+/// one buffer must never unlock a page that holds another.
+struct Locked {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    layout: std::alloc::Layout,
+    locked: bool,
+}
+
+// SAFETY: a Locked owns its allocation alone, like a Box<[u8]>.
+unsafe impl Send for Locked {}
+// SAFETY: shared access is read-only, like &[u8].
+unsafe impl Sync for Locked {}
+
+impl Locked {
+    fn new(len: usize) -> Self {
+        // SAFETY: sysconf takes a plain integer.
+        let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
+        let layout = std::alloc::Layout::from_size_align(len.max(1).next_multiple_of(page), page)
+            .expect("a whole number of pages is a valid layout");
+        // SAFETY: the layout's size is not zero.
+        let ptr = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        // SAFETY: the range is this allocation.
+        let locked = unsafe { libc::mlock(ptr.as_ptr().cast(), layout.size()) } == 0;
+        Self {
+            ptr,
+            len,
+            layout,
+            locked,
+        }
+    }
+}
+
+impl std::ops::Deref for Locked {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `len` initialized bytes of this live allocation.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in deref, and `&mut self` makes the access unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.zeroize();
+        // SAFETY: this allocation, which nothing uses after this.
+        unsafe {
+            if self.locked {
+                libc::munlock(self.ptr.as_ptr().cast(), self.layout.size());
+            }
+            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+        }
+    }
+}
+
+/// The unlocked master key, in `Locked` memory.
 pub struct MasterKey {
-    bytes: Box<[u8; 32]>,
+    bytes: Locked,
     /// The vault it opens, so a key never writes into a replaced vault.
     vault: Vec<u8>,
 }
 
 impl MasterKey {
-    fn new(vault: &[u8], fill: impl FnOnce(&mut [u8; 32])) -> Self {
-        let mut bytes = Box::new([0u8; 32]);
-        lock_memory(bytes.as_ptr(), bytes.len());
+    fn new(vault: &[u8], fill: impl FnOnce(&mut [u8])) -> Self {
+        let mut bytes = Locked::new(32);
+        if !bytes.locked {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            let error = std::io::Error::last_os_error();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "warning: cannot lock the vault key in memory ({error}); it may be swapped \
+                     to disk. Raise the locked-memory limit (ulimit -l) to fix."
+                )
+            });
+        }
         fill(&mut bytes);
         Self {
             bytes,
@@ -149,29 +231,7 @@ impl MasterKey {
     }
 
     fn cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new(self.bytes.as_slice().into())
-    }
-}
-
-impl Drop for MasterKey {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-        // SAFETY: the pointer and length are this live allocation's.
-        unsafe { libc::munlock(self.bytes.as_ptr().cast(), self.bytes.len()) };
-    }
-}
-
-fn lock_memory(ptr: *const u8, len: usize) {
-    // SAFETY: mlock only reads the address range, which the caller owns.
-    if unsafe { libc::mlock(ptr.cast(), len) } != 0 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        let error = std::io::Error::last_os_error();
-        WARNED.call_once(|| {
-            eprintln!(
-                "warning: cannot lock the vault key in memory ({error}); it may be swapped \
-                 to disk. Raise the locked-memory limit (ulimit -l) to fix."
-            )
-        });
+        XChaCha20Poly1305::new((*self.bytes).into())
     }
 }
 
@@ -273,6 +333,27 @@ fn seal(cipher: &XChaCha20Poly1305, aad: &[u8], plain: &[u8]) -> Sealed {
     }
 }
 
+/// Like `open`, decrypted in place in `Locked` memory: for the private keys.
+fn open_locked(cipher: &XChaCha20Poly1305, aad: &[u8], sealed: &Sealed) -> Option<Locked> {
+    use chacha20poly1305::AeadInPlace;
+    let data = &sealed.data.0;
+    if sealed.nonce.0.len() != 24 || data.len() < 16 {
+        return None;
+    }
+    let (body, tag) = data.split_at(data.len() - 16);
+    let mut plain = Locked::new(body.len());
+    plain.copy_from_slice(body);
+    cipher
+        .decrypt_in_place_detached(
+            XNonce::from_slice(&sealed.nonce.0),
+            aad,
+            &mut plain,
+            chacha20poly1305::Tag::from_slice(tag),
+        )
+        .ok()?;
+    Some(plain)
+}
+
 fn open(cipher: &XChaCha20Poly1305, aad: &[u8], sealed: &Sealed) -> Option<Zeroizing<Vec<u8>>> {
     if sealed.nonce.0.len() != 24 {
         return None;
@@ -306,13 +387,41 @@ fn new_kdf() -> Kdf {
     }
 }
 
+/// Argon2id costs a vault file may ask for. The parameters are not
+/// authenticated, so an edited file must not make unlock exhaust memory or
+/// run for hours: 1 GiB, 16 passes, 8 lanes (the default is 64 MiB, 3, 1).
+const ARGON2_MAX: (u32, u32, u32) = (1024 * 1024, 16, 8);
+
 fn password_key(kdf: &Kdf, password: &str) -> Result<XChaCha20Poly1305> {
+    ensure!(
+        kdf.m <= ARGON2_MAX.0 && kdf.t <= ARGON2_MAX.1 && kdf.p <= ARGON2_MAX.2,
+        VaultError::Tampered("the key derivation's costs".into())
+    );
     let params = argon2::Params::new(kdf.m, kdf.t, kdf.p, Some(32))
         .map_err(|e| anyhow::anyhow!("invalid Argon2id parameters in the vault: {e}"))?;
+    // Argon2id's working memory is derived from the password: our own buffer,
+    // mlock'd while in use (best effort and quietly: 64 MiB is often over
+    // `ulimit -l`), wiped after, on failure too. Its edge pages may hold other
+    // heap data, never `Locked` memory, so munlock cannot unlock a key.
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); params.block_count()]);
+    let (start, len) = (
+        blocks.as_ptr().cast::<libc::c_void>(),
+        std::mem::size_of_val(blocks.as_slice()),
+    );
+    // SAFETY: the range is `blocks`' allocation, alive until after munlock.
+    unsafe { libc::mlock(start, len) };
     let mut key = Zeroizing::new([0u8; 32]);
-    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), &kdf.salt.0, key.as_mut())
-        .map_err(|e| anyhow::anyhow!("cannot derive the password key: {e}"))?;
+    let result = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into_with_memory(
+            password.as_bytes(),
+            &kdf.salt.0,
+            key.as_mut(),
+            blocks.as_mut_slice(),
+        );
+    blocks.iter_mut().for_each(Zeroize::zeroize);
+    // SAFETY: as for mlock.
+    unsafe { libc::munlock(start, len) };
+    result.map_err(|e| anyhow::anyhow!("cannot derive the password key: {e}"))?;
     Ok(XChaCha20Poly1305::new(key.as_slice().into()))
 }
 
@@ -339,6 +448,8 @@ fn wrap_key(
         info.extend_from_slice(&part.0);
     }
     let mut key = Zeroizing::new([0u8; 32]);
+    // Known limit: hkdf 0.12 keeps the PRK in HMAC state it does not zeroize
+    // on drop. Swapping the KDF would change the format, so it stays.
     hkdf::Hkdf::<sha2::Sha256>::new(Some(b"omar-vault ML-KEM-768+X25519"), &ikm)
         .expand(&info, key.as_mut())
         .expect("32 bytes is a valid HKDF-SHA256 length");
@@ -358,8 +469,12 @@ fn new_wrap(vault: &[u8], user: &str, password: &str, master: &MasterKey) -> Res
     let ephemeral = x25519_dalek::StaticSecret::random_from_rng(OsRng);
     let shared = ephemeral.diffie_hellman(&x_public);
     let kdf = new_kdf();
-    let mut private = Zeroizing::new(dk.as_bytes().to_vec());
-    private.extend_from_slice(x_secret.as_bytes());
+    let dk_len = <DecapsulationKey as EncodedSizeUser>::EncodedSize::USIZE;
+    let mut private = Locked::new(dk_len + 32);
+    let mut encoded = dk.as_bytes();
+    private[..dk_len].copy_from_slice(&encoded);
+    encoded.as_mut_slice().zeroize();
+    private[dk_len..].copy_from_slice(x_secret.as_bytes());
     let mut wrap = Wrap {
         kdf: BTreeMap::from([("wrap".to_string(), kdf.clone())]),
         mlkem_public: Bytes(ek.as_bytes().to_vec()),
@@ -387,22 +502,17 @@ fn new_wrap(vault: &[u8], user: &str, password: &str, master: &MasterKey) -> Res
         mlkem_secret.as_slice(),
         shared.as_bytes(),
     );
-    wrap.master = seal(&key, &aad(vault, "master", user), master.bytes.as_slice());
+    wrap.master = seal(&key, &aad(vault, "master", user), &master.bytes);
     Ok(wrap)
 }
 
 /// The user's private keys, opened with their password.
-fn open_private(
-    vault: &[u8],
-    user: &str,
-    wrap: &Wrap,
-    password: &str,
-) -> Result<Zeroizing<Vec<u8>>> {
+fn open_private(vault: &[u8], user: &str, wrap: &Wrap, password: &str) -> Result<Locked> {
     let kdf = wrap
         .kdf
         .get("wrap")
         .context("the vault's wrap has no key derivation")?;
-    open(
+    open_locked(
         &password_key(kdf, password)?,
         &aad(vault, "private", user),
         &wrap.private,
@@ -414,9 +524,10 @@ fn unwrap_master(vault: &[u8], user: &str, wrap: &Wrap, private: &[u8]) -> Resul
     let tampered = || VaultError::Tampered(format!("{user}'s key wrap"));
     let dk_len = <DecapsulationKey as EncodedSizeUser>::EncodedSize::USIZE;
     ensure!(private.len() == dk_len + 32, tampered());
-    let encoded = ml_kem::Encoded::<DecapsulationKey>::try_from(&private[..dk_len])
+    let mut encoded = ml_kem::Encoded::<DecapsulationKey>::try_from(&private[..dk_len])
         .map_err(|_| tampered())?;
     let dk = DecapsulationKey::from_bytes(&encoded);
+    encoded.as_mut_slice().zeroize();
     let ciphertext = ml_kem::Ciphertext::<MlKem768>::try_from(wrap.mlkem_ciphertext.0.as_slice())
         .map_err(|_| tampered())?;
     let mlkem_secret = zeroizing(dk.decapsulate(&ciphertext).map_err(|_| tampered())?);
@@ -542,32 +653,58 @@ impl Vault {
 
     /// Add or replace a secret.
     pub fn set(&self, key: &MasterKey, name: &str, value: &[u8]) -> Result<()> {
-        check_name(name)?;
-        ensure!(!value.is_empty(), "the value is empty");
-        ensure!(
-            value.len() <= MAX_VALUE,
-            "the value is over {MAX_VALUE} bytes"
-        );
+        self.set_many(key, &[(name, value)])
+    }
+
+    /// Add or replace several secrets in one write: all of them or none.
+    pub fn set_many(&self, key: &MasterKey, records: &[(&str, &[u8])]) -> Result<()> {
+        for (name, value) in records {
+            check_name(name)?;
+            ensure!(!value.is_empty(), "the value is empty");
+            ensure!(
+                value.len() <= MAX_VALUE,
+                "the value is over {MAX_VALUE} bytes"
+            );
+        }
         self.change(|store| {
             ensure!(store.id.0 == key.vault, VaultError::Locked);
-            let sealed = seal(&key.cipher(), &aad(&store.id.0, "record", name), value);
-            store.records.insert(name.to_string(), sealed);
+            let cipher = key.cipher();
+            for (name, value) in records {
+                let sealed = seal(&cipher, &aad(&store.id.0, "record", name), value);
+                store.records.insert(name.to_string(), sealed);
+            }
             Ok(())
         })
     }
 
     /// A secret's value, or None if there is no such record.
+    #[cfg(test)]
     pub fn get(&self, key: &MasterKey, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(self.get_many(key, &[name])?.pop().flatten())
+    }
+
+    /// Several secrets' values, in order, from one reading of the file.
+    pub fn get_many(
+        &self,
+        key: &MasterKey,
+        names: &[&str],
+    ) -> Result<Vec<Option<Zeroizing<Vec<u8>>>>> {
         let store = self.load()?;
         ensure!(store.id.0 == key.vault, VaultError::Locked);
-        store
-            .records
-            .get(name)
-            .map(|sealed| {
-                open(&key.cipher(), &aad(&store.id.0, "record", name), sealed)
-                    .ok_or_else(|| VaultError::Tampered(format!("record {name:?}")).into())
+        let cipher = key.cipher();
+        names
+            .iter()
+            .map(|name| {
+                store
+                    .records
+                    .get(*name)
+                    .map(|sealed| {
+                        open(&cipher, &aad(&store.id.0, "record", name), sealed)
+                            .ok_or_else(|| VaultError::Tampered(format!("record {name:?}")).into())
+                    })
+                    .transpose()
             })
-            .transpose()
+            .collect()
     }
 
     /// Every secret's name and hint. Opens each record, so one tampered
@@ -592,12 +729,20 @@ impl Vault {
     /// Remove a secret; whether there was one. Needs no key: anyone who can
     /// write the file can already delete from it.
     pub fn remove(&self, name: &str) -> Result<bool> {
+        Ok(self.remove_many(&[name])? == 1)
+    }
+
+    /// Remove several secrets in one write; how many there were.
+    pub fn remove_many(&self, names: &[&str]) -> Result<usize> {
         if !self.exists() {
-            return Ok(false);
+            return Ok(0);
         }
-        let mut removed = false;
+        let mut removed = 0;
         self.change(|store| {
-            removed = store.records.remove(name).is_some();
+            removed = names
+                .iter()
+                .filter(|name| store.records.remove(**name).is_some())
+                .count();
             Ok(())
         })?;
         Ok(removed)
@@ -644,9 +789,16 @@ impl Vault {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let tmp = parent.join(format!(".vault-{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(store)?;
+        // What `load` would refuse is never written.
+        ensure!(
+            bytes.len() as u64 <= MAX_FILE,
+            "the vault would be over {} MiB; nothing was changed",
+            MAX_FILE >> 20
+        );
         let result = (|| -> Result<()> {
             let mut file = crate::paths::create_private_file(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(store)?)?;
+            file.write_all(&bytes)?;
             file.sync_all()?;
             fs::rename(&tmp, &self.path)?;
             File::open(parent)?.sync_all()?;
@@ -659,10 +811,23 @@ impl Vault {
     }
 }
 
+/// The last four characters, with control and bidi-override characters
+/// replaced by U+FFFD so a value cannot drive the terminal that lists it.
 fn last4(value: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(value).ok()?;
     let count = text.chars().count();
-    (count >= 8).then(|| text.chars().skip(count - 4).collect())
+    (count >= 8).then(|| {
+        text.chars()
+            .skip(count - 4)
+            .map(|c| match c {
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                    char::REPLACEMENT_CHARACTER
+                }
+                c if c.is_control() => char::REPLACEMENT_CHARACTER,
+                c => c,
+            })
+            .collect()
+    })
 }
 
 /// An exclusive `flock` on `<vault>.lock`, released when the file closes.

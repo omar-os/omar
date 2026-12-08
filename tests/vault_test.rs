@@ -170,6 +170,54 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
         "{listed}"
     );
     assert!(!listed.contains("SENTINEL"), "{listed}");
+    // A value's last 4 characters cannot drive the terminal that lists it.
+    ok(session.omar(&["secret", "set", "esc"], "sk_live_abc\x1b[2J"));
+    let listed = session.omar(&["secret", "ls"], "");
+    let json = session.omar(&["--json", "secret", "ls"], "");
+    for output in [&listed.stdout, &json.stdout] {
+        assert!(
+            !output.contains(&0x1b),
+            "{}",
+            String::from_utf8_lossy(output)
+        );
+    }
+    assert!(ok(listed).contains("…\u{fffd}[2J"));
+    ok(session.omar(&["secret", "rm", "esc"], ""));
+
+    // `omar secret set` makes itself non-dumpable before it reads the value.
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = omar(session.home.path())
+            .args(["-s", &session.name(), "secret", "set", "late"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let environ = format!("/proc/{}/environ", child.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match std::fs::read(&environ) {
+                Ok(_) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "the client stayed dumpable while it waited for the value"
+                ),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"late-value-123")
+            .unwrap();
+        ok(child.wait_with_output().unwrap());
+        ok(session.omar(&["secret", "rm", "late"], ""));
+    }
     let json: Value =
         serde_json::from_slice(&session.omar(&["--json", "secret", "ls"], "").stdout).unwrap();
     assert_eq!(json[1]["name"], "stripe/key");

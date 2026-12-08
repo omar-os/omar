@@ -3,10 +3,12 @@
 //! or piped on stdin, never taken from the command line, where `ps` and shell
 //! history would show them.
 
-use std::io::{BufRead, IsTerminal, Read};
+use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -27,16 +29,61 @@ pub enum SecretAction {
     Rm { name: String },
 }
 
+const MAX_PASSWORD: usize = 4096;
+
+/// Up to `limit` bytes of stdin (to the first newline if `line`), read from
+/// fd 0 straight into a buffer wiped on drop. Not through std's stdin, whose
+/// process-wide buffer keeps a copy that is never wiped; a line is read a
+/// byte at a time so the next line stays for the next read.
+fn read_stdin(limit: usize, line: bool) -> Result<Zeroizing<Vec<u8>>> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: fd 0 is open for the process's life; ManuallyDrop never closes it.
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    let mut buffer = Zeroizing::new(vec![0u8; limit + 1]);
+    let mut len = 0;
+    while len <= limit {
+        let end = if line { len + 1 } else { limit + 1 };
+        match stdin.read(&mut buffer[len..end]) {
+            Ok(0) => break,
+            Ok(read) => {
+                len += read;
+                if line && buffer[len - 1] == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(len <= limit, "the input is over {limit} bytes");
+    buffer.truncate(len);
+    Ok(buffer)
+}
+
+/// Bytes as text, moved (not copied); invalid bytes are wiped too.
+fn into_text(mut bytes: Zeroizing<Vec<u8>>, what: &str) -> Result<Zeroizing<String>> {
+    String::from_utf8(std::mem::take(&mut *bytes))
+        .map(Zeroizing::new)
+        .map_err(|error| {
+            drop(Zeroizing::new(error.into_bytes()));
+            anyhow::anyhow!("the {what} must be UTF-8 text")
+        })
+}
+
 /// One line: typed with echo off on a terminal, else read from stdin.
 pub fn read_password(prompt: &str) -> Result<Zeroizing<String>> {
     if std::io::stdin().is_terminal() {
         return Ok(Zeroizing::new(rpassword::prompt_password(prompt)?));
     }
-    let mut line = Zeroizing::new(String::new());
-    std::io::stdin().lock().read_line(&mut line)?;
-    let trimmed = line.trim_end_matches(['\r', '\n']).len();
+    let mut line = read_stdin(MAX_PASSWORD, true)?;
+    let trimmed = line.len()
+        - line
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b'\r' | b'\n'))
+            .count();
     line.truncate(trimmed);
-    Ok(line)
+    into_text(line, "password")
 }
 
 fn new_password() -> Result<Zeroizing<String>> {
@@ -80,10 +127,15 @@ pub fn unlock(session: &Session) -> Result<()> {
         super::VaultError::Missing
     );
     let password = read_password(&format!("Password for {ROOT}: "))?;
+    let password = base64(password.as_bytes());
     // Argon2id runs in the session; give it time.
     rpc(
         session,
-        json!({"op": "unlock", "password": &*password}),
+        VaultOp {
+            op: "unlock",
+            password: Some(&password),
+            ..VaultOp::default()
+        },
         Duration::from_secs(60),
     )?;
     println!("Unlocked the vault in session {}.", session.name);
@@ -94,9 +146,19 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
     let call = |operation| rpc(session, operation, Duration::from_secs(30));
     match action {
         SecretAction::Set { name } => {
+            harden_process();
             super::check_name(name)?;
-            let value = read_value(name)?;
-            call(json!({"op": "secret_set", "name": name, "value": &*value}))?;
+            let value = base64(read_value(name)?.as_bytes());
+            rpc(
+                session,
+                VaultOp {
+                    op: "secret_set",
+                    name: Some(name),
+                    value: Some(&value),
+                    ..VaultOp::default()
+                },
+                Duration::from_secs(30),
+            )?;
             println!("Saved secret {name}.");
         }
         SecretAction::Rm { name } => {
@@ -122,6 +184,7 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                     .max(4);
                 println!("{:<width$}  LAST 4", "NAME");
                 for entry in entries {
+                    // The vault already replaced control characters in last4.
                     let hint = entry
                         .last4
                         .map_or("(short)".to_string(), |s| format!("…{s}"));
@@ -139,45 +202,145 @@ fn read_value(name: &str) -> Result<Zeroizing<String>> {
             "Value for {name}: "
         ))?));
     }
-    let mut value = Zeroizing::new(String::new());
-    std::io::stdin()
-        .take(super::MAX_VALUE as u64 + 3)
-        .read_to_string(&mut value)
-        .context("the value must be UTF-8 text")?;
-    for ending in ["\r\n", "\n"] {
+    let mut value = read_stdin(super::MAX_VALUE + 2, false)?;
+    for ending in [&b"\r\n"[..], b"\n"] {
         if value.ends_with(ending) {
             let len = value.len() - ending.len();
             value.truncate(len);
             break;
         }
     }
-    Ok(value)
+    into_text(value, "value")
+}
+
+/// A vault operation on the control socket. Passwords and values travel as
+/// base64, which has nothing to escape, so the runtime borrows them straight
+/// from its wiped frame buffer: an escaped JSON string would be copied
+/// through serde_json's scratch buffer, which is never wiped.
+#[derive(Default, Serialize, Deserialize)]
+struct VaultOp<'a> {
+    op: &'a str,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    password: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+}
+
+/// Base64 of a secret, written into a wiped buffer of the exact size.
+fn base64(secret: &[u8]) -> Zeroizing<String> {
+    let len = base64::encoded_len(secret.len(), true).expect("a value under MAX_FRAME");
+    let mut text = Zeroizing::new(vec![0u8; len]);
+    base64::engine::general_purpose::STANDARD
+        .encode_slice(secret, &mut text[..])
+        .expect("the buffer has the encoded length");
+    into_text(text, "base64").expect("base64 is ASCII")
+}
+
+/// A base64 field decoded into a wiped buffer.
+fn decode(field: Option<&str>, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let text = field.with_context(|| format!("{what} is required"))?;
+    let mut bytes = Zeroizing::new(vec![0u8; base64::decoded_len_estimate(text.len())]);
+    let len = base64::engine::general_purpose::STANDARD
+        .decode_slice(text, &mut bytes[..])
+        .map_err(|_| anyhow::anyhow!("{what} is not base64"))?;
+    bytes.truncate(len);
+    Ok(bytes)
 }
 
 /// The control-socket operations `control` answers.
 pub const OPERATIONS: [&str; 4] = ["unlock", "secret_set", "secret_ls", "secret_rm"];
 
-/// The runtime's end: the vault operations of the control socket, or None
-/// for any other operation. The caller has checked the peer is this user.
-pub fn control(holder: &Holder, operation: &Value) -> Option<Result<Value>> {
-    let text = |field: &str| {
-        operation[field]
-            .as_str()
-            .with_context(|| format!("{field} is required"))
-    };
-    Some(match operation["op"].as_str()? {
-        "unlock" => text("password")
-            .and_then(|password| holder.unlock(password))
-            .map(|()| json!({"unlocked": true})),
-        "secret_set" => text("name").and_then(|name| {
-            let value = text("value")?;
-            holder.set(name, value.as_bytes())?;
+/// The runtime's end of a vault operation: `frame` is the whole control
+/// frame, in the caller's wiped buffer; secrets are read from it in place.
+/// The caller has checked the operation is in OPERATIONS and the peer is
+/// this user.
+pub fn control(holder: &Holder, frame: &[u8]) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Frame<'a> {
+        #[serde(borrow)]
+        operation: VaultOp<'a>,
+    }
+    // serde's errors can quote the input, so none is passed on.
+    let Frame { operation } =
+        serde_json::from_slice(frame).map_err(|_| anyhow::anyhow!("invalid vault request"))?;
+    let name = || operation.name.context("name is required");
+    match operation.op {
+        "unlock" => {
+            let password = decode(operation.password, "password")?;
+            let password =
+                std::str::from_utf8(&password).map_err(|_| super::VaultError::WrongPassword)?;
+            holder.unlock(password)?;
+            Ok(json!({"unlocked": true}))
+        }
+        "secret_set" => {
+            let name = name()?;
+            holder.set(name, &decode(operation.value, "value")?)?;
             Ok(json!({"saved": name}))
-        }),
-        "secret_ls" => holder.list().map(|entries| json!(entries)),
-        "secret_rm" => text("name")
-            .and_then(|name| holder.remove(name))
-            .map(|removed| json!({"removed": removed})),
-        _ => return None,
-    })
+        }
+        "secret_ls" => Ok(json!(holder.list()?)),
+        "secret_rm" => Ok(json!({"removed": holder.remove(name()?)?})),
+        other => bail!("unknown vault operation {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(operation: VaultOp) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "operation": operation })).unwrap()
+    }
+
+    #[test]
+    fn secrets_cross_the_socket_as_base64_and_are_read_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        let password = "pw with \"quotes\" and \\ SENTINEL";
+        Vault::at(home.path()).create(password).unwrap();
+        let holder = Holder::new(Vault::at(home.path()));
+        let encoded = base64(password.as_bytes());
+        assert_eq!(
+            *encoded,
+            base64::engine::general_purpose::STANDARD.encode(password)
+        );
+        let unlock = frame(VaultOp {
+            op: "unlock",
+            password: Some(&encoded),
+            ..VaultOp::default()
+        });
+        assert!(!String::from_utf8_lossy(&unlock).contains("SENTINEL"));
+        control(&holder, &unlock).unwrap();
+        let value = "line\n\"SENTINEL\"\\";
+        let encoded = base64(value.as_bytes());
+        control(
+            &holder,
+            &frame(VaultOp {
+                op: "secret_set",
+                name: Some("k"),
+                value: Some(&encoded),
+                ..VaultOp::default()
+            }),
+        )
+        .unwrap();
+        let key = Vault::at(home.path()).unlock(ROOT, password).unwrap();
+        assert_eq!(
+            Vault::at(home.path())
+                .get(&key, "k")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            value.as_bytes()
+        );
+        // Not base64, or escaped (which serde_json would copy): refused,
+        // without the value in the error.
+        for bad in [
+            br#"{"operation":{"op":"secret_set","name":"k","value":"SENTINEL!"}}"#.as_slice(),
+            br#"{"operation":{"op":"secret_set","name":"k","value":"SENTINEL\n"}}"#,
+            br#"{"operation":{"op":"unlock","password":"SENTINEL\"x"}}"#,
+        ] {
+            let error = format!("{:#}", control(&holder, bad).unwrap_err());
+            assert!(!error.contains("SENTINEL"), "{error}");
+        }
+    }
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::{
     fs::PermissionsExt,
@@ -22,6 +22,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Runtime identity must not leak into a new session, but adapter settings
 /// are user configuration and must survive foreground/background launches.
@@ -366,26 +367,103 @@ fn ea_selector(cli: &Cli) -> String {
                 .to_string()
         })
 }
-fn read_frame(stream: impl Read) -> Result<Value> {
-    let mut raw = String::new();
-    BufReader::new(stream.take(MAX_FRAME + 1)).read_line(&mut raw)?;
+/// One control frame (a line) in a buffer wiped on drop: vault frames carry
+/// passwords and secret values. It grows by copying into a bigger wiped
+/// buffer, so no unwiped copy is left behind.
+fn read_frame_bytes(mut stream: impl Read) -> Result<Zeroizing<Vec<u8>>> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(4096));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    while !frame.ends_with(b"\n") && frame.len() as u64 <= MAX_FRAME {
+        let read = match stream.read(&mut chunk[..]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let take = chunk[..read]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(read, |newline| newline + 1);
+        if frame.len() + take > frame.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity(
+                (frame.len() + take).max(frame.capacity() * 2),
+            ));
+            bigger.extend_from_slice(&frame);
+            frame = bigger;
+        }
+        frame.extend_from_slice(&chunk[..take]);
+    }
     anyhow::ensure!(
-        raw.len() as u64 <= MAX_FRAME && raw.ends_with('\n'),
+        frame.len() as u64 <= MAX_FRAME && frame.ends_with(b"\n"),
         "invalid or oversized control frame"
     );
-    Ok(serde_json::from_str(&raw)?)
+    Ok(frame)
+}
+fn read_frame(stream: impl Read) -> Result<Value> {
+    Ok(serde_json::from_slice(&read_frame_bytes(stream)?)?)
+}
+/// One value as a control frame (JSON and a newline), in a wiped buffer of
+/// the exact size, so it never reallocates and leaves an unwiped copy.
+fn encode_frame(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *frame, value)?;
+    frame.push(b'\n');
+    Ok(frame)
+}
+/// A request, parsed from its frame. A vault operation keeps only its `op`
+/// here: its password or value stays in the wiped frame, which
+/// `vault::cli::control` reads in place, never as a `Value`.
+fn parse_request(frame: &[u8]) -> Result<Request> {
+    #[derive(Deserialize)]
+    struct Op {
+        op: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        protocol: u32,
+        id: String,
+        incarnation: String,
+        operation: Op,
+    }
+    match serde_json::from_slice::<Header>(frame) {
+        Ok(Header {
+            protocol,
+            id,
+            incarnation,
+            operation: Op { op: Some(op) },
+        }) if crate::vault::cli::OPERATIONS.contains(&op.as_str()) => Ok(Request {
+            protocol,
+            id,
+            incarnation,
+            operation: json!({ "op": op }),
+        }),
+        _ => Ok(serde_json::from_slice(frame)?),
+    }
 }
 /// Accepted sockets inherit the listener's nonblocking flag on macOS.
 /// A complete schema bundle may arrive in several writes, so the reader must
 /// wait for the bounded frame rather than treating a temporary gap as EOF.
-fn read_control_request(stream: &UnixStream) -> Result<Request> {
+fn read_control_request(stream: &UnixStream) -> Result<(Request, Zeroizing<Vec<u8>>)> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    Ok(serde_json::from_value(read_frame(stream)?)?)
+    let frame = read_frame_bytes(stream)?;
+    Ok((parse_request(&frame)?, frame))
 }
 
-pub fn rpc(session: &Session, operation: Value, timeout: Duration) -> Result<Value> {
+pub fn rpc(session: &Session, operation: impl Serialize, timeout: Duration) -> Result<Value> {
     anyhow::ensure!(
         session.protocol == PROTOCOL,
         "unsupported session protocol {}; use that session's CLI build",
@@ -395,13 +473,19 @@ pub fn rpc(session: &Session, operation: Value, timeout: Duration) -> Result<Val
         .with_context(|| format!("session '{}' is not reachable", session.name))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let request = Request {
+    #[derive(Serialize)]
+    struct Outgoing<'a, O> {
+        protocol: u32,
+        id: &'a str,
+        incarnation: &'a str,
+        operation: O,
+    }
+    stream.write_all(&encode_frame(&Outgoing {
         protocol: PROTOCOL,
-        id: session.name.clone(),
-        incarnation: session.incarnation.clone(),
+        id: &session.name,
+        incarnation: &session.incarnation,
         operation,
-    };
-    writeln!(stream, "{}", serde_json::to_string(&request)?)?;
+    })?)?;
     let response = read_frame(stream)?;
     anyhow::ensure!(
         response["id"] == session.name && response["incarnation"] == session.incarnation,
@@ -1074,6 +1158,7 @@ fn vault_operation(
     server: &Serve,
     stream: &UnixStream,
     operation: &Value,
+    frame: &[u8],
 ) -> Option<Result<Value>> {
     let op = operation["op"].as_str()?;
     if !crate::vault::cli::OPERATIONS.contains(&op) {
@@ -1084,7 +1169,7 @@ fn vault_operation(
             "vault operations are only for this machine user"
         )));
     }
-    crate::vault::cli::control(server.vault(), operation)
+    Some(crate::vault::cli::control(server.vault(), frame))
 }
 
 fn handle_operation(
@@ -1346,20 +1431,21 @@ async fn daemon(directory: &Path) -> Result<()> {
                 std::thread::spawn(move || {
                     let request = read_control_request(&stream);
                     // `down` must not queue behind a stuck operation it exists to end.
-                    let direct = request.as_ref().is_ok_and(|r| {
+                    let direct = request.as_ref().is_ok_and(|(r, _)| {
                         matches!(r.operation["op"].as_str(), Some("hello" | "down"))
                     });
                     let _operation = (!direct).then(|| operations.lock().unwrap());
                     let mut record = session.lock().unwrap().clone();
                     let before = record.state.clone();
-                    let result = request.and_then(|request| {
+                    let result = request.and_then(|(request, frame)| {
                         anyhow::ensure!(
                             request.protocol == PROTOCOL
                                 && request.id == record.name
                                 && request.incarnation == record.incarnation,
                             "session identity/protocol mismatch"
                         );
-                        if let Some(result) = vault_operation(&server, &stream, &request.operation)
+                        if let Some(result) =
+                            vault_operation(&server, &stream, &request.operation, &frame)
                         {
                             return result;
                         }
@@ -2024,7 +2110,7 @@ mod tests {
             sender.write_all(&frame[128..]).unwrap();
             sender.write_all(b"\n").unwrap();
         });
-        let request = read_control_request(&receiver).unwrap();
+        let (request, _) = read_control_request(&receiver).unwrap();
         writer.join().unwrap();
         assert_eq!(request.operation, operation);
     }
@@ -2034,5 +2120,28 @@ mod tests {
         assert!(read_frame(&b"{}"[..]).is_err());
         assert_eq!(read_frame(&b"{}\n"[..]).unwrap(), json!({}));
         assert!(read_frame(vec![b'x'; MAX_FRAME as usize + 1].as_slice()).is_err());
+    }
+
+    #[test]
+    fn vault_secrets_stay_in_the_wiped_frame_never_in_a_value() {
+        let request = |operation: Value| {
+            encode_frame(&json!({"protocol": PROTOCOL, "id": "s", "incarnation": "i", "operation": operation}))
+                .unwrap()
+        };
+        let frame = request(json!({"op": "secret_set", "name": "k", "value": "U0VOVElORUw="}));
+        assert_eq!(frame.capacity(), frame.len());
+        assert_eq!(*frame.last().unwrap(), b'\n');
+        let parsed = parse_request(&read_frame_bytes(frame.as_slice()).unwrap()).unwrap();
+        assert_eq!(parsed.operation, json!({"op": "secret_set"}));
+        let other = parse_request(&request(json!({"op": "hello", "x": 1}))).unwrap();
+        assert_eq!(other.operation, json!({"op": "hello", "x": 1}));
+        // Frames longer than one read grow without loss; reading stops at the newline.
+        let big = request(json!({"op": "hello", "pad": "x".repeat(20_000)}));
+        let mut two = big.to_vec();
+        two.extend_from_slice(b"{}\n");
+        assert_eq!(
+            read_frame_bytes(two.as_slice()).unwrap().as_slice(),
+            big.as_slice()
+        );
     }
 }

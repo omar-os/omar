@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
-#[derive(Serialize, Deserialize)]
+/// Slack's tokens, wiped on drop; moved, never cloned.
 pub struct Credentials {
-    bot_token: String,
-    app_token: String,
+    bot_token: Zeroizing<String>,
+    app_token: Zeroizing<String>,
 }
 
 impl Credentials {
@@ -22,7 +23,7 @@ impl Credentials {
         }
         Ok(())
     }
-    pub fn into_tokens(self) -> (String, String) {
+    pub fn into_tokens(self) -> (Zeroizing<String>, Zeroizing<String>) {
         (self.bot_token, self.app_token)
     }
 }
@@ -31,42 +32,57 @@ impl Credentials {
 const BOT: &str = "slack/bot_token";
 const APP: &str = "slack/app_token";
 
-fn token(vault: &Vault, key: &MasterKey, name: &str) -> Result<String> {
-    let value = vault
-        .get(key, name)?
-        .with_context(|| format!("no {name} in the vault"))?;
-    String::from_utf8(value.to_vec()).map_err(|_| anyhow::anyhow!("{name} is not text"))
+const SETUP: &str =
+    "Configure Slack once with `omar messaging slack login`, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN";
+
+type Token = Zeroizing<String>;
+
+fn text(name: &str, value: Option<Zeroizing<Vec<u8>>>) -> Result<Option<Token>> {
+    value
+        .map(|mut value| {
+            String::from_utf8(std::mem::take(&mut *value))
+                .map(Zeroizing::new)
+                .map_err(|error| {
+                    drop(Zeroizing::new(error.into_bytes()));
+                    anyhow::anyhow!("{name} is not text")
+                })
+        })
+        .transpose()
 }
+/// Both tokens in one vault write: never one without the other.
 fn save(vault: &Vault, key: &MasterKey, credentials: &Credentials) -> Result<()> {
     credentials.validate()?;
-    vault.set(key, BOT, credentials.bot_token.as_bytes())?;
-    vault.set(key, APP, credentials.app_token.as_bytes())
+    vault.set_many(
+        key,
+        &[
+            (BOT, credentials.bot_token.as_bytes()),
+            (APP, credentials.app_token.as_bytes()),
+        ],
+    )
 }
-fn read(vault: &Vault, key: &MasterKey) -> Result<Credentials> {
-    let credentials = Credentials {
-        bot_token: token(vault, key, BOT)?,
-        app_token: token(vault, key, APP)?,
-    };
-    credentials.validate()?;
-    Ok(credentials)
+/// The saved tokens, from one reading of the vault; either may be missing.
+fn read(vault: &Vault, key: &MasterKey) -> Result<(Option<Token>, Option<Token>)> {
+    let mut values = vault.get_many(key, &[BOT, APP])?.into_iter();
+    Ok((
+        text(BOT, values.next().flatten())?,
+        text(APP, values.next().flatten())?,
+    ))
 }
+/// Each token from the environment, else saved: a saved token is needed only
+/// where the environment has none.
 fn resolve(
-    saved: impl FnOnce() -> Result<Credentials>,
-    bot: Option<String>,
-    app: Option<String>,
+    saved: impl FnOnce() -> Result<(Option<Token>, Option<Token>)>,
+    bot: Option<Token>,
+    app: Option<Token>,
 ) -> Result<Credentials> {
-    let saved = if bot.is_none() || app.is_none() {
-        Some(saved().with_context(|| "Configure Slack once with `omar messaging slack login`, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN")?)
+    let (saved_bot, saved_app) = if bot.is_none() || app.is_none() {
+        saved().context(SETUP)?
     } else {
-        None
+        (None, None)
     };
     let credentials = Credentials {
-        bot_token: bot
-            .or_else(|| saved.as_ref().map(|s| s.bot_token.clone()))
-            .unwrap_or_default(),
-        app_token: app
-            .or_else(|| saved.map(|s| s.app_token))
-            .unwrap_or_default(),
+        bot_token: bot.or(saved_bot).context(SETUP)?,
+        app_token: app.or(saved_app).context(SETUP)?,
     };
     credentials.validate()?;
     Ok(credentials)
@@ -95,8 +111,8 @@ fn with_vault<T>(use_vault: impl FnOnce(&Vault, &MasterKey) -> Result<T>) -> Res
 pub fn load() -> Result<Credentials> {
     resolve(
         || with_vault(read),
-        std::env::var("SLACK_BOT_TOKEN").ok(),
-        std::env::var("SLACK_APP_TOKEN").ok(),
+        std::env::var("SLACK_BOT_TOKEN").ok().map(Zeroizing::new),
+        std::env::var("SLACK_APP_TOKEN").ok().map(Zeroizing::new),
     )
 }
 
@@ -106,8 +122,8 @@ pub fn login() -> Result<()> {
     );
     with_vault(|vault, key| {
         let credentials = Credentials {
-            bot_token: rpassword::prompt_password("Slack bot token (xoxb-): ")?,
-            app_token: rpassword::prompt_password("Slack app token (xapp-): ")?,
+            bot_token: Zeroizing::new(rpassword::prompt_password("Slack bot token (xoxb-): ")?),
+            app_token: Zeroizing::new(rpassword::prompt_password("Slack app token (xapp-): ")?),
         };
         save(vault, key, &credentials)
     })?;
@@ -117,8 +133,7 @@ pub fn login() -> Result<()> {
 }
 
 fn remove(vault: &Vault) -> Result<()> {
-    vault.remove(BOT)?;
-    vault.remove(APP)?;
+    vault.remove_many(&[BOT, APP])?;
     Ok(())
 }
 pub fn logout() -> Result<()> {
@@ -130,11 +145,20 @@ pub fn logout() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn z(text: &str) -> Zeroizing<String> {
+        Zeroizing::new(text.into())
+    }
     fn tokens() -> Credentials {
         Credentials {
-            bot_token: "xoxb-test-bot".into(),
-            app_token: "xapp-test-app".into(),
+            bot_token: z("xoxb-test-bot"),
+            app_token: z("xapp-test-app"),
         }
+    }
+    fn saved_bot(vault: &Vault, key: &MasterKey) -> Token {
+        resolve(|| read(vault, key), None, None)
+            .unwrap()
+            .into_tokens()
+            .0
     }
     fn vault() -> (tempfile::TempDir, Vault, MasterKey) {
         let home = tempfile::tempdir().unwrap();
@@ -147,16 +171,16 @@ mod tests {
     fn saved_credentials_roundtrip_and_rotation_are_sealed_in_the_vault() {
         let (_home, vault, key) = vault();
         save(&vault, &key, &tokens()).unwrap();
-        assert_eq!(read(&vault, &key).unwrap().bot_token, "xoxb-test-bot");
+        assert_eq!(*saved_bot(&vault, &key), "xoxb-test-bot");
         assert!(!std::fs::read_to_string(vault.path())
             .unwrap()
             .contains("xoxb-test-bot"));
         let rotated = Credentials {
-            bot_token: "xoxb-rotated".into(),
+            bot_token: z("xoxb-rotated"),
             ..tokens()
         };
         save(&vault, &key, &rotated).unwrap();
-        assert_eq!(read(&vault, &key).unwrap().bot_token, "xoxb-rotated");
+        assert_eq!(*saved_bot(&vault, &key), "xoxb-rotated");
         let names: Vec<_> = vault
             .list(&key)
             .unwrap()
@@ -170,25 +194,34 @@ mod tests {
         let (_home, vault, key) = vault();
         let pair = resolve(
             || panic!("the vault is not needed when both are set"),
-            Some("xoxb-environment".into()),
-            Some("xapp-environment".into()),
+            Some(z("xoxb-environment")),
+            Some(z("xapp-environment")),
         )
         .unwrap();
-        assert_eq!(pair.app_token, "xapp-environment");
+        assert_eq!(*pair.app_token, "xapp-environment");
         save(&vault, &key, &tokens()).unwrap();
         assert_eq!(
-            resolve(|| read(&vault, &key), Some("xoxb-override".into()), None)
+            *resolve(|| read(&vault, &key), Some(z("xoxb-override")), None)
                 .unwrap()
                 .app_token,
             "xapp-test-app"
         );
         assert_eq!(
-            resolve(|| read(&vault, &key), None, Some("xapp-override".into()))
+            *resolve(|| read(&vault, &key), None, Some(z("xapp-override")))
                 .unwrap()
                 .bot_token,
             "xoxb-test-bot"
         );
-        assert!(resolve(|| read(&vault, &key), Some("".into()), None).is_err());
+        assert!(resolve(|| read(&vault, &key), Some(z("")), None).is_err());
+    }
+    #[test]
+    fn an_environment_token_fills_in_for_a_missing_saved_one() {
+        let (_home, vault, key) = vault();
+        vault.set(&key, APP, b"xapp-only-saved").unwrap();
+        let pair = resolve(|| read(&vault, &key), Some(z("xoxb-environment")), None).unwrap();
+        assert_eq!(*pair.bot_token, "xoxb-environment");
+        assert_eq!(*pair.app_token, "xapp-only-saved");
+        assert!(resolve(|| read(&vault, &key), None, Some(z("xapp-environment"))).is_err());
     }
     #[test]
     fn missing_credentials_explain_one_time_setup() {
@@ -209,7 +242,7 @@ mod tests {
             "xoxb-line\nbreak",
         ] {
             let credentials = Credentials {
-                bot_token: token.into(),
+                bot_token: z(token),
                 ..tokens()
             };
             let error = save(&vault, &key, &credentials).unwrap_err();

@@ -302,3 +302,186 @@ fn the_control_socket_peer_is_this_user() {
     let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
     assert!(peer_is_owner(&a));
 }
+
+#[test]
+fn each_locked_buffer_has_pages_of_its_own() {
+    // SAFETY: sysconf takes a plain integer.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let (_home, vault) = vault();
+    let one = vault.create("pw").unwrap();
+    let two = vault.unlock(ROOT, "pw").unwrap();
+    for key in [&one, &two] {
+        assert_eq!(key.bytes.as_ptr() as usize % page, 0);
+        assert_eq!(key.bytes.layout.size(), page);
+    }
+    // Different pages: munlock of one never unlocks the other.
+    assert_ne!(one.bytes.as_ptr(), two.bytes.as_ptr());
+    assert_eq!(*one.bytes, *two.bytes);
+    let private = Locked::new(page + 1);
+    assert_eq!(private.layout.size(), 2 * page);
+    assert_eq!(private.len(), page + 1);
+    assert!(private.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_failed_argon2_derivation_is_an_error_not_a_panic() {
+    let kdf = Kdf {
+        salt: Bytes(vec![0; 4]), // under Argon2's 8-byte minimum
+        ..new_kdf()
+    };
+    let error = password_key(&kdf, "pw").err().unwrap();
+    assert!(format!("{error:#}").contains("cannot derive"), "{error:#}");
+    password_key(&new_kdf(), "pw").unwrap();
+}
+
+#[test]
+fn set_many_writes_all_or_nothing() {
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    vault
+        .set_many(&key, &[("a", b"value-a-1"), ("b", b"value-b-1")])
+        .unwrap();
+    assert_eq!(vault.list(&key).unwrap().len(), 2);
+    let before = fs::read(vault.path()).unwrap();
+    let too_big = vec![b'x'; MAX_VALUE + 1];
+    for second in [
+        ("bad name", &b"new-b"[..]),
+        ("b", b""),
+        ("b", too_big.as_slice()),
+    ] {
+        assert!(vault.set_many(&key, &[("a", b"new-a"), second]).is_err());
+        assert_eq!(fs::read(vault.path()).unwrap(), before);
+    }
+    assert_eq!(
+        vault.get(&key, "a").unwrap().unwrap().as_slice(),
+        b"value-a-1"
+    );
+}
+
+#[test]
+fn a_write_never_makes_a_vault_load_would_refuse() {
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    let size = || fs::metadata(vault.path()).unwrap().len();
+    let b64 = |len: u64| len.div_ceil(3) * 4;
+    vault.set(&key, "a", b"12345678").unwrap();
+    // A record's share of the file: fixed overhead + name + base64(value + tag).
+    let start = size();
+    vault.set(&key, "probe", b"1").unwrap();
+    let overhead = size() - start - 5 - b64(17);
+    assert!(vault.remove("probe").unwrap());
+    assert_eq!(size(), start);
+    // Fill to within one record of MAX_FILE, in one write.
+    let filler = vec![b'f'; 48_000];
+    let per_filler = overhead + 5 + b64(48_000 + 16);
+    let low = overhead + 1 + b64(17);
+    let count = (MAX_FILE - start - low) / per_filler;
+    let names: Vec<String> = (0..count).map(|i| format!("f/{i:03}")).collect();
+    let records: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), filler.as_slice()))
+        .collect();
+    vault.set_many(&key, &records).unwrap();
+    // One last record that makes the file exactly MAX_FILE bytes.
+    let rest = MAX_FILE - size();
+    let encoded = ((rest - overhead - 1) / 4 * 4).min((MAX_VALUE as u64 + 16) / 3 * 4);
+    let value = vec![b'v'; (encoded / 4 * 3 - 16) as usize];
+    let name_len = (rest - overhead - encoded) as usize;
+    assert!((1..=128).contains(&name_len), "{name_len}");
+    vault.set(&key, &"n".repeat(name_len), &value).unwrap();
+    assert_eq!(size(), MAX_FILE);
+    assert_eq!(vault.list(&key).unwrap().len(), count as usize + 2);
+    // One byte more is refused, and nothing changes.
+    assert!(vault.remove(&"n".repeat(name_len)).unwrap());
+    let before = fs::read(vault.path()).unwrap();
+    let error = vault
+        .set(&key, &"n".repeat(name_len + 1), &value)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("nothing was changed"), "{error}");
+    assert_eq!(fs::read(vault.path()).unwrap(), before);
+    vault.list(&key).unwrap();
+}
+
+#[test]
+fn last4_never_carries_control_characters() {
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    vault.set(&key, "a-esc", b"sk_live_abc\x1b[2J").unwrap();
+    vault
+        .set(&key, "b-bidi", "sk_live_abc\u{202e}xyz".as_bytes())
+        .unwrap();
+    vault
+        .set(&key, "c-bell", b"sk_live_abc\x07\x07\r\n")
+        .unwrap();
+    vault
+        .set(&key, "d-plain", "sk_live_é9f3a".as_bytes())
+        .unwrap();
+    let entries = vault.list(&key).unwrap();
+    let hints: Vec<_> = entries.iter().map(|e| e.last4.clone().unwrap()).collect();
+    assert_eq!(
+        hints,
+        [
+            "\u{fffd}[2J",
+            "\u{fffd}xyz",
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            "9f3a"
+        ]
+    );
+    let json = serde_json::to_string(&entries).unwrap();
+    for bad in ["\x1b", "\\u001b", "\u{202e}", "\x07", "\\u0007"] {
+        assert!(!json.contains(bad), "{json}");
+    }
+}
+
+#[test]
+fn an_edited_file_cannot_make_argon2_cost_without_bound() {
+    for (field, cost) in [("m", u32::MAX), ("t", 1_000_000), ("p", 64)] {
+        let (_home, vault) = vault();
+        vault.create("pw").unwrap();
+        edit(&vault, |json| {
+            json["wraps"]["root"]["kdf"]["wrap"][field] = cost.into();
+        });
+        let started = std::time::Instant::now();
+        let error = vault.unlock(ROOT, "pw").err().unwrap();
+        assert!(
+            matches!(kind(&error), Some(VaultError::Tampered(_))),
+            "{field}: {error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn many_secrets_are_read_from_one_snapshot_and_removed_in_one_write() {
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    vault
+        .set_many(
+            &key,
+            &[
+                ("a", b"value-a-1"),
+                ("b", b"value-b-1"),
+                ("c", b"value-c-1"),
+            ],
+        )
+        .unwrap();
+    let values = vault.get_many(&key, &["b", "missing", "a"]).unwrap();
+    assert_eq!(
+        values[0].as_deref().map(Vec::as_slice),
+        Some(&b"value-b-1"[..])
+    );
+    assert!(values[1].is_none());
+    assert_eq!(
+        values[2].as_deref().map(Vec::as_slice),
+        Some(&b"value-a-1"[..])
+    );
+    assert_eq!(vault.remove_many(&["a", "b", "missing"]).unwrap(), 2);
+    let names: Vec<_> = vault
+        .list(&key)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["c"]);
+}
