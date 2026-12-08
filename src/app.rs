@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -99,10 +97,6 @@ pub struct App {
     pub show_debug_console: bool,
     pub show_settings: bool,
     pub settings_selected: usize,
-    /// `Some(buffer)` while the user is typing into a text-typed setting
-    /// row. `None` otherwise. The buffer holds the live edit; it is only
-    /// committed to `config` on Enter.
-    pub settings_edit_buffer: Option<String>,
     pub config: Config,
     /// Session name of the agent shown in the bottom panel (the EA's manager session)
     pub focus_parent: String,
@@ -203,7 +197,6 @@ impl App {
             show_debug_console: false,
             show_settings: false,
             settings_selected: 0,
-            settings_edit_buffer: None,
             config: config.clone(),
             focus_parent: manager_session,
             focus_stack: Vec::new(),
@@ -619,6 +612,7 @@ impl App {
     }
 
     /// Get default command
+    #[cfg(test)]
     pub fn default_command(&self) -> &str {
         &self.default_command
     }
@@ -1097,50 +1091,10 @@ impl App {
         self.client.capture_pane(&self.focus_parent, lines)
     }
 
-    /// Get agent pane output by session name
-    pub fn get_agent_output(&self, session: &str, lines: i32) -> Result<String> {
-        self.client.capture_pane(session, lines)
-    }
-
     /// Add a project and update memory (EA-scoped)
     pub fn add_project(&mut self, name: &str) {
         let state_dir = self.state_dir();
         let _ = projects::add_project_in(&state_dir, name);
-        self.projects = projects::load_projects_from(&state_dir);
-        let manager_session = self.manager_session_name();
-        let events = self.scheduler.list_by_ea(self.active_ea);
-        memory::write_memory_to(
-            &state_dir,
-            &self.agents,
-            self.manager.as_ref(),
-            &manager_session,
-            &self.client,
-            &events,
-        );
-    }
-
-    /// Complete (remove) a project by id and update memory (EA-scoped)
-    pub fn complete_project(&mut self, id: usize) {
-        let state_dir = self.state_dir();
-        let active_sessions: Vec<String> = memory::load_agent_projects_from(&state_dir)
-            .into_iter()
-            .filter_map(|(session_name, project_id)| {
-                if project_id == id && self.client.has_session(&session_name).unwrap_or(false) {
-                    Some(session_name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !active_sessions.is_empty() {
-            self.set_status(format!(
-                "Project {} still has active agents: {}",
-                id,
-                active_sessions.join(", ")
-            ));
-            return;
-        }
-        let _ = projects::remove_project_in(&state_dir, id);
         self.projects = projects::load_projects_from(&state_dir);
         let manager_session = self.manager_session_name();
         let events = self.scheduler.list_by_ea(self.active_ea);
@@ -1177,7 +1131,6 @@ impl App {
         self.show_events = false;
         self.show_debug_console = false;
         self.show_settings = false;
-        self.settings_edit_buffer = None;
         self.sidebar_popup = None;
         self.pending_confirm = None;
         Ok(())

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{connection, Connection, Login};
-use super::{delivery_failed, NotReady, PaneSetup, Target, WRITE_TIMEOUT};
+use super::{delivery_failed, NotReady, PaneSetup, Target, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use super::{detect, detect_token, Backend, Kind, Launch};
 use crate::manager::{
     actor_file, backend_native_disallowed_tools_csv, materialize_mcp_context_file, mcp_ea_dir,
@@ -426,6 +426,9 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 "type": "stdio",
                 "command": server_exe,
                 "args": ["mcp-server", "--context-file", context_file],
+                // Per-server tool-call timeout in ms; overrides
+                // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
+                "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
             }
         }
     });
@@ -741,6 +744,18 @@ mod tests {
     use crate::manager::TopologyMcpContext;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
+
+    /// omar_complete waits on a task's check; Claude's per-server timeout
+    /// (ms) must outlast it, whatever MCP_TOOL_TIMEOUT the operator set.
+    #[test]
+    fn the_omar_server_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::manager::tests::test_mcp_context(dir.path());
+        let path = materialize_claude_mcp_config(&context).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["omar"]["timeout"], 86_400_000);
+    }
 
     #[test]
     fn only_the_ea_runs_workflows_and_routes_agents_to_a_held_omar_server() {

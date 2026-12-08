@@ -17,6 +17,10 @@ inductive Token where
   /-- A `{= ... =}` body, captured as raw source. Rust is lexed by rustc, not
       here, so nothing inside is interpreted. -/
   | code : String -> Token
+  /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
+      indentation its lines share. Only a task's `check` and a team's `setup`
+      take one. -/
+  | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
   deriving Repr, BEq
@@ -144,6 +148,13 @@ private partial def readCode (acc : List Char) :
       | none => readCode ('r' :: acc) rest
   | c :: rest => readCode (c :: acc) rest
 
+/-- A shell block, read verbatim up to the first `=}`: shell has no Rust
+    strings or comments, and `//` in a URL starts none. -/
+private partial def readShell (acc : List Char) : List Char -> Except String (String × List Char)
+  | [] => throw "unterminated code block"
+  | '=' :: '}' :: rest => pure (String.ofList acc.reverse, rest)
+  | c :: rest => readShell (c :: acc) rest
+
 private partial def readLineComment (acc : List Char) :
     List Char -> Except String (String × List Char)
   | [] => throw "unterminated code block"
@@ -237,9 +248,22 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
+  -- `bash` or `rust` may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Anything else after `{=` is
+  -- Rust code (`{=let x = 1; =}`), so it stays untagged. A misspelled tag on a
+  -- check is Rust and fails there, since a check needs bash.
   | '{' :: '=' :: rest => do
-      let (raw, tail) ← readCode [] rest
-      pure (Token.code raw :: (← lexChars tail))
+      let (name, afterName) := takeWhile isWordRest rest
+      let tagged := ["bash", "rust"].contains (String.ofList name) &&
+        match afterName with
+        | next :: _ => next.isWhitespace
+        | [] => false
+      if tagged && String.ofList name == "bash" then
+        let (raw, tail) ← readShell [] afterName
+        pure (Token.shell (dedent raw).trimAsciiEnd.toString :: (← lexChars tail))
+      else
+        let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+        pure (Token.code raw :: (← lexChars tail))
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))
@@ -361,6 +385,10 @@ structure Reaction where
       Lingua Franca deadline handler is. Without one, expiry is read off the
       contract. -/
   handler : Option String := none
+  /-- A shell command a task's completion must pass: `omar_complete` runs it and
+      accepts the completion only on exit 0. `none` accepts as soon as the
+      contract holds. Tasks only; a code reaction has no completion to refuse. -/
+  check : Option String := none
   instance_ : String := ""
   deriving Repr
 
@@ -433,6 +461,9 @@ structure TeamDecl where
       inside another nests the template rather than sharing it: `b.a.out` is
       not `c.a.out`. -/
   instances : Array Instance := #[]
+  /-- `setup {=bash ... =}`: a bash script run in each instance's workspace
+      before any of its agents launch. At most one per team, never empty. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `a.out -> b.in after 1`. Ends are qualified by instance, so unlike a
@@ -460,6 +491,10 @@ structure InstanceDecl where
   team : String
   /-- The instance that declared it, or empty for one `main` declared. -/
   parent : String := ""
+  /-- The team's `setup` script, run once in this instance's workspace before
+      any of its agents launch. Carried on the instance, so a changed script
+      replaces the instance like a changed team does. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `type Decision from "./schemas/decision.json"`, as the bytecode carries it:
@@ -633,6 +668,7 @@ private def tokenSource : Token -> String
   | .sym value => value
   | .text _ => "<prompt>"
   | .code _ => "<code>"
+  | .shell _ => "<code>"
 
 private def productionTargets (tokens : List Token) : Array String :=
   -- Keep only words which occur at the start of an atom. Literals always
@@ -668,13 +704,14 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` or a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
-        `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
+        `task a(x) -> y \"...\" within(30s) {= ... =}`"
   | token :: rest => takeContract (token :: acc) rest
 
-/-- `within(30s)`, and the deadline handler that may follow it, after a
-    task's prompt or a reaction's body. -/
+/-- `within(30s) {= ... =}` after a task's prompt or a reaction's body. The
+    handler is required: it, not the contract, says what expiry means. -/
 private def deadlineClause : Parser (Option Nat × Option String)
   | Token.word "within" :: tail => do
       let (_, tail) ← expectSym "(" tail
@@ -682,8 +719,36 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
-      | _ => pure ((some value, none), tail)
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` or a team's `setup` runs bash"
+      | _ => throw "`within(...)` needs a handler: write `within(2h) {= ... =}`"
+  -- A paused run's checkpointed source may predate the required handler;
+  -- `markBareWithin` marks its bare deadlines so the diff still reads them.
+  | Token.word "bare within" :: tail => do
+      let (_, tail) ← expectSym "(" tail
+      let (value, tail) ← duration tail
+      let (_, tail) ← expectSym ")" tail
+      pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
+
+/-- A task's `check {=bash ... =}` and `within(...) {= ... =}`, in either
+    order, each at most once. `check -> x` is still a connection from a port of
+    that name, so only a block makes it a clause. -/
+private partial def taskClauses (check : Option String) (deadline : Option Nat × Option String) :
+    Parser (Option String × (Option Nat × Option String))
+  | Token.word "check" :: Token.shell script :: tail =>
+      if check.isSome then throw "the task declares more than one check; combine the scripts in one"
+      else if script.trimAscii.isEmpty then throw "the task's check is empty"
+      else taskClauses (some script) deadline tail
+  | Token.word "check" :: Token.code _ :: _ =>
+      throw "a check runs bash: write `check {=bash ... =}`"
+  | Token.word "check" :: Token.text _ :: _ =>
+      throw "a check is a bash block, not a string: write `check {=bash ... =}`"
+  | tokens@(Token.word "within" :: _) | tokens@(Token.word "bare within" :: _) =>
+      if deadline.1.isSome then throw "the task declares more than one `within(...)`"
+      else do
+        let (deadline, rest) ← deadlineClause tokens
+        taskClauses check deadline rest
+  | tokens => pure ((check, deadline), tokens)
 
 /-- `port`, or `instance.port` written as one dotted name. -/
 private def qualifiedTail (head : String) : Parser String
@@ -747,34 +812,35 @@ private partial def parseDeclarations
     (connections : Array Connection)
     (reactions : Array Reaction)
     (instances : Array Instance)
-    (states : Array StateVar) (tokens : List Token) :
+    (states : Array StateVar)
+    (setup : Option String) (tokens : List Token) :
       Except String
         (Array Port × Array Timer × Array Connection × Array Reaction × Array Instance ×
-          Array StateVar × List Token) := do
+          Array StateVar × Option String × List Token) := do
   let (title, description, tokens) := match tokens with
     | Token.annotation title description :: rest => (title, description, rest)
     | _ => (none, none, tokens)
   match tokens with
   | Token.sym "}" :: rest =>
-      pure (ports, timers, connections, reactions, instances, states, rest)
+      pure (ports, timers, connections, reactions, instances, states, setup, rest)
   -- `a = A();` ends with an optional semicolon; it separates declarations and
   -- means nothing else.
   | Token.sym ";" :: rest =>
-      parseDeclarations aliases reactionIndex ports timers connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states setup rest
   | Token.word "input" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .input, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup rest
   | Token.word "output" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .output, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
@@ -783,9 +849,9 @@ private partial def parseDeclarations
           let ((type, spelled), tail) ← parseType aliases tail
           parseDeclarations aliases reactionIndex
             (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled })
-            timers connections reactions instances states tail
+            timers connections reactions instances states setup tail
       | _ =>
-          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states rest
+          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states setup rest
   | Token.word "timer" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -793,7 +859,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "," rest
       let (period, rest) ← delayValue rest
       let (_, rest) ← expectSym ")" rest
-      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states setup rest
   -- `state round : int = 0`: a value a code body keeps between invocations.
   | Token.word "state" :: rest => do
       let (name, rest) ← word rest
@@ -802,7 +868,18 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "=" rest
       let (initial, rest) ← literal rest
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
-        (states.push { name, type, initial }) rest
+        (states.push { name, type, initial }) setup rest
+  -- `setup {=bash ... =}`: run once in each instance's workspace before its
+  -- agents launch. One per team, and a script that says nothing is a mistake.
+  | Token.word "setup" :: Token.shell script :: rest => do
+      if setup.isSome then throw "team declares more than one setup; combine the scripts in one"
+      if script.trimAscii.isEmpty then throw "setup script is empty"
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states
+        (some script) rest
+  | Token.word "setup" :: Token.code _ :: _ =>
+      throw "a setup runs bash: write `setup {=bash ... =}`"
+  | Token.word "setup" :: Token.text _ :: _ =>
+      throw "a setup is a bash block, not a string: write `setup {=bash ... =}`"
   -- `context notes(planner, coder) "…"`: state the listed agents' tasks are
   -- handed before they run and asked to update after. Matched with the name
   -- and `(` after it, so a port named `context` still connects.
@@ -813,13 +890,13 @@ private partial def parseDeclarations
         | _ => (none, rest)
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
         (states.push { name, type := "string", initial := .str "", sharedBy := agents, directive })
-        rest
+        setup rest
   | Token.word name :: Token.sym "=" :: rest => do
       let (team, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
       let (args, rest) ← parseArgs #[] rest
       parseDeclarations aliases reactionIndex ports timers connections reactions
-        (instances.push { name, team, args }) states rest
+        (instances.push { name, team, args }) states setup rest
   | Token.word "task" :: rest => do
       let (agent, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -829,17 +906,16 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `within(30s)` follows the prompt, as a Lingua Franca deadline follows
-      -- its reaction body, so a handler can follow it in turn. Without one,
-      -- expiry is read off the contract.
-      let ((within, handler), rest) ← deadlineClause rest
+      -- `check` and `within(30s) {= ... =}` follow the prompt in either
+      -- order; the deadline bounds the check wherever it is written.
+      let ((check, (within, handler)), rest) ← taskClauses none (none, none) rest
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
         id := s!"reaction.{reactionIndex}"
-        agent, triggers, effects, contract, prompt, within, handler, title, description
+        agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
   | Token.word "reaction" :: rest => do
       let (_, rest) ← expectSym "(" rest
@@ -849,9 +925,12 @@ private partial def parseDeclarations
       let (body, rest) ← match rest with
         | Token.code body :: tail => pure (body, tail)
         | _ => throw "expected code block after production contract"
-      -- `within(30s)` bounds a body the way it bounds an agent: an expired
-      -- body is killed unwritten, and its handler, or the contract, decides.
+      -- `within(30s) {= ... =}` bounds a body the way it bounds an agent: an
+      -- expired body is killed unwritten, and its handler decides.
       let ((within, handler), rest) ← deadlineClause rest
+      -- A body completes by returning; there is no `omar_complete` to check.
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
+        throw "a check applies to a task, not a code reaction: a body completes by returning"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
@@ -859,7 +938,7 @@ private partial def parseDeclarations
         agent := "", triggers, effects, contract, prompt := "", body := some body, within,
         handler, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
   | Token.word first :: rest => do
       -- An endpoint is either a port of this team or `instance.port` of one it
       -- instantiated. Both are one name once the instance path is prepended,
@@ -875,7 +954,7 @@ private partial def parseDeclarations
             let (value, tail) ← delayValue tail
             pure (some value, tail)
         | _ => pure (none, rest)
-      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup rest
   | token :: _ => throw s!"unexpected token in team body: {reprStr token}"
   | [] => throw "unterminated team body"
 
@@ -897,8 +976,8 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
         pure (agents, rest)
     | _ => pure (#[], tokens)
   let (_, tokens) ← expectSym "{" tokens
-  let (ports, timers, connections, reactions, instances, states, tokens) ←
-    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] tokens
+  let (ports, timers, connections, reactions, instances, states, setup, tokens) ←
+    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] none tokens
   -- `shutdown` is the runtime's, so a team cannot declare something by that
   -- name, and reacting to it is what declares it.
   for var in states do
@@ -921,7 +1000,7 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
   let timers := if reactions.any (·.triggers.contains "shutdown") then
       timers.push { name := "shutdown", offset := 0, period := 0, shutdown := true }
     else timers
-  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states }, tokens)
+  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states, setup }, tokens)
 
 private partial def parseMainBody
     (instances : Array Instance)
@@ -1267,7 +1346,7 @@ private partial def elaborateInstance
   let own : Elaborated :=
     { agents, ports, timers, connections, reactions, states
       params := boundParams decl inst path
-      instances := #[{ name := path, team := inst.team, parent }] }
+      instances := #[{ name := path, team := inst.team, parent, setup := decl.setup }] }
   decl.instances.foldlM
     (fun acc nested => do
       pure (acc.append (← elaborateInstance teams (depth + 1) path nested)))
@@ -1345,11 +1424,13 @@ def instructionTexts (program : Program) : Array String :=
       | none => []
     instruction "define_type" fields
   let instances := program.instances.map fun inst =>
-    instruction "declare_instance" [
+    instruction "declare_instance" ([
       ("name", toJson inst.name),
       ("parent", toJson inst.parent),
       ("team", toJson inst.team)
-    ]
+    ] ++ match inst.setup with
+      | some setup => [("setup", toJson setup)]
+      | none => [])
   let agents := program.agents.map fun agent =>
     instruction "spawn_agent" ([
       ("instance", toJson agent.instance_),
@@ -1418,8 +1499,10 @@ def instructionTexts (program : Program) : Array String :=
       | some body => [("body", toJson body)]
       | none => []) ++ (match reaction.within with
       | some within => [("within", toJson within)]
-      | none => []) ++ match reaction.handler with
+      | none => []) ++ (match reaction.handler with
       | some handler => [("deadline_handler", toJson handler)]
+      | none => []) ++ match reaction.check with
+      | some check => [("check", toJson check)]
       | none => []
     instruction "install_reaction" fields
   let commit := instruction "commit_plan"
@@ -1517,10 +1600,22 @@ where
     | token :: rest => contract (token :: acc) clause rest
     | [] => acc.reverse ++ clause
 
+/-- `within(...)` used to need no handler. A run paused before that keeps the
+    bare deadline in its checkpointed source, which a mutation must still
+    read: there, each one is marked with a word no source can spell. -/
+private partial def markBareWithin : List Token → List Token
+  | Token.word "within" :: Token.sym "(" :: d :: Token.sym ")" :: rest =>
+      let marked := match rest with
+        | Token.code _ :: _ => "within"
+        | _ => "bare within"
+      Token.word marked :: Token.sym "(" :: d :: Token.sym ")" :: markBareWithin rest
+  | token :: rest => token :: markBareWithin rest
+  | [] => []
+
 def elaborateSourceWithSchemas (programName source : String)
     (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
   let tokens ← lex source
-  let tokens := if legacyWithin then moveLegacyWithin tokens else tokens
+  let tokens := if legacyWithin then markBareWithin (moveLegacyWithin tokens) else tokens
   let (imports, tokens) ← parseSchemaImports #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
@@ -1644,7 +1739,7 @@ def compileDiffSourcesWithSchemas
     (newName newSource : String) (newSchemas : Array (String × String)) :
     Except String String := do
   -- The old program is a paused run's checkpointed source, possibly from
-  -- before `within` moved after the prompt.
+  -- before `within` moved after the prompt or needed a handler.
   let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas (legacyWithin := true)).mapError (s!"old program: {·}")
   compileDiff old (← elaborateSourceWithSchemas newName newSource newSchemas)
 
