@@ -6264,9 +6264,14 @@ mod tests {
         assert!(compile_preview(program, &BTreeMap::new()).is_err());
         let escaped = BTreeMap::from([("../decision.json".into(), "{}".into())]);
         assert!(compile_preview(program, &escaped).is_err());
+        let object = BTreeMap::from([(
+            "schemas/decision.json".into(),
+            "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}".into(),
+        )]);
+        assert!(compile_preview(program, &object).is_ok());
         let invalid = BTreeMap::from([(
             "schemas/decision.json".into(),
-            "{\"type\":\"object\"}".into(),
+            "{\"type\":\"unsupported\"}".into(),
         )]);
         assert!(compile_preview(program, &invalid).is_err());
     }
