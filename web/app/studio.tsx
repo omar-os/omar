@@ -586,6 +586,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   /** Saves each image on the runtime as soon as it is attached. */
   function attach(files: Iterable<File>) {
+    const scope = scopeRef.current;
     for (const file of files) {
       const refusal = attachmentRefusal(file);
       if (refusal) {
@@ -594,9 +595,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       }
       const key = crypto.randomUUID();
       setAttachments((current) => [...current, { key, name: file.name || "Pasted image", preview: URL.createObjectURL(file), path: null }]);
+      // An upload from the previous workflow must not land in this one.
       uploadAttachment(serveUrl, file).then(
-        (path) => setAttachments((current) => current.map((attachment) => attachment.key === key ? { ...attachment, path } : attachment)),
+        (path) => {
+          if (scope === scopeRef.current) setAttachments((current) => current.map((attachment) => attachment.key === key ? { ...attachment, path } : attachment));
+        },
         (cause) => {
+          if (scope !== scopeRef.current) return;
           setError(describeError(cause));
           removeAttachment(key);
         },
@@ -608,7 +613,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     event.preventDefault();
     const request = prompt.trim();
     const uploading = attachments.some((attachment) => !attachment.path);
-    if (readOnly || (!request && quotes.length === 0) || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
+    if (readOnly || (!request && quotes.length === 0 && attachments.length === 0) || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
     const selected = selection;
     const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
     // Sent mid-turn, the message queues behind the reply in progress, which
@@ -630,6 +635,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
       if (wasBusy) return;
+      // Undelivered, so nothing is running for the next message to queue behind.
+      awaitingRef.current.awaiting = false;
       setAssistantBusy(false);
       setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
     }
@@ -1037,6 +1044,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             });
           }
           setAssistantBusy(conversation.busy);
+          // Serve knows whether a turn runs; a replayed message whose delivery
+          // failed got no reply, yet is not one to queue behind.
+          awaitingRef.current.awaiting = conversation.busy;
+          if (!conversation.busy) setQueued([]);
           // A finished run must not override the proposal restored from the
           // transcript. Only a live topology owns the diagram and its controls.
           if (replayedProposal && !activeRun && !parkedRun) {
@@ -1874,6 +1885,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               onPaste={(event) => {
+                if (!canAttach) return;
                 const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
                 if (images.length === 0) return;
                 event.preventDefault();

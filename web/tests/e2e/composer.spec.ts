@@ -6,6 +6,12 @@ type FakeServe = { url: string; agentToken: string; close(): Promise<void> };
 
 let fake: FakeServe;
 
+/** A 1×1 PNG. */
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
 test.beforeEach(async () => {
   // Slow enough that a second message lands while the first is answered.
   fake = (await startFakeServe({ stepMs: 1500, port: FAKE_SERVE_PORT })) as FakeServe;
@@ -42,6 +48,33 @@ test("a message sent while the assistant replies is delivered and shown queued",
   await expect(second.locator(".message-queued")).toHaveCount(0);
   // The first message was never marked.
   await expect(page.locator(".message.operator").first().locator(".message-queued")).toHaveCount(0);
+});
+
+test("a message after one that failed to deliver is not shown queued, live or replayed", async ({ page }) => {
+  await open(page);
+  const box = page.getByLabel("Describe a workflow");
+  const send = page.getByLabel("Draft workflow");
+  const sendAndCheck = async (text: string) => {
+    await box.fill(text);
+    await send.click();
+    const message = page.locator(".message.operator").filter({ hasText: text });
+    await expect(message).toBeVisible();
+    // Checked once, not retried: the reply would clear a wrong tag anyway.
+    // The tag renders in the same update as the message.
+    expect(await message.locator(".message-queued").count()).toBe(0);
+  };
+  await box.fill("!!undeliverable!! first");
+  await send.click();
+  await expect(page.locator(".connection-error")).toContainText("not running");
+  await sendAndCheck("Review the release plan");
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+
+  await box.fill("!!undeliverable!! again");
+  await send.click();
+  await expect(page.locator(".connection-error")).toContainText("not running");
+  await page.reload();
+  await expect(page.locator(".message.operator").filter({ hasText: "again" })).toBeVisible();
+  await sendAndCheck("The planner");
 });
 
 test("the composer grows with its text up to a cap, then shrinks when emptied", async ({ page }) => {
@@ -114,6 +147,41 @@ test("attached images are uploaded and their saved paths sent with the message",
     await expect(sentMessage).not.toContainText("Attached image:");
     await expect(sentMessage.locator(".message-images a")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
   }
+});
+
+test("an image can be sent without any words", async ({ page }) => {
+  await open(page);
+  await page.getByLabel("Attach images").setInputFiles({ name: "only.png", mimeType: "image/png", buffer: PNG });
+  await expect(page.locator(".composer-attachments li")).toHaveCount(1);
+  await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(0);
+  const sent = page.waitForRequest((request) => request.url().endsWith("/v1/chat") && request.method() === "POST");
+  await page.getByLabel("Draft workflow").click();
+  expect((await sent).postDataJSON().text).toMatch(/^\[Attached image: \/omar\/state\/attachments\/[0-9a-f-]+\.png\]$/);
+  await expect(page.locator(".message.operator .message-images img")).toHaveCount(1);
+});
+
+test("an upload that fails after switching workflows leaves the new one alone", async ({ page }) => {
+  await open(page);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/chat/attachments", async (route) => {
+    await held;
+    await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "disk full" }) });
+  });
+  await page.getByLabel("Describe a workflow").fill("First workspace");
+  await page.getByLabel("Draft workflow").click();
+  await page.getByLabel("Attach images").setInputFiles({ name: "slow.png", mimeType: "image/png", buffer: PNG });
+  await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(1);
+  const history = page.getByRole("complementary", { name: "Chat history" });
+  await history.getByRole("button", { name: "New workflow", exact: true }).click();
+  await expect(page.locator(".messages")).not.toContainText("First workspace");
+  const answered = page.waitForResponse((response) => response.url().endsWith("/v1/chat/attachments"));
+  release();
+  await answered;
+  // Give the rejected upload's callback its chance to run.
+  await page.waitForTimeout(300);
+  await expect(page.locator(".connection-error")).toHaveCount(0);
+  await expect(page.locator(".composer-attachments")).toHaveCount(0);
 });
 
 /**

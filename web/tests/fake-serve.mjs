@@ -36,6 +36,12 @@ const PROPERTY_VERDICTS = JSON.parse(
 /** Marker a test can put in a program to exercise the compile-failure path. */
 const INVALID_MARKER = "!!invalid!!";
 
+/**
+ * Marker a test can put in a message to fail its delivery. As serve does, the
+ * message is still recorded, and the chat is no busier than before it.
+ */
+const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+
 /** What the stand-in EA proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
   new URL("./fixtures/review-flow.omar", import.meta.url),
@@ -799,7 +805,12 @@ export async function startFakeServe({
     }
     if (request.conversation_id && request.conversation_id !== chat.id) return json(response, 409, { error: "The active chat changed." });
     const publish = (role, text, design, progress = false) => publishChat(role, text, design, progress, [], chat);
+    const wasBusy = chat.busy;
     const operator = publishChat("operator", request.text, null, false, selection, chat);
+    if (request.text.includes(UNDELIVERABLE_MARKER)) {
+      chat.busy = wasBusy;
+      return json(response, 502, { error: "the assistant is not running" });
+    }
     json(response, 202, operator);
 
     const asked = chat.messages.some(

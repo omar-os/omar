@@ -40,6 +40,26 @@ test("consecutive quotes stay separate, and a fenced > is not a quote", () => {
   assert.deepEqual(splitQuotes("no quote\n```\n> prompt\n```"), [{ kind: "text", text: "no quote\n```\n> prompt\n```" }]);
 });
 
+test("a ~~~ or longer fence keeps its > lines and shorter fences inside it", () => {
+  const tilde = "see\n~~~\n> prompt\n~~~";
+  assert.deepEqual(splitQuotes(tilde), [{ kind: "text", text: tilde }]);
+  const long = "````md\n```\n> prompt\n```\n````\n> after";
+  assert.deepEqual(splitQuotes(long), [
+    { kind: "text", text: "````md\n```\n> prompt\n```\n````" },
+    { kind: "quote", text: "after" },
+  ]);
+});
+
+test("a message's indentation survives, so indented code stays code", () => {
+  assert.deepEqual(splitQuotes("    let x = 1;\n    x += 1;\n"), [{ kind: "text", text: "    let x = 1;\n    x += 1;" }]);
+  assert.deepEqual(splitQuotes("> q\n\n    code"), [{ kind: "quote", text: "q" }, { kind: "text", text: "    code" }]);
+});
+
+test("an image can be sent without words", () => {
+  assert.equal(withAttachments("", ["/a/1.png"]), "[Attached image: /a/1.png]");
+  assert.deepEqual(splitAttachments(withAttachments("", ["/a/1.png"])), { body: "", paths: ["/a/1.png"] });
+});
+
 test("attached images' paths follow the message", () => {
   assert.equal(withAttachments("Look", []), "Look");
   assert.equal(

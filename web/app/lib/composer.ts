@@ -24,21 +24,28 @@ export type MessagePart = { kind: "quote" | "text"; text: string };
 
 /**
  * Splits a user message into quotes and text, for display. Lines inside a
- * fenced code block are never a quote.
+ * fenced code block are never a quote. Fences follow CommonMark: ``` or ~~~,
+ * closed only by a run of the same character at least as long.
  */
 export function splitQuotes(text: string): MessagePart[] {
   const parts: MessagePart[] = [];
-  let fenced = false;
+  let fence: string | null = null;
   for (const line of text.split("\n")) {
-    if (line.trimStart().startsWith("```")) fenced = !fenced;
-    const kind = !fenced && line.startsWith(">") ? "quote" : "text";
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence === null) {
+      if (marker) fence = marker;
+    } else if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+      fence = null;
+    }
+    const kind = fence === null && line.startsWith(">") ? "quote" : "text";
     const content = kind === "quote" ? line.replace(/^> ?/, "") : line;
     const last = parts[parts.length - 1];
     if (last?.kind === kind) last.text += `\n${content}`;
     else parts.push({ kind, text: content });
   }
   return parts
-    .map((part) => (part.kind === "text" ? { ...part, text: part.text.trim() } : part))
+    // Only blank lines go: leading spaces can make the first line code.
+    .map((part) => (part.kind === "text" ? { ...part, text: part.text.replace(/^(?:[ \t]*\n)+/, "").trimEnd() } : part))
     .filter((part) => part.text !== "");
 }
 
@@ -70,7 +77,7 @@ export function attachmentRefusal(file: { name: string; type: string; size: numb
  */
 export function withAttachments(text: string, paths: string[]): string {
   if (paths.length === 0) return text;
-  return `${text}\n\n${paths.map((path) => `[Attached image: ${path}]`).join("\n")}`;
+  return [text, paths.map((path) => `[Attached image: ${path}]`).join("\n")].filter(Boolean).join("\n\n");
 }
 
 const ATTACHED = /^\[Attached image: (.+)\]$/;
