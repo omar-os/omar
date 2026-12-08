@@ -964,12 +964,14 @@ jobs:
             target/release/omar
 
   # Optional: hosted macOS arm64 runners are sometimes never acquired and
-  # GitHub cancels the job. Not in ci-success, so a failure or cancellation
-  # still shows here but doesn't block merges. Keep steps in sync with build.
+  # GitHub cancels the job. Not in ci-success, so it doesn't block merges;
+  # continue-on-error keeps a failure from turning the whole run red.
+  # Keep steps in sync with build.
   build-macos:
     name: Build
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    continue-on-error: true
     strategy:
       matrix:
         os: [macos-latest]
