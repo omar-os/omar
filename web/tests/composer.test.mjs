@@ -1,26 +1,43 @@
 /**
- * What the composer sends: quotes ahead of the operator's words, attached
+ * What the composer sends: quotes and comments ahead of the operator's words, attached
  * images' paths after them, and the thread splitting the quotes back out.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { attachmentRefusal, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
+import { attachmentName, attachmentRefusal, splitAttachments, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
 
-test("one quote is sent as a single blockquote, as before", () => {
-  assert.equal(withQuotes(["Which agent"], "The planner"), "> Which agent\n\nThe planner");
+test("a quote without a comment is a single blockquote ahead of the message", () => {
+  assert.equal(withQuotes([{ quote: "Which agent", comment: "" }], "The planner"), "> Which agent\n\nThe planner");
   assert.equal(withQuotes([], "plain"), "plain");
 });
 
-test("several quotes are sent as separate blockquotes and split back apart", () => {
-  const text = withQuotes(["first line\nsecond line", "another"], "Both of these");
-  assert.equal(text, "> first line\n> second line\n\n> another\n\nBoth of these");
-  assert.deepEqual(splitQuotes(text), { quotes: ["first line\nsecond line", "another"], body: "Both of these" });
+test("each quote is followed by its comment, then the message", () => {
+  const text = withQuotes(
+    [{ quote: "first line\nsecond line", comment: "too vague" }, { quote: "another", comment: " keep this " }],
+    "Fix both",
+  );
+  assert.equal(text, "> first line\n> second line\n\ntoo vague\n\n> another\n\nkeep this\n\nFix both");
+  assert.deepEqual(splitQuotes(text), [
+    { kind: "quote", text: "first line\nsecond line" },
+    { kind: "text", text: "too vague" },
+    { kind: "quote", text: "another" },
+    { kind: "text", text: "keep this\n\nFix both" },
+  ]);
 });
 
-test("a message without a leading quote is all body", () => {
-  assert.deepEqual(splitQuotes("no quote\n> later"), { quotes: [], body: "no quote\n> later" });
+test("quotes with comments can be sent without a message of their own", () => {
+  assert.equal(withQuotes([{ quote: "q", comment: "c" }], ""), "> q\n\nc");
+});
+
+test("consecutive quotes stay separate, and a fenced > is not a quote", () => {
+  assert.deepEqual(splitQuotes("> a\n\n> b\n\nbody"), [
+    { kind: "quote", text: "a" },
+    { kind: "quote", text: "b" },
+    { kind: "text", text: "body" },
+  ]);
+  assert.deepEqual(splitQuotes("no quote\n```\n> prompt\n```"), [{ kind: "text", text: "no quote\n```\n> prompt\n```" }]);
 });
 
 test("attached images' paths follow the message", () => {
@@ -31,8 +48,26 @@ test("attached images' paths follow the message", () => {
   );
 });
 
+test("attached images' paths are split off the end for display", () => {
+  const text = withAttachments("Look", ["/home/a/1.png", "/home/a/2.jpg"]);
+  assert.deepEqual(splitAttachments(text), { body: "Look", paths: ["/home/a/1.png", "/home/a/2.jpg"] });
+  assert.deepEqual(splitAttachments("[Attached image: /x.png] mid-text"), { body: "[Attached image: /x.png] mid-text", paths: [] });
+});
+
+test("only names the runtime gives saved images are served", () => {
+  const id = "0b7f0a52-3c8e-4f8a-9a34-5b2a3c4d5e6f";
+  assert.equal(attachmentName(`/home/u/.omar/ea/1/attachments/${id}.png`), `${id}.png`);
+  assert.equal(attachmentName(`C:\\omar\\attachments\\${id}.webp`), `${id}.webp`);
+  assert.equal(attachmentName("/etc/passwd"), null);
+  assert.equal(attachmentName(`/x/${id}.svg`), null);
+  assert.equal(attachmentName(`/x/${id}.png/..`), null);
+});
+
 test("only images the runtime accepts, under its size cap, can be attached", () => {
   assert.equal(attachmentRefusal({ name: "a.png", type: "image/png", size: 1024 }), null);
   assert.match(attachmentRefusal({ name: "a.svg", type: "image/svg+xml", size: 10 }), /not a PNG/);
   assert.match(attachmentRefusal({ name: "big.png", type: "image/png", size: 11 * 1024 * 1024 }), /larger than 10 MB/);
+  // A desktop drag may carry no type; the name decides.
+  assert.equal(attachmentRefusal({ name: "Shot.JPG", type: "", size: 10 }), null);
+  assert.match(attachmentRefusal({ name: "notes", type: "", size: 10 }), /not a PNG/);
 });

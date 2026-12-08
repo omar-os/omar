@@ -1900,6 +1900,25 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     }
 
+    // An image attached earlier, shown in the transcript. Answered here
+    // because it is bytes, not JSON.
+    if method == "GET" {
+        if let Some(name) = path
+            .split_once('?')
+            .map_or(path.as_str(), |(route, _)| route)
+            .strip_prefix(ATTACHMENT_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return match attachment_file(&context, name) {
+                Some((file, content_type)) => match fs::read(file) {
+                    Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
+                    Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+                },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
     if content_length > MAX_BODY_BYTES
@@ -3397,6 +3416,29 @@ fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("could not save image: {error}")}),
         ),
     }
+}
+
+/// Where a saved attachment lives, and its type, for a name exactly as
+/// `save_attachment` makes them: `<uuid>.<extension>`. Any other name,
+/// a path or `..` included, names nothing, so only that directory is served.
+fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (stem, extension) = name.split_once('.')?;
+    let content_type = match extension {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let uuid = Uuid::parse_str(stem).ok()?;
+    (uuid.hyphenated().to_string() == stem).then(|| {
+        (
+            crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+                .join("attachments")
+                .join(name),
+            content_type,
+        )
+    })
 }
 
 /// Mark the message so the EA knows where it came from and how to answer.
@@ -5650,6 +5692,25 @@ fn write_json(
         crate::diagram::cors_origin_header(origin)
     )?;
     stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// An attachment's bytes. `nosniff` keeps the browser to the type named, and
+/// a name is never reused, so the image can be cached for good.
+fn write_image(
+    stream: &mut TcpStream,
+    content_type: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(bytes)?;
     stream.flush()?;
     Ok(())
 }
@@ -8247,6 +8308,72 @@ while True:
             .unwrap()
         ));
         assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    fn get_bytes(address: SocketAddr, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_served_back_for_the_transcript() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "", png);
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+        let split = served.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&served[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(&served[split + 4..], png);
+        // Scoped to its chat, as Mission Control asks for it.
+        let scoped = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/attachments/{name}",
+                server.context.conversation_id
+            ),
+        );
+        assert!(scoped.ends_with(png));
+    }
+
+    #[test]
+    fn only_saved_attachments_are_served() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(state.join("attachments")).unwrap();
+        fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let id = Uuid::new_v4();
+        // A saved-looking name in another format, or no file at all.
+        fs::write(state.join("attachments").join(format!("{id}.txt")), b"text").unwrap();
+        for name in [
+            "../secret.png".to_string(),
+            "..%2Fsecret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "/etc/passwd".to_string(),
+            format!("{id}.txt"),
+            format!("{id}.png"),
+            format!("{}.png", id.simple()),
+            format!("{{{id}}}.png"),
+            format!("{id}.png/../../secret.png"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
     }
 
     #[test]

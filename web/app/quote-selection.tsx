@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { QuoteItem } from "./lib/composer";
 
-/** Text the operator highlighted in a message, and where to float the button. */
-type Highlight = { text: string; top: number; left: number };
+/** Text the operator highlighted in a message, and the range it spans. */
+type Highlight = { text: string; range: Range; top: number; left: number };
 
 /** The message text a DOM node belongs to, if any. Labels and avatars are not. */
 function messageContent(node: Node, thread: HTMLElement): Element | null {
@@ -12,49 +13,122 @@ function messageContent(node: Node, thread: HTMLElement): Element | null {
   return content && thread.contains(content) ? content : null;
 }
 
+/** Where to float over a range: above its middle. */
+function anchor(range: Range) {
+  const rect = range.getBoundingClientRect();
+  return { top: rect.top, left: rect.left + rect.width / 2 };
+}
+
 /**
- * "Chat about this": highlighting text in a message floats a button that
- * quotes the text into the composer. Selections outside message content, a
- * collapsed selection, or scrolling the thread hide it.
+ * Keeps the quoted passage marked while the operator types about it, since
+ * focusing the input takes the selection away. Browsers without the CSS
+ * Custom Highlight API just go without the mark.
+ */
+function mark(range: Range | null) {
+  if (typeof CSS === "undefined" || !("highlights" in CSS)) return;
+  if (range) CSS.highlights.set("quote-pending", new Highlight(range));
+  else CSS.highlights.delete("quote-pending");
+}
+
+/**
+ * "Chat about this": highlighting text in a message floats a button. Clicking
+ * it opens an input at the passage for a comment on it; Enter adds the quote
+ * and comment to the composer as one item, Escape drops it. Selections outside
+ * message content or a collapsed selection hide the button.
  */
 export function QuoteSelection({ threadRef, onQuote }: {
   threadRef: RefObject<HTMLDivElement | null>;
-  onQuote: (text: string) => void;
+  onQuote: (item: QuoteItem) => void;
 }) {
   const [highlight, setHighlight] = useState<Highlight | null>(null);
+  const [commenting, setCommenting] = useState(false);
+  const [comment, setComment] = useState("");
+  const popoverRef = useRef<HTMLDivElement>(null);
+  // Read by the listeners below without re-subscribing them.
+  const commentingRef = useRef(false);
+  useEffect(() => {
+    commentingRef.current = commenting;
+  }, [commenting]);
+
+  const close = useCallback(() => {
+    mark(null);
+    setCommenting(false);
+    setComment("");
+    setHighlight(null);
+  }, []);
 
   useEffect(() => {
     const thread = threadRef.current;
     if (!thread) return;
     // Measured once the gesture ends, so the button does not chase a drag.
     const measure = () => {
+      if (commentingRef.current) return;
       const selection = window.getSelection();
       const text = selection?.toString().trim();
       if (!selection || selection.isCollapsed || !text || selection.rangeCount === 0) return setHighlight(null);
       const range = selection.getRangeAt(0);
       if (!messageContent(range.startContainer, thread) || !messageContent(range.endContainer, thread)) return setHighlight(null);
-      const rect = range.getBoundingClientRect();
-      setHighlight({ text, top: rect.top, left: rect.left + rect.width / 2 });
+      setHighlight({ text, range: range.cloneRange(), ...anchor(range) });
     };
     const clearIfCollapsed = () => {
-      if (window.getSelection()?.isCollapsed ?? true) setHighlight(null);
+      if (!commentingRef.current && (window.getSelection()?.isCollapsed ?? true)) setHighlight(null);
     };
-    const hide = () => setHighlight(null);
+    // The comment input follows its passage; the bare button just goes.
+    const follow = () => {
+      if (commentingRef.current) setHighlight((current) => current && { ...current, ...anchor(current.range) });
+      else setHighlight(null);
+    };
     document.addEventListener("mouseup", measure);
     document.addEventListener("keyup", measure);
     document.addEventListener("selectionchange", clearIfCollapsed);
-    thread.addEventListener("scroll", hide);
-    window.addEventListener("resize", hide);
+    thread.addEventListener("scroll", follow);
+    window.addEventListener("resize", follow);
     return () => {
       document.removeEventListener("mouseup", measure);
       document.removeEventListener("keyup", measure);
       document.removeEventListener("selectionchange", clearIfCollapsed);
-      thread.removeEventListener("scroll", hide);
-      window.removeEventListener("resize", hide);
+      thread.removeEventListener("scroll", follow);
+      window.removeEventListener("resize", follow);
     };
   }, [threadRef]);
 
+  // A click anywhere else abandons the comment, as Escape does.
+  useEffect(() => {
+    if (!commenting) return;
+    const outside = (event: MouseEvent) => {
+      if (!popoverRef.current?.contains(event.target as Node)) close();
+    };
+    document.addEventListener("mousedown", outside);
+    return () => document.removeEventListener("mousedown", outside);
+  }, [commenting, close]);
+
+  useEffect(() => () => mark(null), []);
+
   if (!highlight) return null;
+  if (commenting) {
+    return (
+      <div ref={popoverRef} className="quote-comment" style={{ top: highlight.top, left: highlight.left }}>
+        <input
+          autoFocus
+          value={comment}
+          onChange={(event) => setComment(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              close();
+            } else if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              onQuote({ quote: highlight.text, comment: comment.trim() });
+              close();
+            }
+          }}
+          placeholder="Comment on this…"
+          aria-label="Comment on the quote"
+          title="Enter to add to your message, Escape to cancel"
+        />
+      </div>
+    );
+  }
   return (
     <button
       type="button"
@@ -63,9 +137,9 @@ export function QuoteSelection({ threadRef, onQuote }: {
       // Keep the selection alive until the click lands.
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
-        onQuote(highlight.text);
+        mark(highlight.range);
         window.getSelection()?.removeAllRanges();
-        setHighlight(null);
+        setCommenting(true);
       }}
     >
       Chat about this

@@ -491,33 +491,60 @@ test("highlighted message text can be quoted into the next message", async ({ pa
   await page.evaluate(() => window.getSelection()!.removeAllRanges());
   await expect(button).toBeHidden();
 
+  const comment = page.getByLabel("Comment on the quote");
+  const quote = page.locator(".composer-quote");
+  // The comment is typed at the passage, not in the composer.
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  const at = (await button.boundingBox())!;
   await button.click();
   await expect(button).toBeHidden();
-  const quote = page.locator(".composer-quote");
-  await expect(quote).toContainText("Which agent should own");
+  await expect(comment).toBeFocused();
+  const box = (await comment.boundingBox())!;
+  expect(Math.abs(box.x + box.width / 2 - (at.x + at.width / 2))).toBeLessThan(40);
+  // Escape drops it without quoting anything.
+  await comment.fill("never mind");
+  await comment.press("Escape");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(0);
+
+  // Enter adds the quote and its comment to the composer, not to the thread.
+  const operators = await page.locator(".message.operator").count();
+  await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(1);
+  await expect(quote.locator("blockquote")).toHaveText("Which agent should own");
+  await expect(quote.locator("p")).toHaveText("Not the reviewer");
+  await expect(page.locator(".message.operator")).toHaveCount(operators);
   await expect(page.getByLabel("Describe a workflow")).toBeFocused();
 
   // Removable before sending.
   await page.getByRole("button", { name: "Remove quote" }).click();
-  await expect(quote).toBeHidden();
+  await expect(quote).toHaveCount(0);
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
   await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
 
-  // A second quote joins the first rather than replacing it.
+  // A second item joins the first rather than replacing it; it may have no comment.
   await highlight(".message.assistant:not(.progress) .message-body", "the planner or the reviewer");
   await button.click();
+  await comment.press("Enter");
   await expect(quote).toHaveCount(2);
-  await expect(quote.nth(1)).toContainText("the planner or the reviewer");
+  await expect(quote.nth(1).locator("blockquote")).toHaveText("the planner or the reviewer");
 
   const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("The planner"));
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
-  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\n> the planner or the reviewer\n\nThe planner");
+  expect((await sent).postDataJSON().text).toBe(
+    "> Which agent should own\n\nNot the reviewer\n\n> the planner or the reviewer\n\nThe planner",
+  );
   await expect(quote).toHaveCount(0);
   const operator = page.locator(".message.operator").last();
   await expect(operator.locator(".message-quote")).toHaveText(["Which agent should own", "the planner or the reviewer"]);
-  await expect(operator.locator("p")).toHaveText("The planner");
+  await expect(operator.locator(".message-body")).toHaveText(["Not the reviewer", "The planner"]);
 });
 
 test("discarding a design leaves the gate without running anything", async ({

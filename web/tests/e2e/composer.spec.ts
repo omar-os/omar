@@ -102,4 +102,61 @@ test("attached images are uploaded and their saved paths sent with the message",
     /^What is in this screenshot\?\n\n\[Attached image: \/omar\/state\/attachments\/[0-9a-f-]+\.png\]$/,
   );
   await expect(page.getByRole("list", { name: "Attached images" })).toHaveCount(0);
+
+  // The thread shows the image itself, not the path the assistant was given,
+  // and still does once the history is replayed.
+  for (const replayed of [false, true]) {
+    if (replayed) await page.reload();
+    const sentMessage = page.locator(".message.operator").filter({ hasText: "What is in this screenshot?" });
+    const image = sentMessage.locator(".message-images img");
+    await expect(image).toHaveCount(1);
+    await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
+    await expect(sentMessage).not.toContainText("Attached image:");
+    await expect(sentMessage.locator(".message-images a")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
+  }
+});
+
+/**
+ * Drags PNG files named `names` over `selector`, as a drag from the desktop
+ * does, then drops them there. Answers whether the page accepted the drag
+ * (cancelled `dragover`) and took the drop (cancelled `drop`).
+ */
+async function dropImages(page: import("@playwright/test").Page, selector: string, names: string[], whileDragging?: () => Promise<void>) {
+  const fire = (type: string) => page.evaluate(async ([selector, names, type]) => {
+    const state = window as unknown as { transfer?: DataTransfer };
+    if (type === "dragenter") {
+      const png = await (await fetch("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")).blob();
+      state.transfer = new DataTransfer();
+      for (const name of names) state.transfer.items.add(new File([png], name, { type: "image/png" }));
+    }
+    const event = new DragEvent(type, { dataTransfer: state.transfer, bubbles: true, cancelable: true });
+    return !document.querySelector(selector)!.dispatchEvent(event);
+  }, [selector, names, type] as const);
+  await fire("dragenter");
+  const accepted = await fire("dragover");
+  await whileDragging?.();
+  const taken = await fire("drop");
+  return { accepted, taken };
+}
+
+test("images dragged from the desktop onto the conversation are attached", async ({ page }) => {
+  await open(page);
+  const prompt = page.locator(".prompt-box");
+  const chips = () => page.getByRole("list", { name: "Attached images" }).getByRole("listitem");
+  // Onto the opening composer's text box, which lights up while dragged over.
+  expect(await dropImages(page, ".prompt-box textarea", ["desk.png"], () => expect(prompt).toHaveClass(/dropping/))).toEqual({ accepted: true, taken: true });
+  await expect(prompt).not.toHaveClass(/dropping/);
+  await expect(chips()).toHaveCount(1);
+  await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(0);
+
+  await page.getByLabel("Describe a workflow").fill("Review the release plan");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".message.operator .message-images img")).toHaveCount(1);
+  // Onto the thread, away from the composer: attached all the same.
+  expect(await dropImages(page, ".messages", ["one.png", "two.png"], () => expect(prompt).toHaveClass(/dropping/))).toEqual({ accepted: true, taken: true });
+  await expect(chips()).toHaveCount(2);
+  // Anywhere else in the window, the browser is kept from opening the file.
+  expect((await dropImages(page, "body", ["stray.png"])).taken).toBe(true);
+  await expect(chips()).toHaveCount(2);
+  await expect(page).toHaveURL(/127\.0\.0\.1|localhost/);
 });

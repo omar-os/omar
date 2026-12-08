@@ -3,7 +3,7 @@
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
-import { splitQuotes } from "./lib/composer";
+import { splitAttachments, splitQuotes } from "./lib/composer";
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -15,9 +15,19 @@ import { splitQuotes } from "./lib/composer";
 /**
  * `queued`: the operator sent this while the assistant was still answering an
  * earlier message, so it waits behind that turn.
+ *
+ * `imageUrl`: where to show an attached image from, given the path the
+ * message carries for the assistant; null leaves the path as text.
  */
-export function ChatMessage({ message, queued = false }: { message: ChatMessageModel; queued?: boolean }) {
-  const { quotes, body } = message.role === "operator" ? splitQuotes(message.text) : { quotes: [], body: message.text };
+export function ChatMessage({ message, queued = false, imageUrl }: {
+  message: ChatMessageModel;
+  queued?: boolean;
+  imageUrl?: (path: string) => string | null;
+}) {
+  const operator = message.role === "operator";
+  const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
+  const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];
+  const images = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
   return (
     <article
       className={`message ${message.role === "operator" ? "operator" : "assistant"}${message.progress ? " progress" : ""}`}
@@ -35,10 +45,27 @@ export function ChatMessage({ message, queued = false }: { message: ChatMessageM
           // Kept on the message so the thread still shows what "this one" meant.
           <p className="message-selection">[{message.selection.join(", ")}]</p>
         ) : null}
-        {quotes.map((quote, index) => <blockquote key={index} className="message-quote">{quote}</blockquote>)}
-        <div className="message-body">
-          <Markdown remarkPlugins={[remarkGfm]}>{body}</Markdown>
-        </div>
+        {parts.map((part, index) => part.kind === "quote"
+          ? <blockquote key={index} className="message-quote">{part.text}</blockquote>
+          : (
+            <div key={index} className="message-body">
+              <Markdown remarkPlugins={[remarkGfm]}>{part.text}</Markdown>
+            </div>
+          ))}
+        {images.some((image) => image.url) ? (
+          <div className="message-images">
+            {images.map(({ path, url }) => url ? (
+              // Opens full size in a new tab.
+              <a key={path} href={url} target="_blank" rel="noreferrer" title={path}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={url} alt="Attached image" loading="lazy" />
+              </a>
+            ) : null)}
+          </div>
+        ) : null}
+        {images.filter((image) => !image.url).map(({ path }) => (
+          <p key={path} className="message-selection">[Attached image: {path}]</p>
+        ))}
       </div>
     </article>
   );

@@ -3,7 +3,7 @@
 import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
-import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes } from "./lib/composer";
+import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -49,6 +49,7 @@ import type { TimelineStep } from "./lib/runtime-client";
 import {
   answerPanel,
   ASSISTANT,
+  attachmentUrl,
   checkServeHealth,
   diagramUrlFor,
   fetchDiagram,
@@ -266,10 +267,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // Bumped whenever the run says a checkpoint landed, so the listing refetches.
   const [checkpointEpoch, setCheckpointEpoch] = useState(0);
   const [prompt, setPrompt] = useState("");
-  /** Message text the operator chose to "Chat about this", each sent as a blockquote. */
-  const [quotes, setQuotes] = useState<string[]>([]);
+  /** Message text the operator chose to "Chat about this", each sent as a blockquote and its comment. */
+  const [quotes, setQuotes] = useState<QuoteItem[]>([]);
   /** Images for the next message; `path` is set once the runtime has saved one. */
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  /** Files are being dragged over the conversation. */
+  const [dropping, setDropping] = useState(false);
   /** Operator messages sent while an earlier one was unanswered. */
   const [queued, setQueued] = useState<number[]>([]);
   /** Whether the last operator message seen is still unanswered, and up to which sequence. */
@@ -566,6 +569,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }));
   }
 
+  const canAttach = !readOnly && !isDemo && !switchingChat && daemon.state === "live";
+  // A file dropped anywhere else would make the browser leave Mission Control
+  // to show it.
+  useEffect(() => {
+    const keep = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    };
+    window.addEventListener("dragover", keep);
+    window.addEventListener("drop", keep);
+    return () => {
+      window.removeEventListener("dragover", keep);
+      window.removeEventListener("drop", keep);
+    };
+  }, []);
+
   /** Saves each image on the runtime as soon as it is attached. */
   function attach(files: Iterable<File>) {
     for (const file of files) {
@@ -590,7 +608,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     event.preventDefault();
     const request = prompt.trim();
     const uploading = attachments.some((attachment) => !attachment.path);
-    if (readOnly || !request || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
+    if (readOnly || (!request && quotes.length === 0) || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
     const selected = selection;
     const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
     // Sent mid-turn, the message queues behind the reply in progress, which
@@ -1734,6 +1752,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           ]
             .filter(Boolean)
             .join(" ")}
+          // Images dragged in from the desktop attach wherever they land in
+          // the conversation, thread or composer. Only `types` is readable
+          // until the drop.
+          onDragEnter={(event) => {
+            if (canAttach && event.dataTransfer.types.includes("Files")) setDropping(true);
+          }}
+          onDragOver={(event) => {
+            if (!canAttach || !event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = "copy";
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false);
+          }}
+          onDrop={(event) => {
+            setDropping(false);
+            if (!canAttach || event.dataTransfer.files.length === 0) return;
+            event.preventDefault();
+            attach(event.dataTransfer.files);
+          }}
         >
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
           <header className="conversation-header">
@@ -1762,12 +1800,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </p>
             ) : null}
             {messages.map((message) => (
-              <ChatMessageView key={message.sequence} message={message} queued={queued.includes(message.sequence)} />
+              <ChatMessageView
+                key={message.sequence}
+                message={message}
+                queued={queued.includes(message.sequence)}
+                imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
+              />
             ))}
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
-          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(text) => { setQuotes((current) => [...current, text]); composerRef.current?.focus(); }} />}
+          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
           {error ? (
             <div className="connection-error" role="alert">
@@ -1801,20 +1844,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             </div>
           ) : (
           <form
-            className="prompt-box"
+            className={`prompt-box${dropping ? " dropping" : ""}`}
             onSubmit={(event) => void submitPrompt(event)}
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes("Files")) event.preventDefault();
-            }}
-            onDrop={(event) => {
-              if (!event.dataTransfer.files.length) return;
-              event.preventDefault();
-              attach(event.dataTransfer.files);
-            }}
           >
-            {quotes.map((quote, index) => (
+            {quotes.map(({ quote, comment }, index) => (
               <div className="composer-quote" key={index}>
-                <blockquote>{quote}</blockquote>
+                <div>
+                  <blockquote>{quote}</blockquote>
+                  {comment ? <p>{comment}</p> : null}
+                </div>
                 <button type="button" aria-label="Remove quote" onClick={() => setQuotes((current) => current.filter((_, at) => at !== index))}>×</button>
               </div>
             ))}

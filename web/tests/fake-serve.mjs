@@ -70,6 +70,8 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** Images attached to messages, by the name the runtime serves them under. */
+  const attachments = new Map();
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -564,11 +566,23 @@ export async function startFakeServe({
     // The real daemon saves the image under the chat's state directory and
     // answers with that path; the fake only needs to answer the same way.
     if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
-      return readBody(request).then(() =>
-        request.headers["content-type"]?.startsWith("image/")
-          ? json(response, 201, { path: `/omar/state/attachments/${randomUUID()}.png` })
-          : json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" }),
-      );
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      // Judged by content, as the runtime does; the fixtures attach PNGs.
+      if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
+        return json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" });
+      }
+      const name = `${randomUUID()}.png`;
+      attachments.set(name, bytes);
+      return json(response, 201, { path: `/omar/state/attachments/${name}` });
+    }
+    const attached = /^\/v1\/chat\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && attached) {
+      const bytes = attachments.get(attached[1]);
+      if (!bytes) return json(response, 404, { error: "not found" });
+      response.writeHead(200, { "content-type": "image/png", "content-length": bytes.length, "x-content-type-options": "nosniff" });
+      return response.end(bytes);
     }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);

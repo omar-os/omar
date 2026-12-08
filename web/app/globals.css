@@ -1939,11 +1939,48 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   white-space: pre-wrap;
 }
 
-.composer-quote blockquote {
+.composer-quote > div {
   flex: 1;
   min-width: 0;
+}
+
+.composer-quote blockquote {
   max-height: 6em;
   overflow: auto;
+}
+
+.composer-quote p {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 0.9375rem;
+  white-space: pre-wrap;
+}
+
+/* The comment on a quote, typed where the quote is in the thread. */
+.quote-comment {
+  position: fixed;
+  z-index: 40;
+  transform: translate(-50%, calc(-100% - 8px));
+  width: min(320px, calc(100vw - 32px));
+  padding: 6px;
+  border: 1px solid rgba(140, 99, 242, 0.75);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+.quote-comment input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9375rem;
+}
+
+::highlight(quote-pending) {
+  background-color: var(--purple-soft);
 }
 
 .composer-quote button {
@@ -1971,6 +2008,28 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   color: var(--text-3);
   font-size: 0.6875rem;
   font-weight: 600;
+}
+
+/* Files dragged over the conversation land here. */
+.prompt-box.dropping {
+  border-color: rgba(140, 99, 242, 0.9);
+  box-shadow: 0 0 0 3px var(--purple-soft);
+}
+
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.message-images img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  object-fit: contain;
 }
 
 .composer-attachments {
