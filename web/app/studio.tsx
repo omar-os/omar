@@ -1,8 +1,9 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
-import { QuoteSelection, withQuote } from "./quote-selection";
+import { QuoteSelection } from "./quote-selection";
+import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes } from "./lib/composer";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -59,6 +60,7 @@ import {
   fetchCheckpoints,
   fetchRunTimeline,
   mutateRun,
+  uploadAttachment,
   fetchRunProgram,
   pauseRun,
   resumeRun,
@@ -118,6 +120,9 @@ const COLLAPSE_AT = 0.6;
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
+
+/** An image attached to the next message, previewed from the browser's copy. */
+type Attachment = { key: string; name: string; preview: string; path: string | null };
 
 type StudioProps = { serveUrl?: string; designAgent?: DesignAgent };
 
@@ -261,8 +266,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // Bumped whenever the run says a checkpoint landed, so the listing refetches.
   const [checkpointEpoch, setCheckpointEpoch] = useState(0);
   const [prompt, setPrompt] = useState("");
-  /** Message text the operator chose to "Chat about this", sent as a blockquote. */
-  const [quote, setQuote] = useState("");
+  /** Message text the operator chose to "Chat about this", each sent as a blockquote. */
+  const [quotes, setQuotes] = useState<string[]>([]);
+  /** Images for the next message; `path` is set once the runtime has saved one. */
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  /** Operator messages sent while an earlier one was unanswered. */
+  const [queued, setQueued] = useState<number[]>([]);
+  /** Whether the last operator message seen is still unanswered, and up to which sequence. */
+  const awaitingRef = useRef({ awaiting: false, sequence: 0 });
   /** Diagram components the operator has highlighted for the next message. */
   const [selection, setSelection] = useState<string[]>([]);
   /** The agent whose terminal is open, if any. */
@@ -495,6 +506,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     checkTokenRef.current += 1;
     runRef.current = null;
     setMessages([]);
+    setQueued([]);
+    awaitingRef.current = { awaiting: false, sequence: 0 };
     setRun(null);
     setAnswering(false);
     setChecking(false);
@@ -512,7 +525,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setConfirming(false);
     setPhase("idle");
     setPrompt("");
-    setQuote("");
+    setQuotes([]);
+    clearAttachments();
     setError("");
     setTerminalAgent(null);
     setPanelAgent(null);
@@ -528,14 +542,63 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (thread) thread.scrollTop = thread.scrollHeight;
   }, [messages, phase]);
 
+  // Grow with the draft up to the stylesheet's max-height, then scroll; shrink
+  // back as it empties. Clearing the inline height first lets the CSS height
+  // be the floor.
+  useLayoutEffect(() => {
+    const box = composerRef.current;
+    if (!box) return;
+    box.style.height = "";
+    if (box.scrollHeight > box.clientHeight) box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
+  }, [prompt]);
+
+  function clearAttachments() {
+    setAttachments((current) => {
+      for (const attachment of current) URL.revokeObjectURL(attachment.preview);
+      return [];
+    });
+  }
+
+  function removeAttachment(key: string) {
+    setAttachments((current) => current.filter((attachment) => {
+      if (attachment.key === key) URL.revokeObjectURL(attachment.preview);
+      return attachment.key !== key;
+    }));
+  }
+
+  /** Saves each image on the runtime as soon as it is attached. */
+  function attach(files: Iterable<File>) {
+    for (const file of files) {
+      const refusal = attachmentRefusal(file);
+      if (refusal) {
+        setError(refusal);
+        continue;
+      }
+      const key = crypto.randomUUID();
+      setAttachments((current) => [...current, { key, name: file.name || "Pasted image", preview: URL.createObjectURL(file), path: null }]);
+      uploadAttachment(serveUrl, file).then(
+        (path) => setAttachments((current) => current.map((attachment) => attachment.key === key ? { ...attachment, path } : attachment)),
+        (cause) => {
+          setError(describeError(cause));
+          removeAttachment(key);
+        },
+      );
+    }
+  }
+
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const request = prompt.trim();
-    if (readOnly || !request || (switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning") return;
+    const uploading = attachments.some((attachment) => !attachment.path);
+    if (readOnly || !request || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
     const selected = selection;
-    const quoted = withQuote(quote, request);
+    const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
+    // Sent mid-turn, the message queues behind the reply in progress, which
+    // a failed send must not appear to end.
+    const wasBusy = assistantBusy;
     setPrompt("");
-    setQuote("");
+    setQuotes([]);
+    clearAttachments();
     const scope = scopeRef.current;
     setError("");
     // The selection belonged to the message just sent. Keeping it would
@@ -548,6 +611,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
+      if (wasBusy) return;
       setAssistantBusy(false);
       setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
     }
@@ -794,6 +858,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     let restoring = false;
     let buffered: ChatMessage[] = [];
     const applyMessage = (message: ChatMessage) => {
+      // Replays repeat what was already seen; only a new message moves the wait.
+      const awaiting = awaitingRef.current;
+      if (message.sequence > awaiting.sequence) {
+        awaiting.sequence = message.sequence;
+        if (message.role === "operator") {
+          if (awaiting.awaiting) setQueued((current) => [...current, message.sequence]);
+          awaiting.awaiting = true;
+        } else if (!message.progress && !message.runtime) {
+          // The turn they queued behind has ended; the assistant has them now.
+          awaiting.awaiting = false;
+          setQueued([]);
+        }
+      }
       if (message.role === "operator") {
         setAssistantBusy(true);
         setConversationTitle((title) => title === "What should the team do?" ? message.text.replace(/\s+/g, " ").slice(0, 80) : title);
@@ -1685,12 +1762,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </p>
             ) : null}
             {messages.map((message) => (
-              <ChatMessageView key={message.sequence} message={message} />
+              <ChatMessageView key={message.sequence} message={message} queued={queued.includes(message.sequence)} />
             ))}
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
-          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(text) => { setQuote(text); composerRef.current?.focus(); }} />}
+          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(text) => { setQuotes((current) => [...current, text]); composerRef.current?.focus(); }} />}
 
           {error ? (
             <div className="connection-error" role="alert">
@@ -1723,18 +1800,47 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </div>
             </div>
           ) : (
-          <form className="prompt-box" onSubmit={(event) => void submitPrompt(event)}>
-            {quote ? (
-              <div className="composer-quote">
+          <form
+            className="prompt-box"
+            onSubmit={(event) => void submitPrompt(event)}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+            }}
+            onDrop={(event) => {
+              if (!event.dataTransfer.files.length) return;
+              event.preventDefault();
+              attach(event.dataTransfer.files);
+            }}
+          >
+            {quotes.map((quote, index) => (
+              <div className="composer-quote" key={index}>
                 <blockquote>{quote}</blockquote>
-                <button type="button" aria-label="Remove quote" onClick={() => setQuote("")}>×</button>
+                <button type="button" aria-label="Remove quote" onClick={() => setQuotes((current) => current.filter((_, at) => at !== index))}>×</button>
               </div>
+            ))}
+            {attachments.length > 0 ? (
+              <ul className="composer-attachments" aria-label="Attached images">
+                {attachments.map((attachment) => (
+                  <li key={attachment.key} className={attachment.path ? undefined : "uploading"} title={attachment.path ?? `Uploading ${attachment.name}…`}>
+                    {/* A local object URL: the image never leaves this browser except to the runtime. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={attachment.preview} alt={attachment.name} />
+                    <button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => removeAttachment(attachment.key)}>×</button>
+                  </li>
+                ))}
+              </ul>
             ) : null}
             <textarea
               ref={composerRef}
               disabled={switchingChat || (!isDemo && !conversationId)}
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
+              onPaste={(event) => {
+                const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
+                if (images.length === 0) return;
+                event.preventDefault();
+                attach(images);
+              }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
                 // Shift/Ctrl/Cmd+Enter is a newline; plain Enter sends.
@@ -1785,13 +1891,30 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   topology they act on. What is left here acts on the message
                   being written. */}
               <div className="composer-actions">
+                {!isDemo ? (
+                  <label className="attach-button" title="Attach images" aria-disabled={switchingChat || daemon.state !== "live"}>
+                    <input
+                      type="file"
+                      accept={IMAGE_TYPES.join(",")}
+                      multiple
+                      aria-label="Attach images"
+                      disabled={switchingChat || daemon.state !== "live"}
+                      onChange={(event) => {
+                        attach([...(event.target.files ?? [])]);
+                        event.target.value = "";
+                      }}
+                    />
+                    <WorkflowIcon name="image" size={18} />
+                  </label>
+                ) : null}
                 <button
                   className="send-button"
                   type="submit"
                   aria-label="Draft workflow"
-                  // The draft stays in the box; only sending waits for the runtime.
-                  disabled={(switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning" || daemon.state === "offline"}
-                  title={daemon.state === "offline" ? "Runtime offline" : undefined}
+                  // The draft stays in the box; only sending waits for the
+                  // runtime. Sent while the assistant is replying, it queues.
+                  disabled={(switchingChat || (!isDemo && !conversationId)) || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
+                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply" : undefined}
                 >
                   <WorkflowIcon name="send" size={19} />
                 </button>

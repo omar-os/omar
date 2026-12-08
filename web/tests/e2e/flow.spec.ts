@@ -504,13 +504,19 @@ test("highlighted message text can be quoted into the next message", async ({ pa
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
   await button.click();
 
+  // A second quote joins the first rather than replacing it.
+  await highlight(".message.assistant:not(.progress) .message-body", "the planner or the reviewer");
+  await button.click();
+  await expect(quote).toHaveCount(2);
+  await expect(quote.nth(1)).toContainText("the planner or the reviewer");
+
   const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("The planner"));
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
-  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\nThe planner");
-  await expect(quote).toBeHidden();
+  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\n> the planner or the reviewer\n\nThe planner");
+  await expect(quote).toHaveCount(0);
   const operator = page.locator(".message.operator").last();
-  await expect(operator.locator(".message-quote")).toHaveText("Which agent should own");
+  await expect(operator.locator(".message-quote")).toHaveText(["Which agent should own", "the planner or the reviewer"]);
   await expect(operator.locator("p")).toHaveText("The planner");
 });
 
@@ -836,10 +842,9 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   expect(Math.abs(middle - viewport.height / 2)).toBeLessThan(viewport.height / 4);
   await expect(page.locator(".builder-panel")).toHaveClass(/opening/);
 
-  // A compact box, like the one a chat client opens with — a full-width slab
-  // five lines deep asks for an essay. Measured against claude.ai at the same
-  // window size, with room for the larger chat text.
-  expect(opening.width).toBe(500);
+  // A short box — five lines deep asks for an essay — as wide as the
+  // conversation's, so sending the first message does not resize it.
+  expect(opening.width).toBe(720);
   expect(opening.height).toBeLessThan(130);
   await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
 
@@ -853,9 +858,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
   const threaded = (await composer.boundingBox())!;
   expect(threaded.y).toBeGreaterThan(opening.y + 100);
-  // The compact size belongs to the opening screen only; in a thread the box
-  // spans the column, so a reply can be written at length.
-  expect(threaded.width).toBeGreaterThan(opening.width);
+  expect(threaded.width).toBe(opening.width);
 
   // And the thread stays a centred column rather than stretching across the
   // window, which is unreadable at this width.
@@ -1303,6 +1306,8 @@ test("selecting components names them for the assistant", async ({ page }) => {
   // A design has to exist before there is anything to point at.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1356,6 +1361,8 @@ test("dragging the canvas pans it rather than selecting what is under it", async
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1385,6 +1392,8 @@ test("double clicking a running reaction opens its agent's terminal", async ({
   // Agents only exist once a run is going, so get there first.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1418,6 +1427,8 @@ test("a finished run leaves nothing running and still opens a terminal", async (
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1895,6 +1906,8 @@ test("a chevron names the backend behind its agent", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1920,6 +1933,8 @@ test("a design from a runtime without instances still renders", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1938,6 +1953,8 @@ test("a message with a selection still reads as a paragraph", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1966,6 +1983,8 @@ test("Fit eases the view back rather than cutting to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -2362,6 +2381,8 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.locator(".omar-team")).toHaveCount(1);

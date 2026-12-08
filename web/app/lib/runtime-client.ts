@@ -224,6 +224,23 @@ export async function sendChat(
 }
 
 /**
+ * Save an image for the assistant to read. A browser never reveals a picked
+ * file's real path, so the runtime keeps a copy and answers with its path.
+ */
+export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
+    method: "POST",
+    headers: { "content-type": file.type },
+    body: file,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  const { path } = (await response.json()) as { path: string };
+  return path;
+}
+
+/**
  * Subscribe to the operator/EA conversation. The stream replays history on
  * connect, so a reload does not lose the thread.
  */

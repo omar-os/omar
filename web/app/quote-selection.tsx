@@ -72,19 +72,3 @@ export function QuoteSelection({ threadRef, onQuote }: {
     </button>
   );
 }
-
-/** The quote as markdown, ahead of the operator's message. */
-export function withQuote(quote: string, request: string): string {
-  if (!quote) return request;
-  return `${quote.split("\n").map((line) => `> ${line}`).join("\n")}\n\n${request}`;
-}
-
-/** Splits a leading markdown blockquote off a user message, for display. */
-export function splitQuote(text: string): { quote: string; body: string } {
-  const lines = text.split("\n");
-  let count = 0;
-  while (count < lines.length && lines[count].startsWith(">")) count++;
-  if (count === 0) return { quote: "", body: text };
-  const quote = lines.slice(0, count).map((line) => line.replace(/^> ?/, "")).join("\n");
-  return { quote, body: lines.slice(count).join("\n").trim() };
-}

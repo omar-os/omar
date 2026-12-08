@@ -561,6 +561,15 @@ export async function startFakeServe({
     if (request.method === "POST" && url.pathname === "/v1/chat") {
       return readBody(request).then((body) => converse(body, response, chat));
     }
+    // The real daemon saves the image under the chat's state directory and
+    // answers with that path; the fake only needs to answer the same way.
+    if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
+      return readBody(request).then(() =>
+        request.headers["content-type"]?.startsWith("image/")
+          ? json(response, 201, { path: `/omar/state/attachments/${randomUUID()}.png` })
+          : json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" }),
+      );
+    }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);
     }

@@ -37,6 +37,11 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// Where the composer uploads an image. Browsers never expose a picked file's
+/// real path, so the runtime saves a copy the local assistant can open.
+const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
+/// A screenshot fits; a video renamed `.png` does not.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
@@ -1508,7 +1513,12 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let origin = origin.as_deref();
 
-    if content_length > MAX_BODY_BYTES {
+    let limit = if path.ends_with(ATTACHMENT_ROUTE) {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > limit {
         return write_json(
             &mut stream,
             413,
@@ -1604,13 +1614,14 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     };
 
-    // History mutations apply the same origin
-    // checks as workspace editing before accepting a simple cross-site POST.
+    // History mutations and uploads apply the same origin checks as
+    // workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == ATTACHMENT_ROUTE
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
@@ -1940,6 +1951,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
+        ("POST", ATTACHMENT_ROUTE) => save_attachment(&context, &read_body(content_length)?),
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
@@ -3267,7 +3279,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch) = {
+    let (resume, relaunch, was_busy) = {
         let chat = context.chat.lock().expect("serve chat poisoned");
         if request
             .conversation_id
@@ -3279,9 +3291,8 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
         }
-        if chat.busy {
-            return (409, json!({"error": "The assistant is still replying."}));
-        }
+        // A message sent mid-turn is delivered anyway: every backend's
+        // delivery channel queues it behind the running turn.
         let resume = if chat.needs_context {
             match context
                 .history
@@ -3296,7 +3307,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         } else {
             String::new()
         };
-        (resume, chat.needs_relaunch)
+        (resume, chat.needs_relaunch, chat.busy)
     };
     if relaunch {
         let command = context
@@ -3341,9 +3352,50 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             (202, json!(message))
         }
         Err(error) => {
-            context.chat.lock().expect("serve chat poisoned").busy = false;
+            // A failed queued message leaves the turn it queued behind running.
+            context.chat.lock().expect("serve chat poisoned").busy = was_busy;
             (502, json!({"error": format!("{error:#}")}))
         }
+    }
+}
+
+/// An image's extension, judged by its leading bytes rather than a header the
+/// sender chose. Only formats the assistant backends read are accepted.
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save an image the operator attached into this chat's state directory and
+/// answer with its absolute path, which the composer appends to the message.
+/// The name is random, so an upload never overwrites anything.
+fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
+    let Some(extension) = image_extension(body) else {
+        return (
+            415,
+            json!({"error": "only PNG, JPEG, GIF or WebP images can be attached"}),
+        );
+    };
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
+    match fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&path, body))
+        .and_then(|()| std::path::absolute(&path))
+    {
+        Ok(path) => (201, json!({ "path": path })),
+        Err(error) => (
+            500,
+            json!({"error": format!("could not save image: {error}")}),
+        ),
     }
 }
 
@@ -8136,6 +8188,95 @@ while True:
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
+        );
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_delivered_not_refused() {
+        let server = test_server();
+        server.context.chat.lock().unwrap().busy = true;
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"and also this"}"#),
+        );
+        // No assistant runs in the test server, so delivery itself fails; the
+        // point is that a busy chat no longer turns the message away.
+        assert!(!response.contains(" 409 "), "{response}");
+        assert!(response.contains("not running"), "{response}");
+        let history = server.context.history.lock().unwrap();
+        assert!(history
+            .active()
+            .messages
+            .iter()
+            .any(|message| message.text == "and also this"));
+        // The turn the message queued behind is still running.
+        assert!(server.context.chat.lock().unwrap().busy);
+    }
+
+    fn upload(address: SocketAddr, headers: &str, body: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("request");
+        stream.write_all(body).expect("body");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_saved_where_the_assistant_can_read_it() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "Content-Type: image/png\r\n", png);
+        assert!(response.contains(" 201 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.extension().unwrap(), "png");
+        assert!(path.starts_with(
+            std::path::absolute(
+                crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                    .join("attachments")
+            )
+            .unwrap()
+        ));
+        assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    #[test]
+    fn attachments_must_be_images_small_and_same_site() {
+        let server = test_server();
+        // Judged by content, not by the type the sender claimed.
+        let text = upload(
+            server.address(),
+            "Content-Type: image/png\r\n",
+            b"#!/bin/sh",
+        );
+        assert!(text.contains(" 415 "), "{text}");
+        let png = b"\x89PNG\r\n\x1a\n";
+        let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
+        assert!(cross_site.contains(" 403 "), "{cross_site}");
+        let mut stream = TcpStream::connect(server.address()).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address(),
+            MAX_ATTACHMENT_BYTES + 1
+        )
+        .expect("request");
+        let mut too_large = String::new();
+        stream.read_to_string(&mut too_large).expect("response");
+        assert!(too_large.contains(" 413 "), "{too_large}");
+        assert!(
+            !crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                .join("attachments")
+                .exists()
         );
     }
 
