@@ -469,6 +469,24 @@ jobs:
           echo "$output"
           grep -Fq 'JSON Schema validation failed at /title' <<<"$output"
 
+      - name: Verify schema constraints reject invalid inputs
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/topology/src/SchemaConstraints.omar \
+            --input 'gate.report=[{"title":"News","score":0.5}]' --replace --fg)
+          echo "$output"
+          grep -Fq 'Output gate.result = [{"score":0.5,"title":"News"}]' <<<"$output"
+          if output=$(cargo run --quiet --bin omar -- run \
+              tests/topology/src/SchemaConstraints.omar \
+              --input 'gate.report=[{"title":"News","score":2}]' --replace --fg 2>&1); then
+            echo "an out-of-range score was accepted"
+            exit 1
+          fi
+          echo "$output"
+          grep -Fq 'JSON Schema validation failed at /0/score' <<<"$output"
+
       # An enum input supplied on the command line. A value the type does not
       # list is refused before anything runs, naming the values it does; one
       # it lists reaches a prompt and a code body. No model call.

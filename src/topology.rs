@@ -7539,7 +7539,7 @@ mod tests {
         assert!(error.contains("decision.json"), "{error}");
         fs::write(
             &schema,
-            r#"{"type":"string","enum":["approved"],"minLength":20}"#,
+            r#"{"type":"string","enum":["approved"],"format":"email"}"#,
         )
         .unwrap();
         let error = load_program_with(&source, Some(&compiler))
@@ -10878,7 +10878,7 @@ mod tests {
                 contract: "report".into(),
                 allowed_effects: BTreeMap::from([(
                     "report".into(),
-                    r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string"}},"additionalProperties":false}"#.into(),
+                    r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string","minLength":1}},"additionalProperties":false}"#.into(),
                 )]),
                 trigger_values: BTreeMap::new(),
                 prompt: "Write a report with a string title.".into(),
@@ -10889,17 +10889,13 @@ mod tests {
             .unwrap();
 
         // Exercise the real socket path, not just validate_value.
-        let error = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "report",
-                "value": {"title": 42}
-            }),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("report"), "{error}");
-        assert!(error.contains("JSON Schema validation"), "{error}");
+        for value in [json!({"title":42}), json!({"title":""})] {
+            let error = mcp_set_port(&context, json!({"task_id":4,"port":"report","value":value}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("report"), "{error}");
+            assert!(error.contains("JSON Schema validation"), "{error}");
+        }
 
         // Rejection must not satisfy the required output or release a result.
         let error = mcp_complete(&context, json!({"task_id": 4}))

@@ -1045,11 +1045,22 @@ Imported schemas support a bounded subset of JSON Schema draft 2020-12 and
 draft 7: a single explicit `type` (`object`, `array`, `string`, `integer`,
 `number`, `boolean`, or `null`), `enum`, object `properties` and `required`,
 boolean `additionalProperties`, and a single schema in array `items`.
+Constraints include array `minItems`, `maxItems`, and `uniqueItems`; string
+`minLength`, `maxLength`, and `pattern`; numeric `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, and `multipleOf`; and object
+`minProperties` and `maxProperties`. These keywords must match the declared
+type. Counts must be nonnegative integers and `multipleOf` must be positive.
+The runtime's existing JSON Schema validator enforces them recursively on
+inputs and agent writes before accepting a value. String lengths count Unicode
+code points; patterns are not implicitly anchored (use `^` and `$` for a full
+match). Malformed regex patterns fail runtime admission before agents start.
+Validation does not establish schema satisfiability: contradictory constraints
+may admit no values, and agents are not guaranteed to produce a valid result.
 Properties are optional unless listed in `required`. Additional object
 properties and arbitrary array items are allowed by default, as in JSON Schema.
 `title` and `description` annotations are retained. Schema nesting is limited
 to 64 levels. Unsupported keywords fail compilation and bytecode admission;
-this includes `$ref`, unions, formats, patterns, bounds, and tuple schemas.
+this includes `$ref`, unions, formats, and tuple schemas.
 External schema references are never fetched. General Pydantic-generated
 schemas are not supported yet.
 

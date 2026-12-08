@@ -49,6 +49,12 @@ fn check_subset(schema: &Value, depth: usize) -> Result<()> {
                 ensure!(value.is_boolean(), "additionalProperties must be a boolean")
             }
             "items" if ty == "array" => check_subset(value, depth + 1).context("array items")?,
+            "minItems" | "maxItems" | "uniqueItems" if ty == "array" => {}
+            "minLength" | "maxLength" | "pattern" if ty == "string" => {}
+            "minProperties" | "maxProperties" if ty == "object" => {}
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+                if matches!(ty, "integer" | "number") => {}
+
             _ => bail!("unsupported JSON Schema keyword '{key}' for type '{ty}'"),
         }
     }
@@ -77,10 +83,9 @@ pub fn compile(source: &str) -> Result<jsonschema::Validator> {
 
 pub fn validate(source: &str, value: &Value) -> Result<()> {
     compile(source)?.validate(value).map_err(|error| {
-        anyhow::anyhow!(
-            "JSON Schema validation failed at {}: {error}",
-            error.instance_path()
-        )
+        let path = error.instance_path().to_string();
+        let location = if path.is_empty() { "<root>" } else { &path };
+        anyhow::anyhow!("JSON Schema validation failed at {location}: {error}")
     })
 }
 
@@ -138,10 +143,133 @@ mod tests {
     }
 
     #[test]
+    fn bounded_briefings_validate_recursively_and_report_the_bad_path() {
+        let schema = include_str!("../tests/topology/src/schemas/briefing.json");
+        let item = |title: &str| json!({"title":title,"score":0.5});
+        let five: Vec<_> = (0..5).map(|i| item(&i.to_string())).collect();
+        validate(schema, &json!(five)).unwrap();
+        for value in [
+            json!([]),
+            json!([item("same"), item("same")]),
+            json!((0..6).map(|i| item(&i.to_string())).collect::<Vec<_>>()),
+            json!([{"title":"","score":0.5}]),
+            json!([{"title":"   ","score":0.5}]),
+            json!([{"title":"x".repeat(81),"score":0.5}]),
+            json!([{"title":"News","score":1.1}]),
+            json!([{"title":"News","score":-0.1}]),
+            json!([{"title":"News"}]),
+            json!([{"title":"News","score":0.5,"extra":true}]),
+        ] {
+            assert!(validate(schema, &value).is_err(), "{value}");
+        }
+        assert!(validate(schema, &json!([]))
+            .unwrap_err()
+            .to_string()
+            .contains("<root>"));
+        let error = validate(schema, &json!([{"title":"News","score":2}])).unwrap_err();
+        assert!(error.to_string().contains("/0/score"), "{error}");
+    }
+
+    #[test]
+    fn constraint_boundaries_follow_json_schema_semantics() {
+        for (schema, valid, invalid) in [
+            (
+                json!({"type":"string","minLength":2,"maxLength":2}),
+                json!("é🦀"),
+                json!("é"),
+            ),
+            (
+                json!({"type":"string","enum":["go","stop"],"minLength":3}),
+                json!("stop"),
+                json!("go"),
+            ),
+            (
+                json!({"type":"string","pattern":"cat"}),
+                json!("a cat sleeps"),
+                json!("dog"),
+            ),
+            (
+                json!({"type":"number","minimum":-1,"maximum":1}),
+                json!(-1),
+                json!(1.01),
+            ),
+            (
+                json!({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1}),
+                json!(0.5),
+                json!(0),
+            ),
+            (
+                json!({"type":"number","exclusiveMaximum":1}),
+                json!(0.99),
+                json!(1),
+            ),
+            (
+                json!({"type":"number","multipleOf":0.25}),
+                json!(0.5),
+                json!(0.3),
+            ),
+            (
+                json!({"type":"integer","minimum":0,"maximum":5,"multipleOf":2}),
+                json!(4),
+                json!(3),
+            ),
+            (
+                json!({"type":"object","minProperties":1,"maxProperties":1}),
+                json!({"x":1}),
+                json!({}),
+            ),
+            (
+                json!({"type":"object","maxProperties":1}),
+                json!({}),
+                json!({"x":1,"y":2}),
+            ),
+            (
+                json!({"type":"array","maxItems":5.0}),
+                json!([1, 2, 3, 4, 5]),
+                json!([1, 2, 3, 4, 5, 6]),
+            ),
+            (json!({"type":"array","maxItems":0}), json!([]), json!([1])),
+            (
+                json!({"type":"array","uniqueItems":true}),
+                json!([1, 2]),
+                json!([1, 1.0]),
+            ),
+        ] {
+            let source = schema.to_string();
+            validate(&source, &valid).unwrap();
+            assert!(validate(&source, &invalid).is_err(), "{schema}: {invalid}");
+        }
+    }
+
+    #[test]
+    fn malformed_constraints_fail_admission_and_unsatisfiable_ones_reject_values() {
+        for schema in [
+            json!({"type":"array","minItems":-1}),
+            json!({"type":"array","maxItems":1.5}),
+            json!({"type":"array","uniqueItems":"yes"}),
+            json!({"type":"string","minLength":true}),
+            json!({"type":"string","pattern":"["}),
+            json!({"type":"string","pattern":1}),
+            json!({"type":"number","minimum":"0"}),
+            json!({"type":"number","exclusiveMinimum":true}),
+            json!({"type":"number","multipleOf":0}),
+            json!({"type":"number","multipleOf":-1}),
+            json!({"type":"object","maxProperties":-1}),
+            json!({"type":"string","maxItems":5}),
+        ] {
+            assert!(compile(&schema.to_string()).is_err(), "{schema}");
+        }
+        let impossible = r#"{"type":"array","minItems":2,"maxItems":1}"#;
+        compile(impossible).unwrap();
+        assert!(validate(impossible, &json!([])).is_err());
+        assert!(validate(impossible, &json!([1, 2])).is_err());
+    }
+
+    #[test]
     fn unsupported_keywords_and_bad_schemas_fail_closed() {
         for schema in [
-            json!({"type":"object","properties":{"x":{"type":"string","minLength":1}}}),
-            json!({"type":"array","maxItems":5}),
+            json!({"type":"object","properties":{"x":{"type":"string","format":"email"}}}),
+            json!({"type":"array","contains":{"type":"number"}}),
             json!({"type":"string","$ref":"file:///etc/passwd"}),
             json!({"type":"string","$schema":"https://example.com/schema"}),
             json!({"type":["string","null"]}),

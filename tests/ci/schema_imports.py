@@ -53,7 +53,7 @@ class SchemaImports(unittest.TestCase):
     def test_invalid_and_unsupported_schemas_fail(self):
         for schema in ["not json", "[]", "{}", '{"type":"string","enum":[]}',
             '{"type":"string","enum":[1]}', '{"type":"string","enum":["x","x"]}',
-            '{"type":"string","enum":["x"],"minLength":2}',
+            '{"type":"string","enum":["x"],"format":"email"}',
             '{"type":"string","enum":["x"],"$ref":"remote.json"}']:
             with self.subTest(schema=schema):
                 self.schema.write_text(schema)
@@ -98,8 +98,8 @@ class SchemaImports(unittest.TestCase):
 
     def test_nested_unsupported_keywords_and_bad_fields_fail(self):
         for schema in [
-            {"type":"object","properties":{"title":{"type":"string","minLength":1}}},
-            {"type":"array","maxItems":5}, {"type":"object","required":["x","x"]},
+            {"type":"object","properties":{"title":{"type":"string","format":"email"}}},
+            {"type":"array","contains":{"type":"number"}}, {"type":"object","required":["x","x"]},
             {"type":"object","required":[1]}, {"type":"array","items":[]},
             {"type":"object","additionalProperties":{}},
             {"type":"object","properties":{"x":{"$ref":"https://example.com/schema"}}},
@@ -110,6 +110,45 @@ class SchemaImports(unittest.TestCase):
                 result = self.compile()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("schema type 'Decision'", result.stderr)
+
+    def test_constraints_compile_and_remain_in_the_contract(self):
+        schemas = [
+            {"type":"array","minItems":1,"maxItems":5.0,"uniqueItems":True},
+            {"type":"array","minItems":0.0,"maxItems":100},
+            {"type":"string","minLength":1,"maxLength":80,"pattern":"^news"},
+            {"type":"string","enum":["go","stop"],"minLength":3},
+            {"type":"number","minimum":0,"maximum":1,"exclusiveMinimum":0,
+                "exclusiveMaximum":1,"multipleOf":0.25},
+            {"type":"object","minProperties":1,"maxProperties":3},
+        ]
+        for schema in schemas:
+            with self.subTest(schema=schema):
+                self.schema.write_text(json.dumps(schema))
+                result = self.compile()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                instructions = json.loads(self.output.read_text())["instructions"]
+                definition = next(x for x in instructions if x["op"] == "define_type")
+                self.assertEqual(json.loads(definition["type"].removeprefix("json schema ")), schema)
+
+    def test_malformed_constraint_shapes_fail_compilation(self):
+        for schema in [
+            {"type":"array","minItems":-1}, {"type":"array","maxItems":1.5},
+            {"type":"array","uniqueItems":"yes"}, {"type":"string","minLength":True},
+            {"type":"string","pattern":1}, {"type":"number","minimum":"0"},
+            {"type":"number","exclusiveMinimum":True}, {"type":"number","multipleOf":0},
+            {"type":"object","maxProperties":-1}, {"type":"string","maxItems":5},
+        ]:
+            with self.subTest(schema=schema):
+                self.schema.write_text(json.dumps(schema))
+                result = self.compile()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("schema type 'Decision'", result.stderr)
+
+    def test_extremely_small_fractional_count_is_rejected_without_expansion(self):
+        self.schema.write_text('{"type":"array","maxItems":1e-1000000000}')
+        result = self.compile()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nonnegative integer", result.stderr)
 
     def test_escaped_unicode_and_metadata_survive(self):
         values = ['a"b', "line\nend", "雪", ""]
