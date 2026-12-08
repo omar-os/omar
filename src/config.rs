@@ -257,24 +257,11 @@ impl Config {
         }
         self.save();
     }
-
-    /// Set a text-typed setting by index and save. Returns `true` if the
-    /// index targets a text setting; there are none today.
-    pub fn set_text_setting(&mut self, _index: usize, _value: &str) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingItem<'a> {
     Toggle { label: &'a str, value: bool },
-    Text { label: &'a str, value: &'a str },
-}
-
-impl SettingItem<'_> {
-    pub fn is_text(&self) -> bool {
-        matches!(self, SettingItem::Text { .. })
-    }
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
