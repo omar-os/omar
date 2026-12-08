@@ -124,7 +124,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
     <div className="trace-tools"><div className="trace-subtabs" role="group" aria-label="Trace display">
       <button type="button" aria-pressed={!eventLog} onClick={() => setEventLog(false)}>Events</button>
       <button type="button" aria-pressed={eventLog} onClick={() => setEventLog(true)}>Logs</button>
-    </div><div className="trace-stats"><span>{spans.length} {spans.length === 1 ? "reaction" : "reactions"}</span><span>{rows.length} log entries</span><span className={run.status === "completed" ? "is-complete" : undefined}>{run.status}</span></div></div>
+    </div><div className="trace-stats"><span>{spans.length} {spans.length === 1 ? "event" : "events"}</span><span>{rows.length} log entries</span><span className={run.status === "completed" ? "is-complete" : undefined}>{run.status}</span></div></div>
     {message && <p className="trace-message" role="status">{message}</p>}
     {run.status === "failed" && <div className="trace-run-error trace-failure" role="alert"><strong>Run failed</strong>
       {typeof errorMessage === "string" && <p>{errorMessage}</p>}</div>}
@@ -149,7 +149,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
             <span className="trace-symbol"><WorkflowIcon name={span.backend.toLowerCase() === "code" ? "command" : "workflow"} size={16}/></span><span><strong>{span.title}</strong><code>{span.reaction}</code>{span.start?.failed && <small className="trace-failure">Failed</small>}</span>{span.start && span.end && <time title="Dispatch to completion">{elapsedLabel(span)}</time>}
           </button>)}</div>}
         </section>)}
-        {!visible.length && <p>{query ? "No matching reactions." : live ? "Waiting for the first reaction." : "No recorded reactions."}</p>}
+        {!visible.length && <p>{query ? "No matching events." : live ? "Waiting for the first event." : "No recorded events."}</p>}
         {visibleFuture.length > 0 && <section className="trace-future" aria-label="Scheduled events">
           <h4>Scheduled<small>{visibleFuture.length}</small></h4>
           {[...futureGroups].map(([label, group]) => <div key={label}>
@@ -162,7 +162,7 @@ function RunTrace({ base, run, panel }: { base: string; run: RunRecord; panel?: 
         </section>}
       </nav>
       <div className="trace-content">{current ? <Details key={current.key} onRespond={waiting && live ? () => panel?.onOpen(waiting.agent) : undefined} url={`${evidenceUrl}/${encodeURIComponent(current.segment)}/${encodeURIComponent(current.invocation)}`} span={current} active={live} onBack={() => setCompactDetail(false)} /> :
-        <div className="trace-empty"><WorkflowIcon name="layers" size={24}/><p>{query ? "Clear the filter to see recorded reactions." : "Select a recorded reaction to inspect its data."}</p></div>}</div>
+        <div className="trace-empty"><WorkflowIcon name="layers" size={24}/><p>{query ? "Clear the filter to see recorded events." : "Select a recorded event to inspect its data."}</p></div>}</div>
     </div>}
   </>;
 }
