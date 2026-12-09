@@ -45,6 +45,10 @@ export default function omarPiExtension(pi, { createClient = () => new OmarMcpCl
           description: tool.description || `Call OMAR MCP tool ${tool.name}`,
           promptSnippet: `Call OMAR MCP tool ${tool.name}`,
           parameters: jsonSchemaForPi(tool.inputSchema),
+          // Pi owns provider/schema support detection and fallback; OMAR still validates writes.
+          ...(tool.name === "complete" && tool.inputSchema?.properties?.effects?.properties
+            ? { constrainedSampling: { type: "json_schema", strict: "prefer" } }
+            : {}),
           async execute(_toolCallId, params, signal) {
             if (!client) throw new Error("OMAR MCP session is not active");
             return client.callTool(tool.name, params, signal);
