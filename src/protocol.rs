@@ -27,15 +27,15 @@ use ts_rs::{Config, TS};
 
 use crate::chat_history::{Conversation, ConversationSummary, WorkflowDraft, WorkflowState};
 use crate::diagram::{
-    wire_name, DiagramAgent, DiagramEdge, DiagramEvent, DiagramEventKind, DiagramInstance,
-    DiagramPort, DiagramReaction, DiagramSnapshot, DiagramStatus, DiagramTag, DiagramTimer,
-    EdgeKind, ReactionStatus,
+    wire_name, DiagramAgent, DiagramCheck, DiagramEdge, DiagramEvent, DiagramEventKind,
+    DiagramInstance, DiagramPort, DiagramReaction, DiagramSnapshot, DiagramStatus, DiagramTag,
+    DiagramTimer, EdgeKind, ReactionStatus,
 };
 use crate::properties::{ProofProblem, PropertyVerdict};
 use crate::serve::{
     ChatMessage, ChatRole, MutationRecord, MutationStatus, ProposedDesign, RunRecord, RunStatus,
 };
-use crate::topology::PortKind;
+use crate::topology::{Lifetime, LifetimeUnit, PortKind};
 
 /// Where the generated file lives, relative to the repository root.
 pub const GENERATED_PATH: &str = "web/app/lib/protocol-generated.ts";
@@ -93,6 +93,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 RunStatus::Pausing,
                 RunStatus::Paused,
                 RunStatus::Failed,
+                RunStatus::HardStopped,
             ],
         ),
         vocabulary(
@@ -115,6 +116,7 @@ fn vocabularies() -> Vec<Vocabulary> {
                 DiagramStatus::Completed,
                 DiagramStatus::Failed,
                 DiagramStatus::Paused,
+                DiagramStatus::HardStopped,
             ],
         ),
         vocabulary(
@@ -140,6 +142,12 @@ fn vocabularies() -> Vec<Vocabulary> {
             &[PortKind::Input, PortKind::Output, PortKind::Action],
         ),
         vocabulary(
+            "LIFETIME_UNITS",
+            "LifetimeUnit",
+            "What an agent's `per` lifetime counts.",
+            &[LifetimeUnit::Task, LifetimeUnit::Tag],
+        ),
+        vocabulary(
             "DIAGRAM_EVENT_KINDS",
             "DiagramEventKind",
             "What happened, as the event stream names it.",
@@ -151,9 +159,13 @@ fn vocabularies() -> Vec<Vocabulary> {
                 DiagramEventKind::RunCompleted,
                 DiagramEventKind::RunFailed,
                 DiagramEventKind::RunPaused,
+                DiagramEventKind::RunHardStopped,
                 DiagramEventKind::RunCheckpointed,
                 DiagramEventKind::ClockStarted,
+                DiagramEventKind::CheckCompleted,
+                DiagramEventKind::AgentAttempt,
                 DiagramEventKind::SandboxStarted,
+                DiagramEventKind::QueueChanged,
             ],
         ),
         vocabulary(
@@ -197,9 +209,11 @@ pub fn generate() -> String {
     let mut decls = vec![
         DiagramTag::decl(&config),
         DiagramInstance::decl(&config),
+        Lifetime::decl(&config),
         DiagramAgent::decl(&config),
         DiagramPort::decl(&config),
         DiagramTimer::decl(&config),
+        DiagramCheck::decl(&config),
         DiagramReaction::decl(&config),
         DiagramEdge::decl(&config),
         DiagramSnapshot::decl(&config),
@@ -246,6 +260,7 @@ mod tests {
             "ReactionStatus",
             "EdgeKind",
             "PortKind",
+            "LifetimeUnit",
             "DiagramEventKind",
             "ChatRole",
         ] {
@@ -266,7 +281,7 @@ mod tests {
     fn the_values_are_spelled_the_way_serde_spells_them() {
         let generated = generate();
         assert!(generated.contains(
-            r#"export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed"] as const;"#
+            r#"export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed", "hard_stopped"] as const;"#
         ));
         assert!(
             generated.contains(r#"export const CHAT_ROLES = ["operator", "assistant"] as const;"#)

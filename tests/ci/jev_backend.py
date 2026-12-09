@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scratch_session import left_running
+
 REPO = Path(__file__).resolve().parents[2]
 PROGRAM = '''type Decision from "./schemas/decision.json"
 team Review[reviewer : Jev] {
@@ -43,8 +45,19 @@ class JevBackendTests(unittest.TestCase):
             ("service", "defer", "service"),
             ("http", "defer", "http"),
             ("transport", "defer", "transport"),
-            ("timeout", "defer", "timeout"),
-            ("blocked_input", "defer", "timeout"),
+            # Past the program's `within`: the program decides, whatever the
+            # error policy says. No handler and a required output fail the run.
+            ("timeout", "defer", "deadline"),
+            ("timeout", "default", "deadline"),
+            ("blocked_input", "defer", "deadline"),
+            # A handler decides instead: it defers.
+            ("deadline_handler", "default", "handled"),
+            # A `within` longer than the default request limit (20s) is what
+            # the request gets.
+            ("slow_within", "default", None),
+            # Curl's connect timeout (exit 28, like its --max-time) well
+            # inside `within` is a transport failure the policy covers.
+            ("connect_timeout", "defer", "transport"),
             ("oversize", "defer", "invalid_response"),
             ("missing_key", "defer", "configuration"),
             ("missing_key", "default", "configuration"),
@@ -56,8 +69,14 @@ class JevBackendTests(unittest.TestCase):
                 (temp / "schemas").mkdir()
                 (temp / "schemas/decision.json").write_text(json.dumps({"type":"string", "enum":["continue","stop","defer"]}))
                 program = PROGRAM
+                prompt = '"Choose continue, stop, or defer."'
                 if mode in ("timeout", "blocked_input"):
-                    program = program.replace('-> out, evidence "', '-> out, evidence within(750ms) "')
+                    program = program.replace(prompt, prompt + ' within(750ms) {= panic!("the reviewer did not answer within 750ms"); =}')
+                if mode == "deadline_handler":
+                    program = program.replace(prompt, prompt + ' within(750ms) {= eprintln!("Jev was late"); '
+                                              'out = Some("defer".to_string()); evidence = Some("late".to_string()); =}')
+                if mode in ("slow_within", "connect_timeout"):
+                    program = program.replace(prompt, prompt + ' within(40s) {= panic!("the reviewer did not answer within 40s"); =}')
                 (temp / "workflow.omar").write_text(program)
                 response = {"model":"jev-fixture-selected", "answers":{"decision":{"type":"choice",
                     "choice":"not_in_schema" if mode == "invalid" else "continue", "confidence":.97,
@@ -70,7 +89,8 @@ class JevBackendTests(unittest.TestCase):
                 if mode == "oversize": provider_body = "x" * (1024 * 1024 + 128)
                 curl = temp / "curl"
                 before = "time.sleep(2)\n" if mode == "blocked_input" else ""
-                after = "time.sleep(2)\n" if mode == "timeout" else ""
+                after = {"timeout": "time.sleep(2)\n", "deadline_handler": "time.sleep(2)\n",
+                         "slow_within": "time.sleep(21)\n"}.get(mode, "")
                 curl.write_text("#!/usr/bin/env python3\nimport json,sys,time,os\nfrom pathlib import Path\n"
                     + "Path(" + repr(str(temp / "pid")) + ").write_text(str(os.getpid()))\n" + before
                     + "config=sys.stdin.read()\n"
@@ -81,7 +101,7 @@ class JevBackendTests(unittest.TestCase):
                     "assert request['state']['review.request'].startswith('test request')\n"
                     "assert request['model']=='jev-fixture-selected'\n"
                     "assert set(request['questions']['decision']['criteria'])=={'continue','stop','defer'}\n"
-                    + after + ("sys.exit(7)\n" if mode == "transport" else
+                    + after + ("sys.exit(7)\n" if mode == "transport" else "sys.exit(28)\n" if mode == "connect_timeout" else
                         "sys.stdout.write(" + repr(provider_body + "\n" + str(status)) + ")\n"))
                 curl.chmod(0o700)
                 env = dict(os.environ)
@@ -92,10 +112,10 @@ class JevBackendTests(unittest.TestCase):
                 env.pop("OMAR_JEV_ON_ERROR", None)
                 if policy != "default": env["OMAR_JEV_ON_ERROR"] = policy
                 if mode == "missing_key": env.pop("TYPESAFE_API_KEY", None)
-                env["OMAR_HOME"] = tempfile.mkdtemp(prefix="omar-jev-adapter-test-")
+                env["OMAR_HOME"] = str(temp / "home")
                 message = "test request" + ("x" * 65536 if mode == "blocked_input" else "")
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "review.request=" + message, "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "review.request=" + message, "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=60)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -105,11 +125,23 @@ class JevBackendTests(unittest.TestCase):
                 self.assertNotIn("fixture-not-a-real-key", combined)
                 self.assertNotIn("sensitive-provider-body", combined)
                 if mode == "missing_key": self.assertFalse((temp / "pid").exists())
-                if mode in ("timeout", "blocked_input"):
+                if mode in ("timeout", "blocked_input", "deadline_handler"):
                     self.assertTrue((temp / "pid").exists(), combined[-4000:])
                     pid = int((temp / "pid").read_text())
                     with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
-                if policy == "default":
+                if kind == "deadline":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("the reviewer did not answer within 750ms", combined)
+                    self.assertNotIn("Jev deferred", combined)
+                    self.assertNotIn("Output followup.note", result.stdout)
+                    continue
+                if kind == "handled":
+                    self.assertEqual(result.returncode, 0, combined[-4000:])
+                    self.assertIn('Output review.out = "defer"', result.stdout)
+                    self.assertIn('Output review.evidence = "late"', result.stdout)
+                    self.assertIn('Output followup.note = "stub"', result.stdout)
+                    continue
+                if policy == "default" and kind is not None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Jev " + kind, combined)
                     self.assertNotIn("Output followup.note", result.stdout)
@@ -154,11 +186,11 @@ main JevConfigurationTest { review = Review() }
                 env = dict(os.environ, TYPESAFE_API_KEY="fixture-not-a-real-key", OMAR_JEV_MODEL="jev-fixture-selected")
                 env["PATH"] = f"{temp}:{REPO}/target/debug:{REPO}/lang/.lake/build/bin:{Path.home()}/.cargo/bin:" + env.get("PATH", "")
                 env["OMARC_BIN"] = str(REPO / "lang/.lake/build/bin/omarc")
-                env["OMAR_HOME"] = tempfile.mkdtemp(prefix="omar-jev-configuration-test-")
+                env["OMAR_HOME"] = str(temp / "home")
                 env["OMAR_JEV_ON_ERROR"] = "bad" if mode == "bad_policy" else "defer"
                 if mode == "empty_model": env["OMAR_JEV_MODEL"] = " "
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "review.request=test", "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "review.request=test", "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=60)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -233,7 +265,7 @@ main JevConfigurationTest { review = Review() }
                 if mode == "deterministic_oversize": message = "x" * (16 * 1024 + 1)
                 deterministic_failure = mode.startswith("deterministic_")
                 result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
-                    "--input", "checks.request=" + message, "--timeout-seconds", "30", "--fast", "--fg"],
+                    "--input", "checks.request=" + message, "--fast", "--fg"],
                     env=env, text=True, capture_output=True, timeout=90)
                 session = re.search(r"Started session ([\w-]+)", result.stderr)
                 if session:
@@ -276,6 +308,61 @@ main JevConfigurationTest { review = Review() }
                 self.assertNotIn('fixture-not-a-real-key', result.stdout + result.stderr)
                 self.assertNotIn('private-service-error', result.stdout + result.stderr)
 
+    def test_an_invocation_scoped_jev_agent_carries_nothing_between_invocations(self):
+        # Jev holds no conversation: each invocation is one request in a curl
+        # process of its own, built from that invocation alone.
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            (temp / "schemas").mkdir()
+            (temp / "schemas/decision.json").write_text(json.dumps({"type":"string", "enum":["continue","stop"]}))
+            (temp / "workflow.omar").write_text('''type Decision from "./schemas/decision.json"
+team Review[reviewer : Jev per task] {
+    input request : string
+    action mid : Decision
+    output out : Decision
+    task reviewer(request) -> mid "First. The secret is SENTINEL-$(request)."
+    task reviewer(mid) -> out "Second. Got $(mid)."
+}
+main JevScoped { review = Review() }
+''')
+            log = temp / "requests.jsonl"
+            response = {"model":"jev-1.13.0", "answers":{"decision":{"type":"choice", "choice":"continue",
+                "confidence":.99, "probabilities":{"continue":.99,"stop":.01}},
+                "sufficient_context":{"type":"noul","noul":.99}}}
+            curl = temp / "curl"
+            curl.write_text("#!/usr/bin/env python3\nimport json,os,sys\n"
+                "config=sys.stdin.read()\n"
+                "line=next(line for line in config.splitlines() if line.startswith('data = '))\n"
+                "request=json.loads(json.loads(line[7:]))\n"
+                + "open(" + repr(str(log)) + ",'a').write(json.dumps({'pid':os.getpid(),'request':request})+'\\n')\n"
+                + "sys.stdout.write(" + repr(json.dumps(response) + "\n200") + ")\n")
+            curl.chmod(0o700)
+            env = dict(os.environ, TYPESAFE_API_KEY="fixture-not-a-real-key")
+            for name in ("OMAR_JEV_MODEL", "OMAR_JEV_ON_ERROR"): env.pop(name, None)
+            env["PATH"] = f"{temp}:{REPO}/target/debug:{REPO}/lang/.lake/build/bin:" + env.get("PATH", "")
+            env["OMARC_BIN"] = str(REPO / "lang/.lake/build/bin/omarc")
+            env["OMAR_HOME"] = str(temp / "home")
+            result = subprocess.run([str(REPO / "target/debug/omar"), "run", str(temp / "workflow.omar"),
+                "--input", "review.request=alpha", "--fast", "--fg"],
+                env=env, text=True, capture_output=True, timeout=60)
+            session = re.search(r"Started session ([\w-]+)", result.stderr)
+            if session:
+                subprocess.run([str(REPO / "target/debug/omar"), "down", "-s", session.group(1)], env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('Output review.out = "continue"', result.stdout)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(calls), 2, calls)
+            self.assertNotEqual(calls[0]["pid"], calls[1]["pid"])
+            for call in calls:
+                self.assertEqual(set(call["request"]), {"model", "state", "questions"})
+            self.assertIn("SENTINEL-alpha", json.dumps(calls[0]["request"]))
+            self.assertNotIn("SENTINEL", json.dumps(calls[1]["request"]))
+            self.assertEqual(calls[1]["request"]["state"], {"review.mid": "continue"})
+            # No worker, so no attempt to record.
+            self.assertEqual(list((temp / "home").rglob("attempts.jsonl")), [])
+            # The session the run made for itself went with it.
+            self.assertEqual(list((temp / "home/sessions").iterdir()), [])
+            self.assertEqual(left_running(temp), [])
 
 
 if __name__ == "__main__":

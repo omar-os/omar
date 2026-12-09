@@ -3,6 +3,7 @@ mod backend;
 mod backend_probe;
 mod backend_runner;
 mod chat_history;
+mod check;
 mod checkpoint;
 mod computer;
 mod config;
@@ -16,6 +17,7 @@ mod manager;
 mod mcp;
 mod memory;
 mod memory_wizard;
+mod messaging;
 mod metrics;
 mod muse_app;
 mod mutation;
@@ -34,6 +36,7 @@ mod sandbox;
 mod scheduler;
 mod serve;
 mod sessions;
+mod setup;
 mod stub_agent;
 mod supervision;
 mod terminal;
@@ -41,7 +44,9 @@ mod terminal;
 mod test_tmux;
 mod tmux;
 mod topology;
+mod trace;
 mod ui;
+mod upgrade;
 mod web_assets;
 mod workspace;
 
@@ -133,12 +138,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Connect an external messaging platform to approved saved workflows
+    Messaging {
+        #[command(subcommand)]
+        command: messaging::Command,
+    },
     #[command(hide = true)]
     SandboxWorker,
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
         print_url: bool,
+    },
+    /// Install another omar and carry every session over to it: running
+    /// workflows pause at their next tag boundary, the build is installed
+    /// where this omar is, and each session restarts at the same URL with its
+    /// chats, resuming what was running
+    Upgrade {
+        /// A release such as 0.4.5, or `dev` to build main from source with
+        /// `make install` (needs git, cargo, Node and elan; the checkout is
+        /// kept in ~/.omar/src/omar). Default: the latest release
+        version: Option<String>,
+        /// Seconds to wait for each session's workflows to pause
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
     },
     /// Create a new independent background runtime, or restart a stopped one by name on this build
     Up(sessions::UpOptions),
@@ -248,6 +271,12 @@ enum Commands {
     Stop {
         /// Deployment (team) name
         deployment: String,
+        /// End it now, without waiting for the current tag: in-flight
+        /// invocations are abandoned, agents killed, and that tag's port and
+        /// state writes dropped. Also escalates a pending stop or pause. For
+        /// a run stuck mid-tag, e.g. agents out of credits
+        #[arg(long)]
+        hard: bool,
     },
 
     /// Show a deployment's lifecycle state
@@ -318,7 +347,7 @@ enum Commands {
         event: Option<String>,
     },
 
-    /// Claude Code hooks, wired into every Claude EA's launch settings by Omar.
+    /// Claude Code hooks, wired into Claude launch settings by Omar.
     ClaudeHook {
         #[command(subcommand)]
         hook: ClaudeHookKind,
@@ -437,6 +466,9 @@ enum ClaudeHookKind {
     /// The reason it prints is the helper to route every agent() through;
     /// `// omar:allow-native` opts a script out.
     WorkflowGuard,
+    /// PostToolUse on an accepted omar_complete: end the turn. The task is
+    /// over, and whatever the model wrote next would go unread.
+    TaskComplete,
 }
 
 #[derive(Subcommand)]
@@ -582,6 +614,9 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(mut cli: Cli) -> Result<()> {
+    if let Some(Commands::Messaging { command }) = &cli.command {
+        return messaging::run(command).await;
+    }
     if matches!(cli.command, Some(Commands::SandboxWorker)) {
         return topology::sandbox_worker();
     }
@@ -620,8 +655,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
     let omar_dir = omar_dir();
     match cli.command {
         Some(
-            Commands::Open { .. }
+            Commands::Messaging { .. }
+            | Commands::Open { .. }
             | Commands::Up(_)
+            | Commands::Upgrade { .. }
             | Commands::Ls
             | Commands::Info
             | Commands::Attach { .. }
@@ -715,7 +752,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
-        Some(Commands::Stop { deployment }) => {
+        Some(Commands::Stop { deployment, .. }) => {
             let target = resolve_cli_ea(&omar_dir, cli.ea.as_deref())?;
             stop_deployment(&omar_dir, target.id, &deployment)
         }
@@ -814,6 +851,15 @@ async fn async_main(mut cli: Cli) -> Result<()> {
                     "hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
                 );
             }
+            Ok(())
+        }
+        Some(Commands::ClaudeHook {
+            hook: ClaudeHookKind::TaskComplete,
+        }) => {
+            println!(
+                "{}",
+                serde_json::json!({"continue":false,"stopReason":"OMAR task complete"})
+            );
             Ok(())
         }
         Some(Commands::McpServer {
@@ -1187,8 +1233,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     }
     deploy::request_stop(&dir)?;
     println!("Stop requested; waiting for the current tag to close");
-    let deadline =
-        std::time::Instant::now() + Duration::from_secs(record.timeout_seconds.saturating_add(120));
+    let deadline = std::time::Instant::now() + Duration::from_secs(record.stop_wait_seconds());
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
         let Some(current) = deploy::DeploymentRecord::load(&dir)? else {
@@ -1209,7 +1254,7 @@ fn stop_deployment(omar_dir: &std::path::Path, ea_id: ea::EaId, team: &str) -> R
     anyhow::bail!(
         "deployment '{}' did not stop within {}s; 'omar kill {}' forces it",
         team,
-        record.timeout_seconds.saturating_add(120),
+        record.stop_wait_seconds(),
         team
     )
 }
@@ -1305,8 +1350,8 @@ fn checkpoint_command(
             if !wait {
                 return Ok(());
             }
-            let deadline = std::time::Instant::now()
-                + Duration::from_secs(before.timeout_seconds.saturating_add(120));
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(before.stop_wait_seconds());
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(500));
                 let Some(current) = deploy::DeploymentRecord::load(&dir)? else {
@@ -2152,31 +2197,6 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
 
                     // Handle settings popup
                     if app.show_settings {
-                        // Text-edit mode: capture characters and structural keys.
-                        // The buffer is only committed to config on Enter, so
-                        // Esc safely discards in-flight edits.
-                        if let Some(buf) = app.settings_edit_buffer.as_mut() {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    app.settings_edit_buffer = None;
-                                }
-                                KeyCode::Enter => {
-                                    let value = buf.clone();
-                                    let idx = app.settings_selected;
-                                    app.settings_edit_buffer = None;
-                                    app.config.set_text_setting(idx, &value);
-                                }
-                                KeyCode::Backspace => {
-                                    buf.pop();
-                                }
-                                // Block control chars; allow normal text.
-                                KeyCode::Char(c) if !c.is_control() => {
-                                    buf.push(c);
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('S') => {
                                 app.show_settings = false;
@@ -2191,27 +2211,12 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             }
                             KeyCode::Enter => {
                                 let idx = app.settings_selected;
-                                let is_text = app
-                                    .config
-                                    .settings_item(idx)
-                                    .map(|item| item.is_text())
-                                    .unwrap_or(false);
-                                if is_text {
-                                    let current = match app.config.settings_item(idx) {
-                                        Some(config::SettingItem::Text { value, .. }) => {
-                                            value.to_string()
-                                        }
-                                        _ => String::new(),
-                                    };
-                                    app.settings_edit_buffer = Some(current);
-                                } else {
-                                    app.config.toggle_setting(idx);
-                                    // If event queue was just hidden, move sidebar off Events panel
-                                    if !app.config.dashboard.show_event_queue
-                                        && app.sidebar_panel == app::SidebarPanel::Events
-                                    {
-                                        app.sidebar_panel = app::SidebarPanel::Projects;
-                                    }
+                                app.config.toggle_setting(idx);
+                                // If event queue was just hidden, move sidebar off Events panel
+                                if !app.config.dashboard.show_event_queue
+                                    && app.sidebar_panel == app::SidebarPanel::Events
+                                {
+                                    app.sidebar_panel = app::SidebarPanel::Projects;
                                 }
                             }
                             _ => {}
@@ -2509,7 +2514,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                     let mut app = shared_app.lock().await;
                     app.ticker_offset = app.ticker_offset.wrapping_add(1);
                 }
-                AppEvent::Resize(_, _) => {
+                AppEvent::Resize => {
                     // Terminal will handle resize automatically
                 }
             }

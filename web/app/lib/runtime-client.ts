@@ -1,4 +1,5 @@
 import {
+  DIAGRAM_EVENT_KINDS,
   assertChatMessage,
   assertDiagramSnapshot,
   assertRunRecord,
@@ -12,6 +13,7 @@ import {
   type RunRecord,
   type RunRequest,
 } from "./protocol.ts";
+import { attachmentName } from "./composer.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -220,6 +222,33 @@ export async function sendChat(
   if (!response.ok) {
     throw new Error(await readError(response));
   }
+}
+
+/**
+ * Save an image for the assistant to read. A browser never reveals a picked
+ * file's real path, so the runtime keeps a copy and answers with its path.
+ */
+export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
+    method: "POST",
+    // Some desktop drags give no type; the runtime reads the bytes anyway.
+    headers: { "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  const { path } = (await response.json()) as { path: string };
+  return path;
+}
+
+/**
+ * Where the runtime serves an image attached to a message, given the path the
+ * message carries; null for a path it did not save.
+ */
+export function attachmentUrl(serveUrl: string, path: string): string | null {
+  const name = attachmentName(path);
+  return name ? `${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments/${name}` : null;
 }
 
 /**
@@ -462,6 +491,31 @@ export async function stopRun(
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/runs/${encodeURIComponent(runId)}/stop`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal,
+    },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return assertRunRecord(await response.json());
+}
+
+/**
+ * End a run now, without waiting for the tag in flight: for a run whose
+ * agents are stuck mid-tag. Escalates a pending stop or pause. That tag's
+ * writes are dropped; the run ends `hard_stopped`. Answers with the record,
+ * `stopping` until the runner has torn it down.
+ */
+export async function hardStopRun(
+  serveUrl: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunRecord> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/runs/${encodeURIComponent(runId)}/hard-stop`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -805,18 +859,8 @@ export function subscribeToDiagram(
   stream.onopen = () => onConnectionChange(true);
   stream.onerror = () => onConnectionChange(false);
 
-  const kinds: DiagramEvent["kind"][] = [
-    "run_started",
-    "tag_advanced",
-    "reaction_started",
-    "reaction_completed",
-    "run_completed",
-    "run_failed",
-    "run_paused",
-    "run_checkpointed",
-    "clock_started",
-  ];
-  for (const kind of kinds) {
+  // Every kind the protocol names: a missing one is silently never delivered.
+  for (const kind of DIAGRAM_EVENT_KINDS) {
     stream.addEventListener(kind, (raw) => {
       onEvent(JSON.parse((raw as MessageEvent<string>).data) as DiagramEvent);
     });

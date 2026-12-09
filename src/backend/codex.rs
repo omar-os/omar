@@ -6,13 +6,14 @@ use uuid::Uuid;
 
 use super::{connection, Connection, Login, SignInHome};
 use super::{detect, detect_token, Backend, Kind, Launch};
-use super::{managed, NotReady, PaneSetup, WRITE_TIMEOUT};
+use super::{managed, NotReady, PaneSetup, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use crate::manager::{
     managed_agent_command, materialize_mcp_context_file, materialize_prompt_file, omar_server_exe,
     shell_single_quote, short_protocol_dir, write_private_file, McpLaunchContext,
 };
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct Codex;
 
@@ -104,6 +105,38 @@ impl Backend for Codex {
         let socket = from_stamp(target.stamp?)?;
         CodexSession::open(&socket).ok()?.only_thread().ok()
     }
+    /// Codex mints a thread's id and takes none, so the id is reported, not
+    /// chosen. An attempt's launch starts an app-server of its own, never
+    /// resumes or uses the exec runner, and its TUI opens one thread as it
+    /// attaches: `conversation_id` takes it only while it is the only one.
+    fn fresh_conversation(&self) -> bool {
+        true
+    }
+    fn freshness(&self) -> super::Freshness {
+        super::Freshness::Reported
+    }
+    /// Asked of the live app-server: the thread is still its only one, was
+    /// not forked, is no subagent's, holds no user message, and was created
+    /// once the attempt began.
+    fn prove_fresh(
+        &self,
+        target: &super::Target<'_>,
+        id: &str,
+        since: std::time::SystemTime,
+    ) -> Result<()> {
+        let socket = target
+            .stamp
+            .and_then(from_stamp)
+            .context("no Codex delivery channel")?;
+        let mut session = CodexSession::open(&socket)?;
+        let only = session.only_thread()?;
+        anyhow::ensure!(only == id, "the app-server now shows thread {only}");
+        let read = session.call(
+            "thread/read",
+            serde_json::json!({ "threadId": id, "includeTurns": false }),
+        )?;
+        new_thread(&read["thread"], id, since)
+    }
     fn forget(&self, target: &super::Target<'_>) {
         let Some(socket) = target.stamp.and_then(from_stamp) else {
             return;
@@ -150,6 +183,13 @@ impl Backend for Codex {
                 return command;
             }
         }
+        // The exec runner resumes one conversation turn after turn, which is
+        // what a per-lifetime attempt must never do.
+        if is_attempt(mcp_context) {
+            return failed_launch(
+                "an agent that resets its conversation (per lifetime) needs an app-server of its own, which could not be set up",
+            );
+        }
         let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
         let protocol = (|| -> Result<String> {
             let (mut command, initial_session) = codex_exec_command(launch.base_command)?;
@@ -159,12 +199,7 @@ impl Backend for Codex {
             command.push_str(&overrides);
             managed_agent_command("codex", &command, &rendered, mcp_context, initial_session)
         })();
-        protocol.unwrap_or_else(|error| {
-            format!(
-                "printf '%s\n' {} >&2; exit 1",
-                shell_single_quote(&format!("OMAR Codex protocol launch failed: {error:#}"))
-            )
-        })
+        protocol.unwrap_or_else(|error| failed_launch(&format!("{error:#}")))
     }
 
     /// Detached panes have no client to answer OSC 10/11 palette queries.
@@ -190,6 +225,222 @@ impl Backend for Codex {
         }
         Ok(codex_launch_socket(command).map(|socket| format!("codex:{}", socket.display())))
     }
+}
+
+/// Codex loads a project's `.codex/hooks.json` only when the project is
+/// trusted and its hooks are trusted. This is the second: it makes Codex run
+/// the hooks it finds without a persisted trust hash, for this launch only.
+/// It runs whatever the workspace's `setup` installed, which is already code
+/// the program's author chose to run, and OMAR's workers are launched with
+/// `--dangerously-bypass-approvals-and-sandbox` anyway.
+const HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
+
+/// `command` with Codex told to run its project's hooks, right after the
+/// executable: the flag belongs to the top-level `codex`, before a subcommand.
+pub(crate) fn trust_project_hooks(command: &str) -> String {
+    let Some(executable) = command
+        .split_whitespace()
+        .find(|word| detect_token(word).is_some_and(|b| b.kind() == Kind::Codex))
+    else {
+        return command.to_string();
+    };
+    if command.split_whitespace().any(|word| word == HOOK_TRUST) {
+        return command.to_string();
+    }
+    let end = command.find(executable).unwrap_or(0) + executable.len();
+    format!("{} {HOOK_TRUST}{}", &command[..end], &command[end..])
+}
+
+/// Project trust OMAR added to the operator's Codex config for a run.
+///
+/// Codex reads whether a directory is a trusted project only from the user's
+/// `config.toml`: a `-c projects.<dir>.trust_level` flag is ignored, and the
+/// app-server has no call for it. A per-run `CODEX_HOME` would have to copy or
+/// link everything Codex keeps there (auth, history, session index and
+/// databases it rewrites in place) and would fork them from the operator's.
+/// So OMAR appends one `[projects."<workspace>"]` table before launching Codex
+/// in a workspace and removes exactly that text when the run ends. A workspace
+/// path is unique per run, so no entry of the operator's is ever touched; a
+/// killed run leaves a table for a directory that no longer exists.
+pub(crate) struct TrustedProjects {
+    /// `None` when there is no Codex home to write to; trusting then fails.
+    config: Option<PathBuf>,
+    /// Whether the file existed before the first entry was appended.
+    existed: bool,
+    blocks: Vec<String>,
+}
+
+impl TrustedProjects {
+    pub(crate) fn new() -> Self {
+        let config = codex_home()
+            .ok()
+            .flatten()
+            .map(|home| home.join("config.toml"));
+        Self::at(config)
+    }
+
+    pub(crate) fn at(config: Option<PathBuf>) -> Self {
+        let existed = config.as_ref().is_some_and(|config| config.exists());
+        Self {
+            config,
+            existed,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Mark `directory` trusted until `self` is dropped.
+    pub(crate) fn trust(&mut self, directory: &Path) -> Result<()> {
+        use std::io::Write;
+        let config = self.config.as_ref().context("cannot find the Codex home")?;
+        let directory = directory
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", directory.display()))?;
+        // A JSON string is a valid TOML basic string.
+        let key = serde_json::to_string(&directory.display().to_string())?;
+        let block = format!("\n[projects.{key}]\ntrust_level = \"trusted\"\n");
+        // Agents of one instance share its workspace; a second table with the
+        // same key would make Codex reject the whole config.
+        if self.blocks.contains(&block) {
+            return Ok(());
+        }
+        if let Some(parent) = config.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Rewrite the target, never the symlink an operator keeps in CODEX_HOME.
+        let resolved = if config.is_symlink() {
+            config.canonicalize()?
+        } else {
+            config
+                .parent()
+                .context("Codex config directory")?
+                .canonicalize()?
+                .join(config.file_name().context("Codex config filename")?)
+        };
+        self.config = Some(resolved);
+        let config = self.config.as_ref().unwrap();
+        let _held = Self::lock(config)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(config)
+            .and_then(|mut file| file.write_all(block.as_bytes()))
+            .with_context(|| format!("cannot trust {} in Codex", directory.display()))?;
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<()> {
+        let Some(config) = self.config.as_ref().filter(|_| !self.blocks.is_empty()) else {
+            return Ok(());
+        };
+        let _held = Self::lock(config)?;
+        let mut text = std::fs::read_to_string(config)?;
+        for block in &self.blocks {
+            text = text.replacen(block, "", 1);
+        }
+        if text.is_empty() && !self.existed {
+            return Ok(std::fs::remove_file(config)?);
+        }
+        let staged = config.with_extension(format!("toml.omar-{}.tmp", Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let permissions = std::fs::metadata(config)?.permissions();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(permissions.mode())
+                .open(&staged)?;
+            file.write_all(text.as_bytes())?;
+            std::fs::set_permissions(&staged, permissions)?;
+            Ok(std::fs::rename(&staged, config)?)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        result
+    }
+
+    fn lock(config: &Path) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        // A separate inode survives config renames; closing releases flock.
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(config.with_extension("toml.omar-lock"))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("lock Codex config");
+        }
+        Ok(file)
+    }
+}
+
+impl Drop for TrustedProjects {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            eprintln!(
+                "warning: could not remove OMAR's project trust from {}: {error:#}",
+                self.config.as_deref().unwrap_or(Path::new("")).display()
+            );
+        }
+    }
+}
+
+/// A pane command that says why the launch failed, and exits.
+fn failed_launch(why: &str) -> String {
+    format!(
+        "printf '%s\n' {} >&2; exit 1",
+        shell_single_quote(&format!("OMAR Codex protocol launch failed: {why}"))
+    )
+}
+
+/// Whether this launch is a per-lifetime attempt's.
+fn is_attempt(context: &McpLaunchContext) -> bool {
+    context
+        .topology
+        .as_ref()
+        .is_some_and(|topology| topology.attempt.is_some())
+}
+
+/// Codex memories carry notes from one conversation into the next. Off for
+/// an attempt's app-server, whatever the operator's config says. Codex 0.154
+/// knows all three (tests/ci/codex_event_wake.py, under `--strict-config`).
+const NO_MEMORIES: &str =
+    " -c features.memories=false -c memories.use_memories=false -c memories.generate_memories=false";
+
+/// Whether `thread`, as `thread/read` gives it, is the new thread `id` that an
+/// attempt begun at `since` opened, and nothing older or derived.
+fn new_thread(thread: &serde_json::Value, id: &str, since: std::time::SystemTime) -> Result<()> {
+    anyhow::ensure!(
+        thread["id"] == id,
+        "thread/read answered for {} instead",
+        thread["id"]
+    );
+    // Optional in the schema: absent is not forked, and no subagent's.
+    for (field, what) in [
+        ("forkedFromId", "forked from"),
+        ("parentThreadId", "a subagent of"),
+    ] {
+        if let Some(other) = thread.get(field).filter(|value| !value.is_null()) {
+            anyhow::bail!("it is {what} thread {other}");
+        }
+    }
+    let preview = thread["preview"]
+        .as_str()
+        .context("thread/read gave no preview")?;
+    anyhow::ensure!(
+        preview.is_empty(),
+        "it already holds a message: {preview:?}"
+    );
+    let created = thread["createdAt"]
+        .as_u64()
+        .context("thread/read gave no createdAt")?;
+    let since = since.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    anyhow::ensure!(
+        created >= since,
+        "it was created at {created}, before the attempt began at {since}"
+    );
+    Ok(())
 }
 
 fn resume_command(command: &str, id: &str) -> String {
@@ -254,10 +505,14 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     .ok()?;
     let command_arg = format!("mcp_servers.omar.command={}", command);
     let args_arg = format!("mcp_servers.omar.args={}", args);
+    // Codex aborts an MCP tool call after 60 s by default. omar_complete runs the
+    // task's check and get_task can wait up to 600 s, so Codex's bound must not
+    // cut in first: OMAR's own bound is the task's within(...) or the run timeout.
     Some(format!(
-        "-c features.scheduled_tasks=false -c {} -c {}",
+        "-c features.scheduled_tasks=false -c {} -c {} -c mcp_servers.omar.tool_timeout_sec={}",
         shell_single_quote(&command_arg),
-        shell_single_quote(&args_arg)
+        shell_single_quote(&args_arg),
+        MCP_TOOL_TIMEOUT_SEC
     ))
 }
 
@@ -287,7 +542,6 @@ pub(crate) const CODEX_NO_ATTACH_FLAGS: &[&str] = &[
     "--approve-for-me",
     "--enable",
     "--disable",
-    "--dangerously-bypass-hook-trust",
 ];
 
 /// Flags unsupported by remote TUI attachment run through native `exec` instead.
@@ -391,6 +645,15 @@ pub(crate) fn codex_server_command(
         .find(|word| detect_token(word).is_some_and(|b| b.kind() == Kind::Codex))?;
     let executable_end = tui_command.find(executable)? + executable.len();
     let server_command = &tui_command[..executable_end];
+    // The TUI is only a client; it is the server that runs hooks.
+    let hook_trust = if tui_command
+        .split_whitespace()
+        .any(|word| word == HOOK_TRUST)
+    {
+        format!(" {HOOK_TRUST}")
+    } else {
+        String::new()
+    };
     let overrides = codex_mcp_overrides(context)?;
     let id = Uuid::new_v4().simple().to_string();
     let runtime = context.omar_dir.join("codex-runtime").join(&id[..12]);
@@ -444,7 +707,7 @@ pub(crate) fn codex_server_command(
     }
     Some(format!(
         "export OMAR_CODEX_SOCKET={socket}; \
-         {server_command} app-server --listen {endpoint} {overrides}{effort} \
+         {server_command}{hook_trust} app-server --listen {endpoint} {overrides}{effort}{memories} \
          -c \"developer_instructions=$(cat {prompt_file})\" >{log} 2>&1 & \
          omar_srv=$!; omar_waited=0; \
          while [ ! -S \"$OMAR_CODEX_SOCKET\" ] && [ \"$omar_waited\" -lt 100 ] \
@@ -456,6 +719,7 @@ pub(crate) fn codex_server_command(
         socket = shell_single_quote(&socket.display().to_string()),
         prompt_file = shell_single_quote(&prompt_file.display().to_string()),
         log = shell_single_quote(&runtime.join("server.log").display().to_string()),
+        memories = if is_attempt(context) { NO_MEMORIES } else { "" },
     ))
 }
 
@@ -499,6 +763,11 @@ pub(crate) struct CodexSession {
     next_id: u64,
 }
 
+/// How long to wait for an app-server answer once the session is up. Answers
+/// wait on the server, busy for seconds when several agents start at once; the
+/// upgrade keeps `WRITE_TIMEOUT`, since provisioning retries `open` until it listens.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl CodexSession {
     /// Connect, upgrade, and complete the app-server's opening handshake.
     pub(crate) fn open(path: &Path) -> Result<CodexSession> {
@@ -522,6 +791,8 @@ impl CodexSession {
                 }
             }
         })?;
+        // Requests from here on wait on the server, not on the socket.
+        socket.get_ref().set_read_timeout(Some(REPLY_TIMEOUT))?;
 
         let mut session = CodexSession { socket, next_id: 1 };
         session
@@ -734,6 +1005,13 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn codex_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
+        assert!(overrides.contains("mcp_servers.omar.tool_timeout_sec=86400"));
+    }
+
+    #[test]
     fn codex_launch_does_not_install_untrusted_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
@@ -858,6 +1136,182 @@ mod tests {
         );
     }
 
+    /// Hooks in a setup-populated workspace run only when the server is told
+    /// to trust them, and the server is the process that runs hooks.
+    #[test]
+    fn a_setup_workspace_launches_the_app_server_with_hook_trust() {
+        let dir = short_tempdir();
+        let context = test_mcp_context(dir.path());
+        let trusted = trust_project_hooks("codex --dangerously-bypass-approvals-and-sandbox");
+        assert_eq!(
+            trusted,
+            "codex --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox"
+        );
+        // Once, and right after the executable, wherever the wrapper put it.
+        assert_eq!(trust_project_hooks(&trusted), trusted);
+        assert_eq!(
+            trust_project_hooks("env A=1 codex --x"),
+            "env A=1 codex --dangerously-bypass-hook-trust --x"
+        );
+        assert_eq!(trust_project_hooks("claude --x"), "claude --x");
+        // The TUI attaches with it; the server is what needs it.
+        assert!(!codex_refuses_to_attach(&trusted));
+
+        let cmd = codex_server_command(&context, "hi", None, &trusted).unwrap();
+        assert!(
+            cmd.contains("codex --dangerously-bypass-hook-trust app-server --listen"),
+            "{cmd}"
+        );
+        let plain = codex_server_command(&context, "hi", None, "codex").unwrap();
+        assert!(!plain.contains("hook-trust"), "{plain}");
+    }
+
+    #[test]
+    fn project_trust_preserves_a_config_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.toml");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&target, "model = \"x\"\n").unwrap();
+        std::os::unix::fs::symlink("settings.toml", &config).unwrap();
+        {
+            let mut trusted = TrustedProjects::at(Some(config.clone()));
+            trusted.trust(dir.path()).unwrap();
+            assert!(std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("projects"));
+        }
+        assert_eq!(
+            std::fs::read_link(&config).unwrap(),
+            Path::new("settings.toml")
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "model = \"x\"\n");
+    }
+
+    #[test]
+    fn project_trust_process() {
+        let Some(root) = std::env::var_os("OMAR_TRUST_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let id = std::env::var("OMAR_TRUST_TEST_ID").unwrap();
+        let workspace = root.join(&id);
+        std::fs::create_dir(&workspace).unwrap();
+        let mut trusted = TrustedProjects::at(Some(root.join("config.toml")));
+        std::fs::write(workspace.join("started"), "").unwrap();
+        trusted.trust(&workspace).unwrap();
+        std::fs::write(workspace.join("appended"), "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !root.join("remove").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::write(workspace.join("removing"), "").unwrap();
+        trusted.remove().unwrap();
+        trusted.blocks.clear();
+        std::fs::write(workspace.join("removed"), "").unwrap();
+    }
+
+    #[test]
+    fn project_trust_serializes_process_appends_and_removals() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let original = "model = \"x\"\n";
+        std::fs::write(&config, original).unwrap();
+        let lock = std::fs::File::create(config.with_extension("toml.omar-lock")).unwrap();
+        let hold = |operation| {
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), operation) }, 0);
+        };
+        let wait = |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(0..8).all(|id| dir.path().join(id.to_string()).join(name).exists()) {
+                assert!(Instant::now() < deadline, "waiting for {name}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        hold(libc::LOCK_EX);
+        let mut children: Vec<_> = (0..8)
+            .map(|id| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "backend::codex::tests::project_trust_process"])
+                    .env("OMAR_TRUST_TEST_ROOT", dir.path())
+                    .env("OMAR_TRUST_TEST_ID", id.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        wait("started");
+        std::thread::sleep(Duration::from_millis(200));
+        let append_locked = std::fs::read_to_string(&config).unwrap() == original;
+        hold(libc::LOCK_UN);
+        wait("appended");
+        let appended = std::fs::read_to_string(&config)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(appended["projects"].as_table().unwrap().len(), 8);
+        hold(libc::LOCK_EX);
+        std::fs::write(dir.path().join("remove"), "").unwrap();
+        wait("removing");
+        std::thread::sleep(Duration::from_millis(200));
+        let remove_locked =
+            !(0..8).any(|id| dir.path().join(id.to_string()).join("removed").exists());
+        hold(libc::LOCK_UN);
+        let statuses: Vec<_> = children
+            .iter_mut()
+            .map(|child| child.wait().unwrap())
+            .collect();
+        assert!(
+            statuses.iter().all(|status| status.success()),
+            "{statuses:?}"
+        );
+        assert!(append_locked, "appending did not acquire the config lock");
+        assert!(remove_locked, "removal did not acquire the config lock");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
+
+    #[test]
+    fn project_trust_is_appended_and_removed_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let workspace = dir.path().join("ws \"one\"");
+        std::fs::create_dir(&workspace).unwrap();
+        // No trailing newline: the entry must not run into the last line.
+        let original = "model = \"x\"\n[projects.\"/a\"]\ntrust_level = \"trusted\"";
+        std::fs::write(&config, original).unwrap();
+        {
+            let mut trusted = TrustedProjects::at(Some(config.clone()));
+            trusted.trust(&workspace).unwrap();
+            // A second agent in the same workspace adds no duplicate table,
+            // which would make the config unparseable.
+            trusted.trust(&workspace).unwrap();
+            let text = std::fs::read_to_string(&config).unwrap();
+            let table = text.parse::<toml::Table>().unwrap();
+            let key = workspace.canonicalize().unwrap().display().to_string();
+            assert_eq!(
+                table["projects"][&key]["trust_level"].as_str(),
+                Some("trusted")
+            );
+            assert_eq!(
+                table["projects"]["/a"]["trust_level"].as_str(),
+                Some("trusted")
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+        // A config that did not exist is not left behind empty.
+        let absent = dir.path().join("fresh/config.toml");
+        {
+            let mut trusted = TrustedProjects::at(Some(absent.clone()));
+            trusted.trust(&workspace).unwrap();
+            assert!(absent.exists());
+        }
+        assert!(!absent.exists());
+        assert!(TrustedProjects::at(None).trust(&workspace).is_err());
+    }
+
     /// Play the app-server's half of one delivery and report what it was
     /// asked, so the framing is checked against a real socket rather than a
     /// string.
@@ -868,13 +1322,16 @@ mod tests {
             serde_json::json!({
                 "result": { "turn": { "id": "new-turn", "status": "inProgress", "items": [], "error": null } }
             }),
+            Duration::ZERO,
         )
     }
 
+    /// `initialize_delay` stands in for a busy server: it holds the first answer.
     fn fake_app_server_reply(
         listener: UnixListener,
         threads: Vec<&'static str>,
         turn_reply: serde_json::Value,
+        initialize_delay: Duration,
     ) -> Vec<String> {
         let (stream, _) = listener.accept().unwrap();
         // `tungstenite::accept` answers the upgrade, so the test exercises the
@@ -902,6 +1359,7 @@ mod tests {
             let request: serde_json::Value = serde_json::from_str(&body).unwrap();
             match request["method"].as_str().unwrap_or_default() {
                 "initialize" => {
+                    std::thread::sleep(initialize_delay);
                     // The server talks unprompted; a reply is found by id, not
                     // by being the next thing to arrive.
                     socket
@@ -923,6 +1381,18 @@ mod tests {
                     &mut socket,
                     &request,
                     serde_json::json!({ "data": threads, "nextCursor": null }),
+                ),
+                // A thread as a TUI opens it: no fork, no parent, no message.
+                "thread/read" => answer(
+                    &mut socket,
+                    &request,
+                    serde_json::json!({ "thread": {
+                        "id": request["params"]["threadId"],
+                        "forkedFromId": null,
+                        "parentThreadId": null,
+                        "preview": "",
+                        "createdAt": 1_800_000_000,
+                    } }),
                 ),
                 "thread/delete" => {
                     answer(&mut socket, &request, serde_json::json!({}));
@@ -1022,6 +1492,153 @@ mod tests {
         assert_eq!(last["params"], serde_json::json!({"threadId": "thread-1"}));
     }
 
+    /// An attempt's own app-server runs with memories off, which nothing
+    /// else's does, and an attempt never falls back to the exec runner,
+    /// which resumes a conversation.
+    #[test]
+    fn an_attempt_starts_its_own_app_server_without_memories_or_falls_through_to_nothing() {
+        let dir = short_tempdir();
+        let prompt = dir.path().join("prompt.md");
+        std::fs::write(&prompt, "be helpful").unwrap();
+        let mut attempt = test_mcp_context(dir.path());
+        attempt.topology = Some(crate::manager::TopologyMcpContext {
+            team: "Scoped".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            attempt: Some(crate::manager::TopologyAttempt {
+                id: "attempt".into(),
+                key: "key".into(),
+                native_session: "unused".into(),
+            }),
+        });
+        let line = build_agent_command(Codex.default_command(), &prompt, &[], &attempt);
+        let server = line
+            .split(" app-server ")
+            .nth(1)
+            .and_then(|rest| rest.split(" & ").next())
+            .unwrap_or_else(|| panic!("no app-server in {line}"));
+        assert!(server.contains(NO_MEMORIES.trim()), "{line}");
+        let tui = line.rsplit("; ").next().unwrap();
+        assert!(tui.contains("--remote "), "{line}");
+        assert!(!tui.contains("memories"), "{line}");
+        assert!(
+            !line.contains("resume") && !line.contains(" exec "),
+            "{line}"
+        );
+        let agent = build_agent_command(
+            Codex.default_command(),
+            &prompt,
+            &[],
+            &test_mcp_context(dir.path()),
+        );
+        assert!(!agent.contains("memories"), "{agent}");
+
+        // No prompt to give the server: an agent's launch takes the exec
+        // runner, an attempt's fails.
+        let missing = dir.path().join("missing.md");
+        let agent = build_agent_command(
+            Codex.default_command(),
+            &missing,
+            &[],
+            &test_mcp_context(dir.path()),
+        );
+        assert!(
+            agent.contains(" backend-runner --backend codex "),
+            "{agent}"
+        );
+        let line = build_agent_command(Codex.default_command(), &missing, &[], &attempt);
+        assert!(line.starts_with("printf "), "{line}");
+        assert!(line.ends_with("exit 1"), "{line}");
+        assert!(
+            line.contains("resets its conversation (per lifetime)"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("backend-runner") && !line.contains("--listen"),
+            "{line}"
+        );
+        assert!(Codex.fresh_conversation());
+        assert_eq!(Codex.freshness(), super::super::Freshness::Reported);
+    }
+
+    /// The thread a new TUI opened: none older, forked, a subagent's, or
+    /// already holding a message is taken for it.
+    #[test]
+    fn only_a_thread_opened_since_the_attempt_began_is_new() {
+        let since = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let fresh = serde_json::json!({
+            "id": "t", "forkedFromId": null, "parentThreadId": null, "preview": "",
+            "createdAt": 1_800_000_000,
+        });
+        new_thread(&fresh, "t", since).unwrap();
+        let mut bare = fresh.clone();
+        bare.as_object_mut().unwrap().remove("forkedFromId");
+        bare.as_object_mut().unwrap().remove("parentThreadId");
+        new_thread(&bare, "t", since).unwrap();
+        for (field, value, says) in [
+            ("id", serde_json::json!("other"), "instead"),
+            ("forkedFromId", serde_json::json!("old"), "forked from"),
+            ("parentThreadId", serde_json::json!("lead"), "subagent"),
+            ("preview", serde_json::json!("Step one"), "already holds"),
+            ("preview", serde_json::Value::Null, "no preview"),
+            (
+                "createdAt",
+                serde_json::json!(1_799_999_999),
+                "before the attempt",
+            ),
+            ("createdAt", serde_json::Value::Null, "no createdAt"),
+        ] {
+            let mut thread = fresh.clone();
+            thread[field] = value;
+            let error = new_thread(&thread, "t", since).unwrap_err().to_string();
+            assert!(error.contains(says), "{field}: {error}");
+        }
+    }
+
+    /// Asked of the live app-server, metadata only: Codex refuses the turns
+    /// of a paginated thread.
+    #[test]
+    fn freshness_is_read_back_from_the_app_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fresh.sock");
+        let stamp = format!("codex:{}", socket.display());
+        let target = super::super::Target {
+            name: "pane",
+            pane_pid: 0,
+            stamp: Some(&stamp),
+        };
+        let since = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for (threads, id, ok) in [
+            (vec!["thread-1"], "thread-1", true),
+            (vec!["thread-2"], "thread-1", false),
+            (vec!["thread-1", "thread-2"], "thread-1", false),
+        ] {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || fake_app_server(listener, threads));
+            assert_eq!(Codex.prove_fresh(&target, id, since).is_ok(), ok, "{id}");
+            let asked: Vec<serde_json::Value> = server
+                .join()
+                .unwrap()
+                .iter()
+                .map(|body| serde_json::from_str(body).unwrap())
+                .collect();
+            let read = asked.iter().find(|r| r["method"] == "thread/read");
+            if ok {
+                assert_eq!(
+                    read.unwrap()["params"],
+                    serde_json::json!({"threadId": "thread-1", "includeTurns": false})
+                );
+            } else {
+                assert!(read.is_none(), "{asked:?}");
+            }
+            std::fs::remove_file(&socket).unwrap();
+        }
+        assert!(Codex
+            .prove_fresh(&target, "thread-1", since + Duration::from_secs(1))
+            .is_err());
+    }
+
     #[test]
     fn an_active_turn_accepts_one_event_without_injection_or_interrupt() {
         let dir = tempfile::tempdir().unwrap();
@@ -1032,6 +1649,7 @@ mod tests {
                 listener,
                 vec!["thread"],
                 serde_json::json!({"result": {"turn": {"id": "already-active", "status": "inProgress", "items": [], "error": null}}}),
+                Duration::ZERO,
             )
         });
         deliver_via_app_server(&socket, "event during a tool call").unwrap();
@@ -1068,6 +1686,7 @@ mod tests {
                 listener,
                 vec!["thread"],
                 serde_json::json!({"error": {"code": -32602, "message": "tool output rejected"}}),
+                Duration::ZERO,
             )
         });
         let error = deliver_via_app_server(&socket, "event").unwrap_err();
@@ -1077,6 +1696,26 @@ mod tests {
             4,
             "do not inject after a rejected wake"
         );
+    }
+
+    /// A busy app-server can take longer to answer than a write may take: the
+    /// delivery waits for the answer instead of failing at `WRITE_TIMEOUT`.
+    #[test]
+    fn a_slow_app_server_still_takes_the_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            fake_app_server_reply(
+                listener,
+                vec!["thread"],
+                serde_json::json!({"result": {"turn": {"id": "new-turn", "status": "inProgress", "items": [], "error": null}}}),
+                WRITE_TIMEOUT + Duration::from_secs(2),
+            )
+        });
+
+        deliver_via_app_server(&socket, "standup in 5").expect("a slow answer is still an answer");
+        server.join().unwrap();
     }
 
     #[test]

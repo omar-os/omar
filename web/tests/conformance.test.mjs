@@ -565,7 +565,7 @@ test("two chats run the same topology independently and retain their live panels
   const program = `team Concurrent[panel : Web] {
     input question : string
     output answer : string
-    task panel(question) -> answer within(1min) "Answer $(question)."
+    task panel(question) -> answer "Answer $(question)."
   }
   main Concurrent { flow = Concurrent() }`;
   try {

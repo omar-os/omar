@@ -115,8 +115,11 @@ pub struct DeploymentRecord {
     /// Confirmed teardown, independent of whether tmux still has a server/socket.
     #[serde(default)]
     pub sessions_cleaned: bool,
-    /// Per-invocation timeout, which bounds a graceful stop.
-    pub timeout_seconds: u64,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried. Records from before retries had none and stopped at the
+    /// run-wide timeout, which was 300s by default.
+    #[serde(default = "default_retry_seconds")]
+    pub retry_seconds: u64,
     pub history: Vec<TransitionEvent>,
     /// The last value of every state variable, kept so a stopped run can be
     /// read back and, once there is a resume, continued.
@@ -150,8 +153,19 @@ fn read_launch_server<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn default_retry_seconds() -> u64 {
+    300
+}
+
 impl DeploymentRecord {
-    pub fn create(team: &str, sessions: BTreeMap<String, String>, timeout_seconds: u64) -> Self {
+    /// How long a graceful stop waits for the current tag to close. An
+    /// invocation without `within` is bounded by nothing, so the wait is one
+    /// retry period and some to spare, and a stalled one is left for `omar kill`.
+    pub fn stop_wait_seconds(&self) -> u64 {
+        self.retry_seconds.saturating_add(120)
+    }
+
+    pub fn create(team: &str, sessions: BTreeMap<String, String>) -> Self {
         let now = now_unix();
         let named = std::env::var("OMAR_TMUX_SERVER")
             .ok()
@@ -181,7 +195,7 @@ impl DeploymentRecord {
             sessions_cleaned: false,
             sandboxes: BTreeMap::new(),
             sandbox_template: None,
-            timeout_seconds,
+            retry_seconds: default_retry_seconds(),
             history: vec![TransitionEvent {
                 state: DeploymentState::Created,
                 at: now,
@@ -422,6 +436,36 @@ pub fn clear_stop(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn hard_stop_path(dir: &Path) -> PathBuf {
+    dir.join("hard-stop.json")
+}
+
+/// Ask the runner to end the run now, mid-tag if need be: in-flight
+/// invocations are abandoned and the agents killed. A file of its own rather
+/// than a `ControlOp`, so it is never refused behind, nor replaced by, a
+/// pending stop, pause or capture, and nothing that consumes those clears
+/// it. Idempotent.
+pub fn request_hard_stop(dir: &Path) -> Result<()> {
+    write_json_atomic(
+        &hard_stop_path(dir),
+        &serde_json::json!({ "requested_at": now_unix() }),
+    )
+}
+
+pub fn hard_stop_requested(dir: &Path) -> bool {
+    hard_stop_path(dir).exists()
+}
+
+/// Remove a hard stop, so a finished one cannot cut the next run.
+pub fn clear_hard_stop(dir: &Path) -> Result<()> {
+    let path = hard_stop_path(dir);
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn policy_path(dir: &Path) -> PathBuf {
     dir.join("checkpoint-policy.json")
 }
@@ -554,7 +598,7 @@ mod tests {
 
     #[test]
     fn advance_refuses_illegal_and_records_history() {
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 300);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         assert!(record.advance(DeploymentState::Running, None).is_err());
         record.advance(DeploymentState::Deploying, None).unwrap();
         record.advance(DeploymentState::Running, None).unwrap();
@@ -570,7 +614,7 @@ mod tests {
 
     #[test]
     fn legacy_missing_server_is_not_an_explicit_default() {
-        let record = DeploymentRecord::create("Demo", BTreeMap::new(), 42);
+        let record = DeploymentRecord::create("Demo", BTreeMap::new());
         let mut json = serde_json::to_value(record).unwrap();
         json.as_object_mut().unwrap().remove("tmux_server");
         let legacy: DeploymentRecord = serde_json::from_value(json.clone()).unwrap();
@@ -591,14 +635,13 @@ mod tests {
     #[test]
     fn record_round_trips_and_stop_control_toggles() {
         let dir = tempfile::tempdir().unwrap();
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 42);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         record.advance(DeploymentState::Deploying, None).unwrap();
         record.save(dir.path()).unwrap();
 
         let loaded = DeploymentRecord::load(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.state, DeploymentState::Deploying);
         assert_eq!(loaded.team, "Demo");
-        assert_eq!(loaded.timeout_seconds, 42);
         assert!(loaded.is_active());
 
         assert!(!stop_requested(dir.path()));
@@ -626,6 +669,16 @@ mod tests {
         assert!(stop_requested(dir.path()));
         clear_stop(dir.path()).unwrap();
         assert_eq!(pending_request(dir.path()), None);
+        // A hard stop sits beside whatever request is pending, and only its
+        // own clear removes it: consuming a request must not cancel it.
+        request(dir.path(), ControlOp::Pause).unwrap();
+        request_hard_stop(dir.path()).unwrap();
+        request_hard_stop(dir.path()).unwrap();
+        assert_eq!(pending_request(dir.path()), Some(ControlOp::Pause));
+        clear_stop(dir.path()).unwrap();
+        assert!(hard_stop_requested(dir.path()));
+        clear_hard_stop(dir.path()).unwrap();
+        assert!(!hard_stop_requested(dir.path()));
         assert!(read_policy(dir.path()).unwrap().is_none());
         write_policy(
             dir.path(),
@@ -640,7 +693,7 @@ mod tests {
 
     #[test]
     fn dead_pid_is_not_alive() {
-        let mut record = DeploymentRecord::create("Demo", BTreeMap::new(), 300);
+        let mut record = DeploymentRecord::create("Demo", BTreeMap::new());
         assert!(record.runner_alive());
         record.pid = u32::MAX - 1;
         assert!(!record.runner_alive());

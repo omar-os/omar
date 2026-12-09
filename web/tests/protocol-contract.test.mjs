@@ -14,8 +14,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { startFakeServe, INVALID_MARKER } from "./fake-serve.mjs";
-import { RUN_STATUSES, assertRunRecord, isRunFinished, parseInputValue, assertChatMessage } from "../app/lib/protocol.ts";
-import { defaultRunTimeout, describeRunFailure } from "../app/lib/run-feedback.ts";
+import { RUN_STATUSES, applyDiagramEvent, assertRunRecord, isRunFinished, parseInputValue, assertChatMessage } from "../app/lib/protocol.ts";
+import { describeRunFailure } from "../app/lib/run-feedback.ts";
 
 const golden = JSON.parse(
   await readFile(new URL("./fixtures/diagram-snapshot.v1.json", import.meta.url), "utf8"),
@@ -117,6 +117,7 @@ test("the client accepts every run status the daemon can send", async () => {
   // A stop is an ending; asking for one is not.
   assert.ok(isRunFinished("stopped"), "a stopped run has ended");
   assert.ok(!isRunFinished("stopping"), "a stopping run has not ended yet");
+  assert.ok(isRunFinished("hard_stopped"), "a hard-stopped run has ended");
 });
 
 test("run admission accepts a program and reports where to observe it", async () => {
@@ -337,11 +338,6 @@ test("automated and unknown failures do not ask for a manual handoff", () => {
   assert.match(unknown.guidance, /investigate and try to repair/);
 });
 
-test("manual workflows have time for a handoff without changing automated defaults", () => {
-  assert.equal(defaultRunTimeout([]), 300);
-  assert.equal(defaultRunTimeout([{ backend: "ClaudeCode" }]), 300);
-  assert.equal(defaultRunTimeout([{ backend: "Codex" }, { backend: "web" }]), 3600);
-});
 
 test("builder schema bundles survive chat normalization and old proposals default to no files", () => {
   const message = { sequence: 1, role: "assistant", text: "Schema workflow", progress: false,
@@ -352,5 +348,58 @@ test("builder schema bundles survive chat normalization and old proposals defaul
   assert.deepEqual(assertChatMessage(legacy).design.files, {});
   for (const files of [[], { "schemas/decision.json": 42 }]) {
     assert.throws(() => assertChatMessage({ ...message, design: { ...message.design, files } }), /files must map/);
+  }
+});
+
+test("an agent attempt lands on the agent it names and no other", () => {
+  const [first, ...others] = golden.agents;
+  const agent = { ...first, attempts: [] };
+  const base = { ...golden, agents: [agent, ...others] };
+  const attempt = { reaction: "reaction.0", attempt_id: "a1", native_session_id: "s1", outcome: "completed", cleanup_status: "stopped" };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag: null,
+    kind: "agent_attempt", payload: { agent: agent.id, attempt },
+  });
+  assert.deepEqual(next.agents[0].attempts, [...agent.attempts, attempt]);
+  const again = applyDiagramEvent(next, {
+    protocol_version: 1, sequence: next.sequence + 1, team: next.team, tag: null,
+    kind: "agent_attempt", payload: { agent: agent.id, attempt: { ...attempt, reaction: "reaction.1", attempt_id: "a2" } },
+  });
+  assert.deepEqual(again.agents[0].attempts.map((item) => item.reaction), ["reaction.0", "reaction.1"]);
+  // A window is published as it changes: the latest replaces the last.
+  const grown = applyDiagramEvent(again, {
+    protocol_version: 1, sequence: again.sequence + 1, team: again.team, tag: null,
+    kind: "agent_attempt", payload: { agent: agent.id, attempt: { ...attempt, outcome: "open" } },
+  });
+  assert.deepEqual(grown.agents[0].attempts.map((item) => item.outcome), ["open", "completed"]);
+  for (const [index, other] of others.entries()) {
+    assert.equal(next.agents[index + 1], other);
+  }
+});
+
+test("a hard stop leaves the abandoned reaction idle, not completed", () => {
+  const [first, ...others] = golden.reactions;
+  const base = { ...golden, status: "running", reactions: [{ ...first, status: "running", invocation_id: "7" }, ...others] };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag: null,
+    kind: "run_hard_stopped", payload: { outputs: {} },
+  });
+  assert.equal(next.status, "hard_stopped");
+  assert.equal(next.reactions[0].status, "idle");
+  assert.equal(next.reactions[0].invocation_id, null);
+});
+
+test("a tag's port values land on the picture without a refetch", () => {
+  const [port, ...others] = golden.ports;
+  const base = { ...golden, timers: [] };
+  const tag = { timestamp: 7, microstep: 0 };
+  const next = applyDiagramEvent(base, {
+    protocol_version: 1, sequence: base.sequence + 1, team: base.team, tag,
+    kind: "tag_advanced", payload: { ports: { [port.name]: "fresh" }, lag: 0 },
+  });
+  assert.equal(next.ports[0].value, "fresh");
+  assert.deepEqual(next.ports[0].last_tag, tag);
+  for (const [index, other] of others.entries()) {
+    if (other.name !== port.name) assert.equal(next.ports[index + 1], other);
   }
 });

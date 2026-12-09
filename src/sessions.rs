@@ -88,8 +88,10 @@ pub struct StartOptions {
     pub inputs: Vec<String>,
     #[arg(long)]
     pub replace: bool,
-    #[arg(long, default_value_t = 300)]
-    pub timeout_seconds: u64,
+    /// Seconds an agent may leave an invocation unanswered before it is
+    /// retried: the first time it is told again, after that it is restarted
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    pub retry_seconds: u64,
     #[arg(long)]
     pub fast: bool,
     /// Stay in the foreground until the run ends and print its final record.
@@ -944,6 +946,14 @@ fn relaunch(
         .args(["-L", &session.tmux_server, "kill-server"])
         .output();
     let _ = fs::remove_file(&session.socket);
+    // Resolve today's private directory instead of recreating a vanished login
+    // directory from a saved path. The HTTP address and chat history stay put.
+    session.socket = crate::paths::private_temp_dir()?.join(
+        session
+            .socket
+            .file_name()
+            .context("Missing runtime socket filename")?,
+    );
     launch.session = session.clone();
     launch.address = match address {
         Some(address) => address,
@@ -1140,6 +1150,12 @@ fn handle_operation(
             Ok(matches[0].clone())
         }
         "stop" => server.session_stop(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
+        ),
+        // Its own op, not a flag on "stop": a daemon that predates it refuses
+        // it, where it would ignore a flag and stop gracefully instead.
+        "hard_stop" => server.session_hard_stop(
             target.id,
             operation["run"].as_str().context("run id required")?,
         ),
@@ -1407,7 +1423,19 @@ fn watch_interrupt() {
     }
 }
 /// The registry record once the daemon has published `stopped`.
-fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
+/// Whether a session's daemon is still running. One this process started is
+/// its child, and reaped here: `kill -0` would see its zombie as running.
+fn daemon_running(pid: u32) -> bool {
+    let mut status = 0;
+    // SAFETY: WNOHANG never blocks; `status` is a valid out-pointer.
+    match unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } {
+        0 => true,
+        reaped if reaped > 0 => false,
+        _ => crate::process::pid_alive(pid),
+    }
+}
+
+pub(crate) fn wait_stopped(session: &Session, timeout: Duration) -> Result<Session> {
     let deadline = Instant::now() + timeout;
     loop {
         let saved: Session = match fs::read(registry().join(format!("{}.json", session.name))) {
@@ -1690,6 +1718,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             }
             Ok(())
         }),
+        Some(Commands::Upgrade { version, timeout }) => crate::upgrade::run(version.as_deref(), *timeout).await,
         Some(Commands::Ls) => discover().and_then(|sessions| {
             let listed: Vec<(Session, Vec<Value>)> = sessions.into_iter().map(|s| { let runs = session_runs(&s); (s, runs) }).collect();
             if cli.json {
@@ -1736,8 +1765,14 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             Ok(())
         }),
         Some(Commands::Run(options)) => (|| {
+            // Read before any session is made for it: a bad path or input must
+            // not leave one behind.
+            for input in &options.inputs { anyhow::ensure!(input.contains('='), "input must be NAME=VALUE"); }
+            // The runtime compiles what it is sent, so a program's imports go with it.
+            let program = fs::read_to_string(&options.program)?;
+            let files = crate::topology::imported_files(&options.program, &program)?;
             // No runtime selected: this run gets a session of its own, removed
-            // again after a foreground run ends.
+            // again after a foreground run ends, or once the run cannot go on.
             let (s, owned) = match target(cli) {
                 Ok(s) => {
                     anyhow::ensure!(cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics,
@@ -1752,10 +1787,6 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 Err(error) => return Err(error),
             };
             let ea = ea_selector(cli);
-            for input in &options.inputs { anyhow::ensure!(input.contains('='), "input must be NAME=VALUE"); }
-            // The runtime compiles what it is sent, so a program's imports go with it.
-            let program = fs::read_to_string(&options.program)?;
-            let files = crate::topology::imported_files(&options.program, &program)?;
             // The file name names a program whose `main` does not.
             let filename = options.program.file_name().map(|name| name.to_string_lossy().into_owned());
             // A local kit directory is named for the runtime, whose cwd differs.
@@ -1763,8 +1794,16 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 true => fs::canonicalize(t).map(|p| p.to_string_lossy().into_owned()),
                 false => Ok(t.clone()),
             }).transpose()?;
-            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"timeout_seconds":options.timeout_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
-            let mut run=rpc(&s,json!({"op":"start","ea":ea,"request":body}),Duration::from_secs(120))?;
+            let body=json!({"program":program,"filename":filename,"files":files,"raw_inputs":options.inputs,"replace":options.replace,"retry_seconds":options.retry_seconds,"fast":options.fast,"checkpoint_period":options.checkpoint_period,"keep_workspaces":options.keep_workspaces,"sandbox":options.sandbox,"sandbox_template":template,"no_sandbox":options.no_sandbox});
+            // A session made for a run that was never admitted goes with it.
+            let discard = |error: anyhow::Error| {
+                if owned {
+                    let _ = rpc(&s,json!({"op":"down","force":true}),Duration::from_secs(10));
+                    let _ = wait_stopped(&s, Duration::from_secs(30)).and_then(|s| remove_session(&s));
+                }
+                error
+            };
+            let mut run=rpc(&s,json!({"op":"start","ea":ea,"request":body}),Duration::from_secs(120)).map_err(discard)?;
             if owned { run["session"] = json!(s.name); }
             for note in run["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) { eprintln!("{note}"); }
             // One structured result: the admission record, or with --fg the terminal record.
@@ -1779,8 +1818,9 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                     return Ok(());
                 }
                 let state=rpc(&s,json!({"op":"status","ea":ea,"run":run["run_id"]}),Duration::from_secs(5))?;
-                match state["status"].as_str() {
-                    Some("completed"|"stopped"|"failed"|"paused") => break state,
+                // Any ending, hard_stopped included, not a list that drifts.
+                match serde_json::from_value::<crate::serve::RunStatus>(state["status"].clone()) {
+                    Ok(status) if !status.is_active() => break state,
                     _ => std::thread::sleep(Duration::from_millis(200)),
                 }
             };
@@ -1790,7 +1830,12 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             } else if owned {
                 // A session made for one run goes with it.
                 let _ = rpc(&s,json!({"op":"down","force":false}),Duration::from_secs(10));
-                remove_session(&wait_stopped(&s, Duration::from_secs(30))?)?;
+                let stopped = wait_stopped(&s, Duration::from_secs(30))?;
+                // The daemon publishes "stopped" just before it exits; its
+                // directory goes once it has.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while daemon_running(stopped.pid) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+                remove_session(&stopped)?;
             }
             if state["status"] == "failed" { bail!("topology failed: {}", state["error"]); }
             if cli.json { return print_value(state); }
@@ -1804,7 +1849,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         Some(Commands::MuseApp { listen, public_url }) => target(cli).and_then(|s| crate::muse_app::serve(&s, *listen, public_url.as_deref())),
         Some(Commands::Runs { all_eas }) => target(cli).and_then(|s|rpc(&s,json!({"op":"runs","ea":ea_selector(cli),"all_eas":all_eas}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Status { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"status","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
-        Some(Commands::Stop { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"stop","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
+        Some(Commands::Stop { deployment, hard }) => target(cli).and_then(|s|rpc(&s,json!({"op":if *hard {"hard_stop"} else {"stop"},"ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;

@@ -466,7 +466,7 @@ impl TmuxClient {
     /// Resolve only known launch-time gates, before any protocol prompt is sent.
     /// The launch stamp is cleared permanently once the native TUI is ready;
     /// normal delivery never scans or edits an existing conversation's composer.
-    fn finish_backend_startup(&self, session: &str, timeout: Duration) -> Result<()> {
+    pub(crate) fn finish_backend_startup(&self, session: &str, timeout: Duration) -> Result<()> {
         if self.startup_state(session, SESSION_STARTUP_VAR).as_deref() != Some("1") {
             return Ok(());
         }
@@ -658,6 +658,11 @@ impl TmuxClient {
             .and_then(|name| crate::backend::by_name(&name));
         let pane_pid = self.get_pane_pid(session).ok();
         while start.elapsed() < timeout {
+            // A killed session never becomes ready: a hard stop's teardown
+            // must not leave this waiting out its timeout.
+            if matches!(self.has_session(session), Ok(false)) {
+                return false;
+            }
             // Use plain capture (no ANSI escapes) so multi-word markers like
             // "Claude Code" match even when the TUI styles each word
             // independently (Claude Code inserts a reset between them).
@@ -893,6 +898,43 @@ impl TmuxClient {
             tree.extend(crate::process::process_tree(pid.parse()?));
         }
         Ok(tree)
+    }
+
+    /// The process of every live pane on the server outside session
+    /// `except`: no server is none.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn other_pane_pids(&self, except: &str) -> Result<Vec<u32>> {
+        let output = self
+            .command()
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}|#{pane_dead}|#{pane_pid}",
+            ])
+            .output()
+            .context("Failed to execute tmux - is tmux installed?")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            anyhow::ensure!(
+                stderr.contains("no server running") || stderr.contains("error connecting to"),
+                "tmux list-panes failed: {stderr}"
+            );
+            return Ok(Vec::new());
+        }
+        let mut pids = Vec::new();
+        for pane in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = pane.rsplitn(3, '|');
+            let (Some(pid), Some(dead), Some(session)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                anyhow::bail!("invalid tmux pane identity: {pane}");
+            };
+            if session != except && dead != "1" {
+                pids.push(pid.parse()?);
+            }
+        }
+        Ok(pids)
     }
 
     /// Check if a session exists
@@ -1730,6 +1772,51 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             Duration::from_millis(50),
         );
         assert!(found, "Expected marker not detected in tmux pane");
+    }
+
+    #[test]
+    fn waiting_for_markers_ends_when_the_session_is_killed() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let session = "omar-test-wait-markers-killed";
+        let _ = tmux_command()
+            .args(["kill-session", "-t", session])
+            .output();
+        let _guard = SessionGuard(session.to_string());
+        let ok = tmux_command()
+            .args(["new-session", "-d", "-s", session])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let client = TmuxClient::new("omar-test-");
+        let killer = {
+            let session = session.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = tmux_command()
+                    .args(["kill-session", "-t", &session])
+                    .output();
+            })
+        };
+        let start = Instant::now();
+        let found = client.wait_for_markers(
+            session,
+            &["never painted"],
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+        );
+        killer.join().unwrap();
+        assert!(!found);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waited {:?} on a killed session",
+            start.elapsed()
+        );
     }
 
     /// Regression: on tmux 3.6a (macOS homebrew) `#{pane_activity}` is empty

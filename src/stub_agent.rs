@@ -7,6 +7,10 @@
 //!
 //! Only the thinking is faked. The compiler, VM, scheduler, superdense-time
 //! barrier, invocation server and diagram stream all run for real.
+//!
+//! A prompt with `stub-ignore: N` in it plays a stalled agent: the first N
+//! deliveries of each such invocation go unanswered, counted in the run's
+//! temp directory so a restarted worker carries on the count.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -30,16 +34,37 @@ pub fn run(context_file: &Path) -> Result<()> {
         .topology
         .context("stub agent requires a topology context")?;
 
-    // Backends announce themselves; do the same so pane-readiness checks and a
-    // human watching both see something sensible.
-    println!(
-        "OMAR stub agent ready: {}/{}",
-        topology.team, topology.agent
-    );
-    std::io::stdout().flush().ok();
-
     let spool =
         std::env::var_os("OMAR_EVENT_SPOOL").context("stub agent requires OMAR_EVENT_SPOOL")?;
+    // A worker of a `per` lifetime opens the conversation its attempt names,
+    // and says so beside its spool for the runtime to check. The pid is what
+    // ties the report to this worker, not an earlier one.
+    let conversation = topology
+        .attempt
+        .as_ref()
+        .map(|attempt| &attempt.native_session);
+    if let Some(conversation) = conversation {
+        let file = crate::backend::stub::conversation_file(Path::new(&spool));
+        let record = json!({"pid": std::process::id(), "session_id": conversation});
+        if !crate::backend::spool::write_json_atomically(&file, &record) {
+            bail!("could not record the conversation in {}", file.display());
+        }
+    }
+
+    // Backends announce themselves; do the same so pane-readiness checks and a
+    // human watching both see something sensible.
+    match conversation {
+        Some(conversation) => println!(
+            "OMAR stub agent ready: {}/{} conversation {conversation}",
+            topology.team, topology.agent
+        ),
+        None => println!(
+            "OMAR stub agent ready: {}/{}",
+            topology.team, topology.agent
+        ),
+    }
+    std::io::stdout().flush().ok();
+
     loop {
         for message in crate::backend::spool::drain_spool(Path::new(&spool)) {
             let mut lines = message.lines();
@@ -56,6 +81,14 @@ pub fn run(context_file: &Path) -> Result<()> {
                         fields.insert(key.trim().to_string(), value.trim().to_string());
                     }
                 }
+                if stalls(&message, &fields) {
+                    println!(
+                        "stub agent ignored {}",
+                        fields.get("task_id").map_or("?", String::as_str)
+                    );
+                    std::io::stdout().flush().ok();
+                    break;
+                }
                 if let Err(error) = answer(&topology, &fields) {
                     eprintln!("stub agent could not answer: {error:#}");
                 }
@@ -63,6 +96,28 @@ pub fn run(context_file: &Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Whether to leave this delivery unanswered, as `stub-ignore: N` asks.
+fn stalls(message: &str, fields: &BTreeMap<String, String>) -> bool {
+    let Some(ignore) = message
+        .split("stub-ignore:")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    let (Some(temp), Some(task)) = (std::env::var_os("OMAR_TEMP"), fields.get("task_id")) else {
+        return false;
+    };
+    let counter = Path::new(&temp).join(format!("stub-deliveries-{task}"));
+    let seen = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let _ = std::fs::write(&counter, (seen + 1).to_string());
+    seen < ignore
 }
 
 fn answer(topology: &TopologyMcpContext, fields: &BTreeMap<String, String>) -> Result<()> {
@@ -83,7 +138,16 @@ fn answer(topology: &TopologyMcpContext, fields: &BTreeMap<String, String>) -> R
             }),
         )?;
     }
-    send(topology, json!({"op": "complete", "task_id": task_id}))?;
+    // A refused completion (a failing check) is a cue to keep working: the
+    // writes stand, so completing again is the whole fix a stub can make.
+    let mut refused = 0;
+    while let Err(error) = send(topology, json!({"op": "complete", "task_id": task_id})) {
+        refused += 1;
+        if refused >= 5 || !error.to_string().contains("completion refused") {
+            return Err(error);
+        }
+        println!("stub agent was refused on {task_id}, trying again");
+    }
     println!("stub agent answered {task_id}");
     std::io::stdout().flush().ok();
     Ok(())
@@ -143,10 +207,13 @@ fn send(topology: &TopologyMcpContext, command: Value) -> Result<()> {
         .with_context(|| format!("topology runtime '{}' is unavailable", topology.endpoint))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // The attempt's key, for a scoped worker: the runtime takes its writes
+    // only for the invocation it was started for.
     let request = json!({
         "token": topology.token,
         "team": topology.team,
         "agent": topology.agent,
+        "attempt": topology.attempt.as_ref().map(|attempt| &attempt.key),
         "command": command,
     });
     serde_json::to_writer(&mut stream, &request)?;

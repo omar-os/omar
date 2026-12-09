@@ -55,6 +55,11 @@ impl Backend for Antigravity {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec!["-p", connection::CHECK_PROMPT])
     }
+    // No `fresh_conversation`: agy's system prompt points every new
+    // conversation at earlier ones' transcripts under `brain/`, and its
+    // Knowledge Items and conversation search reach them too, with no switch
+    // for any of it. A new conversation id is not a new context, so omarc
+    // refuses `Antigravity per tag`.
     // No readiness banner is pinned: `agy` is not available in CI or local
     // discovery, so a marker would be an unverified guess.
     /// Antigravity takes no message from outside its protocol, so it runs
@@ -167,6 +172,9 @@ pub(crate) fn ensure_antigravity_mcp_config(context: &McpLaunchContext) -> Optio
         serde_json::json!({
         "command": server_exe.display().to_string(),
         "args": ["mcp-server", "--context-file", context_file.display().to_string()],
+        // agy's per-server `timeoutSeconds` (a day: omar_complete waits on the
+        // task's check, which only within(...) bounds).
+        "timeoutSeconds": super::MCP_TOOL_TIMEOUT_SEC,
         }),
     );
     let config = serde_json::json!({
@@ -402,6 +410,24 @@ mod tests {
         let imports = manifest["imports"].as_array().unwrap();
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0]["name"], "other-plugin");
+    }
+
+    #[test]
+    fn the_omar_plugin_outwaits_a_long_check() {
+        let _env_lock = global_home_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let context = test_mcp_context(dir.path());
+        ensure_antigravity_mcp_config(&context).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                dir.path()
+                    .join(".gemini/config/plugins/omar-ea-0/mcp_config.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["mcpServers"]["omar-ea-0"]["timeoutSeconds"], 86400);
     }
 
     #[test]

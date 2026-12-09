@@ -157,6 +157,12 @@ test("the diagram reflects live reaction state from the run, relayed by serve", 
 
   // Effects written during the run mark their action ports as carrying a value.
   await expect(page.locator(".omar-action.filled")).toHaveCount(2);
+  // Drawn as Lingua Franca draws a logical action: a triangle marked L.
+  const actions = page.locator(".omar-actions .omar-action-group");
+  await expect(actions.locator(".omar-action-kind")).toHaveText(
+    Array(await actions.count()).fill("L"),
+  );
+  expect(await actions.locator("polygon").first().evaluate((node) => node.getAttribute("points")!.split(" ").length)).toBe(3);
 });
 
 test("the run header reports how far behind it is, in readable units", async ({
@@ -190,7 +196,7 @@ test("a reaction's deadline is drawn as a stopwatch on its chevron", async ({
   await expect(page.locator(".omar-reaction")).toHaveCount(3);
 
   // One reaction in the captured topology declares `within(5min)`; the other
-  // two are bounded only by the run and carry nothing.
+  // two have no deadline and carry nothing.
   const deadlines = page.locator(".omar-within");
   await expect(deadlines).toHaveCount(1);
   await expect(deadlines.locator(".omar-within-face")).toBeVisible();
@@ -485,27 +491,60 @@ test("highlighted message text can be quoted into the next message", async ({ pa
   await page.evaluate(() => window.getSelection()!.removeAllRanges());
   await expect(button).toBeHidden();
 
+  const comment = page.getByLabel("Comment on the quote");
+  const quote = page.locator(".composer-quote");
+  // The comment is typed at the passage, not in the composer.
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  const at = (await button.boundingBox())!;
   await button.click();
   await expect(button).toBeHidden();
-  const quote = page.locator(".composer-quote");
-  await expect(quote).toContainText("Which agent should own");
+  await expect(comment).toBeFocused();
+  const box = (await comment.boundingBox())!;
+  expect(Math.abs(box.x + box.width / 2 - (at.x + at.width / 2))).toBeLessThan(40);
+  // Escape drops it without quoting anything.
+  await comment.fill("never mind");
+  await comment.press("Escape");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(0);
+
+  // Enter adds the quote and its comment to the composer, not to the thread.
+  const operators = await page.locator(".message.operator").count();
+  await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(1);
+  await expect(quote.locator("blockquote")).toHaveText("Which agent should own");
+  await expect(quote.locator("p")).toHaveText("Not the reviewer");
+  await expect(page.locator(".message.operator")).toHaveCount(operators);
   await expect(page.getByLabel("Describe a workflow")).toBeFocused();
 
   // Removable before sending.
   await page.getByRole("button", { name: "Remove quote" }).click();
-  await expect(quote).toBeHidden();
+  await expect(quote).toHaveCount(0);
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
   await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+
+  // A second item joins the first rather than replacing it; it may have no comment.
+  await highlight(".message.assistant:not(.progress) .message-body", "the planner or the reviewer");
+  await button.click();
+  await comment.press("Enter");
+  await expect(quote).toHaveCount(2);
+  await expect(quote.nth(1).locator("blockquote")).toHaveText("the planner or the reviewer");
 
   const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("The planner"));
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
-  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\nThe planner");
-  await expect(quote).toBeHidden();
+  expect((await sent).postDataJSON().text).toBe(
+    "> Which agent should own\n\nNot the reviewer\n\n> the planner or the reviewer\n\nThe planner",
+  );
+  await expect(quote).toHaveCount(0);
   const operator = page.locator(".message.operator").last();
-  await expect(operator.locator(".message-quote")).toHaveText("Which agent should own");
-  await expect(operator.locator("p")).toHaveText("The planner");
+  await expect(operator.locator(".message-quote")).toHaveText(["Which agent should own", "the planner or the reviewer"]);
+  await expect(operator.locator(".message-body")).toHaveText(["Not the reviewer", "The planner"]);
 });
 
 test("discarding a design leaves the gate without running anything", async ({
@@ -830,10 +869,9 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   expect(Math.abs(middle - viewport.height / 2)).toBeLessThan(viewport.height / 4);
   await expect(page.locator(".builder-panel")).toHaveClass(/opening/);
 
-  // A compact box, like the one a chat client opens with — a full-width slab
-  // five lines deep asks for an essay. Measured against claude.ai at the same
-  // window size, with room for the larger chat text.
-  expect(opening.width).toBe(500);
+  // A short box — five lines deep asks for an essay — as wide as the
+  // conversation's, so sending the first message does not resize it.
+  expect(opening.width).toBe(720);
   expect(opening.height).toBeLessThan(130);
   await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
 
@@ -847,9 +885,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
   const threaded = (await composer.boundingBox())!;
   expect(threaded.y).toBeGreaterThan(opening.y + 100);
-  // The compact size belongs to the opening screen only; in a thread the box
-  // spans the column, so a reply can be written at length.
-  expect(threaded.width).toBeGreaterThan(opening.width);
+  expect(threaded.width).toBe(opening.width);
 
   // And the thread stays a centred column rather than stretching across the
   // window, which is unreadable at this width.
@@ -902,7 +938,7 @@ test("a run's controls wait while the runtime is offline", async ({ page }) => {
   await actions.getByRole("button", { name: "Pause" }).click();
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(resume).toBeEnabled();
 
   const down = (route: import("@playwright/test").Route) => route.abort("connectionrefused");
@@ -936,14 +972,14 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   // button has to say it was heard.
   await expect(actions.getByRole("button", { name: "Pausing…" })).toBeDisabled();
   // A stop still outranks it, in case the capture never lands.
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
 
   // Parked: the picture stays, labelled paused, and what is left to offer is
   // to continue, or to give the run up (a paused run holds its team).
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
   await expect(resume).toBeVisible();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Pause" })).toHaveCount(0);
 
   // A reload finds the parked run as it was: its diagram server is gone,
@@ -978,7 +1014,7 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   await resume.click();
   // Back to a live run, with its controls beside the open timeline.
   await expect(actions.getByRole("button", { name: "Pause" })).toBeEnabled();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Resume" })).toHaveCount(0);
 });
 
@@ -1154,6 +1190,31 @@ test("the file viewer shows the current run's instances only", async ({ page }) 
   await expect(viewer.getByRole("navigation", { name: "Workspace files" })).toContainText("notes.txt");
 });
 
+test("a run stuck mid-tag can be hard stopped, after a confirmation", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  await deploy(page);
+  const actions = page.getByRole("group", { name: "Run controls" });
+  const hard = actions.getByRole("button", { name: "Hard stop" });
+  await expect(hard).toBeEnabled();
+
+  // Destructive, so it asks; declining leaves the run alone.
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await hard.click();
+  await expect(page.locator(".run-stats")).toContainText("running");
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain("writes are dropped");
+    void dialog.accept();
+  });
+  await hard.click();
+  // An ending the operator asked for, not a failure.
+  await expect(page.locator(".run-stats")).toContainText("hard_stopped", { timeout: 5000 });
+  await expect(page.locator(".connection")).toContainText("finished", { timeout: 5000 });
+  await expect(page.locator(".connection-error")).toHaveCount(0);
+  await expect(hard).toHaveCount(0);
+});
+
 test("a run can be stopped from the panel that shows it", async ({ page }) => {
   // Until now the only way to end a run started from the UI was to leave the
   // UI and type `omar stop` in a terminal.
@@ -1164,12 +1225,12 @@ test("a run can be stopped from the panel that shows it", async ({ page }) => {
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("PROPOSED TOPOLOGY");
   // Stop belongs to the run's timeline, where a stop lands on a tag.
   const actions = page.getByRole("group", { name: "Run controls" });
-  await expect(actions.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
 
   await deploy(page);
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("WORKFLOW TOPOLOGY");
 
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(stop).toBeEnabled();
   await stop.click();
 
@@ -1272,6 +1333,8 @@ test("selecting components names them for the assistant", async ({ page }) => {
   // A design has to exist before there is anything to point at.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1325,6 +1388,8 @@ test("dragging the canvas pans it rather than selecting what is under it", async
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1354,6 +1419,8 @@ test("double clicking a running reaction opens its agent's terminal", async ({
   // Agents only exist once a run is going, so get there first.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1387,6 +1454,8 @@ test("a finished run leaves nothing running and still opens a terminal", async (
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1424,17 +1493,16 @@ test("each instance is drawn as its own container", async ({ page }) => {
   await page.getByLabel("Describe a workflow").fill("go");
   await page.getByLabel("Draft workflow").click();
 
-  // One box per instantiation, each titled with the instance and subtitled
-  // with the team it came from.
+  // One box per instantiation, each titled with the team it came from and
+  // the instance.
   const containers = page.locator(".omar-team");
   await expect(containers).toHaveCount(2);
   // The runtime reports instances in name order; the layout places them by
   // data flow, so compare the set rather than the sequence.
   const names = await page.locator(".omar-team-name").allTextContents();
   expect(names.sort()).toEqual(["checker", "producer"]);
-  const subtitles = await page.locator(".omar-team-kind").allTextContents();
-  expect(subtitles.join(" ")).toMatch(/Producer/);
-  expect(subtitles.join(" ")).toMatch(/Checker/);
+  const classes = await page.locator(".omar-team-class").allTextContents();
+  expect(classes.sort()).toEqual(["CHECKER", "PRODUCER"]);
 
   // Ports read locally: the container already says `producer`, so repeating it
   // on every port is what pushed the labels into the shapes.
@@ -1865,6 +1933,8 @@ test("a chevron names the backend behind its agent", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1890,6 +1960,8 @@ test("a design from a runtime without instances still renders", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1908,6 +1980,8 @@ test("a message with a selection still reads as a paragraph", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1936,6 +2010,8 @@ test("Fit eases the view back rather than cutting to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -2131,37 +2207,69 @@ test("a program wider than the panel still fits in it", async ({ page }) => {
   expect(scene.height).toBeLessThanOrEqual(panel.height + 1);
 });
 
-test("an edge into a reaction actually reaches it", async ({ page }) => {
-  // Reserving the title band on the border moved the ports but not the
-  // children ELK routes to, so edges ran past the chevrons at the ports'
-  // height and the chevrons read as unconnected.
+test("every edge at a task card ends on that card's own triangle", async ({ page }) => {
+  // A card used to have one dot per side and every line converged on its
+  // border near it, so three inputs read as one. Now each trigger and each
+  // effect has its own triangle, and its line has to land on it.
   await showFanIn(page);
+  await expect(page.locator(".omar-card-port").first()).toBeVisible();
 
-  const reactions = await page.locator(".omar-reaction").all();
-  expect(reactions.length).toBeGreaterThan(5);
-  // Shapes are placed by a transform that transitions, so a chevron and the
-  // edges into it can be sampled mid-flight and read as a few pixels apart.
-  // Poll until they agree: the transition is 320ms, and a real regression
-  // never converges.
-  const strays = async () => {
-    const found: string[] = [];
-    for (const reaction of reactions) {
-      const id = await reaction.getAttribute("data-component");
-      const box = (await reaction.boundingBox())!;
-      const edges = page.locator(`[data-id$="${id}"]`);
-      if ((await edges.count()) === 0) found.push(`${id}: no edge`);
-      for (const edge of await edges.all()) {
-        const line = (await edge.boundingBox())!;
-        // The edge has to arrive within the chevron's own band, not above or
-        // below it.
-        const above = line.y + line.height < box.y - 2;
-        const below = line.y > box.y + box.height + 2;
-        if (above || below) found.push(`${id}: edge at ${line.y.toFixed(1)} misses band ${box.y.toFixed(1)}..${(box.y + box.height).toFixed(1)}`);
+  // Shapes are placed by a transform that transitions, so a triangle and its
+  // line can be sampled mid-flight and read as a few pixels apart. Poll until
+  // they agree: the transition is 320ms, and a real regression never converges.
+  const strays = () =>
+    page.evaluate(() => {
+      const screen = (element: SVGGraphicsElement, x: number, y: number) => {
+        const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
+        return { x: point.x, y: point.y };
+      };
+      const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
+      const found: string[] = [];
+      const claimed = new Set<Element>();
+      for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
+        // `trigger::<port>::<task>` arrives at the task's left side;
+        // `effect::<task>::<port>` leaves from its right.
+        const id = path.getAttribute("data-id")!;
+        const trigger = path.classList.contains("trigger");
+        const [, a, b] = id.split("::");
+        const task = trigger ? b : a;
+        const side = trigger ? "in" : "out";
+        const triangle = document.querySelector<SVGPolygonElement>(
+          `.omar-card-port[data-port="card-${side}::${CSS.escape(id)}"]`,
+        );
+        if (!triangle) {
+          found.push(`${id}: no triangle`);
+          continue;
+        }
+        claimed.add(triangle);
+        const card = triangle.closest(".omar-reaction");
+        if (card?.getAttribute("data-component") !== task || !triangle.classList.contains(side)) {
+          found.push(`${id}: triangle is on ${card?.getAttribute("data-component")}, not ${side} of ${task}`);
+          continue;
+        }
+        // The triangle's centre: its back edge is 5 units behind it.
+        const [p, , q] = [...triangle.points];
+        const centre = screen(triangle, p.x + 5, (p.y + q.y) / 2);
+        const length = path.getTotalLength();
+        const raw = path.getPointAtLength(trigger ? length : 0);
+        const end = screen(path, raw.x, raw.y);
+        // Ends are pulled back from the glyph by a few units, along the line.
+        if (Math.abs(centre.y - end.y) > 1.5 || Math.abs(centre.x - end.x) > 11 * scale) {
+          found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)}, triangle at ${centre.x.toFixed(1)},${centre.y.toFixed(1)}`);
+        }
       }
-    }
-    return found;
-  };
+      // And no triangle that no line uses.
+      for (const triangle of document.querySelectorAll(".omar-card-port")) {
+        if (!claimed.has(triangle)) found.push(`${triangle.getAttribute("data-port")}: no line`);
+      }
+      return found;
+    });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
+
+  // One triangle per trigger and per effect: the fan-in's last task reads
+  // several ports, so its card shows several on its left.
+  const triggers = await page.locator(".omar-edge.trigger, .omar-edge.effect").count();
+  await expect(page.locator(".omar-card-port")).toHaveCount(triggers);
 });
 
 test("the timeline projects a program before anything is deployed", async ({
@@ -2300,6 +2408,8 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.locator(".omar-team")).toHaveCount(1);
@@ -2981,7 +3091,8 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await again.click();
   const dialog = page.getByRole("dialog", { name: /Run ReviewFlow again/ });
   await expect(dialog).toContainText("from the beginning");
-  await expect(dialog.getByLabel("Default step timeout")).toHaveValue("3600");
+  // No run-wide step limit: a step's deadline is the workflow's `within`.
+  await expect(dialog.getByLabel("Default step timeout")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(again).toBeFocused();
   const previous = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;
@@ -2989,11 +3100,13 @@ test("failed manual handoffs explain the cause and can restart after reload", as
   await page.reload();
   await expect(feedback).toBeVisible();
   await again.click();
-  await dialog.getByLabel("Default step timeout").selectOption("7200");
+  await expect(dialog.getByLabel("Retry unanswered steps after")).toHaveValue("300");
+  await dialog.getByLabel("Retry unanswered steps after").selectOption("900");
   const admission = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/v1/runs"));
   await dialog.getByRole("button", { name: "Confirm deploy" }).click();
   const body = (await admission).postDataJSON();
-  expect(body.timeout_seconds).toBe(7200);
+  expect(body.timeout_seconds).toBeUndefined();
+  expect(body.retry_seconds).toBe(900);
   expect(body.inputs["flow.request"]).toBe("Review the release plan");
   await expect(feedback).toBeVisible();
   const restarted = (await (await page.request.get(`${fake.url}/v1/runs`)).json()).runs;
@@ -3139,6 +3252,13 @@ test("step configuration validates real source edits and never starts a run", as
   page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/v1/runs")) admissions++; });
   await page.locator(".omar-reaction").first().press("Enter");
   const inspector = page.getByRole("complementary", { name: "Step details" });
+  const editPrompt = inspector.getByRole("button", { name: "Edit prompt", exact: true });
+  await editPrompt.click();
+  await expect(inspector.getByLabel("Step prompt")).toBeFocused();
+  await inspector.getByLabel("Step prompt").fill("Discard this edit");
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(editPrompt).toBeFocused();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue(/Draft a concrete plan/);
   let releaseValidation: (() => void) | undefined;
   await page.route("**/v1/programs/check", async (route) => {
@@ -3146,13 +3266,19 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await inspector.getByLabel("Step execution agent").selectOption("ClaudeCode");
-  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
   await inspector.getByRole("button", { name: "Apply configuration" }).click();
   await expect(page.getByRole("button", { name: "Deploy", exact: true })).toBeDisabled();
   releaseValidation?.();
   await expect(inspector.getByRole("button", { name: "Apply configuration", exact: true })).toBeDisabled();
+  await editPrompt.click();
+  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editPrompt).toBeVisible();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue('Read $(request), then produce a "reviewed" plan.');
-  await inspector.getByRole("button", { name: "Edit prompt & backend in source" }).click();
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await inspector.getByRole("button", { name: "Open source", exact: true }).click();
   const program = page.getByRole("textbox", { name: "OMAR program", exact: true });
   await expect(program).toContainText(/planner\s+: ClaudeCode/);
   await expect(program).toContainText(/\\"reviewed\\"/);
@@ -3163,8 +3289,9 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await page.locator(".omar-reaction").first().press("Enter");
+  await editPrompt.click();
   await inspector.getByLabel("Step prompt").fill("Rejected edit");
-  await inspector.getByRole("button", { name: "Apply configuration" }).click();
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
   await expect(inspector.getByRole("alert")).toContainText("not declared");
   await inspector.getByRole("button", { name: "Add connection", exact: true }).click();
   await inspector.getByLabel("Input connection").selectOption("critique");

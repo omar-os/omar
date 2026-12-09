@@ -832,6 +832,13 @@ h2 {
   letter-spacing: -0.01em;
 }
 
+.omar-team-class {
+  fill: var(--dia-team-kind);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+
 .omar-team-kind {
   fill: var(--dia-team-kind);
   font-size: 0.75rem;
@@ -854,7 +861,8 @@ h2 {
   font-weight: 600;
 }
 
-/* Actions: hollow rhombus, filled once they carry a value. */
+/* Actions: Lingua Franca's triangle with its kind's letter, hollow until it
+   carries a value. */
 .omar-action {
   fill: var(--dia-node);
   stroke: var(--dia-node-line);
@@ -865,6 +873,13 @@ h2 {
 .omar-action.filled {
   fill: #e6dffa;
   stroke: #6b56a4;
+}
+
+.omar-action-kind {
+  fill: var(--dia-label);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  pointer-events: none;
 }
 
 .omar-action-label {
@@ -1799,13 +1814,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   overflow: visible;
 }
 
-/* A home-screen composer is a prompt, not a document editor: full width and
-   five lines tall invites an essay. Claude.ai holds its opening box to roughly
-   500px wide; keep that width with room for two lines at the chat font size.
-   Only the opening screen is affected — inside a conversation the box still
-   spans the thread. */
+/* A home-screen composer is a prompt, not a document editor: five lines tall
+   invites an essay, so it opens two lines tall. It keeps the width of the
+   conversation's composer, so sending the first message does not resize it. */
 .builder-panel.opening .prompt-box {
-  width: min(100% - 32px, 500px);
+  width: min(100% - 32px, 720px);
   margin: 18px auto 0;
 }
 
@@ -1926,11 +1939,48 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   white-space: pre-wrap;
 }
 
-.composer-quote blockquote {
+.composer-quote > div {
   flex: 1;
   min-width: 0;
+}
+
+.composer-quote blockquote {
   max-height: 6em;
   overflow: auto;
+}
+
+.composer-quote p {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 0.9375rem;
+  white-space: pre-wrap;
+}
+
+/* The comment on a quote, typed where the quote is in the thread. */
+.quote-comment {
+  position: fixed;
+  z-index: 40;
+  transform: translate(-50%, calc(-100% - 8px));
+  width: min(320px, calc(100vw - 32px));
+  padding: 6px;
+  border: 1px solid rgba(140, 99, 242, 0.75);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+.quote-comment input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9375rem;
+}
+
+::highlight(quote-pending) {
+  background-color: var(--purple-soft);
 }
 
 .composer-quote button {
@@ -1947,6 +1997,113 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 .message-quote {
   margin: 4px 0 2px;
+}
+
+/* Sent while the assistant was still replying: waits behind that turn. */
+.message-queued {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--purple-soft);
+  color: var(--text-3);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+/* Files dragged over the conversation land here. */
+.prompt-box.dropping {
+  outline: 2px dashed rgba(140, 99, 242, 0.9);
+  outline-offset: 4px;
+  background: var(--purple-soft);
+}
+
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.message-images img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 10px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.composer-attachments li {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.composer-attachments li.uploading img {
+  opacity: 0.4;
+}
+
+.composer-attachments img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.composer-attachments button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 0.75rem;
+  line-height: 18px;
+}
+
+.attach-button {
+  position: relative;
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.attach-button:hover:not([aria-disabled="true"]),
+.attach-button:focus-within {
+  background: var(--purple-soft);
+  color: var(--accent-text);
+}
+
+.attach-button[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Hidden but focusable, so the picker is reachable from the keyboard. */
+.attach-button input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
 }
 
 /* The team panel is a backdrop. Left hit-testable it swallows clicks aimed at

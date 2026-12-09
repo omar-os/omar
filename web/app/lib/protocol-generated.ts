@@ -5,7 +5,7 @@
 // generator exists to make impossible.
 
 /** Every status `omar serve` can report a run in. */
-export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed"] as const;
+export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed", "hard_stopped"] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** How a mutation asked of a run went. `pending` waits for the run to pause. */
@@ -13,7 +13,7 @@ export const MUTATION_STATUSES = ["pending", "applied", "failed"] as const;
 export type MutationStatus = (typeof MUTATION_STATUSES)[number];
 
 /** Where a drawing stands. `ready` is compiled but never run, which is what a proposal's preview is. */
-export const DIAGRAM_STATUSES = ["ready", "running", "completed", "failed", "paused"] as const;
+export const DIAGRAM_STATUSES = ["ready", "running", "completed", "failed", "paused", "hard_stopped"] as const;
 export type DiagramStatus = (typeof DIAGRAM_STATUSES)[number];
 
 /** Where one reaction stands. */
@@ -28,8 +28,12 @@ export type EdgeKind = (typeof EDGE_KINDS)[number];
 export const PORT_KINDS = ["input", "output", "action"] as const;
 export type PortKind = (typeof PORT_KINDS)[number];
 
+/** What an agent's `per` lifetime counts. */
+export const LIFETIME_UNITS = ["task", "tag"] as const;
+export type LifetimeUnit = (typeof LIFETIME_UNITS)[number];
+
 /** What happened, as the event stream names it. */
-export const DIAGRAM_EVENT_KINDS = ["run_started", "tag_advanced", "reaction_started", "reaction_completed", "run_completed", "run_failed", "run_paused", "run_checkpointed", "clock_started", "sandbox_started"] as const;
+export const DIAGRAM_EVENT_KINDS = ["run_started", "tag_advanced", "reaction_started", "reaction_completed", "run_completed", "run_failed", "run_paused", "run_hard_stopped", "run_checkpointed", "clock_started", "check_completed", "agent_attempt", "sandbox_started", "queue_changed"] as const;
 export type DiagramEventKind = (typeof DIAGRAM_EVENT_KINDS)[number];
 
 /** Who spoke. */
@@ -57,11 +61,25 @@ parent: string,
  */
 sandbox?: string, };
 
+export type Lifetime = { unit: LifetimeUnit, count: number, };
+
 export type DiagramAgent = { id: string, name: string, backend: string,
 /**
  * The container it is drawn inside.
  */
-instance: string, };
+instance: string,
+/**
+ * How long its conversation lives, when it says: `per tag`. Absent for
+ * the whole run.
+ */
+lifetime: Lifetime | null,
+/**
+ * A `per` agent's conversation windows, oldest first, each as of its
+ * latest change: `invocations` (each with its `reaction`), `attempt_id`,
+ * `native_session_id`, `outcome`, `cleanup_status` and the rest of the
+ * record the run keeps in `attempts.jsonl`.
+ */
+attempts: Record<string, unknown>[], };
 
 export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string, };
 
@@ -70,6 +88,12 @@ export type DiagramTimer = { id: string, name: string, offset: number,
  * `0` fires once; anything else re-arms forever.
  */
 period: number, last_tag: DiagramTag | null, instance: string, };
+
+export type DiagramCheck = { passed: boolean,
+/**
+ * `None` when the check was killed at the deadline.
+ */
+exit_code: number | null, };
 
 export type DiagramReaction = { id: string, name: string,
 /**
@@ -86,7 +110,11 @@ within: number | null,
  * The task's prompt, for a one-line summary on its card. `None` for a
  * code reaction.
  */
-prompt?: string, };
+prompt?: string,
+/**
+ * The latest completion check run, for a task that has one.
+ */
+check?: DiagramCheck, };
 
 export type DiagramEdge = { id: string, kind: EdgeKind, source: string, target: string,
 /**

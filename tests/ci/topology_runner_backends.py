@@ -26,8 +26,8 @@ PROGRAM = '''team Ping[worker : {backend}] {{
     input request : string
     output result : string
 
-    task worker(request) -> result? within(15s)
-    "Set `result` to pong. Request: $(request)"
+    task worker(request) -> result?
+    "Set `result` to pong. Request: $(request)" within(15s) {{= =}}
 }}
 
 main Runner{backend} {{
@@ -54,7 +54,11 @@ def main():
             program = root / f'Runner{backend}.omar'
             program.write_text(PROGRAM.format(backend=backend))
             server = 'omar-topo-' + root.name.rsplit('-', 1)[-1]
-            env = dict(os.environ, HOME=str(home), OMAR_TMUX_SERVER=server, OMARC_BIN=str(OMARC))
+            # The toolchain stays where it was: the deadline handler is Rust the run builds.
+            toolchain = {name: os.environ.get(name, str(Path.home() / folder))
+                         for name, folder in (('CARGO_HOME', '.cargo'), ('RUSTUP_HOME', '.rustup'))}
+            env = dict(os.environ, HOME=str(home), OMAR_TMUX_SERVER=server, OMARC_BIN=str(OMARC),
+                       **toolchain)
             started = time.monotonic()
             try:
                 run = subprocess.run(

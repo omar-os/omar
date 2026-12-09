@@ -173,6 +173,8 @@ fn update_as_install(instruction: &Instruction) -> Option<(String, Instruction)>
             body,
             instance,
             within,
+            deadline_handler,
+            check,
             title,
             description,
         } => Some((
@@ -187,6 +189,8 @@ fn update_as_install(instruction: &Instruction) -> Option<(String, Instruction)>
                 body,
                 instance,
                 within,
+                deadline_handler,
+                check,
                 title,
                 description,
             },
@@ -357,7 +361,15 @@ pub fn apply(omar_dir: &Path, ea_id: u32, to: &Bytecode, source: &Path) -> Resul
             "state variable '{name}' has no value after the mutation"
         );
     }
-    let (workspaces, created) = carry_workspaces(omar_dir, ea_id, &manifest, &plan, &to_state)?;
+    let (workspaces, created) = carry_workspaces(
+        omar_dir,
+        ea_id,
+        &manifest,
+        &plan,
+        &to_state,
+        &runtime_dir,
+        record.sandbox_template.is_some(),
+    )?;
     let result = (|| -> Result<String> {
         let (existing, _) = store.list()?;
         let new = checkpoint::Manifest {
@@ -415,12 +427,16 @@ pub fn apply(omar_dir: &Path, ea_id: u32, to: &Bytecode, source: &Path) -> Resul
 /// The resume point's files for every instance the new program keeps, and a
 /// new, empty workspace for each it adds or replaces. A removed instance's
 /// workspace is left as it is, still reachable from the checkpoints before.
+/// A new workspace gets its team's `setup`, as a fresh run's would.
+#[allow(clippy::too_many_arguments)]
 fn carry_workspaces(
     omar_dir: &Path,
     ea_id: u32,
     manifest: &checkpoint::Manifest,
     plan: &Bytecode,
     to: &VmState,
+    runtime_dir: &Path,
+    sandboxed: bool,
 ) -> Result<(
     BTreeMap<String, checkpoint::ArtifactRef>,
     Vec<crate::workspace::Workspace>,
@@ -432,6 +448,18 @@ fn carry_workspaces(
             _ => None,
         })
         .collect();
+    // Refuse the whole mutation before creating a workspace or running setup.
+    if sandboxed {
+        for (name, instance) in &to.instances {
+            if instance.setup.is_some()
+                && (declared.contains(name.as_str()) || !manifest.workspaces.contains_key(name))
+            {
+                anyhow::bail!(
+                    "instance '{name}' has a `setup`, which does not run in a sandbox mutation yet"
+                );
+            }
+        }
+    }
     let mut artifacts = BTreeMap::new();
     let mut created = Vec::new();
     let result = (|| -> Result<()> {
@@ -451,11 +479,26 @@ fn carry_workspaces(
             )
             .with_context(|| format!("create a workspace for instance '{instance}'"))?;
             created.push(workspace.clone());
-            let snapshot = workspace
-                .snapshots(omar_dir)?
-                .into_iter()
-                .next()
-                .context("a new workspace has no initial snapshot")?;
+            let setup = to.instances.get(&instance).and_then(|i| i.setup.as_ref());
+            if let Some(command) = setup {
+                crate::setup::run(
+                    &instance,
+                    command,
+                    &workspace.worktree(omar_dir),
+                    &workspace.temp(omar_dir),
+                    &runtime_dir.join("setup"),
+                )?;
+            }
+            // What setup wrote is part of the files a resume restores.
+            let snapshot = if setup.is_some() {
+                workspace.snapshot(omar_dir, "setup")?
+            } else {
+                workspace
+                    .snapshots(omar_dir)?
+                    .into_iter()
+                    .next()
+                    .context("a new workspace has no initial snapshot")?
+            };
             artifacts.insert(
                 instance,
                 checkpoint::ArtifactRef {
@@ -479,6 +522,75 @@ fn carry_workspaces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_mutations_refuse_new_or_replaced_setups_before_creating_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = topology::verify(&relay(2, "go", vec![])).unwrap();
+        state.instances.get_mut("n2").unwrap().setup = Some("echo ran".into());
+        let mut manifest: checkpoint::Manifest = serde_json::from_value(json!({
+            "version": 1, "id": "test", "sequence": 1, "deployment_id": "test",
+            "team": "Relay", "ea_id": 0, "created_at": 0, "trigger": "pause",
+            "policy": {"period_secs": 0}, "pace": "fast", "program_sha256": "",
+            "state_sha256": "", "elapsed_ns": 0, "workspaces": {}, "agents": {}
+        }))
+        .unwrap();
+        let replacement = plan(replace_n2());
+        for replacing in [false, true] {
+            if replacing {
+                manifest.workspaces.insert(
+                    "n2".into(),
+                    checkpoint::ArtifactRef {
+                        workspace_id: "kept".into(),
+                        snapshot_id: "kept".into(),
+                        commit: "kept".into(),
+                    },
+                );
+            }
+            let error = carry_workspaces(
+                dir.path(),
+                0,
+                &manifest,
+                &replacement,
+                &state,
+                &dir.path().join("runtime"),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                error,
+                "instance 'n2' has a `setup`, which does not run in a sandbox mutation yet"
+            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+        // A retained instance's setup is not rerun and does not block mutation.
+        let kept = plan(vec![]);
+        carry_workspaces(
+            dir.path(),
+            0,
+            &manifest,
+            &kept,
+            &state,
+            &dir.path().join("runtime"),
+            true,
+        )
+        .unwrap();
+        // Host mutations still seed new workspaces.
+        let (artifacts, created) = carry_workspaces(
+            dir.path(),
+            0,
+            &manifest,
+            &replacement,
+            &state,
+            &dir.path().join("runtime"),
+            false,
+        )
+        .unwrap();
+        assert!(artifacts.contains_key("n2"));
+        assert_eq!(created.len(), 2);
+        assert!(dir.path().join("runtime/setup/n2.json").exists());
+    }
 
     /// Two `Node` instances in a relay: what `main { n1 = Node(1) n2 =
     /// Node(2) n1.out -> n2.token }` compiles to, less what these tests do
@@ -508,6 +620,61 @@ mod tests {
                 .unwrap();
         topology::verify(&bytecode).unwrap();
         bytecode
+    }
+
+    /// A lifetime change is a different agent: the plan must kill it and
+    /// spawn it again, so no conversation outlives the lifetime that made it.
+    #[test]
+    fn a_lifetime_change_replaces_the_agent() {
+        let agent = |lifetime: Option<Value>| {
+            let mut agent = json!({"op":"spawn_agent","name":"coder","backend":"Claude"});
+            if let Some(lifetime) = lifetime {
+                agent["lifetime"] = lifetime;
+            }
+            agent
+        };
+        let per_tag = || Some(json!({"unit":"tag","count":1}));
+        let per_two_tags = || Some(json!({"unit":"tag","count":2}));
+        let program = |version: u32, lifetime| -> Bytecode {
+            let bytecode =
+                serde_json::from_value(json!({"version":version,"team":"Relay","instructions":[
+                    {"op":"begin_plan","team":"Relay"}, agent(lifetime), {"op":"commit_plan"}
+                ]}))
+                .unwrap();
+            topology::verify(&bytecode).unwrap();
+            bytecode
+        };
+        let from = program(1, None);
+        let to = program(2, per_tag());
+        check(
+            &from,
+            &plan(vec![
+                json!({"op":"kill_agent","name":"coder"}),
+                agent(per_tag()),
+            ]),
+            &to,
+        )
+        .unwrap();
+        let error = check(&from, &plan(vec![]), &to).unwrap_err().to_string();
+        assert!(error.contains("agent 'coder'"), "{error}");
+        // Changing the count is as much a replacement as adding one.
+        let more = program(2, per_two_tags());
+        check(
+            &to,
+            &plan(vec![
+                json!({"op":"kill_agent","name":"coder"}),
+                agent(per_two_tags()),
+            ]),
+            &more,
+        )
+        .unwrap();
+        assert!(check(&to, &plan(vec![]), &more).is_err());
+        check(
+            &to,
+            &plan(vec![json!({"op":"kill_agent","name":"coder"}), agent(None)]),
+            &from,
+        )
+        .unwrap();
     }
 
     /// A plan as the compiler writes one: `begin_mutation`, the changes,

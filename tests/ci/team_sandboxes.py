@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,16 @@ def main():
             path.mkdir()
         (source / "seed.txt").write_text("stays in the operator's directory")
         calls = root / "calls.jsonl"
+        launches = root / "launches.jsonl"
+        real_tmux = shutil.which("tmux")
+        assert real_tmux, "tmux is required"
+        tmux = shims / "tmux"
+        tmux.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "if 'new-session' in args:\n"
+                        f"    with open({str(launches)!r}, 'a') as f: f.write(json.dumps(args)+'\\n')\n"
+                        f"os.execv({real_tmux!r}, [{real_tmux!r}, *args])\n")
+        tmux.chmod(0o700)
         toggles = root / "toggles.json"
         sbx = root / "sbx"
         sbx.write_text("""#!/usr/bin/env python3
@@ -115,6 +126,9 @@ else: sys.exit(2)
         instructions = [{"op": "begin_plan", "team": "SandboxTeams"}]
         for instance, parent in [("a", ""), ("a.child", "a"), ("b", "")]:
             instructions.append(dict(op="declare_instance", name=instance, team="Writer", parent=parent))
+            if instance == "b":
+                # A sandboxed team's setup runs in its VM, before its agents.
+                instructions[-1]["setup"] = 'echo "$HOME" > setup-home'
             for kind, name, ty in [("input", "tick", "int"), ("output", "out", "string")]:
                 instructions.append(dict(op="define_port", instance=instance, kind=kind,
                                          name=instance+"."+name, type=ty))
@@ -127,9 +141,11 @@ else: sys.exit(2)
             instructions.append(dict(op="install_reaction", instance=instance, id=instance+".read",
                 agent="", triggers=[instance+".tick"], effects=[instance+".out"], contract=instance+".out", prompt="",
                 body='assert_eq!(std::fs::read_to_string("artifact").unwrap(), "first"); std::fs::write("artifact", "second").unwrap(); out = Some("second".to_string());'))
+            # Its completion check runs in the VM; refuses once, then accepts.
             instructions.append(dict(op="install_reaction", instance=instance, id=instance+".agent",
                 agent=instance+".second", triggers=[instance+".tick"], effects=[instance+".out"],
-                contract=instance+".out", prompt="Return a string."))
+                contract=instance+".out", prompt="Return a string.",
+                check="test -e checked || { touch checked; echo 'not yet' >&2; exit 1; }"))
         # A parent can react to a child's output without receiving child-private
         # definitions. Its worker still needs the referenced port's type.
         instructions.append(dict(op="define_port", instance="a", kind="output", name="a.observed", type="string"))
@@ -177,10 +193,29 @@ total = Some(self.count);
                  {"op": "declare_instance", "name": "c", "team": "Writer", "parent": ""},
                  {"op": "spawn_agent", "instance": "c", "name": "c.agent", "backend": "codex"},
                  {"op": "commit_plan"}]
+        web_check = [
+            {"op": "begin_plan", "team": "SandboxWebCheck"},
+            {"op": "spawn_agent", "name": "panel", "backend": "Web"},
+            {"op": "define_port", "kind": "input", "name": "topic", "type": "string"},
+            {"op": "define_port", "kind": "output", "name": "answer", "type": "string"},
+            {"op": "install_reaction", "id": "panel.answer", "agent": "panel",
+             "triggers": ["topic"], "effects": ["answer"], "contract": "answer",
+             "prompt": "Answer the topic.", "check": "true"},
+            {"op": "commit_plan"},
+        ]
         for name, team, plan in [("program", "SandboxTeams", instructions), ("ticker", "SandboxTicker", ticker),
-                                 ("claude", "SandboxClaude", claude), ("codex", "SandboxCodex", codex)]:
+                                 ("claude", "SandboxClaude", claude), ("codex", "SandboxCodex", codex),
+                                 ("web_check", "SandboxWebCheck", web_check)]:
             (root / (name + ".json")).write_text(json.dumps(dict(version=1, team=team, instructions=plan)))
             (source / (name + ".omar")).write_text("// Compiler-fixture input\n")
+        # A `per` agent's windows are run by the host: refused in a sandbox.
+        scoped = [{"op": "begin_plan", "team": "SandboxScoped"},
+                  {"op": "declare_instance", "name": "s", "team": "Writer", "parent": ""},
+                  {"op": "spawn_agent", "instance": "s", "name": "s.agent", "backend": "stub",
+                   "lifetime": {"unit": "tag", "count": 1}},
+                  {"op": "commit_plan"}]
+        (root / "scoped.json").write_text(json.dumps(dict(version=2, team="SandboxScoped", instructions=scoped)))
+        (source / "scoped.omar").write_text("// Compiler-fixture input\n")
         program, ticker_program = source / "program.omar", source / "ticker.omar"
         compiler = shims / "omarc"
         # omarc [options] <input> <output>: copy the bytecode named after the input.
@@ -254,6 +289,9 @@ total = Some(self.count);
                 assert not (mounts[0]/"seed.txt").exists()
                 assert not any("workspace-history" in a for a in create)
             assert not (source/"artifact").exists()
+            homes = [(Path(c[-2])/"setup-home", boxes/c[c.index("--name")+1]) for c in creates]
+            homes = [(f.read_text().strip(), str(box)) for f, box in homes if f.exists()]
+            assert len(homes) == 1 and homes[0][0] == homes[0][1], homes
             binary = hashlib.sha256(BIN.read_bytes()).hexdigest()
             for create in creates:
                 assert (boxes/create[create.index("--name")+1]/"worker-sha").read_text() == binary
@@ -261,10 +299,42 @@ total = Some(self.count);
             assert first["sessions"] == {} and first["sessions_cleaned"]
             assert first["sandbox_template"] == TEMPLATE
             assert set(first["sandboxes"]) == {"a", "a.child", "b"}
+            # Check runs made in the VMs reach the host's check log.
+            checks = [json.loads(line) for line in (record_path("SandboxTeams").parent/"checks.jsonl").read_text().splitlines()]
+            for instance in ("a", "a.child", "b"):
+                runs = [c for c in checks if c["reaction"] == instance+".agent"]
+                assert [c["outcome"] for c in runs] == ["failed", "passed"], checks
+                assert "not yet" in runs[0]["output"], runs
             for ws in first["workspaces"].values():
                 assert len(list((state_root/"workspace-history"/ws/"snapshots").glob("*.json"))) == 2
             # No host compilation of untrusted reaction bodies.
             assert not list(state_root.rglob("src-gen/**/main.rs"))
+            # A later VM's failing setup must reach the host with the same
+            # diagnostic as a host setup, before ANY VM launches an agent.
+            fixture = root / "program.json"
+            original = fixture.read_text()
+            failing = json.loads(original)
+            for instruction in failing["instructions"]:
+                if instruction.get("op") == "declare_instance":
+                    instruction["setup"] = ("echo sandbox-setup-tail >&2; exit 7"
+                                            if instruction["name"] == "b" else "echo ready > setup-ready")
+            fixture.write_text(json.dumps(failing))
+            launches.write_text("")
+            refused = omar(*args, "--replace")
+            fixture.write_text(original)
+            assert refused.returncode != 0, refused
+            said = refused.stdout + refused.stderr
+            assert "setup for instance 'b' exited 7" in said and "sandbox-setup-tail" in said, said
+            assert "sandbox control stream closed or truncated" not in said, said
+            assert launches.read_text() == "", "an agent launched before every sandbox setup succeeded"
+            failed_setup = record()
+            assert failed_setup["error"] == "setup for instance 'b' exited 7: echo sandbox-setup-tail >&2; exit 7\nsandbox-setup-tail", failed_setup
+            assert failed_setup["state"] == "FAILED" and failed_setup["sessions_cleaned"], failed_setup
+            before = len(entries())
+            refused = omar("run", str(source/"scoped.omar"), "--sandbox-template", TEMPLATE, "--fast", "--fg")
+            said = refused.stdout + refused.stderr
+            assert refused.returncode != 0 and "`per` lifetime, which does not run in a sandbox yet" in said, refused
+            assert not [e for e in entries(before) if e[0] == "create"], entries(before)
             # Cleanup failure blocks final and manual snapshots.
             fault(FAIL_STOP=1)
             omar(*args, "--replace")
@@ -301,6 +371,12 @@ total = Some(self.count);
             fault()
             assert refused.returncode != 0, refused
             assert record()["sessions_cleaned"], record()
+            # Web checks must never fall back to running on the host.
+            before = len(entries())
+            refused = omar("run", str(source / "web_check.omar"), "--sandbox-template", TEMPLATE, "--input", "topic=go", "--fg")
+            assert refused.returncode != 0, refused
+            assert "task 'panel.answer' has a `check` on a Web agent, which does not run in a sandbox yet; run with --no-sandbox" in refused.stdout + refused.stderr, refused
+            assert not [e for e in entries(before) if e[0] == "create"], entries(before)
             # Invalid pin fails before another create.
             before = calls.read_text()
             refused = omar("run", str(program), "--sandbox-template", "test:latest", "--fg")

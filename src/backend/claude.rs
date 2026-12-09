@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{connection, Connection, Login};
-use super::{delivery_failed, NotReady, PaneSetup, Target, WRITE_TIMEOUT};
+use super::{delivery_failed, NotReady, PaneSetup, Target, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use super::{detect, detect_token, Backend, Kind, Launch};
 use crate::manager::{
     actor_file, backend_native_disallowed_tools_csv, materialize_mcp_context_file, mcp_ea_dir,
@@ -38,8 +38,25 @@ impl Backend for Claude {
                 return None;
             }
             let lines: Vec<_> = screen.lines().map(str::trim).collect();
-            let yes = lines.iter().position(|line| line.ends_with(yes))?;
-            let no = lines.iter().position(|line| line.ends_with("No, exit"))?;
+            // An option's label, without its selection marker or "1." number.
+            // Matched by prefix, so a known label with words added after it
+            // still matches. Known wordings:
+            // - "Yes, I trust this folder": the versions this gate was first
+            //   written against (#270).
+            // - "Yes, I trust this folder and its repository": v2.1.334.
+            let label = |line: &str| {
+                let line = line.trim_start_matches(['❯', '›', '>']).trim_start();
+                let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                match unnumbered.strip_prefix('.') {
+                    Some(rest) if unnumbered.len() < line.len() => rest.trim_start(),
+                    _ => line,
+                }
+                .to_owned()
+            };
+            let yes = lines.iter().position(|line| label(line).starts_with(yes))?;
+            let no = lines
+                .iter()
+                .position(|line| label(line).starts_with("No, exit"))?;
             let selected = |line: &str| line.starts_with(['❯', '›', '>']);
             if selected(lines[yes]) {
                 Some(&["Enter"])
@@ -128,8 +145,27 @@ impl Backend for Claude {
             .all(|marker| screen.contains(marker))
             || resolve_peer(pane_pid).is_some()
     }
+    /// `--session-id` names the conversation a launch opens, and Claude Code
+    /// refuses one it already has, so a new id is a new conversation. Auto
+    /// memory would hand it what an earlier one saved, so an attempt runs
+    /// with it off.
+    fn fresh_conversation(&self) -> bool {
+        true
+    }
     fn launch_command(&self, launch: &Launch<'_>) -> String {
         let base_command = with_coordination_hooks(launch.base_command, launch.context);
+        let attempt = launch
+            .context
+            .topology
+            .as_ref()
+            .and_then(|topology| topology.attempt.as_ref());
+        let base_command = match attempt {
+            Some(attempt) => format!(
+                "{base_command} --session-id {}",
+                shell_single_quote(&attempt.native_session)
+            ),
+            None => base_command,
+        };
         let command = match materialize_claude_mcp_config(launch.context) {
             Some(mcp_config) => format!(
                 "{} --append-system-prompt \"{}\" --mcp-config {} --disallowedTools {}",
@@ -154,7 +190,25 @@ impl Backend for Claude {
         } else {
             ""
         };
-        format!("{skip_history}{command}")
+        // Auto memory (with the team and subagent memory it gates) lives
+        // outside the workspace and outlives the run, and org memory stores
+        // are shared by every conversation that syncs them: either would
+        // carry one attempt's notes into the next. Env vars, since Claude
+        // keeps only the last `--settings`, which the hooks may use.
+        let no_memory = if attempt.is_some() {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_ORG_MEMORY=1 "
+        } else {
+            ""
+        };
+        // A prompt suggestion is one more model request after every turn,
+        // for a hint that no one reads in a worker's terminal.
+        let no_suggestions =
+            if launch.context.agent_name.is_some() || launch.context.topology.is_some() {
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "
+            } else {
+                ""
+            };
+        format!("{no_memory}{skip_history}{no_suggestions}{command}")
     }
     /// The prompt goes in by file, so it never touches argv and is unbounded;
     /// the placeholders are resolved on disk since nothing pipes it through
@@ -310,12 +364,14 @@ fn omar_agent_flag(context: &McpLaunchContext) -> Option<String> {
 /// Keep caller-supplied settings intact. The durable scheduler and MCP
 /// projections still supervise sessions whose custom settings own their hooks.
 pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext) -> String {
-    if context.topology.is_some()
-        || command
-            .split_whitespace()
-            .any(|t| t == "--settings" || t.starts_with("--settings="))
+    if command
+        .split_whitespace()
+        .any(|t| t == "--settings" || t.starts_with("--settings="))
     {
         return command.to_owned();
+    }
+    if context.topology.is_some() {
+        return with_completion_hook(command);
     }
     let Some(context_file) = materialize_mcp_context_file(context) else {
         return command.to_owned();
@@ -340,6 +396,27 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     )
 }
 
+/// A topology agent's task is over once OMAR accepts its completion, so its
+/// turn ends there. Left to run on, the model is called once more, to write a
+/// closing line nobody reads. Claude Code runs PostToolUse only after a call
+/// that succeeded: a refused completion leaves the turn open to correct it.
+fn with_completion_hook(command: &str) -> String {
+    let Some(exe) = omar_server_exe() else {
+        return command.to_owned();
+    };
+    let end = format!(
+        "{} claude-hook task-complete",
+        shell_single_quote(&exe.display().to_string())
+    );
+    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
+    }});
+    format!(
+        "{command} --settings {}",
+        shell_single_quote(&settings.to_string())
+    )
+}
+
 pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Option<PathBuf> {
     let server_exe = omar_server_exe()?;
     let context_file = materialize_mcp_context_file(context)?;
@@ -349,6 +426,9 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 "type": "stdio",
                 "command": server_exe,
                 "args": ["mcp-server", "--context-file", context_file],
+                // Per-server tool-call timeout in ms; overrides
+                // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
+                "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
             }
         }
     });
@@ -604,6 +684,20 @@ mod tests {
                 vec!["Enter"],
             ),
             ("  No, exit\n  Yes, I trust this folder", vec![]),
+            (
+                "❯ No, exit\n  Yes, I trust this folder and its repository",
+                vec!["Down"],
+            ),
+            (
+                "  No, exit\n❯ Yes, I trust this folder and its repository",
+                vec!["Enter"],
+            ),
+            (
+                "› 2. Yes, I trust this folder and its repository\n  1. No, exit",
+                vec!["Enter"],
+            ),
+            // Prose naming the option is not the option.
+            ("Pick Yes, I trust this folder to go on\n❯ No, exit", vec![]),
         ] {
             let screen = format!("Accessing workspace:\n/tmp/team/worktree\n{options}\nEnter to confirm · Esc to cancel");
             assert_eq!(super::Claude.startup_gate(&screen).unwrap().keys, expected);
@@ -651,6 +745,18 @@ mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
+    /// omar_complete waits on a task's check; Claude's per-server timeout
+    /// (ms) must outlast it, whatever MCP_TOOL_TIMEOUT the operator set.
+    #[test]
+    fn the_omar_server_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::manager::tests::test_mcp_context(dir.path());
+        let path = materialize_claude_mcp_config(&context).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["omar"]["timeout"], 86_400_000);
+    }
+
     #[test]
     fn only_the_ea_runs_workflows_and_routes_agents_to_a_held_omar_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -697,7 +803,9 @@ mod tests {
         let worker = launch(&context);
         assert!(denied(&worker).contains("Workflow"), "{worker}");
         assert!(!worker.contains("--agents"));
-        assert!(worker.starts_with("CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 claude"));
+        assert!(worker.starts_with(
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude"
+        ));
         context.agent_name = None;
         assert!(launch(&context).starts_with("claude"));
     }
@@ -753,6 +861,55 @@ mod tests {
         }
     }
 
+    /// A worker of a `per` lifetime opens the conversation its attempt names;
+    /// every other worker opens one of Claude's choosing, as before.
+    #[test]
+    fn an_attempt_names_the_conversation_its_worker_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = test_mcp_context(dir.path());
+        let topology = TopologyMcpContext {
+            team: "Scoped".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            attempt: None,
+        };
+        context.topology = Some(topology.clone());
+        let launch = |context: &McpLaunchContext| {
+            Claude.launch_command(&Launch {
+                base_command: "claude --dangerously-skip-permissions",
+                prompt_file: Path::new("/tmp/system.md"),
+                substitutions: &[],
+                shell_expr: "$(cat '/tmp/system.md')",
+                context,
+            })
+        };
+        assert!(!launch(&context).contains("--session-id"));
+        assert!(launch(&context).contains("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "));
+        assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
+        assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_ORG_MEMORY"));
+        context.topology = Some(TopologyMcpContext {
+            attempt: Some(crate::manager::TopologyAttempt {
+                id: "attempt".into(),
+                key: "key".into(),
+                native_session: "11111111-1111-4111-8111-111111111111".into(),
+            }),
+            ..topology
+        });
+        let line = launch(&context);
+        assert!(line.contains("--session-id '11111111-1111-4111-8111-111111111111'"));
+        assert!(
+            line.starts_with("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_ORG_MEMORY=1 "),
+            "an attempt must not read an earlier one's memory: {line}"
+        );
+        assert!(!line.contains("--resume"));
+        assert!(Claude.fresh_conversation());
+        assert_eq!(
+            super::super::fresh_conversation_backends(),
+            ["claude", "codex", "opencode", "pi", "jev", "stub"]
+        );
+    }
+
     #[test]
     fn coordination_hooks_preserve_explicit_settings_and_skip_topology() {
         let dir = tempfile::tempdir().unwrap();
@@ -769,8 +926,21 @@ mod tests {
             agent: "a".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            attempt: None,
         });
-        assert_eq!(with_coordination_hooks("claude", &topology), "claude");
+        assert_eq!(with_coordination_hooks(custom, &topology), custom);
+        let task = with_coordination_hooks("claude", &topology);
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            assert!(!task.contains(event), "{task}");
+        }
+        // What a topology agent gets instead ends its turn at an accepted completion.
+        assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
+        assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
+        assert!(
+            task.contains(r#""matcher":"mcp__omar__omar_complete""#),
+            "{task}"
+        );
+        assert!(task.contains("claude-hook task-complete"), "{task}");
     }
 
     #[test]

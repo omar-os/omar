@@ -33,6 +33,33 @@ pub(crate) mod stub;
 /// reading. A timeout reports failure; it never enables terminal-input delivery.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a backend's MCP client waits on one omar tool call, seconds (a
+/// day: never the binding bound). `omar_complete` runs the task's check, so
+/// only the task's within(...) or the run timeout may cut it short.
+pub(crate) const MCP_TOOL_TIMEOUT_SEC: u32 = 86400;
+
+/// How a window's conversation is shown to be new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    /// The launch opens the attempt's `native_session` id, and the worker
+    /// must report exactly that one.
+    Chosen,
+    /// The backend mints the id. The runtime takes it only when it is
+    /// non-empty, no earlier attempt of the deployment reported it, and
+    /// [`Backend::prove_fresh`] holds.
+    Reported,
+}
+
+impl Freshness {
+    /// As `attempts.jsonl` records it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Freshness::Chosen => "chosen",
+            Freshness::Reported => "reported",
+        }
+    }
+}
+
 /// A retryable pre-send condition: nothing has been sent, and the caller may
 /// try again once the backend has come up.
 #[derive(Debug)]
@@ -221,8 +248,25 @@ pub struct TopologyInvocation<'a> {
     pub effects: &'a BTreeMap<String, String>,
     pub triggers: &'a BTreeMap<String, Value>,
     pub instructions: &'a str,
-    pub timeout: Duration,
+    /// The program's `within`. A backend that runs past it answers
+    /// `DeadlineExpired`, and the program's handler or contract decides.
+    pub deadline: Option<Duration>,
+    /// Set by an operator's hard stop: the request is abandoned, and what
+    /// the backend started for it is killed.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
+
+/// A topology-only backend's answer when the invocation's `within` passed:
+/// what that means is the program's to decide, not the backend's.
+#[derive(Debug)]
+pub struct DeadlineExpired;
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the invocation's deadline passed")
+    }
+}
+impl std::error::Error for DeadlineExpired {}
 
 pub trait Backend: Send + Sync {
     /// This backend evaluates topology prompts directly and cannot run a chat assistant.
@@ -382,6 +426,45 @@ pub trait Backend: Send + Sync {
     /// before its pane is killed. Errors are ignored.
     fn forget(&self, _target: &Target<'_>) {}
 
+    /// Whether this backend can run an agent with a `per` lifetime: a launch whose
+    /// topology context names an attempt opens a new native conversation,
+    /// holding nothing from an earlier one, and `conversation_id` reports it
+    /// once it is open. That report is what the runtime checks before it
+    /// delivers anything, so a backend that cannot make it must say no here.
+    /// A `topology_only` backend starts no worker and has no conversation; it
+    /// may say yes only if no `invoke_topology` call carries anything from an
+    /// earlier one.
+    /// omarc's copy of this, `lang/Omar/Backends.lean`, is generated from it.
+    fn fresh_conversation(&self) -> bool {
+        false
+    }
+
+    /// A new attempt's `native_session`: the id its launch is told to open,
+    /// in whatever form the backend takes one.
+    fn new_conversation_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    /// How the runtime checks the conversation an attempt reports, when
+    /// `fresh_conversation` is true. The default is the strict form: a
+    /// backend that mints its own id fails it, closed, until it says so.
+    fn freshness(&self) -> Freshness {
+        Freshness::Chosen
+    }
+
+    /// Any proof beyond the id itself that the conversation `id`, which the
+    /// worker in `target` reported, is new: checked after the id passes, and
+    /// before anything is delivered. `since` is when the attempt began, before
+    /// its worker was launched. An error refuses the attempt.
+    fn prove_fresh(
+        &self,
+        _target: &Target<'_>,
+        _id: &str,
+        _since: std::time::SystemTime,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// An executive assistant's launch line, when it differs from a worker's.
     /// `prompt_file` holds the prompt with its placeholders intact and
     /// `prompt` is the same text with them resolved; a backend that takes the
@@ -502,6 +585,14 @@ pub const ASSISTANT: [Kind; 6] = [
     Kind::Pi,
     Kind::Antigravity,
 ];
+
+/// The backends an agent with a `per` lifetime may name, as an error lists them.
+pub fn fresh_conversation_backends() -> Vec<&'static str> {
+    ALL.iter()
+        .filter(|backend| backend.fresh_conversation())
+        .map(|backend| backend.kind().name())
+        .collect()
+}
 
 pub fn of(kind: Kind) -> &'static dyn Backend {
     ALL.into_iter()
@@ -673,6 +764,54 @@ pub fn command_name(command: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `lang/Omar/Backends.lean` as it should be: omarc's copy of which
+    /// backends may run an agent with a `per` lifetime. Committed, not built:
+    /// `lake build` must not need cargo.
+    fn lean_backends() -> String {
+        let rows: Vec<String> = ALL
+            .iter()
+            .filter(|backend| backend.fresh_conversation())
+            .map(|backend| {
+                let aliases: Vec<String> =
+                    backend.aliases().iter().map(|a| format!("{a:?}")).collect();
+                format!("  #[{}]", aliases.join(", "))
+            })
+            .collect();
+        format!(
+            "-- Generated from src/backend/mod.rs; do not edit. Regenerate with\n\
+             --     UPDATE_BACKENDS=1 cargo test --bin omar the_lean_backends_are_current\n\
+             \n\
+             namespace Omar.Backends\n\
+             \n\
+             /-- The backends an agent with a `per` lifetime may name, each by its aliases,\n    \
+             its name first: those whose `fresh_conversation` is true. -/\n\
+             def freshConversation : Array (Array String) := #[\n{}\n]\n\
+             \n\
+             end Omar.Backends\n",
+            rows.join(",\n")
+        )
+    }
+
+    /// The checked-in table is what the backends say, so omarc refuses
+    /// a `per` lifetime exactly where the runtime would.
+    #[test]
+    fn the_lean_backends_are_current() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lang/Omar/Backends.lean");
+        let generated = lean_backends();
+        if std::fs::read_to_string(&path).unwrap_or_default() == generated {
+            return;
+        }
+        if std::env::var_os("UPDATE_BACKENDS").is_some() {
+            std::fs::write(&path, &generated).expect("failed to write lang/Omar/Backends.lean");
+            panic!("lang/Omar/Backends.lean was stale and has been rewritten; commit it");
+        }
+        panic!(
+            "lang/Omar/Backends.lean is stale: a backend's fresh_conversation or aliases \
+             changed and omarc's copy did not.\nRegenerate it with:\n\n    \
+             UPDATE_BACKENDS=1 cargo test --bin omar the_lean_backends_are_current\n"
+        );
+    }
 
     #[test]
     fn interactive_backends_take_color_preferences_from_the_launcher_not_tmux() {
