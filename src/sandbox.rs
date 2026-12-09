@@ -1069,10 +1069,15 @@ impl Worker {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut child = command()
+        let mut worker = command();
+        worker
             .args(["exec", "-i", "--workdir"])
             .arg(worktree)
-            .args([name, "/usr/local/bin/omar", "sandbox-worker"])
+            .args([name, "/usr/local/bin/omar", "sandbox-worker"]);
+        if crate::sessions::native_approvals() {
+            worker.arg("--native-approvals");
+        }
+        let mut child = worker
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(log)?)

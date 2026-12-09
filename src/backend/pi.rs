@@ -23,7 +23,7 @@ impl Backend for Pi {
     fn executables(&self) -> &'static [&'static str] {
         &["pi"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         "pi"
     }
     /// Pi has no status command, so this lists the providers in its own

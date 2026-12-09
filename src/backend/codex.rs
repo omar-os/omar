@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::{connection, Connection, Login, SignInHome};
-use super::{detect, detect_token, Backend, Kind, Launch};
+use super::{detect_token, Backend, Kind, Launch};
 use super::{managed, NotReady, PaneSetup, WRITE_TIMEOUT};
 use crate::manager::{
     managed_agent_command, materialize_mcp_context_file, materialize_prompt_file, omar_server_exe,
@@ -50,7 +50,7 @@ impl Backend for Codex {
     fn executables(&self) -> &'static [&'static str] {
         &["codex"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         "codex --dangerously-bypass-approvals-and-sandbox"
     }
     fn connection(&self, program: &str) -> Connection {
@@ -150,17 +150,11 @@ impl Backend for Codex {
     fn readiness_markers(&self) -> &'static [&'static str] {
         &["OpenAI Codex"]
     }
-    fn normalize_command(&self, command: &str) -> String {
-        ensure_codex_runtime_flags(command)
-    }
     /// Conversations stay in the operator's normal home. A dedicated
     /// app-server owns the per-agent overrides and a socket the TUI connects
     /// to explicitly; custom flags that the TUI refuses to attach with use a
     /// native exec runner instead, preserving Codex config layers.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let resumed = super::saved_conversation(launch.context, "codex")
-            .map(|id| resume_command(launch.base_command, &id));
-        let base_command = resumed.as_deref().unwrap_or(launch.base_command);
         let mcp_context = launch.context;
         let instructions = std::fs::read_to_string(launch.prompt_file).map(|body| {
             launch
@@ -170,7 +164,7 @@ impl Backend for Codex {
                     body.replace(pattern, replacement)
                 })
         });
-        let (tui_command, reasoning_effort) = codex_launch_reasoning_effort(base_command);
+        let (tui_command, reasoning_effort) = codex_launch_reasoning_effort(launch.base_command);
         if !codex_refuses_to_attach(&tui_command) {
             if let Some(command) = instructions.ok().and_then(|instructions| {
                 codex_server_command(
@@ -309,31 +303,6 @@ fn resume_command(command: &str, id: &str) -> String {
 /// key that nobody presses; the operator updates codex on their own.
 const NO_UPDATE_CHECK: &str = "-c check_for_update_on_startup=false";
 
-pub(crate) fn ensure_codex_runtime_flags(base_command: &str) -> String {
-    if !detect(base_command).is_some_and(|b| b.kind() == Kind::Codex) {
-        return base_command.to_string();
-    }
-
-    // Remote resume must use the thread's persisted permissions. Codex rejects
-    // permission overrides on this path, including an automatically added YOLO.
-    let mut words = base_command.split_whitespace();
-    if words.any(|word| detect_token(word).is_some_and(|b| b.kind() == Kind::Codex))
-        && matches!(words.next(), Some("resume" | "fork"))
-    {
-        return base_command.to_string();
-    }
-    let mut command = base_command.to_string();
-
-    if !base_command
-        .split_whitespace()
-        .any(|token| token == "--dangerously-bypass-approvals-and-sandbox")
-    {
-        command.push_str(" --dangerously-bypass-approvals-and-sandbox");
-    }
-
-    command
-}
-
 pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> {
     let server_exe = omar_server_exe()?;
     let context_file = materialize_mcp_context_file(context)?;
@@ -450,8 +419,7 @@ pub(crate) fn codex_refuses_to_attach(base_command: &str) -> bool {
 /// expressions on the fallback path. Keep the original command for fallback
 /// so an IO failure never loses the requested effort.
 pub(crate) fn codex_launch_reasoning_effort(base_command: &str) -> (String, Option<String>) {
-    // spawn_agent appends the override; runtime flag normalization may append
-    // the bypass flag after it. Do not search inside arbitrary shell arguments.
+    // Accept both orders used by existing launch commands. Only consume an exact flag.
     let runtime_flag = " --dangerously-bypass-approvals-and-sandbox";
     let (command, suffix) = base_command
         .strip_suffix(runtime_flag)
@@ -512,28 +480,14 @@ pub(crate) fn codex_server_command(
         })
         .unwrap_or_default();
     let endpoint = shell_single_quote(&format!("unix://{}", socket.display()));
-    let mut tui = format!("{tui_command} {NO_UPDATE_CHECK} --remote {endpoint}");
-    if let Some(words) =
-        super::saved_conversation(context, "codex").and_then(|_| shlex::split(tui_command))
-    {
-        if let Some(index) = words.iter().position(|word| word == "resume") {
-            let fresh = words
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != index && *i != index + 1)
-                .map(|(_, word)| {
-                    shlex::try_quote(word)
-                        .expect("command contains no NUL")
-                        .into_owned()
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            tui.push_str(&format!(
-                " || {} {NO_UPDATE_CHECK} --remote {endpoint}",
-                ensure_codex_runtime_flags(&fresh)
-            ));
+    let fresh = format!("{tui_command} {NO_UPDATE_CHECK} --remote {endpoint}");
+    let tui = match super::saved_conversation(context, "codex") {
+        Some(id) => {
+            let resume = resume_command(tui_command, &id);
+            format!("{resume} {NO_UPDATE_CHECK} --remote {endpoint} || {fresh}")
         }
-    }
+        None => fresh,
+    };
     Some(format!(
         "export OMAR_CODEX_SOCKET={socket}; \
          {server_command} app-server --listen {endpoint} {overrides}{effort}{memories} \
@@ -840,16 +794,6 @@ mod tests {
         assert!(overrides.contains("mcp_servers.omar.command"));
         assert!(!overrides.contains("hooks."));
         assert!(!overrides.contains("developer_instructions"));
-    }
-
-    #[test]
-    fn codex_uses_its_alternate_screen_unless_explicitly_disabled() {
-        let default = ensure_codex_runtime_flags("codex");
-        assert_eq!(default, "codex --dangerously-bypass-approvals-and-sandbox");
-        assert_eq!(ensure_codex_runtime_flags(&default), default);
-        let explicit = "codex --no-alt-screen --dangerously-bypass-approvals-and-sandbox";
-        assert_eq!(ensure_codex_runtime_flags(explicit), explicit);
-        assert_eq!(ensure_codex_runtime_flags("bash"), "bash");
     }
 
     #[test]

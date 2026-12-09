@@ -25,7 +25,7 @@ impl Backend for Antigravity {
     fn executables(&self) -> &'static [&'static str] {
         &["agy"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         "agy --dangerously-skip-permissions"
     }
     /// agy has no status command and keeps its sign-in in the OS keyring;

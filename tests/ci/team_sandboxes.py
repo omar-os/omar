@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -67,7 +68,7 @@ elif args[0] == "exec":
     env = {k: v for k, v in os.environ.items() if not k.startswith("OMAR_")}
     env.update(HOME=str(box), OMAR_TMUX_SERVER=name)
     os.chdir(args[args.index("--workdir")+1])
-    os.execve(os.environ["REAL_OMAR"], [os.environ["REAL_OMAR"], "sandbox-worker"], env)
+    os.execve(os.environ["REAL_OMAR"], [os.environ["REAL_OMAR"], *args[args.index("sandbox-worker"):]], env)
 elif args[0] == "stop":
     if faults.get("FAIL_STOP"): sys.exit(1)
     box = root/args[1]
@@ -209,8 +210,14 @@ total = Some(self.count);
             path = shims / name
             path.write_text("#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n" + status + "\nexec sleep 300\n")
             path.chmod(0o700)
-        runtime = json.loads(subprocess.run([str(BIN), "up", "--no-ea", "--name", "sandboxes", "--json"], cwd=source,
+        runtime = json.loads(subprocess.run([str(BIN), "up", "--no-ea", "--native-approvals", "--name", "sandboxes", "--json"], cwd=source,
                                             env=env, text=True, capture_output=True, timeout=90, check=True).stdout)
+        def install_fixture_worker(session):
+            # The fake VM executes the host binary, including on non-Linux hosts.
+            if sys.platform != "linux":
+                (Path(session["directory"]) / "bin" / "omar-linux").symlink_to(BIN)
+
+        install_fixture_worker(runtime)
         state_root = Path(runtime["directory"])
         runtimes = [runtime]
 
@@ -250,6 +257,8 @@ total = Some(self.count);
             fault()
             result = omar(*args)
             assert result.returncode == 0, (result.stdout, result.stderr, [(str(p), p.read_text()) for p in state_root.rglob("sandbox-logs/*.log")])
+            workers = [e for e in entries() if "sandbox-worker" in e]
+            assert workers and all(e[-1] == "--native-approvals" for e in workers), workers
             creates = [e for e in entries() if e[0] == "create"]
             stops = [e for e in entries() if e[0] == "stop"]
             assert len(creates) == len(stops) == 3, entries()
@@ -489,11 +498,14 @@ total = Some(self.count);
             enabled = json.loads(subprocess.run([str(BIN), "up", "--no-ea", "--name", "sandboxes-on", "--json"], cwd=source,
                                                 env=env, text=True, capture_output=True, timeout=90, check=True).stdout)
             runtimes.append(enabled)
+            install_fixture_worker(enabled)
             before = len(entries())
             result = omar(*plain, session=enabled["name"])
             assert result.returncode == 0, result
             creates = creates_since(before)
             assert len(creates) == 3 and all(c[-3].startswith(DEFAULT) for c in creates), creates
+            workers = [e for e in entries(before) if "sandbox-worker" in e]
+            assert workers and all("--native-approvals" not in e for e in workers), workers
             # Opting out overrides the config.
             before = len(entries())
             result = omar(*plain, "--no-sandbox", session=enabled["name"])

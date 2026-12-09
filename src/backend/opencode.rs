@@ -24,7 +24,7 @@ impl Backend for Opencode {
     fn executables(&self) -> &'static [&'static str] {
         &["opencode"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         // opencode has no permission-skip flag.
         "opencode"
     }

@@ -204,7 +204,7 @@ impl Kind {
 /// What a worker launch is made of. The manager assembles it; a backend
 /// turns it into its own command line.
 pub struct Launch<'a> {
-    /// The operator's command, already passed through `normalize_command`.
+    /// The operator's launch command.
     pub base_command: &'a str,
     pub prompt_file: &'a Path,
     pub substitutions: &'a [(&'a str, &'a str)],
@@ -322,8 +322,16 @@ pub trait Backend: Send + Sync {
     fn aliases(&self) -> &'static [&'static str];
     /// Executable basenames, as a pane reports the process it runs.
     fn executables(&self) -> &'static [&'static str];
-    /// The command `omar -a <name>` runs.
-    fn default_command(&self) -> &'static str;
+    /// The historical command used for unattended sessions.
+    fn unattended_command(&self) -> &'static str;
+    fn default_command(&self) -> &'static str {
+        let command = self.unattended_command();
+        if crate::sessions::native_approvals() {
+            native_permission_command(command)
+        } else {
+            command
+        }
+    }
     /// Startup banner text, for launch diagnostics only. Delivery waits for
     /// the backend's channel and never types into the widget these describe.
     fn readiness_markers(&self) -> &'static [&'static str] {
@@ -347,11 +355,6 @@ pub trait Backend: Send + Sync {
             [] => Readiness::Settle,
             markers => Readiness::Banner(markers),
         }
-    }
-    /// Flags a command line must carry before this backend runs under OMAR.
-    /// A line that already carries them, or that must not, comes back as is.
-    fn normalize_command(&self, command: &str) -> String {
-        command.to_string()
     }
     /// Whether the agent prompt must ride in the first message because the
     /// backend has no way to take it at launch.
@@ -565,6 +568,19 @@ pub const ALL: [&dyn Backend; 8] = [
     &jev::Jev,
     &stub::Stub,
 ];
+
+/// Only translate OMAR's own unattended defaults. Custom launch lines belong to the operator.
+pub(crate) fn native_permission_command(command: &str) -> &str {
+    match command {
+        "claude --dangerously-skip-permissions" => "claude",
+        "codex --dangerously-bypass-approvals-and-sandbox" => "codex",
+        "agy --dangerously-skip-permissions" => "agy",
+        "cursor agent --yolo" => "cursor agent",
+        "cursor-agent --yolo" => "cursor-agent",
+        "agent --yolo" => "agent",
+        other => other,
+    }
+}
 
 /// Backends an operator can run an assistant on.
 ///
@@ -849,6 +865,23 @@ mod tests {
     }
 
     #[test]
+    fn native_commands_keep_provider_permissions_and_custom_flags() {
+        for (built_in, native) in [
+            (of(Kind::Claude).unattended_command(), "claude"),
+            (of(Kind::Codex).unattended_command(), "codex"),
+            (of(Kind::Antigravity).unattended_command(), "agy"),
+            ("cursor agent --yolo", "cursor agent"),
+            ("cursor-agent --yolo", "cursor-agent"),
+            ("agent --yolo", "agent"),
+            ("codex -a on-request", "codex -a on-request"),
+            ("opencode", "opencode"),
+            ("custom --force", "custom --force"),
+        ] {
+            assert_eq!(native_permission_command(built_in), native);
+        }
+    }
+
+    #[test]
     fn native_resume_is_scoped_to_chat_and_backend_and_preserves_worker_launches() {
         let dir = tempfile::tempdir().unwrap();
         let mut context = crate::manager::tests::test_mcp_context(dir.path());
@@ -872,7 +905,12 @@ mod tests {
             "{codex}"
         );
         assert!(!codex.contains("codex resume 'saved-codex' --dangerously"));
-        assert!(codex.contains("|| codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false --remote"));
+        assert!(codex.contains("|| codex -c check_for_update_on_startup=false --remote"));
+        assert!(!codex.contains("--dangerously-bypass-approvals-and-sandbox"));
+        let explicit = "codex --dangerously-bypass-approvals-and-sandbox";
+        let (unattended, _) =
+            crate::manager::build_ea_command(explicit, 0, "test", dir.path(), &context);
+        assert!(unattended.contains(&format!("|| {explicit} -c ")));
         let (managed, _) = crate::manager::build_ea_command(
             "codex --profile work",
             0,

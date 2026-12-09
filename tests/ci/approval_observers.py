@@ -33,8 +33,17 @@ def verify(backend, screen):
         def cli(*args):
             return subprocess.check_output([str(BIN), *args], env=env, cwd=root, text=True, timeout=90)
         runtime = "observe-"+backend
-        session = json.loads(cli("-a", backend, "up", "-s", runtime, "--no-ea", "--json"))
+        session = json.loads(cli("-a", backend, "up", "-s", runtime, "--no-ea", "--native-approvals", "--json"))
         try:
+            if backend == "claude":
+                cli("down", "-s", runtime)
+                session = json.loads(cli("up", "-s", runtime, "--json"))
+            directory = Path(session["directory"])
+            launch = json.loads((directory/"launch.json").read_text())
+            assert launch["native_approvals"] is True
+            command = next(line for line in (directory/"config.toml").read_text().splitlines()
+                           if line.startswith("default_command ="))
+            assert "--yolo" not in command and "--dangerously" not in command, command
             def tmux(*args):
                 return subprocess.check_output(["tmux","-L",session["tmux_server"],*args], env=env, cwd=root, text=True, timeout=10)
             def snapshot():
