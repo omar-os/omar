@@ -20,7 +20,7 @@ impl Backend for Cursor {
     fn executables(&self) -> &'static [&'static str] {
         &["cursor", "cursor-agent", "agent"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         command_for(on_path)
     }
     /// The status command ignores `CURSOR_API_KEY`, so that is checked first.

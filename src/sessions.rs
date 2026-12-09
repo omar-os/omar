@@ -58,6 +58,13 @@ pub struct UpOptions {
     pub view_address: Option<SocketAddr>,
     #[arg(long)]
     pub no_ea: bool,
+    /// Use provider-native permissions for built-in agent commands in this session.
+    /// Explicit custom commands keep their flags. Interactive Codex and Claude can
+    /// prompt in their terminal. Noninteractive adapters can decline an operation
+    /// that needs permission. Sandbox workers use the selected launch mode, but
+    /// their native prompts are unavailable in Mission Control.
+    #[arg(long)]
+    pub native_approvals: bool,
     #[arg(long, default_value_t = 60)]
     pub startup_timeout: u64,
     /// Open Mission Control once the runtime is ready
@@ -75,6 +82,7 @@ impl Default for UpOptions {
             port: None,
             view_address: None,
             no_ea: false,
+            native_approvals: false,
             startup_timeout: 60,
             web: false,
             tui: false,
@@ -170,6 +178,8 @@ struct Launch {
     #[serde(default)]
     view_address: Option<SocketAddr>,
     no_ea: bool,
+    #[serde(default)]
+    native_approvals: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
     json: bool,
@@ -411,10 +421,35 @@ pub fn rpc(session: &Session, operation: Value, timeout: Duration) -> Result<Val
     Ok(response["result"].clone())
 }
 
+// Child agent launchers inherit the selected session's mode. New sessions clear
+// OMAR_SESSION_* routing variables and use their own persisted launch settings.
+const NATIVE_APPROVALS: &str = "OMAR_SESSION_NATIVE_APPROVALS";
+pub(crate) fn native_approvals() -> bool {
+    std::env::var_os(NATIVE_APPROVALS).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+fn set_native_approvals(enabled: bool) {
+    if enabled {
+        std::env::set_var(NATIVE_APPROVALS, "1");
+    } else {
+        std::env::remove_var(NATIVE_APPROVALS);
+    }
+}
+
 /// Run before Tokio starts threads. A fresh launch never inherits parent routing.
 pub fn prepare_process(cli: &Cli) -> Result<()> {
+    if let Some(Commands::Up(options)) = &cli.command {
+        set_native_approvals(options.native_approvals);
+    } else if let Some(Commands::SandboxWorker { native_approvals }) = &cli.command {
+        set_native_approvals(*native_approvals);
+    } else if matches!(
+        cli.command,
+        Some(Commands::Open { .. } | Commands::Serve { .. })
+    ) {
+        set_native_approvals(false);
+    }
     if let Some(Commands::SessionDaemon { directory }) = &cli.command {
         let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
+        set_native_approvals(launch.native_approvals);
         std::env::set_var("OMAR_STATE_DIR", directory);
         std::env::set_var("OMAR_SESSION_ID", &launch.session.name);
         std::env::set_var("OMAR_TMUX_SERVER", &launch.session.tmux_server);
@@ -451,6 +486,8 @@ fn prepare_dashboard(cli: &Cli, session: Session) -> Result<()> {
     let explicit =
         cli.ea.is_some() || (cli.session.is_none() && std::env::var_os("OMAR_EA_ID").is_some());
     let ea = ea::resolve_ea_selector(&session.directory, Some(&ea_selector(cli)))?;
+    let launch: Launch = serde_json::from_slice(&fs::read(session.directory.join("launch.json"))?)?;
+    set_native_approvals(launch.native_approvals);
     std::env::set_var("OMAR_STATE_DIR", &session.directory);
     std::env::set_var("OMAR_SESSION_ID", &session.name);
     std::env::set_var("OMAR_TMUX_SERVER", &session.tmux_server);
@@ -675,7 +712,10 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
                     "session '{name}' already exists; omar rm -s {name} removes a stopped one"
                 );
                 anyhow::ensure!(
-                    !foreground && cli.config.is_none() && cli.agent.is_none(),
+                    !foreground
+                        && cli.config.is_none()
+                        && cli.agent.is_none()
+                        && !options.native_approvals,
                     "a session restarts with the configuration it was created with"
                 );
                 drop(_lock);
@@ -737,6 +777,10 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             .default_command()
             .into();
     }
+    if options.native_approvals {
+        config.agent.default_command =
+            crate::backend::native_permission_command(&config.agent.default_command).to_owned();
+    }
     let workdir = fs::canonicalize(options.workdir.unwrap_or(std::env::current_dir()?))?;
     config.agent.default_workdir = workdir.to_string_lossy().into_owned();
     config.metrics.spawn_metrics_enabled |= cli.spawn_metrics;
@@ -773,6 +817,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             address: loopback(options.port.unwrap_or(0)),
             view_address: options.view_address,
             no_ea: options.no_ea,
+            native_approvals: options.native_approvals,
             json: foreground && cli.json,
         },
     )?;
@@ -1679,7 +1724,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         Some(Commands::SessionDaemon { directory }) => daemon(directory).await,
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
-        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
+        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.native_approvals && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
         Some(Commands::Up(options)) => launch(cli, options.clone(), false).and_then(|(s, previous)| {
             print_started(&s, previous.as_ref(), cli.json)?;
             if options.web { crate::open_browser(&s.url); }

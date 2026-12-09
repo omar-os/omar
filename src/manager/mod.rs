@@ -422,10 +422,6 @@ pub fn build_agent_command(
 ) -> String {
     let _ = materialize_mcp_context_file(mcp_context);
     let backend = crate::backend::detect(base_command);
-    let base_command = match backend {
-        Some(backend) => backend.normalize_command(base_command),
-        None => base_command.to_string(),
-    };
     let path_str = prompt_file.display().to_string();
     let prompt_path = shell_single_quote(&path_str);
     let shell_expr = if substitutions.is_empty() {
@@ -440,13 +436,13 @@ pub fn build_agent_command(
     };
     match backend {
         Some(backend) => backend.launch_command(&crate::backend::Launch {
-            base_command: &base_command,
+            base_command,
             prompt_file,
             substitutions,
             shell_expr: &shell_expr,
             context: mcp_context,
         }),
-        None => base_command,
+        None => base_command.to_owned(),
     }
 }
 
@@ -527,12 +523,8 @@ pub fn build_ea_command(
         .replace("{{EA_NAME}}", ea_name)
         .replace("{{OMAR_WORKFLOW_HELPER}}", OMAR_WORKFLOW_HELPER);
     let backend = crate::backend::detect(base_command);
-    let normalized = match backend {
-        Some(backend) => backend.normalize_command(base_command),
-        None => base_command.to_string(),
-    };
     if let Some(cmd) = backend.and_then(|backend| {
-        backend.ea_launch_command(&normalized, &combined_path, &resolved, mcp_context)
+        backend.ea_launch_command(base_command, &combined_path, &resolved, mcp_context)
     }) {
         return (cmd, None);
     }

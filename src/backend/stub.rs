@@ -18,7 +18,7 @@ impl Backend for Stub {
         // Matched on the subcommand: the executable is `omar` itself.
         &["stub-agent"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         // Answers invocations without a model, so a run can be exercised end
         // to end in a test. Resolved to this binary in `launch_command`.
         "omar stub-agent"

@@ -370,7 +370,10 @@ impl ApprovalSink {
     }
     fn pending(&self, id: &str) -> bool {
         self.hub
-            .snapshot()
+            .0
+            .lock()
+            .expect("approval state poisoned")
+            .snapshot
             .requests
             .iter()
             .any(|r| r.request_id == id)
@@ -416,6 +419,64 @@ mod tests {
             );
             assert!(!sink.pending(&request.request_id));
             self.completed.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_agents_keep_independent_pending_requests() {
+        use std::collections::BTreeSet;
+
+        let hub = ApprovalHub::default();
+        let (connected, ready) = mpsc::channel();
+        let (completed, done) = mpsc::channel();
+        let mut triggers = Vec::new();
+        for index in 0..100 {
+            let (trigger, continue_observing) = mpsc::channel();
+            let name = format!("worker-{index}");
+            hub.watch_observer(
+                format!("agent::{name}"),
+                name,
+                Some("run".into()),
+                Some(Box::new(FixtureObserver {
+                    connected: connected.clone(),
+                    continue_observing,
+                    completed: completed.clone(),
+                })),
+            );
+            triggers.push(trigger);
+        }
+        for _ in &triggers {
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        for trigger in &triggers {
+            trigger.send(()).unwrap();
+        }
+        for _ in &triggers {
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+
+        let requests = hub.snapshot().requests;
+        assert_eq!(requests.len(), 100);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| &r.agent_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            100
+        );
+        hub.resolve(&requests[42].request_id, ApprovalOutcome::Denied);
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.requests.len(), 99);
+        assert_eq!(snapshot.recent[0].request.agent_id, requests[42].agent_id);
+        assert_eq!(snapshot.recent[0].outcome, ApprovalOutcome::Denied);
+
+        hub.finish_run("run");
+        for trigger in &triggers {
+            trigger.send(()).unwrap();
+        }
+        for _ in &triggers {
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
         }
     }
 

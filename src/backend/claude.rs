@@ -28,7 +28,8 @@ impl Backend for Claude {
         // no peer socket.
         let (id, yes) = if screen.contains("Accessing workspace:") {
             ("workspace-trust", "Yes, I trust this folder")
-        } else if screen.contains("Bypass Permissions mode") {
+        } else if screen.contains("Bypass Permissions mode") && !crate::sessions::native_approvals()
+        {
             ("bypass-permissions", "Yes, I accept")
         } else {
             return None;
@@ -69,7 +70,7 @@ impl Backend for Claude {
         // `claude.exe`, which is what the pane reports it is running.
         &["claude", "claude.exe"]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         "claude --dangerously-skip-permissions"
     }
     fn connection(&self, program: &str) -> Connection {

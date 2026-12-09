@@ -134,7 +134,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     #[command(hide = true)]
-    SandboxWorker,
+    SandboxWorker {
+        #[arg(long)]
+        native_approvals: bool,
+    },
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
@@ -570,7 +573,7 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(mut cli: Cli) -> Result<()> {
-    if matches!(cli.command, Some(Commands::SandboxWorker)) {
+    if matches!(cli.command, Some(Commands::SandboxWorker { .. })) {
         return topology::sandbox_worker();
     }
     let internal = if let Some(Commands::SessionExec { args }) = &cli.command {
@@ -813,7 +816,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             }
             None => mcp::run_server_with_default_context(bare_tool_names, hold),
         },
-        Some(Commands::SandboxWorker) => unreachable!(),
+        Some(Commands::SandboxWorker { .. }) => unreachable!(),
         Some(Commands::Checkpoint { action }) => {
             let target = resolve_cli_ea(&omar_dir, cli.ea.as_deref())?;
             checkpoint_command(&omar_dir, target.id, action)

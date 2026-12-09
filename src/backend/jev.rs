@@ -75,7 +75,7 @@ impl Backend for Jev {
     fn executables(&self) -> &'static [&'static str] {
         &[]
     }
-    fn default_command(&self) -> &'static str {
+    fn unattended_command(&self) -> &'static str {
         "jev"
     }
     fn launch_command(&self, _launch: &Launch<'_>) -> String {

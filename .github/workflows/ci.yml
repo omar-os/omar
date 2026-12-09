@@ -213,6 +213,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install tmux for interactive permission checks
+        run: .github/scripts/install-packages.sh tmux
       - name: Install pinned backend CLIs
         run: npm install -g @anthropic-ai/claude-code@2.1.274 opencode-ai@1.18.31 @openai/codex@0.154.0
       - name: Install Rust toolchain
@@ -235,6 +237,8 @@ jobs:
         run: |
           python3 tests/ci/claude_prompt_contract.py
           python3 tests/ci/claude_workflow_contract.py
+          python3 tests/ci/native_permissions.py codex
+          python3 tests/ci/native_permissions.py claude
           python3 tests/ci/opencode_wake_contract.py
           python3 tests/ci/codex_event_wake.py
 
