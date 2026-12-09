@@ -13,6 +13,7 @@ import {
   type RunRecord,
   type RunRequest,
 } from "./protocol.ts";
+import { attachmentName } from "./composer.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -221,6 +222,33 @@ export async function sendChat(
   if (!response.ok) {
     throw new Error(await readError(response));
   }
+}
+
+/**
+ * Save an image for the assistant to read. A browser never reveals a picked
+ * file's real path, so the runtime keeps a copy and answers with its path.
+ */
+export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
+    method: "POST",
+    // Some desktop drags give no type; the runtime reads the bytes anyway.
+    headers: { "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  const { path } = (await response.json()) as { path: string };
+  return path;
+}
+
+/**
+ * Where the runtime serves an image attached to a message, given the path the
+ * message carries; null for a path it did not save.
+ */
+export function attachmentUrl(serveUrl: string, path: string): string | null {
+  const name = attachmentName(path);
+  return name ? `${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments/${name}` : null;
 }
 
 /**

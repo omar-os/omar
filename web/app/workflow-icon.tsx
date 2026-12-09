@@ -8,6 +8,7 @@ type IconName =
   | "close"
   | "command"
   | "dots"
+  | "image"
   | "layers"
   | "plus"
   | "search"
@@ -27,6 +28,7 @@ export function WorkflowIcon({ name, size = 18 }: { name: IconName; size?: numbe
     close: <><path d="m7 7 10 10M17 7 7 17" /></>,
     command: <><rect x="4" y="4" width="16" height="16" rx="3" /><path d="M9 8v8m6-8v8M9 12h6" /></>,
     dots: <><circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1" fill="currentColor" stroke="none" /></>,
+    image: <><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" /></>,
     layers: <><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 12 9 5 9-5M3 16l9 5 9-5" /></>,
     plus: <path d="M12 5v14M5 12h14" />,
     search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></>,
