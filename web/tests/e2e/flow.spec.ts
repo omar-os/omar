@@ -3632,6 +3632,12 @@ test("settings list applied integrations and another workflow reuses their crede
   await settings.getByLabel("Connection authentication").selectOption("bearer");
   await settings.getByLabel("Reuse a saved credential").selectOption({label:"Shared content API"});
   await expect(settings.getByLabel("Credential environment variable")).toHaveValue("CONTENT_TOKEN");
+  await settings.getByLabel("Connection authentication").selectOption("api-key");
+  await expect(settings.getByLabel("Credential environment variable")).toHaveValue("");
+  await expect(settings.getByLabel("Reuse a saved credential")).toHaveCount(0);
+  await settings.getByLabel("API key header").fill("X-Content-Key");
+  await settings.getByLabel("Connection authentication").selectOption("bearer");
+  await settings.getByLabel("Reuse a saved credential").selectOption({label:"Shared content API"});
   await settings.getByLabel("Endpoint URL").fill("https://another.example/search");
   await expect(settings.getByLabel("Credential environment variable")).toHaveValue("");
   await expect(settings.getByLabel("Reuse a saved credential")).toHaveCount(0);

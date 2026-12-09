@@ -106,7 +106,10 @@ export function ConnectionForm({ type, connection, connections, onSave, onCancel
   const credentials = library.entries.filter(entry => entry.type !== "mcp"
     && entry.auth.type !== "none" && entry.auth.type === auth && origin && endpointOrigin(entry.url) === origin);
   function changeUrl(value: string) {
-    if (origin !== endpointOrigin(value)) setVariable("");
+    if (origin !== endpointOrigin(value)) {
+      setVariable("");
+      setHeader("X-API-Key");
+    }
     setUrl(value);
   }
 
@@ -136,7 +139,11 @@ export function ConnectionForm({ type, connection, connections, onSave, onCancel
     </> : <>
       <label className="inspector-field"><span>{type === "webhook" ? "Webhook URL" : "Endpoint URL"}</span><input aria-label="Endpoint URL" type="url" value={url} placeholder="https://api.example.com/v1/items" onChange={(event) => changeUrl(event.target.value)} /></label>
       {type === "http" ? <label className="inspector-field"><span>HTTP method</span><select aria-label="HTTP method" value={method} onChange={(event) => setMethod(event.target.value)}>{["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].map((value) => <option key={value}>{value}</option>)}</select></label> : <p className="step-edit-note">Sends a POST request. Describe the payload in the task prompt.</p>}
-      <label className="inspector-field"><span>Authentication</span><select aria-label="Connection authentication" value={auth} onChange={(event) => setAuth(event.target.value as typeof auth)}><option value="none">No authentication</option><option value="bearer">Bearer token</option><option value="api-key">API key header</option></select></label>
+      <label className="inspector-field"><span>Authentication</span><select aria-label="Connection authentication" value={auth} onChange={(event) => {
+        setAuth(event.target.value as typeof auth);
+        setVariable("");
+        setHeader("X-API-Key");
+      }}><option value="none">No authentication</option><option value="bearer">Bearer token</option><option value="api-key">API key header</option></select></label>
       {auth !== "none" ? <>
         {credentials.length > 0 ? <label className="inspector-field"><span>Reuse a saved credential</span>
           <select aria-label="Reuse a saved credential" value="" onChange={event => {
