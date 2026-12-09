@@ -36,6 +36,12 @@ const PROPERTY_VERDICTS = JSON.parse(
 /** Marker a test can put in a program to exercise the compile-failure path. */
 const INVALID_MARKER = "!!invalid!!";
 
+/**
+ * Marker a test can put in a message to fail its delivery. As serve does, the
+ * message is still recorded, and the chat is no busier than before it.
+ */
+const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+
 /** What the stand-in EA proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
   new URL("./fixtures/review-flow.omar", import.meta.url),
@@ -70,6 +76,8 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** Images attached to messages, by the name the runtime serves them under. */
+  const attachments = new Map();
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -582,6 +590,27 @@ export async function startFakeServe({
     if (request.method === "POST" && url.pathname === "/v1/chat") {
       return readBody(request).then((body) => converse(body, response, chat));
     }
+    // The real daemon saves the image under the chat's state directory and
+    // answers with that path; the fake only needs to answer the same way.
+    if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      // Judged by content, as the runtime does; the fixtures attach PNGs.
+      if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
+        return json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" });
+      }
+      const name = `${randomUUID()}.png`;
+      attachments.set(name, bytes);
+      return json(response, 201, { path: `/omar/state/attachments/${name}` });
+    }
+    const attached = /^\/v1\/chat\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && attached) {
+      const bytes = attachments.get(attached[1]);
+      if (!bytes) return json(response, 404, { error: "not found" });
+      response.writeHead(200, { "content-type": "image/png", "content-length": bytes.length, "x-content-type-options": "nosniff" });
+      return response.end(bytes);
+    }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);
     }
@@ -797,7 +826,12 @@ export async function startFakeServe({
     }
     if (request.conversation_id && request.conversation_id !== chat.id) return json(response, 409, { error: "The active chat changed." });
     const publish = (role, text, design, progress = false) => publishChat(role, text, design, progress, [], chat);
+    const wasBusy = chat.busy;
     const operator = publishChat("operator", request.text, null, false, selection, chat);
+    if (request.text.includes(UNDELIVERABLE_MARKER)) {
+      chat.busy = wasBusy;
+      return json(response, 502, { error: "the assistant is not running" });
+    }
     json(response, 202, operator);
 
     const asked = chat.messages.some(

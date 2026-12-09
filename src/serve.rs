@@ -37,6 +37,11 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// Where the composer uploads an image. Browsers never expose a picked file's
+/// real path, so the runtime saves a copy the local assistant can open.
+const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
+/// A screenshot fits; a video renamed `.png` does not.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
@@ -1508,7 +1513,12 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let origin = origin.as_deref();
 
-    if content_length > MAX_BODY_BYTES {
+    let limit = if path.ends_with(ATTACHMENT_ROUTE) {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > limit {
         return write_json(
             &mut stream,
             413,
@@ -1604,13 +1614,14 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     };
 
-    // History mutations apply the same origin
-    // checks as workspace editing before accepting a simple cross-site POST.
+    // History mutations and uploads apply the same origin checks as
+    // workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == ATTACHMENT_ROUTE
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
@@ -1889,6 +1900,25 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     }
 
+    // An image attached earlier, shown in the transcript. Answered here
+    // because it is bytes, not JSON.
+    if method == "GET" {
+        if let Some(name) = path
+            .split_once('?')
+            .map_or(path.as_str(), |(route, _)| route)
+            .strip_prefix(ATTACHMENT_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return match attachment_file(&context, name) {
+                Some((file, content_type)) => match fs::read(file) {
+                    Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
+                    Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+                },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
     if content_length > MAX_BODY_BYTES
@@ -1940,6 +1970,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
+        ("POST", ATTACHMENT_ROUTE) => save_attachment(&context, &read_body(content_length)?),
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
@@ -3295,7 +3326,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch) = {
+    let (resume, relaunch, was_busy) = {
         let chat = context.chat.lock().expect("serve chat poisoned");
         if request
             .conversation_id
@@ -3307,9 +3338,8 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
         }
-        if chat.busy {
-            return (409, json!({"error": "The assistant is still replying."}));
-        }
+        // A message sent mid-turn is delivered anyway: every backend's
+        // delivery channel queues it behind the running turn.
         let resume = if chat.needs_context {
             match context
                 .history
@@ -3324,7 +3354,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         } else {
             String::new()
         };
-        (resume, chat.needs_relaunch)
+        (resume, chat.needs_relaunch, chat.busy)
     };
     if relaunch {
         let command = context
@@ -3369,10 +3399,74 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             (202, json!(message))
         }
         Err(error) => {
-            context.chat.lock().expect("serve chat poisoned").busy = false;
+            // A failed queued message leaves the turn it queued behind running.
+            context.chat.lock().expect("serve chat poisoned").busy = was_busy;
             (502, json!({"error": format!("{error:#}")}))
         }
     }
+}
+
+/// An image's extension, judged by its leading bytes rather than a header the
+/// sender chose. Only formats the assistant backends read are accepted.
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save an image the operator attached into this chat's state directory and
+/// answer with its absolute path, which the composer appends to the message.
+/// The name is random, so an upload never overwrites anything.
+fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
+    let Some(extension) = image_extension(body) else {
+        return (
+            415,
+            json!({"error": "only PNG, JPEG, GIF or WebP images can be attached"}),
+        );
+    };
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
+    match fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&path, body))
+        .and_then(|()| std::path::absolute(&path))
+    {
+        Ok(path) => (201, json!({ "path": path })),
+        Err(error) => (
+            500,
+            json!({"error": format!("could not save image: {error}")}),
+        ),
+    }
+}
+
+/// Where a saved attachment lives, and its type, for a name exactly as
+/// `save_attachment` makes them: `<uuid>.<extension>`. Any other name,
+/// a path or `..` included, names nothing, so only that directory is served.
+fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (stem, extension) = name.split_once('.')?;
+    let content_type = match extension {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let uuid = Uuid::parse_str(stem).ok()?;
+    (uuid.hyphenated().to_string() == stem).then(|| {
+        (
+            crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+                .join("attachments")
+                .join(name),
+            content_type,
+        )
+    })
 }
 
 /// Mark the message so the EA knows where it came from and how to answer.
@@ -5664,6 +5758,25 @@ fn write_json(
         crate::diagram::cors_origin_header(origin)
     )?;
     stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// An attachment's bytes. `nosniff` keeps the browser to the type named, and
+/// a name is never reused, so the image can be cached for good.
+fn write_image(
+    stream: &mut TcpStream,
+    content_type: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(bytes)?;
     stream.flush()?;
     Ok(())
 }
@@ -8223,6 +8336,161 @@ while True:
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
+        );
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_delivered_not_refused() {
+        let server = test_server();
+        server.context.chat.lock().unwrap().busy = true;
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"and also this"}"#),
+        );
+        // No assistant runs in the test server, so delivery itself fails; the
+        // point is that a busy chat no longer turns the message away.
+        assert!(!response.contains(" 409 "), "{response}");
+        assert!(response.contains("not running"), "{response}");
+        let history = server.context.history.lock().unwrap();
+        assert!(history
+            .active()
+            .messages
+            .iter()
+            .any(|message| message.text == "and also this"));
+        // The turn the message queued behind is still running.
+        assert!(server.context.chat.lock().unwrap().busy);
+    }
+
+    fn upload(address: SocketAddr, headers: &str, body: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("request");
+        stream.write_all(body).expect("body");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_saved_where_the_assistant_can_read_it() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "Content-Type: image/png\r\n", png);
+        assert!(response.contains(" 201 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.extension().unwrap(), "png");
+        assert!(path.starts_with(
+            std::path::absolute(
+                crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                    .join("attachments")
+            )
+            .unwrap()
+        ));
+        assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    fn get_bytes(address: SocketAddr, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_served_back_for_the_transcript() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "", png);
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+        let split = served.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&served[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(&served[split + 4..], png);
+        // Scoped to its chat, as Mission Control asks for it.
+        let scoped = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/attachments/{name}",
+                server.context.conversation_id
+            ),
+        );
+        assert!(scoped.ends_with(png));
+    }
+
+    #[test]
+    fn only_saved_attachments_are_served() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(state.join("attachments")).unwrap();
+        fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let id = Uuid::new_v4();
+        // A saved-looking name in another format, or no file at all.
+        fs::write(state.join("attachments").join(format!("{id}.txt")), b"text").unwrap();
+        for name in [
+            "../secret.png".to_string(),
+            "..%2Fsecret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "/etc/passwd".to_string(),
+            format!("{id}.txt"),
+            format!("{id}.png"),
+            format!("{}.png", id.simple()),
+            format!("{{{id}}}.png"),
+            format!("{id}.png/../../secret.png"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+    }
+
+    #[test]
+    fn attachments_must_be_images_small_and_same_site() {
+        let server = test_server();
+        // Judged by content, not by the type the sender claimed.
+        let text = upload(
+            server.address(),
+            "Content-Type: image/png\r\n",
+            b"#!/bin/sh",
+        );
+        assert!(text.contains(" 415 "), "{text}");
+        let png = b"\x89PNG\r\n\x1a\n";
+        let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
+        assert!(cross_site.contains(" 403 "), "{cross_site}");
+        let mut stream = TcpStream::connect(server.address()).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address(),
+            MAX_ATTACHMENT_BYTES + 1
+        )
+        .expect("request");
+        let mut too_large = String::new();
+        stream.read_to_string(&mut too_large).expect("response");
+        assert!(too_large.contains(" 413 "), "{too_large}");
+        assert!(
+            !crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                .join("attachments")
+                .exists()
         );
     }
 

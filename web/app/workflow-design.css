@@ -83,7 +83,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .message p, .message-body { font-size: 0.9375rem; line-height: 1.75; }
 .message.progress .message-author { color: var(--muted); }
 .prompt-box { flex: 0 0 auto; margin: 12px 18px 0; padding: 15px 10px 10px; border-color: var(--line); border-radius: 14px; background: var(--panel); }
-.prompt-box textarea { min-height: 64px; max-height: 180px; padding: 0 6px; font-size: 0.875rem; line-height: 1.6; }
+.prompt-box textarea { min-height: 64px; max-height: min(40vh, 240px); padding: 0 6px; font-size: 0.875rem; line-height: 1.6; }
 .prompt-box > div { padding-top: 8px; }
 .terminal-button { height: 30px; border-radius: 6px; padding: 0 8px; font-size: 0.75rem; }
 .send-button { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 10px; background: var(--purple); }
