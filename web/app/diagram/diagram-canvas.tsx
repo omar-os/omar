@@ -1857,7 +1857,7 @@ export function DiagramCanvas({
 
             <g className="omar-edges">
               {layout.edges.map((edge) => (
-                <g key={edge.id} className={edgeFocusClass(edge.id).trim() || undefined}>
+                <g key={edge.id} className={(edgeFocusClass(edge.id) + (highlight?.has(edge.id) ? " at-tag" : "")).trim() || undefined}>
                   <path
                     data-id={edge.id}
                     className={`omar-edge ${edge.kind}`}

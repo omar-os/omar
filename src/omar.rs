@@ -43,6 +43,7 @@ mod terminal;
 mod test_tmux;
 mod tmux;
 mod topology;
+mod trace;
 mod ui;
 mod upgrade;
 mod web_assets;

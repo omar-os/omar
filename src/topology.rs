@@ -1610,6 +1610,7 @@ struct InvocationEntry {
 
 #[derive(Clone, Default)]
 struct InvocationRegistry {
+    evidence_directory: Option<PathBuf>,
     entries: Arc<Mutex<BTreeMap<u64, InvocationEntry>>>,
     on_check: Arc<std::sync::OnceLock<CheckSink>>,
     /// A hard stop ended the run: nothing more may be invoked.
@@ -1688,6 +1689,15 @@ impl InvocationRegistry {
 
     /// Where each check run is reported. Set once, before agents are told of
     /// any invocation.
+    fn trace_complete(&self, task_id: u64) {
+        crate::trace::runtime_call(
+            self.evidence_directory.as_deref(),
+            task_id,
+            "omar_complete",
+            None,
+        );
+    }
+
     fn set_check_sink(&self, sink: CheckSink) {
         let _ = self.on_check.set(sink);
     }
@@ -1837,6 +1847,12 @@ impl InvocationRegistry {
                 validate_value(&ty, &args.value)
                     .with_context(|| format!("invalid value for port '{}'", port))?;
                 invocation.record.writes.insert(port.clone(), args.value);
+                crate::trace::runtime_call(
+                    self.evidence_directory.as_deref(),
+                    args.task_id,
+                    "omar_set_port",
+                    Some(&port),
+                );
                 Ok(json!({"status":"buffered","port":port}))
             }
             // Any state of the invocation's own instance: its reactions run
@@ -1925,7 +1941,11 @@ impl InvocationRegistry {
                 })?;
                 let writes = invocation.record.writes.clone();
                 let Some(plan) = invocation.record.check.clone() else {
-                    return release(invocation, writes);
+                    let result = release(invocation, writes);
+                    if result.is_ok() {
+                        self.trace_complete(args.task_id);
+                    }
+                    return result;
                 };
                 if invocation.checking.swap(true, Ordering::AcqRel) {
                     bail!("the completion check is already running");
@@ -1952,6 +1972,9 @@ impl InvocationRegistry {
                 // Freeze writes until the result is committed under the lock.
                 // Also wake remove() if it cancelled this invocation meanwhile.
                 checking.store(false, Ordering::Release);
+                if result.is_ok() {
+                    self.trace_complete(task_id);
+                }
                 result
             }
         }
@@ -2062,11 +2085,18 @@ struct InvocationServer {
 
 impl InvocationServer {
     fn start() -> Result<Self> {
+        Self::start_with_evidence(None)
+    }
+
+    fn start_with_evidence(directory: Option<&Path>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .context("failed to bind topology invocation service")?;
         let endpoint = listener.local_addr()?.to_string();
         let token = Uuid::new_v4().to_string();
-        let registry = InvocationRegistry::default();
+        let registry = InvocationRegistry {
+            evidence_directory: directory.map(Path::to_owned),
+            ..Default::default()
+        };
         let thread_registry = registry.clone();
         let thread_token = token.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -4151,6 +4181,7 @@ pub fn sandbox_worker() -> Result<()> {
         pace: Pace::Fast,
         diagram_address: None,
         diagram_ready: None,
+        trace_path: None,
         panel_ready: None,
         // The host checkpoints and owns the workspace's lifetime.
         checkpoint_policy: None,
@@ -4277,6 +4308,7 @@ pub struct TopologyRunConfig<'a> {
     /// Receives the bound diagram address once the server is up. `omar serve`
     /// needs it while the run is still in flight; `omar run` prints it instead.
     pub diagram_ready: Option<mpsc::Sender<std::net::SocketAddr>>,
+    pub trace_path: Option<PathBuf>,
     /// Receives the invocation service's address and token once it is up.
     ///
     /// A `web` agent has nothing spawned for it, so nothing is ever handed the
@@ -4929,10 +4961,15 @@ fn launch(
         guard.keep_workspaces = config.keep_workspaces;
         guard.save(&runtime_dir)?;
     }
-    let diagram_server = config
+    let mut diagram_server = config
         .diagram_address
         .map(|address| DiagramServer::start(&state, address))
         .transpose()?;
+    if let (Some(server), Some(path)) = (&mut diagram_server, &config.trace_path) {
+        if let Err(error) = server.record_trace(path) {
+            eprintln!("Could not start run trace: {error:#}");
+        }
+    }
     if let Some(server) = &diagram_server {
         println!("Diagram server: http://{}", server.address());
         if let Some(sender) = &config.diagram_ready {
@@ -5005,7 +5042,8 @@ fn launch(
         if resumed_from.is_none() && config.sandbox_template.is_none() {
             run_setups(&state, &workspaces, config.omar_dir, &runtime_dir)?;
         }
-        let invocation_server = InvocationServer::start()?;
+        let invocation_server =
+            InvocationServer::start_with_evidence(observer.evidence_directory())?;
         // Each check run is kept beside the deployment record and sent to the
         // diagram stream, so what an agent was told is auditable afterwards.
         let check_log = runtime_dir.join("checks.jsonl");
@@ -5546,6 +5584,7 @@ const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR I
 /// window.
 #[derive(Clone)]
 struct AgentLauncher {
+    evidence_directory: Option<PathBuf>,
     client: TmuxClient,
     team: String,
     runtime_dir: PathBuf,
@@ -5603,6 +5642,7 @@ impl AgentLauncher {
             ea_id: config.ea_id,
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
+            evidence_directory: invocation_server.registry.evidence_directory.clone(),
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
             workspaces: workspaces
@@ -5697,6 +5737,12 @@ impl AgentLauncher {
             ("OMAR_TEMP".into(), temp.to_string_lossy().into_owned()),
             ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
         ];
+        if let Some(directory) = &self.evidence_directory {
+            environment.push((
+                "OMAR_TRACE_EVIDENCE_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            ));
+        }
         // So what the attempt leaves running can be found once it stops.
         if let Some(attempt) = attempt {
             environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
@@ -6393,6 +6439,9 @@ fn settle_boundary(
     Ok(Boundary::Continue)
 }
 
+/// How many of the earliest queued tags a boundary reports to observers.
+const QUEUE_REPORT_LIMIT: usize = 100;
+
 fn queued(queue: &BTreeMap<Tag, BTreeMap<String, Value>>) -> Vec<QueuedTag> {
     queue
         .iter()
@@ -6532,8 +6581,27 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     let mut stop_requested = false;
     // The queue holds only the `shutdown` tag: the run ends once it is over.
     let mut shutting_down = false;
+    // The pending future last reported, so a boundary only reports a change.
+    let mut announced = None;
 
     loop {
+        // Bounded: a client reads the earliest few, and repeats of a periodic
+        // timer follow from its period.
+        let pending: Vec<_> = queue
+            .iter()
+            .take(QUEUE_REPORT_LIMIT)
+            .map(|(tag, events)| {
+                (
+                    tag.timestamp,
+                    tag.microstep,
+                    events.keys().cloned().collect(),
+                )
+            })
+            .collect();
+        if announced.as_ref() != Some(&pending) {
+            observer.queue_changed(&pending);
+            announced = Some(pending);
+        }
         // A tag boundary: nothing is in flight, so this is where an
         // operator's stop ends the run without abandoning any invocation's
         // contract, and where a checkpoint describes the run exactly. The
@@ -6704,6 +6772,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                     tag.microstep,
                     &spec.reaction_id,
                     &spec.id.to_string(),
+                    &spec.trigger_values,
                 );
             }
             let task_ids: Vec<_> = specs.iter().map(|spec| spec.id).collect();
@@ -6736,7 +6805,17 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                                 // in a run that is already failing.
                                 let mut done = Vec::new();
                                 for (index, spec) in run {
+                                    let task_id = spec.id;
+                                    let start = Instant::now();
                                     let result = executor.invoke(spec);
+                                    if let Some(directory) = observer.evidence_directory() {
+                                        crate::trace::record_receipt(
+                                            directory,
+                                            task_id,
+                                            start.elapsed(),
+                                            result.as_ref().err(),
+                                        );
+                                    }
                                     let failed = result.is_err();
                                     done.push((index, result));
                                     if failed {
@@ -9356,7 +9435,14 @@ mod tests {
             tag: Mutex<Option<(u64, u64)>>,
         }
         impl TopologyObserver for At {
-            fn reaction_started(&self, timestamp: u64, microstep: u64, _: &str, _: &str) {
+            fn reaction_started(
+                &self,
+                timestamp: u64,
+                microstep: u64,
+                _: &str,
+                _: &str,
+                _: &BTreeMap<String, Value>,
+            ) {
                 *self.tag.lock().unwrap() = Some((timestamp, microstep));
             }
         }
@@ -9533,6 +9619,43 @@ mod tests {
         assert_eq!(fired.len(), 1500, "kept its period the whole way");
         // Every firing is one period on from the last, all the way out.
         assert_eq!(*fired.last().unwrap(), 10 * 1499);
+    }
+
+    #[test]
+    fn each_boundary_reports_a_changed_queue_as_the_pending_future() {
+        type Queued = Vec<(u64, u64, Vec<String>)>;
+        struct Queues(Mutex<Vec<Queued>>);
+        impl TopologyObserver for Queues {
+            fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+                self.0.lock().unwrap().push(queued.to_vec());
+            }
+        }
+        let state = verify(&timer_bytecode(5, 10)).unwrap();
+        let executor = TimerExecutor {
+            fired: Mutex::new(Vec::new()),
+            stop_after: 3,
+        };
+        let observer = Queues(Mutex::new(Vec::new()));
+        let _ = run_event_loop_observed(
+            &state,
+            BTreeMap::new(),
+            &executor,
+            &observer,
+            Pace::Fast,
+            None,
+        );
+        let tick = |at| (at, 0, vec!["t".to_string()]);
+        // The empty start tag first, then each re-armed firing once: a
+        // boundary whose queue did not change reports nothing.
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                vec![(0, 0, vec![]), tick(5)],
+                vec![tick(5)],
+                vec![tick(15)],
+                vec![tick(25)],
+            ]
+        );
     }
 
     /// A clock that ticks every 10ns, and a reaction to `shutdown`.
@@ -12614,6 +12737,7 @@ mod tests {
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: None,
+                trace_path: None,
             },
             None,
         )
@@ -12798,6 +12922,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            evidence_directory: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),
             runtime_dir: dir.path().to_owned(),

@@ -579,16 +579,18 @@ jobs:
                           connection_order, connection_order + ["delay"]
                       ), (path, keys)
                   if instruction["op"] == "install_reaction":
-                      # `within` is a deadline the reaction set for itself, and
-                      # is absent when it set none; its handler always follows
-                      # it. `body` carries a code reaction's Rust, and is
-                      # absent for a prompt.
-                      assert keys in (
-                          reaction_order,
-                          reaction_order + ["within", "deadline_handler"],
-                          reaction_order + ["body"],
-                          reaction_order + ["body", "within", "deadline_handler"],
-                      ), (path, keys)
+                      # Optional fields follow in this order when present:
+                      # `@title`/`@description` doc tags; `body`, a code
+                      # reaction's Rust (absent for a prompt); `within`, a
+                      # deadline, always with its handler; `check`.
+                      optional = [
+                          "title", "description", "body", "within",
+                          "deadline_handler", "check",
+                      ]
+                      tail = keys[len(reaction_order):]
+                      assert keys[: len(reaction_order)] == reaction_order, (path, keys)
+                      assert tail == [k for k in optional if k in tail], (path, keys)
+                      assert ("within" in tail) == ("deadline_handler" in tail), (path, keys)
                   # A program picks its own backends; what CI pins is that the
                   # bytecode spawns the one its source asked for. Instantiating
                   # qualifies an agent by its instance path, so the declaration
