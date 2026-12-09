@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -726,8 +726,18 @@ impl OmarMcpServer {
                 }),
             ),
             "tools/list" => {
-                let mut tools = if self.context.topology.is_some() {
-                    topology_tool_definitions()
+                let mut tools = if let Some(topology) = &self.context.topology {
+                    let mut tools = topology_tool_definitions();
+                    if !topology.effect_schemas.is_empty() {
+                        for tool in &mut tools {
+                            if tool["name"] == "omar_complete" {
+                                // Generation hints only; the invocation decides permissions and required outputs.
+                                tool["inputSchema"]["properties"]["effects"]["properties"] =
+                                    json!(topology.effect_schemas);
+                            }
+                        }
+                    }
+                    tools
                 } else {
                     let mut tools = tool_definitions();
                     if self.actor() == "ea" {
@@ -741,9 +751,6 @@ impl OmarMcpServer {
                     }
                     tools
                 };
-                if let Some(topology) = &self.context.topology {
-                    forward_effect_schemas(&mut tools, &topology.effect_schemas);
-                }
                 if self.hold {
                     tools.retain(|tool| HOLD_TOOLS.contains(&tool["name"].as_str().unwrap_or("")));
                     for tool in &mut tools {
@@ -2997,21 +3004,6 @@ fn serve_tool_call(
     } else {
         json!({"status":"delivered"})
     })
-}
-
-/// Keep the protocol and tool names unchanged. A harness can use these input
-/// schemas for generation; whether it samples strictly is the harness's choice.
-fn forward_effect_schemas(tools: &mut [Value], schemas: &BTreeMap<String, Value>) {
-    if schemas.is_empty() {
-        return;
-    }
-    for tool in tools {
-        if tool["name"] == "omar_complete" {
-            tool["inputSchema"]["properties"]["effects"]["properties"] = json!(schemas);
-            // Optional/alternative outputs and ambiguous short names still
-            // work; the current invocation's contract decides what is owed.
-        }
-    }
 }
 
 fn topology_tool_definitions() -> Vec<Value> {
