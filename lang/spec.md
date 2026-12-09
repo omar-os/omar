@@ -1109,7 +1109,11 @@ promise of strict token sampling: only the current invocation determines which
 ports may be written and which outputs are required. `omar_set_port` remains
 available with its generic value schema. Final-response JSON flags and a
 separate native-JSON execution mode are not enabled. Runtime validation remains
-authoritative even when a client ignores or transforms tool schemas.
+authoritative even when a client ignores or transforms tool schemas. Pi's bridge
+requests native JSON-schema constrained sampling for schema-bearing completion
+arguments with `strict: prefer`; Pi selects supported providers and falls back
+when native constraints are unavailable. Other harnesses retain their existing
+MCP behavior.
 
 Rich-schema ports are not supported by native Rust reaction bodies or deadline
 handlers in this version. Use tasks and typed connections to carry these values.
