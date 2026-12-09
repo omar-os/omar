@@ -37,6 +37,11 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// Where the composer uploads an image. Browsers never expose a picked file's
+/// real path, so the runtime saves a copy the local assistant can open.
+const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
+/// A screenshot fits; a video renamed `.png` does not.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
@@ -263,6 +268,9 @@ pub enum RunStatus {
     Pausing,
     Paused,
     Failed,
+    /// Ended by an operator's hard stop, mid-tag if need be: the tag in
+    /// flight was abandoned and its writes dropped.
+    HardStopped,
 }
 
 impl RunStatus {
@@ -718,6 +726,13 @@ impl Serve {
         );
         let (context, id) = &matches[0];
         let (status, value) = stop_run(context, id);
+        anyhow::ensure!(status < 400, "{}", value["error"]);
+        Ok(value)
+    }
+
+    pub(crate) fn session_hard_stop(&self, ea: EaId, selector: &str) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let (status, value) = hard_stop_run(&context, &id);
         anyhow::ensure!(status < 400, "{}", value["error"]);
         Ok(value)
     }
@@ -1498,7 +1513,12 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let origin = origin.as_deref();
 
-    if content_length > MAX_BODY_BYTES {
+    let limit = if path.ends_with(ATTACHMENT_ROUTE) {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > limit {
         return write_json(
             &mut stream,
             413,
@@ -1594,13 +1614,14 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     };
 
-    // History mutations apply the same origin
-    // checks as workspace editing before accepting a simple cross-site POST.
+    // History mutations and uploads apply the same origin checks as
+    // workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == ATTACHMENT_ROUTE
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
@@ -1879,6 +1900,25 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     }
 
+    // An image attached earlier, shown in the transcript. Answered here
+    // because it is bytes, not JSON.
+    if method == "GET" {
+        if let Some(name) = path
+            .split_once('?')
+            .map_or(path.as_str(), |(route, _)| route)
+            .strip_prefix(ATTACHMENT_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return match attachment_file(&context, name) {
+                Some((file, content_type)) => match fs::read(file) {
+                    Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
+                    Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+                },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
     if content_length > MAX_BODY_BYTES
@@ -1930,6 +1970,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
+        ("POST", ATTACHMENT_ROUTE) => save_attachment(&context, &read_body(content_length)?),
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
@@ -2063,6 +2104,34 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 check_program(&read_body(content_length)?)
             }
         }
+        ("GET", "/v1/traces") => (200, json!({"runs": trace_runs(&context)})),
+        ("GET", route) if route.starts_with("/v1/runs/") && route.contains("/trace/") => {
+            let (id, cursor) = route
+                .trim_start_matches("/v1/runs/")
+                .split_once("/trace/")
+                .unwrap();
+            if Uuid::parse_str(id).is_err() {
+                (404, json!({"error": "Unknown run"}))
+            } else {
+                let status = context
+                    .runs
+                    .lock()
+                    .expect("serve runs poisoned")
+                    .get(id)
+                    .map(|record| record.status)
+                    .or_else(|| {
+                        fs::read(run_record_path(&context, id))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+                            .map(|record| record.status)
+                    });
+                crate::trace::read(
+                    &trace_path(&context, id),
+                    cursor,
+                    status == Some(RunStatus::Failed),
+                )
+            }
+        }
         ("GET", "/v1/runs") => {
             let runs = context.runs.lock().expect("serve runs poisoned");
             (200, json!({"runs": runs.values().collect::<Vec<_>>()}))
@@ -2163,6 +2232,18 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 } else {
                     resume_run(&context, &id)
                 }
+            }
+        }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/hard-stop") => {
+            let id = rest
+                .trim_start_matches("/v1/runs/")
+                .trim_end_matches("/hard-stop")
+                .to_string();
+            if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "body too large"}))
+            } else {
+                let _ = read_body(content_length)?;
+                hard_stop_run(&context, &id)
             }
         }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/stop") => {
@@ -3245,7 +3326,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch) = {
+    let (resume, relaunch, was_busy) = {
         let chat = context.chat.lock().expect("serve chat poisoned");
         if request
             .conversation_id
@@ -3257,9 +3338,8 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
         }
-        if chat.busy {
-            return (409, json!({"error": "The assistant is still replying."}));
-        }
+        // A message sent mid-turn is delivered anyway: every backend's
+        // delivery channel queues it behind the running turn.
         let resume = if chat.needs_context {
             match context
                 .history
@@ -3274,7 +3354,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         } else {
             String::new()
         };
-        (resume, chat.needs_relaunch)
+        (resume, chat.needs_relaunch, chat.busy)
     };
     if relaunch {
         let command = context
@@ -3319,10 +3399,74 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             (202, json!(message))
         }
         Err(error) => {
-            context.chat.lock().expect("serve chat poisoned").busy = false;
+            // A failed queued message leaves the turn it queued behind running.
+            context.chat.lock().expect("serve chat poisoned").busy = was_busy;
             (502, json!({"error": format!("{error:#}")}))
         }
     }
+}
+
+/// An image's extension, judged by its leading bytes rather than a header the
+/// sender chose. Only formats the assistant backends read are accepted.
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save an image the operator attached into this chat's state directory and
+/// answer with its absolute path, which the composer appends to the message.
+/// The name is random, so an upload never overwrites anything.
+fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
+    let Some(extension) = image_extension(body) else {
+        return (
+            415,
+            json!({"error": "only PNG, JPEG, GIF or WebP images can be attached"}),
+        );
+    };
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
+    match fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&path, body))
+        .and_then(|()| std::path::absolute(&path))
+    {
+        Ok(path) => (201, json!({ "path": path })),
+        Err(error) => (
+            500,
+            json!({"error": format!("could not save image: {error}")}),
+        ),
+    }
+}
+
+/// Where a saved attachment lives, and its type, for a name exactly as
+/// `save_attachment` makes them: `<uuid>.<extension>`. Any other name,
+/// a path or `..` included, names nothing, so only that directory is served.
+fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (stem, extension) = name.split_once('.')?;
+    let content_type = match extension {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let uuid = Uuid::parse_str(stem).ok()?;
+    (uuid.hyphenated().to_string() == stem).then(|| {
+        (
+            crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+                .join("attachments")
+                .join(name),
+            content_type,
+        )
+    })
 }
 
 /// Mark the message so the EA knows where it came from and how to answer.
@@ -3818,6 +3962,9 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         if let Some(active) = find_active_run(&runs, &state.team) {
             return (409, team_held_error(active));
         }
+        if let Err(error) = clear_stale_hard_stop(context, &state.team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
     }
     let backends: Vec<&str> = state.agents.values().map(|a| a.backend.as_str()).collect();
     let notes;
@@ -4307,6 +4454,7 @@ fn spawn_run_thread(
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy,
                 keep_workspaces,
@@ -4361,17 +4509,30 @@ fn team_held_error(active: &RunRecord) -> Value {
     json!({ "error": error, "run_id": active.run_id })
 }
 
+/// Remove a hard stop left from an earlier run of `team`, before a new run
+/// (or a resume) of it is published. Called under the runs lock, with the
+/// team free: `hard_stop_run` writes under that lock and only for a run
+/// still holding the team, so whatever is on disk now belongs to no run that
+/// is still going, and a request for the new run can only come after it.
+/// The runner itself never clears one at start: one it finds was asked of it
+/// while it was starting.
+fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
+    crate::deploy::clear_hard_stop(&crate::deploy::dir_for(
+        &context.omar_dir,
+        context.ea_id,
+        team,
+    ))
+}
+
 /// Ask a run to stop at its next tag boundary.
 ///
 /// The same request `omar stop` makes: a control file the running loop reads
 /// between tags, so no invocation is cut mid-contract and teardown persists
 /// state, logs and outputs before the sessions go.
 ///
-/// Graceful only. `omar kill` exists for a runner that has stopped answering,
-/// and that case cannot arise here -- the runner is this daemon, so a request
-/// that reaches this function is served by the very process being asked to
-/// stop. A force path from the UI would be a harder action sitting one click
-/// from deploy, and it has nothing to fix that this does not.
+/// Graceful only. A run whose tag will never close -- an agent out of credits
+/// or hung mid-invocation -- never reaches that boundary; `hard_stop_run` is
+/// for that, and the UI puts it behind a confirmation.
 ///
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
@@ -4415,6 +4576,44 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             record.activity_at = activity_now();
             persist_run(context, record);
             (202, json!(record))
+        }
+        Some(record) => (200, json!(record)),
+        None => (404, json!({"error": "unknown run"})),
+    }
+}
+
+/// End a run now, without waiting for the tag in flight: `omar stop --hard`.
+///
+/// For a run a graceful stop cannot reach, because the tag in flight will
+/// never close. It escalates a pending stop or pause. The runner abandons
+/// every waiting invocation, kills running bodies and the agents' sessions
+/// (their panes kept as logs), drops the cut tag's port and state writes so
+/// the run ends as of its last completed tag, and records it `hard_stopped`.
+/// Files agents already wrote in their workspaces are not rolled back; they
+/// are kept or removed with the workspace as for any other ending.
+///
+/// 202 with the record marked stopping until the runner answers; a paused run
+/// has nothing in flight, so it is given up as `stop_run` gives it up.
+fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
+    // The request names no run, only the team's directory, so it is written
+    // under the runs lock while this run still holds the team: it cannot end
+    // and a later run of the team cannot be admitted in between, and a stale
+    // one is cleared at that admission (`clear_stale_hard_stop`).
+    let mut runs = context.runs.lock().expect("serve runs poisoned");
+    match runs.get_mut(id) {
+        Some(record) if record.status.is_active() => {
+            let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+            if let Err(error) = crate::deploy::request_hard_stop(&dir) {
+                return (500, json!({"error": format!("{error:#}")}));
+            }
+            record.status = RunStatus::Stopping;
+            record.activity_at = activity_now();
+            persist_run(context, record);
+            (202, json!(record))
+        }
+        Some(record) if record.status == RunStatus::Paused => {
+            drop(runs);
+            stop_run(context, id)
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
@@ -5011,6 +5210,10 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         let Some(record) = runs.get_mut(id) else {
             return (404, json!({"error": "unknown run"}));
         };
+        // See `clear_stale_hard_stop`.
+        if let Err(error) = clear_stale_hard_stop(context, &team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
         record.status = RunStatus::Starting;
         record.activity_at = activity_now();
         record.diagram_address = None;
@@ -5053,6 +5256,42 @@ fn staged_program(run_dir: &Path) -> Option<std::path::PathBuf> {
         .ok()?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .find(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "omar"))
+}
+
+fn trace_dir(context: &Context_) -> std::path::PathBuf {
+    crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("traces")
+}
+
+fn trace_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
+    trace_dir(context).join(format!("{run_id}.jsonl"))
+}
+
+/// Recovery restores only the latest controllable run per team. Older recordings
+/// are still inspectable without putting those runs back into the control plane.
+fn trace_runs(context: &Context_) -> Vec<RunRecord> {
+    let mut runs = context.runs.lock().expect("serve runs poisoned").clone();
+    if let Ok(files) = fs::read_dir(trace_dir(context)) {
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "jsonl")
+                || Uuid::parse_str(id).is_err()
+                || runs.contains_key(id)
+            {
+                continue;
+            }
+            if let Some(mut record) = fs::read(run_record_path(context, id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+            {
+                record.diagram_address = None;
+                runs.insert(id.to_owned(), record);
+            }
+        }
+    }
+    runs.into_values().collect()
 }
 
 /// A run's record on disk, beside its staged program. Written whenever the
@@ -5160,7 +5399,6 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
             let deployment = crate::deploy::DeploymentRecord::load(&dir).ok().flatten();
             let state = deployment.as_ref().map(|d| d.state);
             let parked = state == Some(crate::deploy::DeploymentState::Paused);
-            let unfinished = state.is_some_and(|state| !state.is_terminal());
             match record.status {
                 RunStatus::Failed | RunStatus::Completed => {
                     // Finished runs can still owe their assistant a result handoff.
@@ -5171,7 +5409,9 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
                     record.status = RunStatus::Paused;
                     record.finished_at = Some(now_unix());
                 }
-                status if status.is_active() && unfinished => {
+                // Unfinished, or ended (hard stopped, say) just before the
+                // daemon could record it: the deployment says how.
+                status if status.is_active() => {
                     let mut deployment = deployment?;
                     if deployment.started_at < record.started_at {
                         // The deployment predates this run: it never got as
@@ -5291,7 +5531,15 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
+                    topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
+                // A hard stop accepted after the runner settled on pausing:
+                // the run is given up, as one asked of a paused run is.
+                let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                    record.status = RunStatus::Stopped;
+                    let _ = crate::deploy::clear_hard_stop(&dir);
+                }
                 record.outputs = outcome.outputs;
                 record.state = outcome.state;
                 if let (topology::RunEnd::Paused, Some(diagram)) = (outcome.end, &outcome.diagram) {
@@ -5373,6 +5621,7 @@ fn spawn_resume_thread(
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy: None,
                 keep_workspaces: false,
@@ -5393,7 +5642,21 @@ fn recovered_status(
     match record.state {
         DeploymentState::Paused => (RunStatus::Paused, None),
         DeploymentState::Failed => (RunStatus::Failed, record.error.clone()),
-        DeploymentState::Cancelled => (RunStatus::Stopped, None),
+        DeploymentState::Cancelled => {
+            let hard = record
+                .history
+                .last()
+                .and_then(|event| event.detail.as_deref())
+                .is_some_and(|detail| detail.starts_with(topology::HARD_STOPPED));
+            (
+                if hard {
+                    RunStatus::HardStopped
+                } else {
+                    RunStatus::Stopped
+                },
+                None,
+            )
+        }
         DeploymentState::Terminated => {
             let stopped = record
                 .history
@@ -5495,6 +5758,25 @@ fn write_json(
         crate::diagram::cors_origin_header(origin)
     )?;
     stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// An attachment's bytes. `nosniff` keeps the browser to the type named, and
+/// a name is never reused, so the image can be cached for good.
+fn write_image(
+    stream: &mut TcpStream,
+    content_type: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(bytes)?;
     stream.flush()?;
     Ok(())
 }
@@ -6057,6 +6339,27 @@ mod tests {
             0,
         )
         .expect("server starts")
+    }
+
+    #[test]
+    fn trace_history_keeps_recorded_runs_outside_the_control_plane() {
+        let server = test_server();
+        let context = &server.context;
+        let mut archived = record("Example", RunStatus::Completed);
+        archived.run_id = Uuid::new_v4().to_string();
+        persist_run(context, &archived);
+        fs::create_dir_all(trace_dir(context)).unwrap();
+        fs::write(trace_path(context, &archived.run_id), b"").unwrap();
+        let other = record("Other", RunStatus::Running);
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(other.run_id.clone(), other);
+        let history = trace_runs(context);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|r| r.run_id == archived.run_id));
+        assert!(!context.runs.lock().unwrap().contains_key(&archived.run_id));
     }
 
     #[test]
@@ -6805,6 +7108,79 @@ mod tests {
         // A second chat on the same EA does not offer the runs twice.
         assert!(request(resumed.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
         assert_eq!(resumed.session_runs(None).len(), 2);
+    }
+
+    /// A hard stop accepted while the runner settled on pausing is not lost
+    /// to the pause: the run is given up, as one asked of a paused run is.
+    #[test]
+    fn a_hard_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut running = record("Racer", RunStatus::Running);
+        running.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(running.run_id.clone(), running);
+        assert_eq!(hard_stop_run(context, "racer").0, 202);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        assert!(crate::deploy::hard_stop_requested(&dir));
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+        // A stale request is gone before the team's next run is published.
+        crate::deploy::request_hard_stop(&dir).unwrap();
+        clear_stale_hard_stop(context, "Racer").unwrap();
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// The daemon died after the runner recorded a hard stop and before the
+    /// run record said so: the deployment settles it on restart, rather than
+    /// the run vanishing.
+    #[test]
+    fn a_hard_stop_the_daemon_never_recorded_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let mut cut = record("Cut", RunStatus::Stopping);
+        cut.run_id = "cut".to_string();
+        persist_run(&server.context, &cut);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cut", BTreeMap::new());
+        deployment
+            .advance(crate::deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        deployment
+            .advance(crate::deploy::DeploymentState::Running, None)
+            .unwrap();
+        deployment
+            .advance(
+                crate::deploy::DeploymentState::Cancelled,
+                Some(&format!("{} at tag (0, 0)", topology::HARD_STOPPED)),
+            )
+            .unwrap();
+        let cut_dir = crate::deploy::dir_for(dir.path(), 0, "Cut");
+        fs::create_dir_all(&cut_dir).unwrap();
+        deployment.save(&cut_dir).unwrap();
+        drop(server);
+        let resumed = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let response = request(resumed.address(), "GET", "/v1/runs/cut", None);
+        assert!(
+            response.contains(" 200 ") && response.contains("\"status\":\"hard_stopped\""),
+            "{response}"
+        );
     }
 
     /// The file viewer sees one run's workspaces, not every workspace the
@@ -7960,6 +8336,161 @@ while True:
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
+        );
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_delivered_not_refused() {
+        let server = test_server();
+        server.context.chat.lock().unwrap().busy = true;
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"and also this"}"#),
+        );
+        // No assistant runs in the test server, so delivery itself fails; the
+        // point is that a busy chat no longer turns the message away.
+        assert!(!response.contains(" 409 "), "{response}");
+        assert!(response.contains("not running"), "{response}");
+        let history = server.context.history.lock().unwrap();
+        assert!(history
+            .active()
+            .messages
+            .iter()
+            .any(|message| message.text == "and also this"));
+        // The turn the message queued behind is still running.
+        assert!(server.context.chat.lock().unwrap().busy);
+    }
+
+    fn upload(address: SocketAddr, headers: &str, body: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("request");
+        stream.write_all(body).expect("body");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_saved_where_the_assistant_can_read_it() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "Content-Type: image/png\r\n", png);
+        assert!(response.contains(" 201 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.extension().unwrap(), "png");
+        assert!(path.starts_with(
+            std::path::absolute(
+                crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                    .join("attachments")
+            )
+            .unwrap()
+        ));
+        assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    fn get_bytes(address: SocketAddr, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_served_back_for_the_transcript() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "", png);
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+        let split = served.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&served[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(&served[split + 4..], png);
+        // Scoped to its chat, as Mission Control asks for it.
+        let scoped = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/attachments/{name}",
+                server.context.conversation_id
+            ),
+        );
+        assert!(scoped.ends_with(png));
+    }
+
+    #[test]
+    fn only_saved_attachments_are_served() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(state.join("attachments")).unwrap();
+        fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let id = Uuid::new_v4();
+        // A saved-looking name in another format, or no file at all.
+        fs::write(state.join("attachments").join(format!("{id}.txt")), b"text").unwrap();
+        for name in [
+            "../secret.png".to_string(),
+            "..%2Fsecret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "/etc/passwd".to_string(),
+            format!("{id}.txt"),
+            format!("{id}.png"),
+            format!("{}.png", id.simple()),
+            format!("{{{id}}}.png"),
+            format!("{id}.png/../../secret.png"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+    }
+
+    #[test]
+    fn attachments_must_be_images_small_and_same_site() {
+        let server = test_server();
+        // Judged by content, not by the type the sender claimed.
+        let text = upload(
+            server.address(),
+            "Content-Type: image/png\r\n",
+            b"#!/bin/sh",
+        );
+        assert!(text.contains(" 415 "), "{text}");
+        let png = b"\x89PNG\r\n\x1a\n";
+        let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
+        assert!(cross_site.contains(" 403 "), "{cross_site}");
+        let mut stream = TcpStream::connect(server.address()).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address(),
+            MAX_ATTACHMENT_BYTES + 1
+        )
+        .expect("request");
+        let mut too_large = String::new();
+        stream.read_to_string(&mut too_large).expect("response");
+        assert!(too_large.contains(" 413 "), "{too_large}");
+        assert!(
+            !crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                .join("attachments")
+                .exists()
         );
     }
 

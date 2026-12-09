@@ -303,7 +303,13 @@ export type RunRequest = {
  * failure. It was missing here for as long as the daemon could answer it.
  */
 export function isRunFinished(status: RunStatus): boolean {
-  return status === "completed" || status === "stopped" || status === "paused" || status === "failed";
+  return (
+    status === "completed" ||
+    status === "stopped" ||
+    status === "hard_stopped" ||
+    status === "paused" ||
+    status === "failed"
+  );
 }
 
 export function assertRunRecord(value: unknown): RunRecord {
@@ -425,9 +431,18 @@ export function applyDiagramEvent(
         // Carried on the event as well as the snapshot, so the reading stays
         // right after the run's server has gone and there is nothing to refetch.
         lag: typeof lag === "number" ? lag : snapshot.lag,
-        // A new tag: a task reads idle until it fires again.
-        reactions: snapshot.reactions.map((reaction) =>
-          reaction.status === "idle" ? reaction : { ...reaction, status: "idle", invocation_id: null },
+        // A new tag: a task reads idle until it fires again, and its last
+        // check result belongs to the invocation that is now history.
+        reactions: snapshot.reactions.map((reaction) => {
+          if (reaction.status === "idle" && !reaction.check) return reaction;
+          const next = { ...reaction, status: "idle" as const, invocation_id: null };
+          delete next.check;
+          return next;
+        }),
+        // As serve applies it: refetches are throttled, so the picture must
+        // not wait on one for the values a tag carries.
+        ports: snapshot.ports.map((port) =>
+          port.name in fired ? { ...port, value: fired[port.name], last_tag: event.tag } : port,
         ),
         timers: snapshot.timers.map((timer) =>
           timer.name in fired ? { ...timer, last_tag: event.tag } : timer,
@@ -446,6 +461,19 @@ export function applyDiagramEvent(
             : reaction,
         ),
       };
+    case "check_completed": {
+      // The latest run of a task's completion check, shown on its inspector.
+      const { exit_code } = event.payload as { exit_code?: unknown };
+      return {
+        ...snapshot,
+        reactions: withReaction(reactionId, {
+          check: {
+            passed: (event.payload as { outcome?: unknown }).outcome === "passed",
+            exit_code: typeof exit_code === "number" ? exit_code : null,
+          },
+        }),
+      };
+    }
     case "run_checkpointed":
       // A checkpoint is a fact about the run's history, not its picture; the
       // timeline draws it from the listing it refetches on this event.
@@ -476,6 +504,18 @@ export function applyDiagramEvent(
         reactions: snapshot.reactions.map((reaction) =>
           reaction.status === "running"
             ? { ...reaction, status: "completed", invocation_id: null }
+            : reaction,
+        ),
+      };
+    case "run_hard_stopped":
+      // An operator's hard stop abandoned whatever was running: it did not
+      // complete, so it goes back to idle as a failure's does.
+      return {
+        ...snapshot,
+        status: "hard_stopped",
+        reactions: snapshot.reactions.map((reaction) =>
+          reaction.status === "running"
+            ? { ...reaction, status: "idle", invocation_id: null }
             : reaction,
         ),
       };

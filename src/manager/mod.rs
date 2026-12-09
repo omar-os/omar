@@ -1,7 +1,5 @@
 //! Manager agent — prompt embedding, command building, and orchestration
 
-pub mod protocol;
-
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

@@ -257,7 +257,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
 
 /** The sidebar presents the runtime's actual state, including completed runs. */
 function workflowStatus(chat: ConversationSummary): string {
-  if (chat.run) return chat.run.status.charAt(0).toUpperCase() + chat.run.status.slice(1);
+  if (chat.run) return (chat.run.status.charAt(0).toUpperCase() + chat.run.status.slice(1)).replace("_", " ");
   return chat.busy ? "Thinking" : "Draft";
 }
 

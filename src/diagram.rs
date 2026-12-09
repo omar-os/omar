@@ -53,6 +53,8 @@ pub enum DiagramStatus {
     Failed,
     /// Checkpointed and parked; `omar resume` continues it.
     Paused,
+    /// Ended by an operator's hard stop; the tag in flight did not complete.
+    HardStopped,
 }
 
 /// The name serde puts on the wire for a unit variant.
@@ -79,17 +81,27 @@ pub enum DiagramEventKind {
     RunCompleted,
     RunFailed,
     RunPaused,
+    /// An operator's hard stop ended the run mid-tag: what was running was
+    /// abandoned, not completed. The payload's `outputs` are the last
+    /// completed tag's.
+    RunHardStopped,
     /// A checkpoint was published at the tag the event carries.
     RunCheckpointed,
     /// The run's clock started: the payload's `clock_origin` is the unix
     /// millisecond its logical time zero stands at.
     ClockStarted,
+    /// A task's completion check finished; the payload carries the run.
+    CheckCompleted,
     /// A window of a `per` agent's conversation changed: the payload is the
     /// agent's id and the attempt as `DiagramAgent::attempts` holds it.
     AgentAttempt,
     /// A team instance's Docker Sandbox is up: the payload names the
     /// `instance` and the `sandbox`.
     SandboxStarted,
+    /// At a tag boundary, the run's pending future changed: the payload's
+    /// `queued` lists the earliest scheduled tags, each with the events
+    /// (`name`, a timer's `period`, the `reactions` it triggers) due there.
+    QueueChanged,
 }
 
 impl std::fmt::Display for DiagramEventKind {
@@ -203,6 +215,18 @@ pub struct DiagramReaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub prompt: Option<String>,
+    /// The latest completion check run, for a task that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub check: Option<DiagramCheck>,
+}
+
+/// The latest run of a task's completion check.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct DiagramCheck {
+    pub passed: bool,
+    /// `None` when the check was killed at the deadline.
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -339,6 +363,7 @@ impl DiagramSnapshot {
                 instance: reaction.instance.clone(),
                 within: reaction.within,
                 prompt: (!reaction.prompt.is_empty()).then(|| reaction.prompt.clone()),
+                check: None,
             })
             .collect();
         let mut edges = Vec::new();
@@ -401,6 +426,9 @@ pub struct DiagramEvent {
 }
 
 pub trait TopologyObserver: Send + Sync {
+    fn evidence_directory(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn run_started(&self) {}
     /// `lag` is how far physical time had run past this tag's logical time
     /// when it executed, in nanoseconds. Zero means the run is on or ahead of
@@ -420,6 +448,7 @@ pub trait TopologyObserver: Send + Sync {
         _microstep: u64,
         _reaction: &str,
         _invocation_id: &str,
+        _inputs: &BTreeMap<String, Value>,
     ) {
     }
     fn reaction_completed(
@@ -431,11 +460,23 @@ pub trait TopologyObserver: Send + Sync {
         _writes: &BTreeMap<String, Value>,
     ) {
     }
+    /// A completion check ran; the invocation is still open if it failed.
+    fn check_completed(
+        &self,
+        _reaction: &str,
+        _invocation_id: &str,
+        _tag: (u64, u64),
+        _run: &crate::check::CheckRun,
+    ) {
+    }
     fn run_completed(&self, _outputs: &BTreeMap<String, Value>) {}
     fn run_failed(&self, _message: &str) {}
     /// The run checkpointed and parked at a tag boundary; nothing more
     /// happens until a resume.
     fn run_paused(&self, _checkpoint: &str) {}
+    /// An operator's hard stop ended the run without waiting for the tag in
+    /// flight; `outputs` are as of the last tag that completed.
+    fn run_hard_stopped(&self, _outputs: &BTreeMap<String, Value>) {}
     /// The loop started its clock: `origin_unix_millis` is where logical
     /// time zero stands on the wall clock (a resume puts it in the past by
     /// the time already spent). Nothing fires before this.
@@ -444,6 +485,9 @@ pub trait TopologyObserver: Send + Sync {
     fn checkpoint_published(&self, _checkpoint: &str, _trigger: &str, _tag: Option<(u64, u64)>) {}
     /// `instance` now runs in the Docker Sandbox `sandbox`.
     fn sandbox_started(&self, _instance: &str, _sandbox: &str) {}
+    /// At a tag boundary, the event queue differs from the last one reported:
+    /// `queued` is its earliest tags, each with the event names due there.
+    fn queue_changed(&self, _queued: &[(u64, u64, Vec<String>)]) {}
 }
 
 pub struct NoopTopologyObserver;
@@ -455,6 +499,8 @@ pub struct DiagramPublisher {
     snapshot: Arc<RwLock<DiagramSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::SyncSender<DiagramEvent>>>>,
     sequence: Arc<AtomicU64>,
+    evidence_directory: Option<std::path::PathBuf>,
+    journal: Option<Arc<Mutex<Option<crate::trace::Journal>>>>,
 }
 
 impl DiagramPublisher {
@@ -486,6 +532,13 @@ impl DiagramPublisher {
             kind,
             payload,
         };
+        if let Some(journal) = &self.journal {
+            let mut journal = journal.lock().expect("trace journal poisoned");
+            if let Some(Err(error)) = journal.as_mut().map(|log| log.record(&event)) {
+                eprintln!("Could not record run trace: {error:#}");
+                *journal = None;
+            }
+        }
         let mut subscribers = self
             .subscribers
             .lock()
@@ -531,6 +584,9 @@ impl DiagramPublisher {
 }
 
 impl TopologyObserver for DiagramPublisher {
+    fn evidence_directory(&self) -> Option<&std::path::Path> {
+        self.evidence_directory.as_deref()
+    }
     fn run_started(&self) {
         self.publish_status(
             DiagramEventKind::RunStarted,
@@ -558,10 +614,12 @@ impl TopologyObserver for DiagramPublisher {
                 snapshot.current_tag = Some(tag);
                 snapshot.lag = Some(lag);
                 // A new tag: what ran at the last one is history. A task
-                // reads idle until it fires again.
+                // reads idle until it fires again, with its check result
+                // cleared: that belonged to the invocation now in the past.
                 for reaction in &mut snapshot.reactions {
                     reaction.status = ReactionStatus::Idle;
                     reaction.invocation_id = None;
+                    reaction.check = None;
                 }
                 for (name, value) in ports {
                     if let Some(port) = snapshot.ports.iter_mut().find(|port| port.name == *name) {
@@ -586,6 +644,7 @@ impl TopologyObserver for DiagramPublisher {
         microstep: u64,
         reaction: &str,
         invocation_id: &str,
+        inputs: &BTreeMap<String, Value>,
     ) {
         let tag = DiagramTag {
             timestamp,
@@ -601,12 +660,17 @@ impl TopologyObserver for DiagramPublisher {
                 item.invocation_id = Some(invocation_id.to_string());
             }
         };
-        self.publish_with(
-            DiagramEventKind::ReactionStarted,
-            Some(tag),
-            json!({ "reaction": reaction_id(reaction), "invocation_id": invocation_id }),
-            apply,
-        );
+        let snapshot = self.snapshot.read().expect("diagram snapshot poisoned");
+        let definition = snapshot.reactions.iter().find(|r| r.name == reaction);
+        let backend = definition
+            .and_then(|r| snapshot.agents.iter().find(|a| a.id == r.agent))
+            .map(|a| a.backend.as_str())
+            .unwrap_or("Code");
+        let payload = json!({ "reaction": reaction_id(reaction), "invocation_id": invocation_id,
+            "inputs": inputs, "title": definition.and_then(|r| r.title.as_deref()), "backend": backend,
+            "contract": definition.map(|r| &r.contract) });
+        drop(snapshot);
+        self.publish_with(DiagramEventKind::ReactionStarted, Some(tag), payload, apply);
     }
 
     fn reaction_completed(
@@ -643,6 +707,39 @@ impl TopologyObserver for DiagramPublisher {
         );
     }
 
+    fn check_completed(
+        &self,
+        reaction: &str,
+        invocation_id: &str,
+        tag: (u64, u64),
+        run: &crate::check::CheckRun,
+    ) {
+        let latest = DiagramCheck {
+            passed: run.passed(),
+            exit_code: run.exit_code,
+        };
+        let mut payload = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
+        payload["reaction"] = json!(reaction_id(reaction));
+        payload["invocation_id"] = json!(invocation_id);
+        self.publish_with(
+            DiagramEventKind::CheckCompleted,
+            Some(DiagramTag {
+                timestamp: tag.0,
+                microstep: tag.1,
+            }),
+            payload,
+            |snapshot| {
+                if let Some(item) = snapshot
+                    .reactions
+                    .iter_mut()
+                    .find(|item| item.name == reaction)
+                {
+                    item.check = Some(latest);
+                }
+            },
+        );
+    }
+
     fn run_completed(&self, outputs: &BTreeMap<String, Value>) {
         self.publish_status(
             DiagramEventKind::RunCompleted,
@@ -656,6 +753,24 @@ impl TopologyObserver for DiagramPublisher {
             DiagramEventKind::RunFailed,
             DiagramStatus::Failed,
             json!({ "message": message }),
+        );
+    }
+
+    fn run_hard_stopped(&self, outputs: &BTreeMap<String, Value>) {
+        self.publish_with(
+            DiagramEventKind::RunHardStopped,
+            None,
+            json!({ "outputs": outputs }),
+            |snapshot| {
+                snapshot.status = DiagramStatus::HardStopped;
+                // Abandoned, so idle rather than claiming a result.
+                for item in &mut snapshot.reactions {
+                    if item.status == ReactionStatus::Running {
+                        item.status = ReactionStatus::Idle;
+                        item.invocation_id = None;
+                    }
+                }
+            },
         );
     }
 
@@ -684,6 +799,43 @@ impl TopologyObserver for DiagramPublisher {
                 microstep,
             }),
             json!({ "checkpoint": checkpoint, "trigger": trigger }),
+            |_| {},
+        );
+    }
+
+    fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+        let snapshot = self.snapshot.read().expect("diagram snapshot poisoned");
+        let queued: Vec<Value> = queued
+            .iter()
+            .map(|(timestamp, microstep, names)| {
+                let events: Vec<Value> = names
+                    .iter()
+                    .map(|name| {
+                        let timer = snapshot.timers.iter().find(|timer| timer.name == *name);
+                        let id = if timer.is_some() {
+                            timer_id(name)
+                        } else {
+                            port_id(name)
+                        };
+                        let reactions: Vec<&str> = snapshot
+                            .reactions
+                            .iter()
+                            .filter(|reaction| reaction.triggers.contains(&id))
+                            .map(|reaction| reaction.id.as_str())
+                            .collect();
+                        json!({ "name": name, "period": timer.map(|timer| timer.period),
+                            "reactions": reactions })
+                    })
+                    .collect();
+                json!({ "tag": { "timestamp": timestamp, "microstep": microstep },
+                    "events": events })
+            })
+            .collect();
+        drop(snapshot);
+        self.publish_with(
+            DiagramEventKind::QueueChanged,
+            None,
+            json!({ "queued": queued }),
             |_| {},
         );
     }
@@ -725,6 +877,8 @@ impl DiagramServer {
             snapshot: snapshot.clone(),
             subscribers: subscribers.clone(),
             sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
+            journal: None,
         };
         // Blocking accept rather than a polling loop: `Drop` wakes it with a
         // self-connection, so there is no need to spin, and no added latency on
@@ -758,6 +912,13 @@ impl DiagramServer {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub fn record_trace(&mut self, path: &std::path::Path) -> Result<()> {
+        let journal = crate::trace::Journal::open(path)?;
+        self.publisher.evidence_directory = Some(path.with_extension("").join(&journal.segment));
+        self.publisher.journal = Some(Arc::new(Mutex::new(Some(journal))));
+        Ok(())
     }
 
     pub fn publisher(&self) -> DiagramPublisher {
@@ -1026,6 +1187,7 @@ mod tests {
                     body: None,
                     within: None,
                     deadline_handler: Default::default(),
+                    check: None,
                 },
             )]),
         }
@@ -1053,6 +1215,7 @@ mod tests {
                     InstanceState {
                         team: "Drafter".to_string(),
                         parent: String::new(),
+                        setup: None,
                     },
                 ),
                 (
@@ -1060,6 +1223,7 @@ mod tests {
                     InstanceState {
                         team: "Reviewer".to_string(),
                         parent: String::new(),
+                        setup: None,
                     },
                 ),
             ]),
@@ -1101,6 +1265,7 @@ mod tests {
                     body: None,
                     within: None,
                     deadline_handler: Default::default(),
+                    check: None,
                 },
             )]),
         }
@@ -1184,6 +1349,8 @@ mod tests {
             snapshot: Arc::new(RwLock::new(snapshot)),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
+            journal: None,
         };
         publisher.tag_advanced(30, 0, 0, &BTreeMap::from([("beat".into(), json!(30))]));
         let fired = publisher.snapshot.read().expect("snapshot").clone();
@@ -1194,6 +1361,80 @@ mod tests {
                 microstep: 0
             })
         );
+
+        // The pending future names what is due and what it will wake, and a
+        // timer's period, so a client can project its repeats.
+        let (sender, receiver) = mpsc::sync_channel(4);
+        publisher.subscribers.lock().unwrap().push(sender);
+        publisher.queue_changed(&[(40, 0, vec!["beat".into()])]);
+        let event = receiver.try_recv().expect("published");
+        assert_eq!(event.kind, DiagramEventKind::QueueChanged);
+        assert_eq!(event.tag, None, "it describes the future, not this tag");
+        assert_eq!(
+            event.payload,
+            json!({ "queued": [{ "tag": { "timestamp": 40, "microstep": 0 },
+                "events": [{ "name": "beat", "period": 10, "reactions": ["reaction::respond"] }] }] })
+        );
+    }
+
+    #[test]
+    fn a_check_run_is_stamped_with_the_tag_its_task_runs_in() {
+        let (events, received) = mpsc::sync_channel(4);
+        let publisher = DiagramPublisher {
+            snapshot: Arc::new(RwLock::new(DiagramSnapshot::from_vm_state(&sample_state()))),
+            subscribers: Arc::new(Mutex::new(vec![events])),
+            sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
+            journal: None,
+        };
+        let run = crate::check::CheckRun {
+            started_ms: 1,
+            ended_ms: 2,
+            outcome: crate::check::CheckOutcome::Passed,
+            exit_code: Some(0),
+            output: String::new(),
+            truncated: false,
+        };
+        publisher.check_completed("respond", "5", (12, 2), &run);
+        let event = received.try_recv().expect("the run was published");
+        assert!(matches!(event.kind, DiagramEventKind::CheckCompleted));
+        assert_eq!(
+            event.tag,
+            Some(DiagramTag {
+                timestamp: 12,
+                microstep: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_new_tag_clears_the_last_check_result() {
+        // The check belongs to the invocation that ran at an earlier tag; the
+        // web reducer clears it on tag_advanced, so the snapshot must too.
+        let publisher = DiagramPublisher {
+            snapshot: Arc::new(RwLock::new(DiagramSnapshot::from_vm_state(&sample_state()))),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            sequence: Arc::new(AtomicU64::new(0)),
+            evidence_directory: None,
+            journal: None,
+        };
+        let name = publisher.snapshot.read().unwrap().reactions[0].name.clone();
+        let run = crate::check::CheckRun {
+            started_ms: 0,
+            ended_ms: 1,
+            outcome: crate::check::CheckOutcome::Failed,
+            exit_code: Some(2),
+            output: String::new(),
+            truncated: false,
+        };
+        publisher.check_completed(&name, "inv", (0, 0), &run);
+        assert!(publisher.snapshot.read().unwrap().reactions[0]
+            .check
+            .is_some());
+        publisher.tag_advanced(1, 0, 0, &BTreeMap::new());
+        assert!(publisher.snapshot.read().unwrap().reactions[0]
+            .check
+            .is_none());
     }
 
     #[test]

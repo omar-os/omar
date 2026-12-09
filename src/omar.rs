@@ -3,6 +3,7 @@ mod backend;
 mod backend_probe;
 mod backend_runner;
 mod chat_history;
+mod check;
 mod checkpoint;
 mod computer;
 mod config;
@@ -34,6 +35,7 @@ mod sandbox;
 mod scheduler;
 mod serve;
 mod sessions;
+mod setup;
 mod stub_agent;
 mod supervision;
 mod terminal;
@@ -41,6 +43,7 @@ mod terminal;
 mod test_tmux;
 mod tmux;
 mod topology;
+mod trace;
 mod ui;
 mod upgrade;
 mod web_assets;
@@ -255,6 +258,12 @@ enum Commands {
     Stop {
         /// Deployment (team) name
         deployment: String,
+        /// End it now, without waiting for the current tag: in-flight
+        /// invocations are abandoned, agents killed, and that tag's port and
+        /// state writes dropped. Also escalates a pending stop or pause. For
+        /// a run stuck mid-tag, e.g. agents out of credits
+        #[arg(long)]
+        hard: bool,
     },
 
     /// Show a deployment's lifecycle state
@@ -729,7 +738,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
-        Some(Commands::Stop { deployment }) => {
+        Some(Commands::Stop { deployment, .. }) => {
             let target = resolve_cli_ea(&omar_dir, cli.ea.as_deref())?;
             stop_deployment(&omar_dir, target.id, &deployment)
         }
@@ -2174,31 +2183,6 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
 
                     // Handle settings popup
                     if app.show_settings {
-                        // Text-edit mode: capture characters and structural keys.
-                        // The buffer is only committed to config on Enter, so
-                        // Esc safely discards in-flight edits.
-                        if let Some(buf) = app.settings_edit_buffer.as_mut() {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    app.settings_edit_buffer = None;
-                                }
-                                KeyCode::Enter => {
-                                    let value = buf.clone();
-                                    let idx = app.settings_selected;
-                                    app.settings_edit_buffer = None;
-                                    app.config.set_text_setting(idx, &value);
-                                }
-                                KeyCode::Backspace => {
-                                    buf.pop();
-                                }
-                                // Block control chars; allow normal text.
-                                KeyCode::Char(c) if !c.is_control() => {
-                                    buf.push(c);
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('S') => {
                                 app.show_settings = false;
@@ -2213,27 +2197,12 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             }
                             KeyCode::Enter => {
                                 let idx = app.settings_selected;
-                                let is_text = app
-                                    .config
-                                    .settings_item(idx)
-                                    .map(|item| item.is_text())
-                                    .unwrap_or(false);
-                                if is_text {
-                                    let current = match app.config.settings_item(idx) {
-                                        Some(config::SettingItem::Text { value, .. }) => {
-                                            value.to_string()
-                                        }
-                                        _ => String::new(),
-                                    };
-                                    app.settings_edit_buffer = Some(current);
-                                } else {
-                                    app.config.toggle_setting(idx);
-                                    // If event queue was just hidden, move sidebar off Events panel
-                                    if !app.config.dashboard.show_event_queue
-                                        && app.sidebar_panel == app::SidebarPanel::Events
-                                    {
-                                        app.sidebar_panel = app::SidebarPanel::Projects;
-                                    }
+                                app.config.toggle_setting(idx);
+                                // If event queue was just hidden, move sidebar off Events panel
+                                if !app.config.dashboard.show_event_queue
+                                    && app.sidebar_panel == app::SidebarPanel::Events
+                                {
+                                    app.sidebar_panel = app::SidebarPanel::Projects;
                                 }
                             }
                             _ => {}
@@ -2531,7 +2500,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                     let mut app = shared_app.lock().await;
                     app.ticker_offset = app.ticker_offset.wrapping_add(1);
                 }
-                AppEvent::Resize(_, _) => {
+                AppEvent::Resize => {
                     // Terminal will handle resize automatically
                 }
             }
