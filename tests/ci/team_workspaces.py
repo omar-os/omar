@@ -155,8 +155,8 @@ out = Some(cwd.display().to_string());
             for prompt in prompts:
                 text = prompt.read_text()
                 assert "inspect, create, and edit files and run commands" in text, text
-                assert "For topology communication, use omar_set_port only" in text, text
-                assert "then call omar_complete to finish" in text, text
+                assert "omar_complete" in text and "effects object" in text, text
+                assert "allowed output ports" in text and "omar_set_port" in text, text
                 assert "use only omar_set_port" not in text, text
                 assert any(f"workspace is {path}." in text for path in paths.values()), text
             selected = by_instance["left"]["id"]
