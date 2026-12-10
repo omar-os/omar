@@ -732,8 +732,16 @@ impl OmarMcpServer {
                         for tool in &mut tools {
                             if tool["name"] == "omar_complete" {
                                 // Generation hints only; the invocation decides permissions and required outputs.
+                                let mut schemas = topology.effect_schemas.clone();
+                                for (name, schema) in &mut schemas {
+                                    let escaped = name.replace('~', "~0").replace('/', "~1");
+                                    crate::schema::relocate(
+                                        schema,
+                                        &format!("/properties/effects/properties/{escaped}"),
+                                    );
+                                }
                                 tool["inputSchema"]["properties"]["effects"]["properties"] =
-                                    json!(topology.effect_schemas);
+                                    json!(schemas);
                             }
                         }
                     }
@@ -3943,6 +3951,33 @@ mod tests {
                 .get("anyOf")
                 .is_none());
         }
+    }
+
+    #[test]
+    fn effect_references_resolve_inside_each_contract_not_the_mcp_root() {
+        let report = json!({"$defs":{"T":{"type":"string"}},"type":"object",
+            "required":["value"],"properties":{"value":{"$ref":"#/$defs/T"}},
+            "default":{"$ref":"data","$schema":"data"},"const":{"value":"ok"}});
+        let number = json!({"$defs":{"T":{"type":"integer"}},"$ref":"#/$defs/T"});
+        let mut context = test_context();
+        context.topology = Some(
+            serde_json::from_value(json!({
+                "team":"Demo","agent":"r.writer","endpoint":"127.0.0.1:1","token":"test",
+                "effect_schemas":{"r/report~":report,"number":number}
+            }))
+            .unwrap(),
+        );
+        let tools = tool_list(&OmarMcpServer::new(context));
+        let schema = &tools.iter().find(|t| t["name"] == "omar_complete").unwrap()["inputSchema"];
+        assert_eq!(
+            schema["properties"]["effects"]["properties"]["r/report~"]["default"],
+            report["default"]
+        );
+        let validator = jsonschema::validator_for(schema).unwrap();
+        assert!(validator
+            .is_valid(&json!({"task_id":1,"effects":{"r/report~":{"value":"ok"},"number":2}})));
+        assert!(!validator.is_valid(&json!({"task_id":1,"effects":{"r/report~":{"value":2}}})));
+        assert!(!validator.is_valid(&json!({"task_id":1,"effects":{"number":"ok"}})));
     }
 
     #[test]

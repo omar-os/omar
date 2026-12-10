@@ -5574,40 +5574,32 @@ fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value>
 
 /// The schema sent to a harness is a hint; the VM still validates every write.
 fn port_json_schema(ty: &str) -> Option<Value> {
+    port_json_schema_at(ty, "")
+}
+
+fn port_json_schema_at(ty: &str, location: &str) -> Option<Value> {
     if let Some(source) = ty.strip_prefix("json schema ") {
         let mut schema: Value = serde_json::from_str(source).ok()?;
-        strip_schema_dialects(&mut schema);
+        crate::schema::relocate(&mut schema, location);
         return Some(schema);
     }
     if let Some(values) = string_enum(ty) {
         return Some(json!({"type":"string","enum":values}));
     }
     if let Some(inner) = generic_inner(ty, "list") {
-        return Some(json!({"type":"array","items":port_json_schema(inner)?}));
+        return Some(
+            json!({"type":"array","items":port_json_schema_at(inner, &format!("{location}/items"))?}),
+        );
     }
     if let Some(inner) = generic_inner(ty, "option") {
-        return Some(json!({"anyOf":[port_json_schema(inner)?,{"type":"null"}]}));
+        return Some(
+            json!({"anyOf":[port_json_schema_at(inner, &format!("{location}/anyOf/0"))?,{"type":"null"}]}),
+        );
     }
     Some(json!({"type":match ty {
         "bool" => "boolean", "int" => "integer", "float" => "number",
         "string" | "path" | "bytes" => "string", "" => "null", _ => return None,
     }}))
-}
-
-// Only schema nodes are traversed: an enum value or property named `$schema`
-// is user data. Draft 7 and 2020-12 agree on OMAR's supported keywords.
-fn strip_schema_dialects(schema: &mut Value) {
-    if let Some(fields) = schema.as_object_mut() {
-        fields.remove("$schema");
-        if let Some(properties) = fields.get_mut("properties").and_then(Value::as_object_mut) {
-            for child in properties.values_mut() {
-                strip_schema_dialects(child);
-            }
-        }
-        if let Some(items) = fields.get_mut("items") {
-            strip_schema_dialects(items);
-        }
-    }
 }
 
 const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, finish with omar_complete, passing output values in its effects object using the advertised port schemas. You may also buffer individual values with omar_set_port. Only write the invocation's allowed output ports; use omar_set_state for your team's state. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
@@ -10923,6 +10915,25 @@ mod tests {
             port_json_schema(r#"string in ["go","stop"]"#).unwrap(),
             json!({"type":"string","enum":["go","stop"]})
         );
+    }
+
+    #[test]
+    fn reference_contracts_keep_their_root_inside_port_wrappers() {
+        let source = r##"{"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T"}"##;
+        for ty in [
+            format!("json schema {source}"),
+            format!("list<option<json schema {source}>>"),
+        ] {
+            let schema = port_json_schema(&ty).unwrap();
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            let (valid, invalid) = if ty.starts_with("list") {
+                (json!([null, "ok"]), json!([42]))
+            } else {
+                (json!("ok"), json!(42))
+            };
+            assert!(validator.is_valid(&valid), "{schema}");
+            assert!(!validator.is_valid(&invalid), "{schema}");
+        }
     }
 
     #[test]
