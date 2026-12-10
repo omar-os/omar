@@ -1561,16 +1561,35 @@ def stringEnumSchema (source : String) : Except String EnumSchema := do
   pure { values, title := metadata[1]!, description := metadata[2]! }
 
 /-- Supported JSON value contracts. Annotations are retained for agents; validation
-    keywords outside this subset are errors, including references and unions. -/
-private partial def checkJsonSchema (schema : Json) (depth : Nat := 0) : Except String Unit := do
+    keywords outside this subset are errors. References stay inside the imported file. -/
+private partial def checkJsonSchema (schema root : Json) (depth : Nat := 0) : Except String Unit := do
   if depth > 64 then throw "JSON Schema nesting exceeds 64 levels"
   let fields ← schema.getObj?
-  let kind ← schema.getObjValAs? String "type"
-  if !(["object", "array", "string", "integer", "number", "boolean", "null"].contains kind) then
+  let kind := (schema.getObjValAs? String "type").toOption.getD ""
+  if fields.contains "type" && !(["object", "array", "string", "integer", "number", "boolean", "null"].contains kind) then
     throw s!"unsupported JSON Schema type '{kind}'"
   for (key, value) in fields.toArray do
     match key with
-    | "type" | "enum" => pure ()
+    | "type" | "enum" | "const" | "default" => pure ()
+    | "$defs" =>
+        for (_, child) in (← value.getObj?).toArray do
+          checkJsonSchema child root (depth + 1)
+    | "$ref" =>
+        let reference ← value.getStr?
+        unless reference.startsWith "#/$defs/" do
+          throw "only local #/$defs/ references are supported"
+        let name := reference.drop 8 |>.toString
+        if name.contains '/' || name.contains '%' ||
+            ((name.replace "~0" "").replace "~1" "").contains '~' then
+          throw s!"invalid local definition reference '{reference}'"
+        let definitions ← (← root.getObjVal? "$defs").getObj?
+        unless definitions.contains ((name.replace "~1" "/").replace "~0" "~") do
+          throw s!"unresolved local definition reference '{reference}'"
+    | "anyOf" =>
+        let choices ← value.getArr?
+        if choices.isEmpty then throw "anyOf must not be empty"
+        for child in choices do
+          checkJsonSchema child root (depth + 1)
     | "title" | "description" => let _ ← value.getStr?; pure ()
     | "$schema" =>
         let dialect ← value.getStr?
@@ -1582,7 +1601,7 @@ private partial def checkJsonSchema (schema : Json) (depth : Nat := 0) : Except 
         if kind != "object" then throw "properties requires object type"
         let children ← value.getObj?
         for (name, child) in children.toArray do
-          match checkJsonSchema child (depth + 1) with
+          match checkJsonSchema child root (depth + 1) with
           | .ok () => pure ()
           | .error error => throw s!"property '{name}': {error}"
     | "required" =>
@@ -1594,11 +1613,11 @@ private partial def checkJsonSchema (schema : Json) (depth : Nat := 0) : Except 
           seen := seen.push name
     | "additionalProperties" =>
         if kind != "object" then throw "additionalProperties requires object type"
-        let _ ← value.getBool?
-        pure ()
+        if !(value.getBool?).isOk then
+          checkJsonSchema value root (depth + 1)
     | "items" =>
         if kind != "array" then throw "items requires array type"
-        checkJsonSchema value (depth + 1)
+        checkJsonSchema value root (depth + 1)
     | "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties" | "maxProperties" =>
         let expected := if ["minItems", "maxItems"].contains key then "array"
           else if ["minLength", "maxLength"].contains key then "string" else "object"
@@ -1638,7 +1657,7 @@ private def importedSchema (source : String) : Except String (String × Option S
     let old ← stringEnumSchema source
     pure ("string in " ++ (Json.arr (old.values.map toJson)).compress, old.title, old.description)
   else
-    checkJsonSchema schema
+    checkJsonSchema schema schema
     pure ("json schema " ++ schema.compress,
       (schema.getObjValAs? String "title").toOption,
       (schema.getObjValAs? String "description").toOption)

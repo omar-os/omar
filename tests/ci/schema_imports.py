@@ -51,7 +51,7 @@ class SchemaImports(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_invalid_and_unsupported_schemas_fail(self):
-        for schema in ["not json", "[]", "{}", '{"type":"string","enum":[]}',
+        for schema in ["not json", "[]", '{"type":"string","enum":[]}',
             '{"type":"string","enum":[1]}', '{"type":"string","enum":["x","x"]}',
             '{"type":"string","enum":["x"],"format":"email"}',
             '{"type":"string","enum":["x"],"$ref":"remote.json"}']:
@@ -87,6 +87,34 @@ class SchemaImports(unittest.TestCase):
                 result = self.compile()
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_pydantic_exports_are_preserved_without_python_dependency(self):
+        fixtures = json.loads((ROOT / "tests/topology/src/schemas/pydantic.json").read_text())
+        for case in fixtures["fixtures"]:
+            with self.subTest(name=case["name"]):
+                self.schema.write_text(json.dumps(case["schema"]))
+                result = self.compile()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                instructions = json.loads(self.output.read_text())["instructions"]
+                definition = next(x for x in instructions if x["op"] == "define_type")
+                self.assertEqual(json.loads(definition["type"].removeprefix("json schema ")), case["schema"])
+
+    def test_references_stay_in_checked_local_definitions(self):
+        for schema in [
+            {"$ref":"file:///etc/passwd"}, {"$ref":"other.json#/$defs/T"},
+            {"$defs":{},"$ref":"#/$defs/Missing"},
+            {"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T/nope"},
+            {"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/%54"},
+            {"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T~2"},
+            {"$ref":"#/default","default":{"$ref":"https://example.com"}},
+            {"$defs":{"Unused":{"format":"email","type":"string"}}},
+            {"anyOf":[]}, {"anyOf":[42]}, {"$defs":[]},
+        ]:
+            with self.subTest(schema=schema):
+                self.schema.write_text(json.dumps(schema))
+                self.assertNotEqual(self.compile().returncode, 0)
+        self.schema.write_text(json.dumps({"$defs":{"a/b~c":{"type":"string"}},"$ref":"#/$defs/a~1b~0c"}))
+        self.assertEqual(self.compile().returncode, 0)
+
     def test_rich_schema_cannot_enter_native_rust_body(self):
         self.schema.write_text(json.dumps({"type":"object"}))
         self.source.write_text('type Report from "schemas/decision.json" '
@@ -101,7 +129,7 @@ class SchemaImports(unittest.TestCase):
             {"type":"object","properties":{"title":{"type":"string","format":"email"}}},
             {"type":"array","contains":{"type":"number"}}, {"type":"object","required":["x","x"]},
             {"type":"object","required":[1]}, {"type":"array","items":[]},
-            {"type":"object","additionalProperties":{}},
+            {"type":"object","additionalProperties":42},
             {"type":"object","properties":{"x":{"$ref":"https://example.com/schema"}}},
             {"type":"object","$schema":"https://example.com/schema"},
         ]:
