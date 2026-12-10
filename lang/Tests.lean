@@ -782,7 +782,7 @@ def testExternalSchemas : IO Unit := do
       "{\"type\":\"string\",\"enum\":[]}",
       "{\"type\":\"string\",\"enum\":[1]}",
       "{\"type\":\"string\",\"enum\":[\"a\",\"a\"]}",
-      "{\"type\":\"string\",\"enum\":[\"a\"],\"minLength\":2}",
+      "{\"type\":\"string\",\"enum\":[\"a\"],\"format\":\"email\"}",
       "{\"type\":\"string\",\"enum\":[\"a\"],\"$ref\":\"remote.json\"}",
       "{\"type\":\"string\",\"enum\":[\"a\"],\"title\":1}", "not json"] do
     match compileSourceWithSchemas "Review" source #[ ("schemas/decision.json", invalid) ] with

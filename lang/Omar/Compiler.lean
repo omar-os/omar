@@ -1618,6 +1618,27 @@ private partial def checkJsonSchema (schema root : Json) (depth : Nat := 0) : Ex
     | "items" =>
         if kind != "array" then throw "items requires array type"
         checkJsonSchema value root (depth + 1)
+    | "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties" | "maxProperties" =>
+        let expected := if ["minItems", "maxItems"].contains key then "array"
+          else if ["minLength", "maxLength"].contains key then "string" else "object"
+        if kind != expected then throw s!"{key} requires {expected} type"
+        let n ← value.getNum?
+        -- Normalize instead of raising 10 to an untrusted schema exponent.
+        let (_, digits, magnitude) := n.normalize
+        if n.mantissa < 0 || (n.mantissa != 0 && magnitude < (toString digits).length) then
+          throw s!"{key} must be a nonnegative integer"
+    | "uniqueItems" =>
+        if kind != "array" then throw "uniqueItems requires array type"
+        let _ ← value.getBool?
+        pure ()
+    | "pattern" =>
+        if kind != "string" then throw "pattern requires string type"
+        let _ ← value.getStr?
+        pure ()
+    | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" =>
+        if kind != "integer" && kind != "number" then throw s!"{key} requires numeric type"
+        let n ← value.getNum?
+        if key == "multipleOf" && n.mantissa <= 0 then throw "multipleOf must be positive"
     | _ => throw s!"unsupported JSON Schema keyword '{key}'"
   if fields.contains "enum" then
     let entries ← (← schema.getObjVal? "enum").getArr?

@@ -7539,7 +7539,7 @@ mod tests {
         assert!(error.contains("decision.json"), "{error}");
         fs::write(
             &schema,
-            r#"{"type":"string","enum":["approved"],"minLength":20}"#,
+            r#"{"type":"string","enum":["approved"],"format":"email"}"#,
         )
         .unwrap();
         let error = load_program_with(&source, Some(&compiler))
@@ -10857,8 +10857,8 @@ mod tests {
     fn a_rejected_json_object_can_be_corrected_over_the_invocation_protocol() {
         assert_port_write_recovery(
             "report",
-            r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string"}},"additionalProperties":false}"#,
-            &[json!({"title":42})],
+            r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string","minLength":1}},"additionalProperties":false}"#,
+            &[json!({"title":42}), json!({"title":""})],
             json!({"title":"News"}),
             &["JSON Schema validation"],
         );
