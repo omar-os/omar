@@ -1042,16 +1042,22 @@ there cannot import; the client API carries the map for callers that have the
 files.
 
 Imported schemas support a bounded subset of JSON Schema draft 2020-12 and
-draft 7: a single explicit `type` (`object`, `array`, `string`, `integer`,
-`number`, `boolean`, or `null`), `enum`, object `properties` and `required`,
-boolean `additionalProperties`, and a single schema in array `items`.
+draft 7: a single `type` (`object`, `array`, `string`, `integer`, `number`,
+`boolean`, or `null`), `enum`, `const`, object `properties` and `required`,
+boolean or schema-valued `additionalProperties`, and a single schema in array
+`items`. `type` may be omitted, including for `anyOf`, `$ref`, and unconstrained
+schemas. `$defs` and local `#/$defs/name` references support nested models,
+named enums and recursive models; names use JSON Pointer escaping (`~0`, `~1`).
+Other reference forms are rejected. `anyOf` supports unions and nullable fields.
 Properties are optional unless listed in `required`. Additional object
 properties and arbitrary array items are allowed by default, as in JSON Schema.
-`title` and `description` annotations are retained. Schema nesting is limited
+`title`, `description` and `default` annotations are retained. Defaults do not
+insert values, and validation never coerces types. Schema nesting is limited
 to 64 levels. Unsupported keywords fail compilation and bytecode admission;
-this includes `$ref`, unions, formats, patterns, bounds, and tuple schemas.
-External schema references are never fetched. General Pydantic-generated
-schemas are not supported yet.
+this includes `oneOf`, formats, patterns, bounds, and tuple schemas.
+External schema references are never fetched. Supported Pydantic
+`model_json_schema()` exports are imported unchanged, without Python. Custom
+Python validators are not represented by JSON Schema and are not executed.
 
 For example, `type Report from "report.json"` may import:
 
