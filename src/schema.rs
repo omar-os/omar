@@ -4,20 +4,53 @@ use serde_json::Value;
 
 /// Check bytecode as strictly as the compiler: unknown keywords must never be
 /// silently ignored, and references must never read a file or make a request.
-fn check_subset(schema: &Value, depth: usize) -> Result<()> {
+fn check_subset(schema: &Value, root: &Value, depth: usize) -> Result<()> {
     ensure!(depth <= 64, "JSON Schema nesting exceeds 64 levels");
     let fields = schema.as_object().context("a schema must be an object")?;
-    let ty = fields
-        .get("type")
-        .and_then(Value::as_str)
-        .context("schema requires a single string type")?;
-    ensure!(
-        ["object", "array", "string", "integer", "number", "boolean", "null"].contains(&ty),
-        "unsupported JSON Schema type '{ty}'"
-    );
+    let ty = fields.get("type").and_then(Value::as_str);
+    if let Some(kind) = fields.get("type") {
+        ensure!(
+            kind.as_str().is_some_and(|ty| [
+                "object", "array", "string", "integer", "number", "boolean", "null"
+            ]
+            .contains(&ty)),
+            "unsupported JSON Schema type {kind}"
+        );
+    }
     for (key, value) in fields {
         match key.as_str() {
-            "type" | "enum" => {}
+            "type" | "enum" | "const" | "default" => {}
+            "$defs" => {
+                for child in value
+                    .as_object()
+                    .context("$defs must be an object")?
+                    .values()
+                {
+                    check_subset(child, root, depth + 1)?;
+                }
+            }
+            "$ref" => {
+                let reference = value.as_str().context("$ref must be a string")?;
+                let name = reference
+                    .strip_prefix("#/$defs/")
+                    .context("only local #/$defs/ references are supported")?;
+                ensure!(
+                    !name.contains(['/', '%'])
+                        && !name.replace("~0", "").replace("~1", "").contains('~'),
+                    "invalid local definition reference {reference:?}"
+                );
+                ensure!(
+                    root.pointer(&reference[1..]).is_some(),
+                    "unresolved local definition reference {reference:?}"
+                );
+            }
+            "anyOf" => {
+                let choices = value.as_array().context("anyOf must be an array")?;
+                ensure!(!choices.is_empty(), "anyOf must not be empty");
+                for child in choices {
+                    check_subset(child, root, depth + 1)?;
+                }
+            }
             "title" | "description" => ensure!(value.is_string(), "schema {key} must be a string"),
             "$schema" => {
                 let dialect = value.as_str().context("$schema must be a string")?;
@@ -32,12 +65,13 @@ fn check_subset(schema: &Value, depth: usize) -> Result<()> {
                     "unsupported JSON Schema dialect '{dialect}'"
                 );
             }
-            "properties" if ty == "object" => {
+            "properties" if ty == Some("object") => {
                 for (name, child) in value.as_object().context("properties must be an object")? {
-                    check_subset(child, depth + 1).with_context(|| format!("property {name:?}"))?;
+                    check_subset(child, root, depth + 1)
+                        .with_context(|| format!("property {name:?}"))?;
                 }
             }
-            "required" if ty == "object" => {
+            "required" if ty == Some("object") => {
                 let entries = value.as_array().context("required must be an array")?;
                 let mut names = std::collections::BTreeSet::new();
                 for entry in entries {
@@ -45,17 +79,21 @@ fn check_subset(schema: &Value, depth: usize) -> Result<()> {
                     ensure!(names.insert(name), "duplicate required property {name:?}");
                 }
             }
-            "additionalProperties" if ty == "object" => {
-                ensure!(value.is_boolean(), "additionalProperties must be a boolean")
+            "additionalProperties" if ty == Some("object") => {
+                if !value.is_boolean() {
+                    check_subset(value, root, depth + 1).context("additionalProperties")?;
+                }
             }
-            "items" if ty == "array" => check_subset(value, depth + 1).context("array items")?,
-            "minItems" | "maxItems" | "uniqueItems" if ty == "array" => {}
-            "minLength" | "maxLength" | "pattern" if ty == "string" => {}
-            "minProperties" | "maxProperties" if ty == "object" => {}
+            "items" if ty == Some("array") => {
+                check_subset(value, root, depth + 1).context("array items")?
+            }
+            "minItems" | "maxItems" | "uniqueItems" if ty == Some("array") => {}
+            "minLength" | "maxLength" | "pattern" if ty == Some("string") => {}
+            "minProperties" | "maxProperties" if ty == Some("object") => {}
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
-                if matches!(ty, "integer" | "number") => {}
+                if matches!(ty, Some("integer" | "number")) => {}
 
-            _ => bail!("unsupported JSON Schema keyword '{key}' for type '{ty}'"),
+            _ => bail!("unsupported JSON Schema keyword '{key}' for type {ty:?}"),
         }
     }
     if let Some(values) = fields.get("enum") {
@@ -73,7 +111,7 @@ fn check_subset(schema: &Value, depth: usize) -> Result<()> {
 
 pub fn compile(source: &str) -> Result<jsonschema::Validator> {
     let schema: Value = serde_json::from_str(source).context("invalid embedded JSON Schema")?;
-    check_subset(&schema, 0)?;
+    check_subset(&schema, &schema, 0)?;
     // The supported keywords have the same meaning in draft 7 and 2020-12.
     jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
@@ -266,6 +304,92 @@ mod tests {
     }
 
     #[test]
+    fn pydantic_exports_validate_without_python_or_schema_rewriting() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../tests/topology/src/schemas/pydantic.json"))
+                .unwrap();
+        for case in cases["fixtures"].as_array().unwrap() {
+            let source = case["schema"].to_string();
+            compile(&source).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+            for sample in case["samples"].as_array().unwrap() {
+                assert_eq!(
+                    validate(&source, &sample["value"]).is_ok(),
+                    sample["valid"].as_bool().unwrap(),
+                    "{}: {sample}",
+                    case["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn defaults_are_annotations_and_never_fill_or_coerce_values() {
+        let schema = r#"{"type":"object","properties":{"count":{"type":"integer","default":3}}}"#;
+        let value = json!({});
+        validate(schema, &value).unwrap();
+        assert_eq!(value, json!({}));
+        assert!(validate(schema, &json!({"count":"3"})).is_err());
+        // Annotation data is not a schema to traverse or fetch.
+        compile(r#"{"default":{"$ref":"https://example.com/data"}}"#).unwrap();
+    }
+
+    #[test]
+    fn references_are_checked_without_fetching_or_following_annotations() {
+        for schema in [
+            json!({"$ref":"https://example.com/schema"}),
+            json!({"$ref":"file:///etc/passwd"}),
+            json!({"$ref":"other.json#/$defs/T"}),
+            json!({"$ref":"#/$defs/Missing","$defs":{}}),
+            json!({"$ref":"#/default","default":{"$ref":"https://example.com/schema"}}),
+            json!({"$defs":{"Unused":{"type":"string","format":"email"}}}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T/nope"}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/%54"}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T~2"}),
+            json!({"anyOf":[]}),
+            json!({"anyOf":[42]}),
+            json!({"$defs":[]}),
+        ] {
+            assert!(compile(&schema.to_string()).is_err(), "{schema}");
+        }
+        let escaped = r##"{"$defs":{"a/b~c":{"type":"string"}},"$ref":"#/$defs/a~1b~0c"}"##;
+        validate(escaped, &json!("ok")).unwrap();
+        assert!(validate(escaped, &json!(2)).is_err());
+    }
+
+    #[test]
+    fn integer_literals_remain_exact_beyond_u64() {
+        let bound = "18446744073709551617";
+        let source = format!(r#"{{"type":"integer","const":{bound}}}"#);
+        let valid: Value = serde_json::from_str(bound).unwrap();
+        let invalid: Value = serde_json::from_str("18446744073709551618").unwrap();
+        validate(&source, &valid).unwrap();
+        assert!(validate(&source, &invalid).is_err());
+        assert_eq!(valid.to_string(), bound);
+    }
+
+    #[test]
+    fn numeric_constraints_do_not_round_large_integers_or_decimal_text() {
+        let schema = r#"{"type":"integer","maximum":18446744073709551617}"#;
+        validate(
+            schema,
+            &serde_json::from_str("18446744073709551617").unwrap(),
+        )
+        .unwrap();
+        assert!(validate(
+            schema,
+            &serde_json::from_str("18446744073709551618").unwrap()
+        )
+        .is_err());
+        let decimal = r#"{"type":"number","multipleOf":0.1}"#;
+        validate(decimal, &serde_json::from_str("0.3").unwrap()).unwrap();
+        assert!(validate(
+            decimal,
+            &serde_json::from_str("0.30000000000000000001").unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn unsupported_keywords_and_bad_schemas_fail_closed() {
         for schema in [
             json!({"type":"object","properties":{"x":{"type":"string","format":"email"}}}),
@@ -277,7 +401,7 @@ mod tests {
             json!({"type":"object","required":["x","x"]}),
             json!({"type":"string","enum":[]}),
             json!({"type":"string","enum":["x","x"]}),
-            json!({"type":"object","additionalProperties":{}}),
+            json!({"type":"object","additionalProperties":42}),
         ] {
             assert!(compile(&schema.to_string()).is_err(), "{schema}");
         }
