@@ -52,7 +52,6 @@ pub(crate) fn read_history(arguments: Value) -> Result<Value> {
 }
 
 async fn fetch(api: &DiscordApi, guild: &str, args: HistoryArgs) -> Result<Value> {
-    args.validate()?;
     let channel = api
         .call(
             reqwest::Method::GET,
