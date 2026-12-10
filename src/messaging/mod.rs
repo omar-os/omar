@@ -389,6 +389,12 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
             } else {
                 message.command.clone()
             };
+            let text = if let Some(server) = &message.server_context {
+                format!("Discord conversation context: channel_id={}, parent_channel_id={}, message_id={}. Use omar_discord_read_history only when asked to read earlier messages.\n{}",
+                    d.conversation_id, server.parent_id, message.event_id, text)
+            } else {
+                text
+            };
             match self.runtime.converse(&scope, &text, !message.plain_text && message.command == "new chat").await {
                 Ok(text)=>match self.runtime.proposal(&scope).await {
                     Ok(Some(proposal))=>self.present_proposal(&message,proposal).await,
