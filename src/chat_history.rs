@@ -167,6 +167,29 @@ impl History {
         Self::load(path)
     }
 
+    /// EAs of archived (or deleted) chats, read without creating or migrating
+    /// the history. The TUI hides them; Restore makes them visible again.
+    pub(crate) fn archived_ea_ids(root: &Path) -> BTreeSet<crate::ea::EaId> {
+        let canonical = root.join("chats.json");
+        let path = if canonical.exists() {
+            canonical
+        } else {
+            root.join("ea/0/chats.json")
+        };
+        let Some(history) = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+        else {
+            return BTreeSet::new();
+        };
+        history
+            .conversations
+            .iter()
+            .filter(|chat| history.is_removed(&chat.id) || history.is_deleted(&chat.id))
+            .filter_map(|chat| chat.ea_id)
+            .collect()
+    }
+
     pub(crate) fn remove_ea(
         &mut self,
         id: crate::ea::EaId,
