@@ -77,6 +77,8 @@ pub struct Incoming {
     pub event_id: String,
     pub command: String,
     #[serde(default)]
+    pub attachments: Vec<discord::Attachment>,
+    #[serde(default)]
     pub plain_text: bool,
     pub destination: Destination,
 }
@@ -375,6 +377,17 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
                 .pending
                 .retain(|_, p| p.scope != message.assistant_scope());
             let scope = message.assistant_scope();
+            let command = if c.platform == "discord" {
+                match discord::attachments::prepare(&message, &crate::omar_dir()).await {
+                    Ok(text) => text,
+                    Err(_) => {
+                        self.reply(d, "Could not download or save the attached files. Nothing was sent to the assistant; resend smaller files or try again.".into(), None).await;
+                        return;
+                    }
+                }
+            } else {
+                message.command.clone()
+            };
             let text = if message.server_context.is_some() || c.platform == "slack" {
                 format!(
                     "{} sender ID: {}\n{}",
@@ -384,10 +397,10 @@ impl<R: Runtime, M: Messenger> Gateway<R, M> {
                         "Slack"
                     },
                     message.sender_id,
-                    message.command
+                    command
                 )
             } else {
-                message.command.clone()
+                command
             };
             let text = if let Some(server) = &message.server_context {
                 format!("Discord conversation context: channel_id={}, parent_channel_id={}, message_id={}. Use omar_discord_read_history only when asked to read earlier messages.\n{}",
