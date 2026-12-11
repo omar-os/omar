@@ -221,7 +221,12 @@ export type WorkflowDraft = { design: ProposedDesign, filename: string,
  */
 proposal_sequence: number, };
 
-export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null, };
+export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null,
+/**
+ * Sequence of the last proposal the operator discarded; 0 when none. The
+ * transcript keeps the message, so a reload must not show it again.
+ */
+discarded_proposal: number, };
 
 export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
 

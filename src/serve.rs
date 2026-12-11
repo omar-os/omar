@@ -8590,6 +8590,60 @@ while True:
     }
 
     #[test]
+    fn discarding_a_proposal_survives_a_reload_and_keeps_the_transcript() {
+        let server = test_server();
+        let design = ProposedDesign {
+            program: "main Proposed {}".into(),
+            files: Default::default(),
+            inputs: Default::default(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-grand-test.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        let sequence = server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .append_to(
+                &server.context.conversation_id,
+                ChatMessage {
+                    sequence: 0,
+                    role: ChatRole::Assistant,
+                    text: "Here is a design".into(),
+                    progress: false,
+                    runtime: false,
+                    design: Some(design),
+                    selection: Vec::new(),
+                },
+            )
+            .unwrap()
+            .sequence;
+        let body = |value: Value| value.to_string();
+        let post =
+            |value: Value| request(server.address(), "POST", "/v1/workflow", Some(&body(value)));
+        // A stale tab cannot discard a proposal it has not seen.
+        let stale = post(json!({"revision": 0, "discard_proposal": sequence + 1}));
+        assert!(stale.contains(" 409 "), "{stale}");
+        let response = post(json!({"revision": 0, "discard_proposal": sequence}));
+        assert!(response.contains(" 200 "), "{response}");
+
+        // What a reloaded studio reads back.
+        let saved = request(server.address(), "GET", "/v1/workflow", None);
+        let saved: Value = serde_json::from_str(saved.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(saved["discarded_proposal"], json!(sequence));
+        assert_eq!(saved["draft"], Value::Null);
+        let chat = request(server.address(), "GET", "/v1/chat", None);
+        assert!(
+            chat.contains("main Proposed {}"),
+            "the transcript keeps the proposal"
+        );
+    }
+
+    #[test]
     fn the_view_port_answers_reads_and_refuses_writes() {
         let server = test_server();
         let view = server

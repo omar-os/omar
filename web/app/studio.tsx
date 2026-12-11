@@ -186,6 +186,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const draftStore = useMemo(() => new WorkflowDraftStore(serveUrl, readOnly), [serveUrl, readOnly]);
   const saveStatus = useSyncExternalStore(draftStore.subscribe, draftStore.snapshot, () => "Saved");
   const proposalSequenceRef = useRef(0);
+  // The transcript keeps a discarded proposal; replaying it must not bring it back.
+  const discardedProposalRef = useRef(0);
   // Requests from a previous selection must not update the retained workspace.
   const scopeRef = useRef(0);
   useEffect(() => {
@@ -536,6 +538,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (conversationIdRef.current === conversation.id) return;
     conversationIdRef.current = conversation.id;
     proposalSequenceRef.current = 0;
+    discardedProposalRef.current = 0;
     setConversationId(conversation.id);
     disconnectRef.current?.();
     disconnectRef.current = null;
@@ -951,8 +954,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         }
         return;
       }
-      if (replaying) replayedProposal = true;
       proposalSequenceRef.current = message.sequence;
+      if (message.sequence <= discardedProposalRef.current) return;
+      if (replaying) replayedProposal = true;
       // A fresh proposal remains in the transcript while this chat's
       // deployed topology continues to own the live diagram and controls.
       // A change to the live run, paused or not: shown as the plan that
@@ -1045,6 +1049,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           const saveLoadError = saved.error;
           if (!connected || currentRevision !== revision || conversation.id !== subscribedId) return;
           restoreConversation(conversation);
+          if (savedWorkflow) discardedProposalRef.current = savedWorkflow.discarded_proposal ?? 0;
           runRef.current = conversation.run ?? null;
           setRun(conversation.run ?? null);
           replaying = true;
@@ -1430,6 +1435,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     arrangedRef.current = isDemo;
     setPhase("idle");
     setError("");
+    // Tell serve too, or a reload replays the proposal from the transcript.
+    const sequence = proposalSequenceRef.current;
+    if (isDemo || readOnly || !sequence) return;
+    discardedProposalRef.current = sequence;
+    draftStore.discard(sequence).catch((cause: unknown) => setError(describeError(cause)));
   }
 
   // A tag is a time and a microstep, so the time reads as one: `30s:0`, not

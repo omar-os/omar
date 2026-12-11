@@ -1269,6 +1269,25 @@ test("discarding puts the topology away too", async ({ page }) => {
   await expect(page.locator(".diagram-panel")).toBeVisible();
 });
 
+test("a discarded design stays discarded after a reload", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  const saved = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/v1/workflow"));
+  await page.getByRole("button", { name: "Discard" }).click();
+  expect((await saved).ok()).toBe(true);
+
+  await page.reload();
+  // The transcript is kept; the proposal in it is not offered again.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(page.locator(".message.assistant").last()).toBeVisible();
+  await expect(page.getByRole("group", { name: "Deploy design" })).toBeHidden();
+  await expect(page.locator(".diagram-panel")).toHaveCount(0);
+
+  // A newer proposal still shows.
+  await draftUntilProposed(page);
+  await expect(page.locator(".diagram-panel")).toBeVisible();
+});
+
 test("a zoomed diagram stays put while the run updates it", async ({ page }) => {
   await useFakeServe(page);
   await draftUntilProposed(page);
