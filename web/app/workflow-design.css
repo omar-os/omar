@@ -131,6 +131,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root:not([data-theme="light"]) .chat-history .status-running, :root:not([data-theme="light"]) .chat-history .status-thinking, :root:not([data-theme="light"]) .chat-history .status-starting { color: #af8dff; }
 :root:not([data-theme="light"]) .chat-history .status-running i { box-shadow: 0 0 0 3px #9168ff26; }
 :root:not([data-theme="light"]) .chat-history .status-failed { color: #ed8882; }
+:root:not([data-theme="light"]) .chat-history .status-input-needed { color: #f59a4a; }
 :root:not([data-theme="light"]) .chat-history .status-stopped, :root:not([data-theme="light"]) .chat-history .status-stopping { color: #dfb465; }
 :root:not([data-theme="light"]) .chat-history .status-completed { color: #64cd9b; }
 :root:not([data-theme="light"]) .conversation-crumb { color: #8c8595; }
@@ -171,6 +172,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root[data-theme="light"] .workflow-meta time { border-left-color: var(--line); }
 :root[data-theme="light"] .chat-history .status-running, :root[data-theme="light"] .chat-history .status-thinking, :root[data-theme="light"] .chat-history .status-starting { color: #6b4fd8; }
 :root[data-theme="light"] .chat-history .status-failed { color: #c0392b; }
+:root[data-theme="light"] .chat-history .status-input-needed { color: #c45a00; }
 :root[data-theme="light"] .chat-history .status-stopped, :root[data-theme="light"] .chat-history .status-stopping { color: #a66a0e; }
 :root[data-theme="light"] .chat-history .status-completed { color: #2f8f5b; }
 :root[data-theme="light"] .date-divider::before, :root[data-theme="light"] .date-divider::after { background: var(--line); }

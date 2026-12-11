@@ -233,7 +233,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
           <button className="workflow-select" type="button" disabled={switching} aria-current={chat.id === activeId ? "true" : undefined} aria-keyshortcuts="F2" onKeyDown={(event) => { if (event.key === "F2") { event.preventDefault(); cancelRename.current = false; setEditedName(displayName(chat)); setEditing(chat.id); } }} onClick={() => void select(chat.id)}>
             <span className="workflow-name"><span className="workflow-title" title={`${displayName(chat)} · Double-click to rename (saved automatically)`} onDoubleClick={(event) => { if (readOnly) return; event.preventDefault(); event.stopPropagation(); cancelRename.current = false; setEditedName(displayName(chat)); setEditing(chat.id); }}>{displayName(chat)}</span>{chat.id === activeId ? <WorkflowIcon name="chevron" size={14} /> : null}</span>
             <span className="workflow-description">{chat.run?.team ?? (chat.message_count ? `${chat.message_count} messages in this workflow` : "Describe what you want to automate")}</span>
-            <span className="workflow-meta"><small className={`workflow-status status-${workflowStatus(chat).toLowerCase()}`}><i />{workflowStatus(chat)}</small><time dateTime={new Date(updatedAt(chat)).toISOString()}>{new Date(updatedAt(chat)).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time>{chat.busy && chat.run ? <small>Thinking</small> : null}</span>
+            <span className="workflow-meta"><small className={`workflow-status status-${workflowStatus(chat).toLowerCase().replace(" ", "-")}`}><i />{workflowStatus(chat)}</small><time dateTime={new Date(updatedAt(chat)).toISOString()}>{new Date(updatedAt(chat)).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time>{chat.busy && chat.run ? <small>Thinking</small> : null}</span>
           </button>
           <button type="button" className="workflow-archive" aria-label="Archive workflow" title={archiveReason(chat) || `Archive ${displayName(chat)}`} disabled={readOnly || switching || !!archiveReason(chat)} onClick={() => void archiveOrRestore(chat, true)}><WorkflowIcon name="archive" size={16} /></button>
           {editing === chat.id ? <input className="workflow-rename" aria-label="Workflow name" maxLength={120} value={editedName} autoFocus onFocus={(event) => event.target.select()} onChange={(event) => setEditedName(event.target.value)} onBlur={() => void saveName(chat.id)} onKeyDown={(event) => {
@@ -258,14 +258,15 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
 /** The sidebar presents the runtime's actual state, including completed runs. */
 function workflowStatus(chat: ConversationSummary): string {
   if (chat.run) return (chat.run.status.charAt(0).toUpperCase() + chat.run.status.slice(1)).replace("_", " ");
-  return chat.busy ? "Thinking" : "Draft";
+  if (chat.busy) return "Thinking";
+  return chat.awaiting_input ? "Input needed" : "Draft";
 }
 
 function workflowStatusPriority(chat: ConversationSummary): number {
   switch (workflowStatus(chat).toLowerCase()) {
     // Active work stays at the top, including startup and assistant activity.
     case "running": case "starting": case "thinking": return 0;
-    case "failed": return 1;
+    case "failed": case "input needed": return 1;
     case "draft": return 2;
     case "paused": return 3;
     default: return 4;

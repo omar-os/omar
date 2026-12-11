@@ -309,6 +309,11 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, type = "boolean")]
     pub runtime: bool,
+    /// The assistant asked the operator something and waits on the answer.
+    /// Optional, like `runtime`, so older saved chats still load.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub question: bool,
     pub design: Option<ProposedDesign>,
     /// Diagram components the operator had selected when they sent this.
     /// "this one" is unresolvable in text; a selection says which.
@@ -345,6 +350,8 @@ struct AgentReply {
     text: String,
     #[serde(default)]
     progress: bool,
+    #[serde(default)]
+    question: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,6 +485,7 @@ impl Context_ {
             text,
             progress,
             runtime: false,
+            question: false,
             design,
             selection,
         })
@@ -490,6 +498,7 @@ impl Context_ {
             text,
             progress: false,
             runtime: true,
+            question: false,
             design: None,
             selection: Vec::new(),
         })
@@ -3599,7 +3608,18 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.token != *context.agent_token.lock().expect("agent token poisoned") {
         return (403, json!({"error": "forbidden"}));
     }
-    match context.publish(ChatRole::Assistant, reply.text, reply.progress, None) {
+    // A question ends the turn: it is never a note in passing.
+    let question = reply.question && !reply.progress;
+    match context.publish_message(ChatMessage {
+        sequence: 0,
+        role: ChatRole::Assistant,
+        text: reply.text,
+        progress: reply.progress,
+        runtime: false,
+        question,
+        design: None,
+        selection: Vec::new(),
+    }) {
         Ok(_) => {
             if !reply.progress {
                 recovery::kick(context);
@@ -5952,6 +5972,7 @@ mod tests {
                     role: ChatRole::Operator,
                     text: "change the workflow".into(),
                     runtime: false,
+                    question: false,
                     progress: false,
                     design: None,
                     selection: vec![],
@@ -6005,6 +6026,7 @@ mod tests {
             role: ChatRole::Assistant,
             text: "draft".into(),
             runtime: false,
+            question: false,
             progress: false,
             design: None,
             selection: vec![],
@@ -6989,6 +7011,7 @@ mod tests {
                 text: "Keep this across harnesses".into(),
                 progress: false,
                 runtime: false,
+                question: false,
                 design: None,
                 selection: vec![],
             })
@@ -8326,6 +8349,46 @@ while True:
     }
 
     #[test]
+    fn a_question_marks_the_chat_as_needing_input_until_the_operator_replies() {
+        let server = test_server();
+        let awaiting = |server: &Serve| {
+            request(server.address(), "GET", "/v1/chats", None).contains("\"awaiting_input\":true")
+        };
+        assert!(!awaiting(&server));
+        let body = json!({
+            "token": server.agent_token,
+            "text": "Which reviewer model?",
+            "question": true,
+        })
+        .to_string();
+        let posted = request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(posted.starts_with("HTTP/1.1 202 Accepted"), "{posted}");
+        assert!(request(server.address(), "GET", "/v1/chat", None).contains("\"question\":true"));
+        assert!(awaiting(&server));
+        assert!(!server.context.chat.lock().unwrap().busy);
+
+        // The operator's message clears it, even before the assistant answers.
+        request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"the default one"}"#),
+        );
+        assert!(!awaiting(&server));
+
+        // A progress note is never a question: it does not end the turn.
+        let body = json!({
+            "token": server.agent_token,
+            "text": "looking",
+            "progress": true,
+            "question": true,
+        })
+        .to_string();
+        request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(!awaiting(&server));
+    }
+
+    #[test]
     fn chat_rejects_an_empty_message() {
         let server = test_server();
         let response = request(
@@ -8616,6 +8679,7 @@ while True:
                     text: "Here is a design".into(),
                     progress: false,
                     runtime: false,
+                    question: false,
                     design: Some(design),
                     selection: Vec::new(),
                 },

@@ -2837,7 +2837,7 @@ fn ea_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "omar_reply",
-            "Send a message to the operator in Mission Control. This is the only way they see what you say. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn.",
+            "Send a message to the operator in Mission Control. This is the only way they see what you say. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn. Set question=true when you cannot go on without the operator's answer, so the chat shows them it needs their input.",
             json!({
                 "type":"object",
                 "properties":{
@@ -2845,6 +2845,10 @@ fn ea_tool_definitions() -> Vec<Value> {
                     "progress":{
                         "type":"boolean",
                         "description":"A note in passing rather than a reply; the operator stays shown as waiting."
+                    },
+                    "question":{
+                        "type":"boolean",
+                        "description":"You are waiting on the operator's answer. Mission Control marks the chat \"Input needed\" until they reply. Ends the turn; ignored with progress."
                     }
                 },
                 "required":["text"],
@@ -3647,6 +3651,15 @@ mod tests {
         assert!(ea.contains(&"omar_discord_read_history".to_string()));
         assert!(ea.contains(&"omar_propose_design".to_string()));
         assert!(ea.contains(&"omar_check_properties".to_string()));
+
+        let reply = ea_tool_definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == "omar_reply")
+            .unwrap();
+        assert_eq!(
+            reply["inputSchema"]["properties"]["question"]["type"],
+            "boolean"
+        );
 
         // A plain spawned agent has no serve context, so it must not see them.
         let agent = listed_tools(test_context());

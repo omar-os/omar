@@ -755,12 +755,18 @@ export async function startFakeServe({
   let activeChat = newChat();
   const chats = new Map([[activeChat.id, activeChat]]);
   function chatSummary(value = activeChat) {
-    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, run: value.run ?? null };
+    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
   }
   function historyListing() { return { active_id: activeChat.id, conversations: [...chats.values()].filter(chat => !chat.removed).map(chatSummary).sort((a, b) => b.updated_at - a.updated_at), removed_ids: [...chats.values()].filter(chat => chat.removed).map(chat => chat.id) }; }
   const agentToken = randomUUID();
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false) {
+  // As the daemon derives it: the last word that ends a turn is an unanswered question.
+  function awaitingInput(chat) {
+    const last = chat.messages.findLast((message) => !message.progress && !message.runtime);
+    return last?.role === "assistant" && last.question === true;
+  }
+
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -768,6 +774,7 @@ export async function startFakeServe({
       text,
       progress,
       ...(runtime ? { runtime: true } : {}),
+      ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
     };
@@ -827,7 +834,7 @@ export async function startFakeServe({
       });
     }
     if (request.conversation_id && request.conversation_id !== chat.id) return json(response, 409, { error: "The active chat changed." });
-    const publish = (role, text, design, progress = false) => publishChat(role, text, design, progress, [], chat);
+    const publish = (role, text, design, progress = false, question = false) => publishChat(role, text, design, progress, [], chat, false, question);
     const wasBusy = chat.busy;
     const operator = publishChat("operator", request.text, null, false, selection, chat);
     if (request.text.includes(UNDELIVERABLE_MARKER)) {
@@ -862,6 +869,9 @@ export async function startFakeServe({
         publish(
           "assistant",
           "Which agent should own the final write, the planner or the reviewer?",
+          null,
+          false,
+          true,
         );
         return;
       }
