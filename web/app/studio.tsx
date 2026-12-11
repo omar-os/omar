@@ -1941,14 +1941,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
-                // Shift/Ctrl/Cmd+Enter is a newline; plain Enter sends.
-                if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+                // Plain Enter is a newline; Shift/Ctrl/Cmd+Enter sends.
+                if (!(event.shiftKey || event.ctrlKey || event.metaKey)) return;
                 if (event.nativeEvent.isComposing) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
               placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
-              title="Enter to send, Shift+Enter for a new line"
+              title="Enter for a new line, Shift+Enter to send"
               aria-label="Describe a workflow"
             />
             <div>
@@ -2012,7 +2012,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   // The draft stays in the box; only sending waits for the
                   // runtime. Sent while the assistant is replying, it queues.
                   disabled={(switchingChat || (!isDemo && !conversationId)) || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
-                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply" : undefined}
+                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Shift+Enter)" : "Shift+Enter to send, Enter for a new line"}
                 >
                   <WorkflowIcon name="send" size={19} />
                 </button>

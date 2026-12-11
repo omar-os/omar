@@ -48,6 +48,8 @@ pub struct ConversationSummary {
     pub ea_id: Option<crate::ea::EaId>,
     pub workflow_name: Option<String>,
     pub busy: bool,
+    /// The assistant's last word was a question the operator has not answered.
+    pub awaiting_input: bool,
     pub run: Option<crate::serve::RunRecord>,
 }
 
@@ -131,8 +133,20 @@ impl Conversation {
             ea_id: self.ea_id,
             workflow_name: self.workspace.name.clone(),
             busy: false,
+            awaiting_input: self.awaiting_input(),
             run: None,
         }
+    }
+
+    /// Derived from the transcript, so it survives a restart and clears as
+    /// soon as the operator (or a later assistant reply) has the last word.
+    /// Progress notes and runtime guidance pass without answering anything.
+    fn awaiting_input(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| !message.progress && !message.runtime)
+            .is_some_and(|message| message.role == ChatRole::Assistant && message.question)
     }
 
     pub fn has_saved_context(&self) -> bool {
@@ -778,9 +792,53 @@ mod tests {
             text: text.into(),
             progress: false,
             runtime: false,
+            question: false,
             design: None,
             selection: vec!["flow.planner".into()],
         }
+    }
+
+    #[test]
+    fn an_unanswered_question_needs_input_across_restart_until_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.json");
+        let mut history = History::load(path.clone()).unwrap();
+        let assistant = |text: &str, progress: bool, question: bool| ChatMessage {
+            role: ChatRole::Assistant,
+            progress,
+            question,
+            selection: Vec::new(),
+            ..message(text)
+        };
+        history.append(message("Draft a review loop")).unwrap();
+        assert!(!history.active().summary().awaiting_input);
+        history
+            .append(assistant("Which reviewer model?", false, true))
+            .unwrap();
+        // A progress note in passing does not answer the question.
+        history
+            .append(assistant("still here", true, false))
+            .unwrap();
+        assert!(
+            History::load(path.clone())
+                .unwrap()
+                .active()
+                .summary()
+                .awaiting_input
+        );
+        history.append(message("Use the default")).unwrap();
+        assert!(
+            !History::load(path.clone())
+                .unwrap()
+                .active()
+                .summary()
+                .awaiting_input
+        );
+        // A plain reply that concludes a turn is not a question.
+        history
+            .append(assistant("Proposed.", false, false))
+            .unwrap();
+        assert!(!history.active().summary().awaiting_input);
     }
 
     #[test]

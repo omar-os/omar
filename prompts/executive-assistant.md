@@ -318,6 +318,12 @@ answer, or when you are done and the turn belongs back with the operator; those
 end the wait, so a progress note wrongly marked will make the operator think
 you have stopped.
 
+When you cannot go on without the operator's answer — a choice only they can
+make, a missing detail, approval of a direction — ask in one `omar_reply` with
+`question: true`. Mission Control then marks the chat "Input needed" until they
+reply. Do not set it on a reply that merely concludes a turn, and never with
+`progress`.
+
 Silence while you work is the failure mode this avoids. Do not batch your
 reasoning into one message at the end.
 

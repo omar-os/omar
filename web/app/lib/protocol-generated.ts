@@ -208,7 +208,12 @@ progress: boolean,
  * Runtime guidance does not finish or interrupt an assistant turn.
  * An optional field keeps saved chats readable by older runtimes.
  */
-runtime?: boolean, design: ProposedDesign | null,
+runtime?: boolean,
+/**
+ * The assistant asked the operator something and waits on the answer.
+ * Optional, like `runtime`, so older saved chats still load.
+ */
+question?: boolean, design: ProposedDesign | null,
 /**
  * Diagram components the operator had selected when they sent this.
  * "this one" is unresolvable in text; a selection says which.
@@ -230,7 +235,11 @@ discarded_proposal: number, };
 
 export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
 
-export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean, run: RunRecord | null, };
+export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
+/**
+ * The assistant's last word was a question the operator has not answered.
+ */
+awaiting_input: boolean, run: RunRecord | null, };
 
 export type MutationRecord = { status: MutationStatus,
 /**
