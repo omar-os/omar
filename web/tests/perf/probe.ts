@@ -55,14 +55,16 @@ export class NetworkProbe {
         request.blockedMs = Math.round((timing.requestTime - request.monoStart) * 1000 + firstPhase);
         request.waitMs = Math.round(timing.receiveHeadersEnd - timing.sendEnd);
       });
-      session.on("Network.dataReceived", (event) => {
+      // A stream's bytes are its events: Chrome's per-chunk counts for an
+      // EventSource are not reliable. Other responses count at loadingFinished.
+      session.on("Network.eventSourceMessageReceived", (event) => {
         const request = this.requests.get(key(event.requestId));
-        if (request) request.bytes += event.encodedDataLength || event.dataLength;
+        if (request) request.bytes += event.data.length + event.eventName.length + event.eventId.length;
       });
       session.on("Network.loadingFinished", (event) => {
         const request = this.requests.get(key(event.requestId));
         if (!request) return;
-        request.bytes = Math.max(request.bytes, event.encodedDataLength);
+        request.bytes += event.encodedDataLength;
         request.open = false;
       });
       session.on("Network.loadingFailed", (event) => {
