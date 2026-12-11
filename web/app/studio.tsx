@@ -919,7 +919,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     let replayedProposal = false;
     let restoring = false;
     let buffered: ChatMessage[] = [];
+    // What this subscription last restored, and the newest message applied:
+    // a reconnect to the same chat and run only needs what came after.
+    let shownId: string | undefined;
+    let shownRun: string | undefined;
+    let latest = 0;
     const applyMessage = (message: ChatMessage) => {
+      latest = Math.max(latest, message.sequence);
       // Replays repeat what was already seen; only a new message moves the wait.
       const awaiting = awaitingRef.current;
       if (message.sequence > awaiting.sequence) {
@@ -1017,6 +1023,20 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         const currentRevision = ++revision;
         const replay = buffered;
         buffered = [];
+        if (shownId === conversation.id && shownRun === conversation.run?.run_id) {
+          // The stream reconnected to the chat on screen: the tab came back
+          // into view, or the connection dropped. The replay repeats what is
+          // shown, so apply only what is new; the operator's edits, tab and
+          // phase stay as they are.
+          const seen = latest;
+          restoring = false;
+          for (const message of replay) if (message.sequence > seen) applyMessage(message);
+          restoreConversation(conversation);
+          setAssistantBusy(conversation.busy);
+          awaitingRef.current.awaiting = conversation.busy;
+          if (!conversation.busy) setQueued([]);
+          return;
+        }
         const restore = async () => {
           const restoringChat = conversationIdRef.current !== conversation.id;
           const activeRun = conversation.run && !isRunFinished(conversation.run.status);
@@ -1106,6 +1126,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           buffered = [];
           restoring = false;
           for (const message of liveMessages) applyMessage(message);
+          shownId = conversation.id;
+          shownRun = conversation.run?.run_id;
         };
         void restore();
       },
