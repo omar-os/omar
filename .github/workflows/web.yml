@@ -163,6 +163,46 @@ jobs:
             web/test-results/
           retention-days: 7
 
+  # Responsiveness: action -> visible on screen, against a real `omar serve
+  # --ui` with a synthetic 760 KB history and several tabs on one origin.
+  # Numbers are uploaded either way; the nightly posts them to CI Health.
+  perf:
+    name: Web Perf
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      # The stub assistant runs in a tmux pane, as a real one would.
+      - run: .github/scripts/install-packages.sh tmux
+        working-directory: .
+      - run: npm ci
+      - run: npm run build:spa
+      - name: Build the runtime with the UI in it
+        run: cargo build --bin omar --features ui
+        working-directory: .
+      - name: Bound apt's wait for the dpkg lock
+        run: .github/scripts/bound-apt.sh
+        working-directory: .
+      - name: Cache the browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:perf
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-results
+          path: web/perf-results/
+          retention-days: 30
+
   workspace-editor:
     name: Workspace Editor Smoke
     runs-on: ubuntu-latest
