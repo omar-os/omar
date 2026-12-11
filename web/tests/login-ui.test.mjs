@@ -1,7 +1,8 @@
 /**
  * The login screen, against a real `omar up` session. With no password set,
- * Mission Control opens as before. Once root has one (`omar passwd`) every
- * browser, this machine's too, signs in as root; signing in unlocks the
+ * Mission Control opens as before. Once root has one (`omar passwd`, which
+ * tells the username; the login screen doesn't) every browser, this
+ * machine's too, signs in as root; signing in unlocks the
  * session's vault; `omar passwd` again signs every browser out and locks it.
  *
  * Needs a runtime built with the bundle in it:
@@ -110,9 +111,28 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
   });
 
   test("once a password is set, the open page asks for it, and only it unlocks", async () => {
-    omar(["passwd"], `${PASSWORD}\n`);
+    const set = omar(["passwd"], `${PASSWORD}\n`);
+    // Setting the password tells the username; the login screen never does.
+    assert.match(set, /username root/);
     // The page notices by itself.
     await signInButton().waitFor({ timeout: 15_000 });
+    assert.doesNotMatch(await page.locator("body").innerText(), /root/i);
+    const username = page.getByLabel("Username");
+    assert.equal(await username.inputValue(), "");
+    assert.equal(await username.getAttribute("placeholder"), null);
+    assert.doesNotMatch(await page.title(), /root/i);
+    // Nor does the daemon before sign-in: a wrong username and a wrong
+    // password get the same answer.
+    assert.doesNotMatch(await (await fetch(`${url}/auth/me`)).text(), /root/);
+    const refusal = async (user) => {
+      const response = await fetch(`${url}/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ user, password: "not the password" }),
+      });
+      return [response.status, await response.text()];
+    };
+    assert.deepEqual(await refusal("admin"), await refusal("root"));
     assert.equal((await fetch(`${url}/v1/chats`)).status, 401);
     // A local tool holding the session's token still gets through.
     const token = readFileSync(join(env.OMAR_HOME, "sessions", "demo", "serve.token"), "utf8");

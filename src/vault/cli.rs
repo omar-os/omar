@@ -110,7 +110,8 @@ pub fn passwd() -> Result<()> {
         vault.change_password(ROOT, &current, &new)?;
         println!(
             "Password for {ROOT} changed, and the vault's key with it: running sessions are locked \
-             and every browser is signed out. Unlock with omar unlock -s NAME, or sign in."
+             and every browser is signed out. Unlock with omar unlock -s NAME, or sign in \
+             (username {ROOT})."
         );
     } else {
         create(&vault)?;
@@ -123,8 +124,9 @@ fn create(vault: &Vault) -> Result<Zeroizing<String>> {
     let password = new_password()?;
     vault.create(&password)?;
     println!(
-        "Password for {ROOT} set. It encrypts the vault ({}) and signs every browser in to \
-         Mission Control; each session starts locked: omar unlock -s NAME, or sign in.",
+        "Password set. Sign in to Mission Control with username {ROOT} and this password.\n\
+         It also encrypts the vault ({}); each session starts locked: omar unlock -s NAME, or \
+         sign in.",
         vault.path().display()
     );
     Ok(password)

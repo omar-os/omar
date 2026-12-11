@@ -10,7 +10,7 @@ const RECHECK_MS = 5000;
 
 /**
  * Mission Control as `omar serve` hands it out. With no password set it is
- * just the studio. Once root has one, every browser (this machine's too)
+ * just the studio. Once one is set, every browser (this machine's too)
  * signs in first; signing in also unlocks the vault after a restart. The page
  * keeps checking, so a new password (`omar passwd`, which signs every browser
  * out) or a restart brings the login screen back.
@@ -55,6 +55,7 @@ function Card({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** Nothing here names the user: `omar passwd` tells it when the password is set. */
 function SignIn({ origin, onSignedIn }: { origin: string; onSignedIn: () => void }) {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
@@ -82,7 +83,7 @@ function SignIn({ origin, onSignedIn }: { origin: string; onSignedIn: () => void
         {error ? <p role="alert" className="gate-error">{error}</p> : null}
         <button type="submit" disabled={busy || !user || !password}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
-      <p className="gate-note"><code>root</code>, with the password set on this machine by <code>omar passwd</code>. Signing in also unlocks the vault.</p>
+      <p className="gate-note">Signing in also unlocks the vault.</p>
     </Card>
   );
 }

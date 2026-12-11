@@ -166,6 +166,8 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
         first.contains("No password is set yet") && first.contains("Saved secret first"),
         "{first}"
     );
+    // The login screen doesn't name the user; setting the password does.
+    assert!(first.contains("username root"), "{first}");
     let mode = std::fs::metadata(session.vault())
         .unwrap()
         .permissions()
@@ -304,7 +306,10 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     ok(session.omar(&["unlock"], "pw\n"));
     ok(session.omar(&["secret", "ls"], ""));
     let rotated = ok(run(omar(session.home.path()).arg("passwd"), "pw\nnew-pw\n"));
-    assert!(rotated.contains("running sessions are locked"), "{rotated}");
+    assert!(
+        rotated.contains("running sessions are locked") && rotated.contains("username root"),
+        "{rotated}"
+    );
     fails(session.omar(&["secret", "ls"], ""), "locked");
     fails(session.omar(&["unlock"], "pw\n"), "wrong password");
     ok(session.omar(&["unlock"], "new-pw\n"));
@@ -321,4 +326,15 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     json["records"]["stripe/key"]["data"] = Value::String(format!("{flipped}{}", &data[1..]));
     std::fs::write(session.vault(), serde_json::to_vec(&json).unwrap()).unwrap();
     fails(session.omar(&["secret", "ls"], ""), "changed outside OMAR");
+}
+
+/// The first `omar passwd` tells the username: the login screen doesn't.
+#[test]
+fn the_first_password_tells_the_username_to_sign_in_with() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let set = ok(run(omar(home.path()).arg("passwd"), "pw\n"));
+    assert!(
+        set.contains("Password set. Sign in to Mission Control with username root"),
+        "{set}"
+    );
 }
