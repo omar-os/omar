@@ -123,7 +123,8 @@ uses.
 
 An agent's backend names what answers its reactions: `Claude` (or
 `ClaudeCode`), `Codex`, `Cursor`, `OpenCode`, `Pi`, `Agy` (or `Antigravity`),
-`Jev`, `Stub`, or `Web`. The
+`Jev`, `Stub`, `Web`, or `MuseApp` (Meta's Muse App, answering through
+`omar muse-app`). The
 compiler takes any identifier here; an unknown one compiles and fails when the
 runtime tries to start it, unless the agent has a lifetime (below). Case
 does not matter.
