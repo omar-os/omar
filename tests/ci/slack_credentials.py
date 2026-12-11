@@ -29,7 +29,7 @@ def terminal_login(env, cancel=False, password=b"vault-pw"):
             time.sleep(0.01)
 
     output = b""
-    sent_password = sent_bot = sent_app = False
+    sent_password = sent_bot = sent_app = sent_new = sent_again = False
     deadline = time.monotonic() + 20
     finished = False
     try:
@@ -46,6 +46,15 @@ def terminal_login(env, cancel=False, password=b"vault-pw"):
                     break
                 output += chunk
                 assert len(output) < 16384
+                # No vault yet: the first store asks for root's new password.
+                if b"New password for root: " in output and not sent_new:
+                    wait_hidden()
+                    os.write(fd, password + b"\n")
+                    sent_new = True
+                if b"Again: " in output and not sent_again:
+                    wait_hidden()
+                    os.write(fd, password + b"\n")
+                    sent_again = True
                 if b"Password for root (opens the vault): " in output and not sent_password:
                     wait_hidden()
                     os.write(fd, password + b"\n")
@@ -83,18 +92,19 @@ with tempfile.TemporaryDirectory(prefix="omar-slack-login-") as folder:
            if not key.startswith(("OMAR_", "SLACK_")) and key not in ("TMUX", "TMUX_PANE")}
     env.update(XDG_CONFIG_HOME=str(root / "config"), OMAR_HOME=str(root / "state"))
     vault = root / "state/vault"
-    subprocess.run([str(BIN), "passwd"], input="vault-pw\n", env=env, cwd=REPO,
-                   check=True, capture_output=True, text=True, timeout=30)
-    original = vault.read_bytes()
+    assert not vault.exists()
     output = terminal_login(env)
+    assert b"No password is set yet" in output and b"New password for root" in output, output
     assert b"vault" in output
-    assert vault.read_bytes() != original
     assert stat.S_IMODE(vault.stat().st_mode) == 0o600
     saved = json.loads(vault.read_text())
     assert sorted(saved["records"]) == ["slack/app_token", "slack/bot_token"]
     assert b"terminal-fixture" not in vault.read_bytes()
     assert not (root / "config/omar/credentials/slack.json").exists()
-    print("PASS: Rust login hides both tokens and seals them in the vault, outside the repository")
+    print("PASS: with no password, login asks for one first, hides both tokens and seals them in the vault")
+    output = terminal_login(env)
+    assert b"New password" not in output and b"Password for root (opens the vault)" in output
+    print("PASS: with a password, login asks for it, not a new one")
     original = vault.read_bytes()
     terminal_login(env, cancel=True)
     assert vault.read_bytes() == original

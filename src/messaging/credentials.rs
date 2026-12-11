@@ -90,19 +90,26 @@ fn resolve(
 
 /// This process's key to the vault: derived from root's password, typed once
 /// per process (a connector reads the tokens more than once), never handed
-/// over by another process.
-fn with_vault<T>(use_vault: impl FnOnce(&Vault, &MasterKey) -> Result<T>) -> Result<T> {
+/// over by another process. `store`: with no password yet, ask for one,
+/// which makes the vault.
+fn with_vault<T>(
+    store: bool,
+    use_vault: impl FnOnce(&Vault, &MasterKey) -> Result<T>,
+) -> Result<T> {
     static KEY: Mutex<Option<MasterKey>> = Mutex::new(None);
     let vault = Vault::at(&crate::sessions::home_root());
     let mut key = KEY.lock().unwrap();
     if key.is_none() {
-        ensure!(vault.exists(), crate::vault::VaultError::Missing);
+        ensure!(store || vault.exists(), crate::vault::VaultError::Missing);
         ensure!(
             std::io::stdin().is_terminal(),
             "Slack's tokens are in the vault, which needs root's password: run this in a terminal, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN"
         );
         crate::vault::harden_process();
-        let password = crate::vault::cli::read_password("Password for root (opens the vault): ")?;
+        let password = match crate::vault::cli::create_if_missing()? {
+            Some(password) => password,
+            None => crate::vault::cli::read_password("Password for root (opens the vault): ")?,
+        };
         *key = Some(vault.unlock(crate::vault::ROOT, &password)?);
     }
     use_vault(&vault, key.as_ref().unwrap())
@@ -110,7 +117,7 @@ fn with_vault<T>(use_vault: impl FnOnce(&Vault, &MasterKey) -> Result<T>) -> Res
 
 pub fn load() -> Result<Credentials> {
     resolve(
-        || with_vault(read),
+        || with_vault(false, read),
         std::env::var("SLACK_BOT_TOKEN").ok().map(Zeroizing::new),
         std::env::var("SLACK_APP_TOKEN").ok().map(Zeroizing::new),
     )
@@ -120,7 +127,7 @@ pub fn login() -> Result<()> {
     eprintln!(
         "Save Slack tokens in the OMAR vault (hidden input; encrypted under root's password)."
     );
-    with_vault(|vault, key| {
+    with_vault(true, |vault, key| {
         let credentials = Credentials {
             bot_token: Zeroizing::new(rpassword::prompt_password("Slack bot token (xoxb-): ")?),
             app_token: Zeroizing::new(rpassword::prompt_password("Slack app token (xapp-): ")?),

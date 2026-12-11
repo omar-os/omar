@@ -17,6 +17,12 @@ function applyTheme(theme: Theme) {
   }
 }
 
+/** Signed in on the login screen, as root. */
+export type Account = {
+  user: string;
+  onSignOut: () => void;
+};
+
 /**
  * Settings for this browser, which today means the theme.
  *
@@ -27,9 +33,11 @@ function applyTheme(theme: Theme) {
  */
 export function SettingsMenu({
   onOpenBackends,
+  account,
 }: {
   /** Opens the Backends page; absent where nothing can be connected. */
   onOpenBackends?: () => void;
+  account?: Account;
 } = {}) {
   // Read off the document rather than storage: the layout script has already
   // applied the stored choice by the time this runs. Nothing visible depends
@@ -108,6 +116,21 @@ export function SettingsMenu({
                 }}
               >
                 Connect backends…
+              </button>
+            </>
+          ) : null}
+          {account ? (
+            <>
+              <span className="settings-heading">Signed in as {account.user}</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  account.onSignOut();
+                }}
+              >
+                Sign out
               </button>
             </>
           ) : null}

@@ -78,12 +78,16 @@ pub fn client() -> Result<reqwest::Client> {
 pub struct OmarRuntime {
     pub base: String,
     client: reqwest::Client,
+    /// The session's local token (`crate::login`), needed once root has a
+    /// password; read at start, as the session writes a new one each start.
+    token: Option<zeroize::Zeroizing<String>>,
     conversations: tokio::sync::Mutex<BTreeMap<String, String>>,
     messaging_identity: Option<(String, String)>,
 }
 impl OmarRuntime {
     pub fn new(base: String) -> Result<Self> {
         Ok(Self {
+            token: crate::login::local_token_for(&base),
             base,
             client: client()?,
             conversations: tokio::sync::Mutex::new(BTreeMap::new()),
@@ -100,6 +104,7 @@ impl OmarRuntime {
         Self {
             base,
             client: self.client.clone(),
+            token: self.token.clone(),
             conversations: tokio::sync::Mutex::new(BTreeMap::new()),
             messaging_identity: None,
         }
@@ -142,7 +147,7 @@ impl OmarRuntime {
 
     pub async fn call(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         let url = format!("{}{path}", self.base);
-        let request = match body {
+        let mut request = match body {
             Some(body) => self
                 .client
                 .post(url)
@@ -150,6 +155,9 @@ impl OmarRuntime {
                 .timeout(Duration::from_secs(60)),
             None => self.client.get(url).timeout(Duration::from_secs(10)),
         };
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token.as_str());
+        }
         // Never retry admission: a lost response can follow a successful start.
         let response = request
             .send()

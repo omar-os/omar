@@ -99,7 +99,8 @@ fn new_password() -> Result<Zeroizing<String>> {
 }
 
 /// Set root's password: the first time it makes the vault; after that it
-/// changes the password (piped: the current one, then the new one, a line each).
+/// changes the password and the vault's key (piped: the current one, then the
+/// new one, a line each).
 pub fn passwd() -> Result<()> {
     harden_process();
     let vault = Vault::at(&crate::sessions::home_root());
@@ -107,16 +108,40 @@ pub fn passwd() -> Result<()> {
         let current = read_password(&format!("Current password for {ROOT}: "))?;
         let new = new_password()?;
         vault.change_password(ROOT, &current, &new)?;
-        println!("Password for {ROOT} changed. Unlocked sessions stay unlocked; use the new password from now on.");
-    } else {
-        let new = new_password()?;
-        vault.create(&new)?;
         println!(
-            "Password for {ROOT} set; it unlocks the vault at {}. Every `omar up` starts locked: unlock with omar unlock -s NAME",
-            vault.path().display()
+            "Password for {ROOT} changed, and the vault's key with it: running sessions are locked \
+             and every browser is signed out. Unlock with omar unlock -s NAME, or sign in."
         );
+    } else {
+        create(&vault)?;
     }
     Ok(())
+}
+
+/// Ask for root's first password and make the vault with it.
+fn create(vault: &Vault) -> Result<Zeroizing<String>> {
+    let password = new_password()?;
+    vault.create(&password)?;
+    println!(
+        "Password for {ROOT} set. It encrypts the vault ({}) and signs every browser in to \
+         Mission Control; each session starts locked: omar unlock -s NAME, or sign in.",
+        vault.path().display()
+    );
+    Ok(password)
+}
+
+/// The first time something is stored there is no vault yet: ask for root's
+/// password, which makes one. False if there already was one.
+pub fn create_if_missing() -> Result<Option<Zeroizing<String>>> {
+    let vault = Vault::at(&crate::sessions::home_root());
+    if vault.exists() {
+        return Ok(None);
+    }
+    eprintln!(
+        "No password is set yet. Set one for {ROOT} first: it encrypts the secrets, and from \
+         now on every browser signs in to Mission Control with it."
+    );
+    create(&vault).map(Some)
 }
 
 /// Send root's password to a running session, which derives the key itself.
@@ -127,6 +152,12 @@ pub fn unlock(session: &Session) -> Result<()> {
         super::VaultError::Missing
     );
     let password = read_password(&format!("Password for {ROOT}: "))?;
+    unlock_session(session, &password)?;
+    println!("Unlocked the vault in session {}.", session.name);
+    Ok(())
+}
+
+fn unlock_session(session: &Session, password: &str) -> Result<()> {
     let password = base64(password.as_bytes());
     // Argon2id runs in the session; give it time.
     rpc(
@@ -138,7 +169,6 @@ pub fn unlock(session: &Session) -> Result<()> {
         },
         Duration::from_secs(60),
     )?;
-    println!("Unlocked the vault in session {}.", session.name);
     Ok(())
 }
 
@@ -148,6 +178,9 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
         SecretAction::Set { name } => {
             harden_process();
             super::check_name(name)?;
+            if let Some(password) = create_if_missing()? {
+                unlock_session(session, &password)?;
+            }
             let value = base64(read_value(name)?.as_bytes());
             rpc(
                 session,

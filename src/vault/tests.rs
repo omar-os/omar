@@ -100,10 +100,19 @@ fn nothing_is_stored_in_plain_text_and_the_file_is_private() {
             .count(),
         2
     );
-    // The documented shape: one wrap per user, a salt per purpose.
+    // The documented shape: one wrap per user, a salt per purpose, an
+    // algorithm id on every KDF entry and seal.
     let json: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(json["version"], 1);
-    assert!(json["wraps"]["root"]["kdf"]["wrap"]["salt"].is_string());
+    assert_eq!(json["version"], 2);
+    let kdf = &json["wraps"]["root"]["kdf"];
+    for purpose in ["wrap", "signin"] {
+        assert_eq!(kdf[purpose]["alg"], "argon2id");
+        assert!(kdf[purpose]["salt"].is_string());
+    }
+    assert_ne!(kdf["wrap"]["salt"], kdf["signin"]["salt"]);
+    assert!(kdf["wrap"]["hash"].is_null() && kdf["signin"]["hash"].is_string());
+    assert_eq!(json["wraps"]["root"]["master"]["alg"], "xchacha20poly1305");
+    assert_eq!(json["records"]["github/token"]["alg"], "xchacha20poly1305");
     assert!(json["records"]["github/token"]["nonce"].is_string());
 }
 
@@ -150,33 +159,147 @@ fn a_tampered_record_is_refused_not_misread() {
 
 #[test]
 fn a_tampered_key_wrap_or_file_is_refused() {
-    for field in [
-        "master",
-        "mlkem_ciphertext",
-        "x25519_ephemeral",
-        "x25519_public",
-    ] {
+    // The master key's seal can't tell an edit from a wrong password.
+    let (_home, vault) = self::vault();
+    vault.create("pw").unwrap();
+    edit(&vault, |json| {
+        let master = &mut json["wraps"]["root"]["master"];
+        master["data"] = flip(&master["data"]);
+    });
+    let error = vault.unlock(ROOT, "pw").err().unwrap();
+    assert!(matches!(kind(&error), Some(VaultError::WrongPassword)));
+    // No key derivation, or no file to speak of.
+    let (_home, vault) = self::vault();
+    vault.create("pw").unwrap();
+    edit(&vault, |json| {
+        json["wraps"]["root"]["kdf"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wrap");
+    });
+    let error = vault.unlock(ROOT, "pw").err().unwrap();
+    assert!(matches!(kind(&error), Some(VaultError::Tampered(_))));
+    fs::write(vault.path(), "not json").unwrap();
+    let error = vault.unlock(ROOT, "pw").err().unwrap();
+    assert!(matches!(kind(&error), Some(VaultError::Tampered(_))));
+    // Another version is named, not misread.
+    let (_home, vault) = self::vault();
+    vault.create("pw").unwrap();
+    edit(&vault, |json| json["version"] = 1.into());
+    let error = vault.unlock(ROOT, "pw").err().unwrap();
+    assert!(error.to_string().contains("has version 1"), "{error}");
+}
+
+#[test]
+fn an_unknown_algorithm_is_refused_by_name() {
+    for (path, field) in [("master", "alg"), ("kdf", "alg")] {
         let (_home, vault) = vault();
         vault.create("pw").unwrap();
         edit(&vault, |json| {
             let wrap = &mut json["wraps"]["root"];
-            if field == "master" {
-                wrap["master"]["data"] = flip(&wrap["master"]["data"]);
+            let entry = if path == "master" {
+                &mut wrap["master"]
             } else {
-                wrap[field] = flip(&wrap[field]);
-            }
+                &mut wrap["kdf"]["wrap"]
+            };
+            entry[field] = "quantum-rot13".into();
         });
         let error = vault.unlock(ROOT, "pw").err().unwrap();
         assert!(
-            matches!(kind(&error), Some(VaultError::Tampered(_))),
-            "{field}: {error}"
+            matches!(kind(&error), Some(VaultError::Unsupported(alg)) if alg == "quantum-rot13"),
+            "{path}: {error}"
         );
     }
     let (_home, vault) = vault();
-    vault.create("pw").unwrap();
-    fs::write(vault.path(), "not json").unwrap();
-    let error = vault.unlock(ROOT, "pw").err().unwrap();
+    let key = vault.create("pw").unwrap();
+    vault.set(&key, "a", b"value-of-a-123").unwrap();
+    edit(&vault, |json| {
+        json["records"]["a"]["alg"] = "quantum-rot13".into()
+    });
+    let error = vault.get(&key, "a").err().unwrap();
+    assert!(matches!(kind(&error), Some(VaultError::Unsupported(_))));
+}
+
+#[test]
+fn a_seal_relabelled_with_another_known_algorithm_is_refused() {
+    // The id is bound into the associated data, so a seal can't be passed
+    // off as another suite's, even one this omar reads.
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    vault.set(&key, "a", b"value-of-a-123").unwrap();
+    let store = vault.load().unwrap();
+    let id = store.id.0.clone();
+    let relabelled = |name: &str| {
+        let mut sealed = seal(
+            OLD_SEAL,
+            &key.bytes,
+            &record_aad(&id, name, SEAL),
+            b"value-of-a-123",
+        );
+        sealed.alg = OLD_SEAL.into();
+        serde_json::to_value(sealed).unwrap()
+    };
+    let forged = relabelled("a");
+    edit(&vault, |json| json["records"]["a"] = forged);
+    let error = vault.get(&key, "a").err().unwrap();
     assert!(matches!(kind(&error), Some(VaultError::Tampered(_))));
+}
+
+#[test]
+fn unlock_moves_an_older_suite_onto_the_current_one_in_one_write() {
+    // A vault as an older omar would have left it: the test-only older seal
+    // on the master key and records, and cheaper Argon2id costs.
+    let (_home, vault) = vault();
+    let key = vault.create("pw").unwrap();
+    vault.set(&key, "a", b"value-of-a-123").unwrap();
+    vault.set(&key, "b", b"value-of-b-456").unwrap();
+    {
+        let _lock = Lock::acquire(vault.path()).unwrap();
+        let mut store = vault.load().unwrap();
+        let id = store.id.0.clone();
+        for (name, sealed) in store.records.iter_mut() {
+            let value = open(&key.bytes, &record_aad(&id, name, SEAL), sealed)
+                .unwrap()
+                .unwrap();
+            *sealed = seal(
+                OLD_SEAL,
+                &key.bytes,
+                &record_aad(&id, name, OLD_SEAL),
+                &value,
+            );
+        }
+        let wrap = store.wraps.get_mut(ROOT).unwrap();
+        let mut kdf = new_kdf();
+        kdf.m = 32;
+        let wrapping = derive(&kdf, "pw").unwrap();
+        wrap.master = seal(
+            OLD_SEAL,
+            wrapping.as_slice(),
+            &master_aad(&id, ROOT, &kdf, OLD_SEAL),
+            &key.bytes,
+        );
+        wrap.kdf.insert("wrap".into(), kdf);
+        vault.write(&store).unwrap();
+    }
+    assert!(!vault.load().unwrap().is_current());
+    // Read as it is, then brought onto the current suite by the unlock.
+    assert_eq!(
+        vault.get(&key, "a").unwrap().unwrap().as_slice(),
+        b"value-of-a-123"
+    );
+    let unlocked = vault.unlock(ROOT, "pw").unwrap();
+    let store = vault.load().unwrap();
+    assert!(store.is_current());
+    assert_eq!(store.wraps[ROOT].kdf["wrap"].m, ARGON2.0);
+    assert!(store.records.values().all(|sealed| sealed.alg == SEAL));
+    // Same master key: every holder of it keeps working.
+    assert_eq!(*unlocked.bytes, *key.bytes);
+    assert_eq!(
+        vault.get(&key, "b").unwrap().unwrap().as_slice(),
+        b"value-of-b-456"
+    );
+    vault.unlock(ROOT, "pw").unwrap();
+    assert!(vault.unlock(ROOT, "wrong").is_err());
 }
 
 #[test]
@@ -190,10 +313,16 @@ fn a_key_never_writes_into_another_vault() {
 }
 
 #[test]
-fn changing_the_password_keeps_every_secret() {
+fn changing_the_password_rotates_the_master_key_and_keeps_every_secret() {
     let (_home, vault) = vault();
     let key = vault.create("old").unwrap();
     vault.set(&key, "k", b"kept-value").unwrap();
+    vault
+        .update(&key, &login_record(ROOT), |_| {
+            Ok(Some(Zeroizing::new(b"{\"logins\":{}}".to_vec())))
+        })
+        .unwrap();
+    let before = vault.load().unwrap();
     let error = vault.change_password(ROOT, "bad", "new").err().unwrap();
     assert!(matches!(kind(&error), Some(VaultError::WrongPassword)));
     vault.change_password(ROOT, "old", "new").unwrap();
@@ -203,8 +332,48 @@ fn changing_the_password_keeps_every_secret() {
         vault.get(&fresh, "k").unwrap().unwrap().as_slice(),
         b"kept-value"
     );
-    // A key unlocked before the change still works: the master key is the same.
-    vault.set(&key, "k2", b"also-fine").unwrap();
+    // A new master key: the old one opens nothing in the new file, and a
+    // process holding it is locked.
+    assert_ne!(*fresh.bytes, *key.bytes);
+    let after = vault.load().unwrap();
+    assert_eq!(after.id.0, before.id.0);
+    assert_ne!(after.key.0, before.key.0);
+    for (name, sealed) in &after.records {
+        let aad = record_aad(&after.id.0, name, &sealed.alg);
+        assert!(open(&key.bytes, &aad, sealed).unwrap().is_none());
+    }
+    for error in [
+        vault.set(&key, "k2", b"refused").err().unwrap(),
+        vault.get(&key, "k").err().unwrap(),
+    ] {
+        assert!(matches!(kind(&error), Some(VaultError::Locked)));
+    }
+    // Both salts are new, and the browser logins are gone.
+    for purpose in ["wrap", "signin"] {
+        assert_ne!(
+            after.wraps[ROOT].kdf[purpose].salt.0,
+            before.wraps[ROOT].kdf[purpose].salt.0
+        );
+    }
+    assert!(!after.records.contains_key(&login_record(ROOT)));
+    assert!(vault.check_signin(ROOT, "new").unwrap());
+    assert!(!vault.check_signin(ROOT, "old").unwrap());
+}
+
+#[test]
+fn a_holder_with_a_key_from_before_a_new_password_is_locked_again() {
+    let (_home, vault) = vault();
+    vault.create("old").unwrap();
+    let holder = Holder::new(Vault::at(vault.path().parent().unwrap()));
+    holder.unlock("old").unwrap();
+    holder.set("x", b"value-x-123").unwrap();
+    vault.change_password(ROOT, "old", "new").unwrap();
+    assert!(holder.is_unlocked());
+    let error = holder.list().err().unwrap();
+    assert!(matches!(kind(&error), Some(VaultError::Locked)));
+    assert!(!holder.is_unlocked());
+    holder.unlock("new").unwrap();
+    assert_eq!(holder.list().unwrap().len(), 1);
 }
 
 #[test]
@@ -329,9 +498,9 @@ fn a_failed_argon2_derivation_is_an_error_not_a_panic() {
         salt: Bytes(vec![0; 4]), // under Argon2's 8-byte minimum
         ..new_kdf()
     };
-    let error = password_key(&kdf, "pw").err().unwrap();
+    let error = derive(&kdf, "pw").err().unwrap();
     assert!(format!("{error:#}").contains("cannot derive"), "{error:#}");
-    password_key(&new_kdf(), "pw").unwrap();
+    derive(&new_kdf(), "pw").unwrap();
 }
 
 #[test]

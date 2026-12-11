@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
@@ -406,6 +407,8 @@ struct Workspaces {
     presence: Mutex<Presence>,
     launch_ea: AtomicBool,
     shutdown: Arc<AtomicBool>,
+    /// Who may use this daemon once root has a password: see `crate::login`.
+    login: Arc<crate::login::Login>,
 }
 
 /// Session configuration is independent of any EA's live context.
@@ -994,8 +997,15 @@ impl Serve {
             presence: Mutex::new(Presence::default()),
             launch_ea: AtomicBool::new(false),
             shutdown,
+            login: Arc::new(crate::login::Login::new(
+                Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+                    &vault_home(omar_dir),
+                ))),
+                omar_dir,
+            )?),
         });
         let shared_workspaces = workspaces.clone();
+        let vault = workspaces.login.vault().clone();
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
@@ -1007,7 +1017,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::Full);
+                            let _ = handle_client(stream, workspaces, Access::Full, false);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1031,9 +1041,7 @@ impl Serve {
             #[cfg(test)]
             context: shared,
             workspaces: shared_workspaces,
-            vault: Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
-                &crate::sessions::home_root(),
-            ))),
+            vault,
         };
         // Before this returns, so that everything downstream of "the server
         // started" can rely on the context being there. It names this server,
@@ -1059,6 +1067,26 @@ impl Serve {
         let listener = TcpListener::bind(address)
             .with_context(|| format!("failed to bind the view port at {address}"))?;
         let address = listener.local_addr()?;
+        self.accept(listener, Access::View, false)?;
+        Ok(address)
+    }
+
+    /// Serve Mission Control over HTTPS on `listen`, which may be any
+    /// address. TLS ends in this process; each connection is handed on,
+    /// decrypted, to a loopback listener of its own, whose requests are taken
+    /// as HTTPS ones (same-origin means `https://<Host>`). From then on every
+    /// request needs a sign-in or the local token, even if the vault goes.
+    /// Stops with this server.
+    pub fn serve_https(&self, listen: SocketAddr, tls: crate::tls::Source) -> Result<SocketAddr> {
+        self.workspaces.login.set_public();
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, true)?;
+        crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// Answer `listener`'s connections, each on a thread, until this stops.
+    fn accept(&self, listener: TcpListener, access: Access, https: bool) -> Result<()> {
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         let workspaces = self.workspaces.clone();
@@ -1068,7 +1096,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::View);
+                            let _ = handle_client(stream, workspaces, access, https);
                         });
                     }
                     Err(error)
@@ -1083,7 +1111,7 @@ impl Serve {
                 }
             }
         });
-        Ok(address)
+        Ok(())
     }
 
     /// Record this server in the EA's MCP context.
@@ -1478,7 +1506,23 @@ fn workspace_request(
     }
 }
 
-fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Access) -> Result<()> {
+/// Where the vault lives: `~/.omar`, shared by every session. Unit tests keep
+/// theirs in the test's own directory, so a developer's vault never turns on
+/// the login for them.
+fn vault_home(omar_dir: &Path) -> PathBuf {
+    if cfg!(test) {
+        omar_dir.to_path_buf()
+    } else {
+        crate::sessions::home_root()
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    workspaces: Arc<Workspaces>,
+    access: Access,
+    https: bool,
+) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1494,6 +1538,11 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     let mut origin = None;
     let mut origin_header = None;
     let mut websocket_key = None;
+    // Credentials: the login cookie, or the local token. Taken from the
+    // original line, as they are case-sensitive.
+    let mut cookie = None;
+    let mut bearer = None;
+    let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
@@ -1519,8 +1568,32 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .split_once(':')
                 .map(|(_, value)| value.trim().to_string());
         }
+        if lower.starts_with("cookie:") {
+            cookie = line.split_once(':').and_then(|(_, value)| {
+                value.split(';').find_map(|pair| {
+                    let (key, value) = pair.trim().split_once('=')?;
+                    (key == cookie_name).then(|| Zeroizing::new(value.to_string()))
+                })
+            });
+        }
+        if lower.starts_with("authorization: bearer ") {
+            bearer = Some(Zeroizing::new(
+                line["authorization: bearer ".len()..].trim().to_string(),
+            ));
+        }
+    }
+    // Over HTTPS the page's own origin is the one it was served from; the
+    // certificate already ties that name to this server.
+    if https {
+        origin = origin_header.clone().filter(|value| {
+            host.as_ref()
+                .is_some_and(|host| *value == format!("https://{host}"))
+        });
     }
     let origin = origin.as_deref();
+    // A browser always sends Origin on a POST: it must be this page's (or,
+    // on loopback, another loopback page's, as for CORS).
+    let same_origin = origin_header.is_none() || origin.is_some();
 
     let limit = if path.ends_with(ATTACHMENT_ROUTE) {
         MAX_ATTACHMENT_BYTES
@@ -1537,6 +1610,44 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    if access == Access::Full {
+        if let Some(route) = path.strip_prefix("/auth/") {
+            // May hold the password: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            return auth(
+                &mut stream,
+                &workspaces.login,
+                &method,
+                route,
+                &body,
+                cookie.as_deref().map(String::as_str),
+                &cookie_name,
+                same_origin,
+            );
+        }
+        let login = &workspaces.login;
+        let route = path.split('?').next().unwrap_or("");
+        // Open to all: the page itself (which shows the login screen), the
+        // health check, CORS preflight, and the assistant's own endpoints,
+        // which check its token in the body.
+        let open = method == "OPTIONS"
+            || route == "/health"
+            || (method == "GET"
+                && !route.starts_with("/v1/")
+                && !route.starts_with("/chats/")
+                && crate::web_assets::lookup(route).is_some())
+            || matches!(
+                route,
+                "/v1/agent/reply" | "/v1/agent/proposals" | "/v1/agent/properties"
+            );
+        if !open
+            && login.required()
+            && !bearer.as_deref().is_some_and(|token| login.is_local(token))
+            && !cookie.as_deref().is_some_and(|token| login.resolve(token))
+        {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+    }
     let scoped_id = if let Some(rest) = path.strip_prefix("/chats/") {
         let Some((id, route)) = rest.split_once('/') else {
             return write_json(&mut stream, 404, &json!({"error": "not found"}), origin);
@@ -1636,9 +1747,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             context.address.to_string(),
             format!("localhost:{}", context.address.port()),
         ];
-        if !host.as_ref().is_some_and(|h| local_hosts.contains(h))
-            || (origin_header.is_some() && origin.is_none())
-        {
+        if !(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
     }
@@ -1658,8 +1767,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             format!("localhost:{}", context.address.port()),
         ];
         if access == Access::Full
-            && (!host.as_ref().is_some_and(|h| local_hosts.contains(h))
-                || (origin_header.is_some() && origin.is_none()))
+            && (!(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin)
         {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
@@ -1771,7 +1879,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -1798,7 +1906,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -1826,7 +1934,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -2306,7 +2414,7 @@ fn attach_terminal(
     mut stream: TcpStream,
     session: &str,
     websocket_key: Option<&str>,
-    origin: Option<&str>,
+    same_origin: bool,
     query: &str,
     access: Access,
 ) -> Result<()> {
@@ -2315,10 +2423,8 @@ fn attach_terminal(
     // type into it, loopback binding notwithstanding. A missing Origin is not a
     // browser, which cannot suppress it. A view terminal takes no input and
     // shows what the view port already shows anyone, so any origin may watch.
-    if let Some(origin) = origin.filter(|_| access == Access::Full) {
-        if crate::diagram::allowed_origin(Some(origin)).is_none() {
-            return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
-        }
+    if access == Access::Full && !same_origin {
+        return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
     }
     let Some(key) = websocket_key else {
         return write_json(
@@ -2376,6 +2482,84 @@ fn attach_terminal(
 /// read, plus reads that hand out more than the view shows: host files and
 /// editors under `/v1/workspaces`, operator memory, and a run's web-agent
 /// panel credentials.
+/// The login cookie's name, with the daemon's port appended: cookies are
+/// per host, not per port, so each session on this machine needs its own.
+const COOKIE: &str = "omar_login";
+
+/// `/auth/*`, for the login screen: whether this browser is signed in (or
+/// needs to be), sign-in and sign-out. See `crate::login`.
+#[allow(clippy::too_many_arguments)]
+fn auth(
+    stream: &mut TcpStream,
+    login: &crate::login::Login,
+    method: &str,
+    route: &str,
+    body: &[u8],
+    cookie: Option<&str>,
+    cookie_name: &str,
+    same_origin: bool,
+) -> Result<()> {
+    use crate::login::{SignIn, LOGIN_SECONDS, USER};
+    if method == "POST" && !same_origin {
+        return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
+    }
+    match (method, route) {
+        ("GET", "me") if !login.required() => {
+            write_json(stream, 200, &json!({"user": null, "password": false}), None)
+        }
+        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => {
+            write_json(stream, 200, &json!({"user": USER, "password": true}), None)
+        }
+        ("GET", "me") => write_json(stream, 401, &json!({"error": "sign in"}), None),
+        ("POST", "login") => {
+            /// Borrowed from the wiped body where JSON needs no unescaping.
+            #[derive(Default, Deserialize)]
+            struct Form<'a> {
+                #[serde(borrow, default)]
+                user: std::borrow::Cow<'a, str>,
+                #[serde(borrow, default)]
+                password: std::borrow::Cow<'a, str>,
+            }
+            let Form { user, password } = serde_json::from_slice(body).unwrap_or_default();
+            let password = Zeroizing::new(password.into_owned());
+            match login.sign_in(&user, &password) {
+                Ok(SignIn::Token(token)) => {
+                    let cookie = Zeroizing::new(format!(
+                        "Set-Cookie: {cookie_name}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={LOGIN_SECONDS}\r\nCache-Control: no-store\r\n",
+                        token.as_str()
+                    ));
+                    write_json_with(stream, 200, &json!({"user": USER}), None, &cookie)
+                }
+                Ok(SignIn::WrongPassword) => write_json(
+                    stream,
+                    401,
+                    &json!({"error": "wrong username or password"}),
+                    None,
+                ),
+                Ok(SignIn::LockedOut(wait)) => write_json(
+                    stream,
+                    429,
+                    &json!({"error": format!("too many attempts; try again in {}s", wait.as_secs().max(1))}),
+                    None,
+                ),
+                Err(error) => {
+                    write_json(stream, 500, &json!({"error": format!("{error:#}")}), None)
+                }
+            }
+        }
+        ("POST", "logout") => {
+            if let Some(token) = cookie {
+                login.end(token)?;
+            }
+            let cookie = format!(
+                "Set-Cookie: {cookie_name}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0\r\n"
+            );
+            write_json_with(stream, 200, &json!({"ok": true}), None, &cookie)
+        }
+        _ => write_json(stream, 404, &json!({"error": "not found"}), None),
+    }
+}
+
 fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
@@ -5742,16 +5926,29 @@ fn write_json(
     body: &Value,
     origin: Option<&str>,
 ) -> Result<()> {
+    write_json_with(stream, status, body, origin, "")
+}
+
+/// `write_json` with extra header lines, each ending in CRLF.
+fn write_json_with(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &Value,
+    origin: Option<&str>,
+    extra: &str,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     };
@@ -5762,7 +5959,7 @@ fn write_json(
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{extra}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
         payload.len(),
         crate::diagram::cors_origin_header(origin)
     )?;
@@ -8980,6 +9177,180 @@ while True:
         stream.read_to_string(&mut response).expect("response");
         response
     }
+    /// One request with extra header lines (each ending in CRLF).
+    fn request_with(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    fn status(response: &str) -> u16 {
+        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn once_root_has_a_password_the_api_needs_a_sign_in_or_the_local_token() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let get = |headers: &str| status(&request_with(address, "GET", "/v1/chats", headers, ""));
+        // No password: as before, and the login screen says so.
+        assert_eq!(get(""), 200);
+        assert!(request(address, "GET", "/auth/me", None).contains(r#""password":false"#));
+
+        crate::vault::Vault::at(&home).create("pw").unwrap();
+        assert_eq!(get(""), 401);
+        assert_eq!(status(&request(address, "GET", "/auth/me", None)), 401);
+        assert_eq!(status(&request(address, "GET", "/health", None)), 200);
+        // The assistant's own endpoint checks its token, as before.
+        let reply = json!({"token": "forged", "text": "hi"}).to_string();
+        assert_eq!(
+            status(&request(address, "POST", "/v1/agent/reply", Some(&reply))),
+            403
+        );
+
+        // Local tools: the token in the session's directory.
+        let token = crate::login::local_token(&home).unwrap();
+        assert_eq!(
+            get(&format!("Authorization: Bearer {}\r\n", token.as_str())),
+            200
+        );
+        assert_eq!(get("Authorization: Bearer forged\r\n"), 401);
+
+        // Browsers: sign in, from this page only.
+        let login = |origin: &str, password: &str| {
+            request_with(
+                address,
+                "POST",
+                "/auth/login",
+                origin,
+                &json!({"user": "root", "password": password}).to_string(),
+            )
+        };
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(status(&login(evil, "pw")), 403);
+        let own = format!("Origin: http://{address}\r\n");
+        assert_eq!(status(&login(&own, "wrong")), 401);
+        let signed_in = login(&own, "pw");
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", address.port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        assert!(signed_in.contains("HttpOnly; Secure; SameSite=Strict; Max-Age=1209600"));
+        assert!(server.vault().is_unlocked(), "signing in unlocks the vault");
+        let with_cookie = format!("Cookie: other=1; {name}={cookie}\r\n");
+        assert_eq!(get(&with_cookie), 200);
+        assert!(
+            request_with(address, "GET", "/auth/me", &with_cookie, "").contains(r#""user":"root""#)
+        );
+        // Another port's cookie (another session on this host) is not this one's.
+        assert_eq!(get(&format!("Cookie: omar_login_1={cookie}\r\n")), 401);
+        // Signing out ends it.
+        let out = request_with(
+            address,
+            "POST",
+            "/auth/logout",
+            &format!("{with_cookie}{own}"),
+            "",
+        );
+        assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
+        assert_eq!(get(&with_cookie), 401);
+    }
+
+    #[test]
+    fn over_https_the_page_is_its_own_origin_and_sign_in_is_always_required() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["omar.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+        let https = server
+            .serve_https(
+                "127.0.0.1:0".parse().unwrap(),
+                crate::tls::Source::Files {
+                    cert: dir.path().join("cert.pem"),
+                    key: dir.path().join("key.pem"),
+                },
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let send = |method: &str, path: &str, headers: &str, body: &str| {
+            let connection =
+                rustls::ClientConnection::new(config.clone(), "omar.test".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, TcpStream::connect(https).unwrap());
+            write!(
+                tls,
+                "{method} {path} HTTP/1.1\r\nHost: omar.test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            let _ = tls.read_to_string(&mut response);
+            status(&response)
+        };
+        // No password yet, but served beyond loopback: nothing without one.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": "root", "password": "pw"}).to_string();
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://evil.example\r\n",
+                &body
+            ),
+            403
+        );
+        assert_eq!(
+            send("POST", "/auth/login", "Origin: http://omar.test\r\n", &body),
+            403
+        );
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://omar.test\r\n",
+                &body
+            ),
+            200
+        );
+    }
+
     #[test]
     fn recent_activity_includes_run_and_resume_times_without_polling_changes() {
         let server = test_server();

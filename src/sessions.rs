@@ -67,6 +67,68 @@ pub struct UpOptions {
     /// Attach the terminal dashboard once the runtime is ready
     #[arg(long)]
     pub tui: bool,
+    /// `omar serve --listen`: Mission Control over HTTPS too.
+    #[arg(skip)]
+    pub https: Option<Https>,
+}
+
+/// Where and with which certificate to serve HTTPS (`crate::tls`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Https {
+    pub listen: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+}
+
+impl Https {
+    fn source(&self) -> crate::tls::Source {
+        match (&self.domain, &self.cert, &self.key) {
+            (Some(domain), _, _) => crate::tls::Source::Acme {
+                domain: domain.clone(),
+            },
+            (None, Some(cert), Some(key)) => crate::tls::Source::Files {
+                cert: cert.clone(),
+                key: key.clone(),
+            },
+            _ => unreachable!("clap requires --domain or both files"),
+        }
+    }
+
+    /// The address browsers use.
+    fn url(&self) -> String {
+        let host = self
+            .domain
+            .clone()
+            .unwrap_or_else(|| self.listen.ip().to_string());
+        match self.listen.port() {
+            443 => format!("https://{host}"),
+            port => format!("https://{host}:{port}"),
+        }
+    }
+}
+
+/// `--listen ADDR` without HTTPS may only move the plain listener on
+/// loopback; anything wider needs HTTPS and root's password, since every
+/// browser must then sign in over an encrypted connection.
+fn check_listen(listen: SocketAddr, tls: bool) -> Result<()> {
+    if listen.ip().is_loopback() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        tls,
+        "refusing to serve {listen} over plain HTTP: the password would cross the network readable. \
+         Add --domain NAME (a Let's Encrypt certificate) or --tls-cert/--tls-key"
+    );
+    anyhow::ensure!(
+        crate::vault::Vault::at(&home_root()).exists(),
+        "refusing to serve {listen} with no password: anyone who reaches it could run programs here. \
+         Set root's password first: omar passwd"
+    );
+    Ok(())
 }
 impl Default for UpOptions {
     fn default() -> Self {
@@ -79,6 +141,7 @@ impl Default for UpOptions {
             startup_timeout: 60,
             web: false,
             tui: false,
+            https: None,
         }
     }
 }
@@ -158,6 +221,9 @@ pub struct Session {
     /// The read-only Mission Control, when the session serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_url: Option<String>,
+    /// Mission Control over HTTPS (`omar serve --listen`), behind sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
     pub socket: PathBuf,
     pub directory: PathBuf,
     pub executable: PathBuf,
@@ -172,6 +238,8 @@ struct Launch {
     address: SocketAddr,
     #[serde(default)]
     view_address: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    https: Option<Https>,
     no_ea: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
@@ -844,6 +912,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         pid: 0,
         url: String::new(),
         view_url: None,
+        https_url: None,
         socket,
         directory: directory.clone(),
         executable,
@@ -858,6 +927,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             session: session.clone(),
             address: loopback(options.port.unwrap_or(0)),
             view_address: options.view_address,
+            https: options.https.clone(),
             no_ea: options.no_ea,
             json: foreground && cli.json,
         },
@@ -1154,20 +1224,10 @@ fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()>
 }
 
 /// `omar unlock` and `omar secret`: only from this user, and never logged.
-fn vault_operation(
-    server: &Serve,
-    stream: &UnixStream,
-    operation: &Value,
-    frame: &[u8],
-) -> Option<Result<Value>> {
+fn vault_operation(server: &Serve, operation: &Value, frame: &[u8]) -> Option<Result<Value>> {
     let op = operation["op"].as_str()?;
     if !crate::vault::cli::OPERATIONS.contains(&op) {
         return None;
-    }
-    if !crate::vault::peer_is_owner(stream) {
-        return Some(Err(anyhow::anyhow!(
-            "vault operations are only for this machine user"
-        )));
     }
     Some(crate::vault::cli::control(server.vault(), frame))
 }
@@ -1411,6 +1471,15 @@ async fn daemon(directory: &Path) -> Result<()> {
         Some(address) => Some(format!("http://{}", server.start_viewer(address)?)),
         None => None,
     };
+    session.https_url = match &launch.https {
+        Some(https) => {
+            // Checked again here, as the session may restart long after.
+            check_listen(https.listen, true)?;
+            server.serve_https(https.listen, https.source())?;
+            Some(https.url())
+        }
+        None => None,
+    };
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -1444,9 +1513,13 @@ async fn daemon(directory: &Path) -> Result<()> {
                                 && request.incarnation == record.incarnation,
                             "session identity/protocol mismatch"
                         );
-                        if let Some(result) =
-                            vault_operation(&server, &stream, &request.operation, &frame)
-                        {
+                        // The socket's directory is already private; this
+                        // also turns away another user who could reach it.
+                        anyhow::ensure!(
+                            crate::vault::peer_is_owner(&stream),
+                            "this session belongs to another machine user"
+                        );
+                        if let Some(result) = vault_operation(&server, &request.operation, &frame) {
                             return result;
                         }
                         if request.operation["op"] == "down" {
@@ -1641,6 +1714,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         if let Some(view_url) = &session.view_url {
             println!("View:   {view_url} (read-only, no credential)");
         }
+        if let Some(https_url) = &session.https_url {
+            println!("HTTPS:  {https_url} (sign in as root)");
+        }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
             session.name, session.name, session.name
@@ -1809,10 +1885,26 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         return Some(attach_dashboard().await);
     }
     let result = match &cli.command {
-        Some(Commands::Serve { name, port, no_ea, ui }) => {
+        Some(Commands::Serve { name, port, no_ea, ui, listen, domain, tls_cert, tls_key }) => {
             // The runtime serves Mission Control whenever the build has it; `--ui` insists on it.
             if *ui && !crate::web_assets::is_bundled() { return Some(Err(anyhow::anyhow!("{}", crate::web_assets::MISSING))); }
-            launch(cli, UpOptions { name: name.clone(), port: *port, no_ea: *no_ea, ..UpOptions::default() }, true).map(|_| ())
+            let tls = domain.is_some() || tls_cert.is_some();
+            let mut port = *port;
+            let mut https = None;
+            if let Some(listen) = *listen {
+                if let Err(error) = check_listen(listen, tls) { return Some(Err(error)); }
+                if tls {
+                    https = Some(Https { listen, domain: domain.clone(), cert: tls_cert.clone(), key: tls_key.clone() });
+                } else if port.is_some() {
+                    return Some(Err(anyhow::anyhow!("--listen on loopback without HTTPS is the plain address: give it or --port, not both")));
+                } else if listen.ip() != std::net::Ipv4Addr::LOCALHOST {
+                    return Some(Err(anyhow::anyhow!("plain HTTP stays on 127.0.0.1: --listen 127.0.0.1:PORT, or add HTTPS")));
+                } else {
+                    // Plain HTTP on loopback: the session's own address.
+                    port = Some(listen.port());
+                }
+            }
+            launch(cli, UpOptions { name: name.clone(), port, no_ea: *no_ea, https, ..UpOptions::default() }, true).map(|_| ())
         },
         Some(Commands::SessionDaemon { directory }) => daemon(directory).await,
         Some(Commands::Passwd) => crate::vault::cli::passwd(),

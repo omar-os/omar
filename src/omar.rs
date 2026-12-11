@@ -13,6 +13,7 @@ mod ea;
 mod ea_lifecycle;
 mod event;
 mod knowledge;
+mod login;
 mod manager;
 mod mcp;
 mod memory;
@@ -41,6 +42,7 @@ mod supervision;
 mod terminal;
 #[cfg(test)]
 mod test_tmux;
+mod tls;
 mod tmux;
 mod topology;
 mod trace;
@@ -457,6 +459,24 @@ enum Commands {
         /// Insist on the bundled Mission Control, served from this same address
         #[arg(long)]
         ui: bool,
+
+        /// Also serve Mission Control over HTTPS on this address, e.g.
+        /// 0.0.0.0:443, with --domain or --tls-cert/--tls-key. An address
+        /// other than loopback needs root's password set (`omar passwd`):
+        /// every browser then signs in
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<std::net::SocketAddr>,
+        /// Get and renew the HTTPS certificate for this domain from Let's
+        /// Encrypt (TLS-ALPN-01): the domain must point at this machine, and
+        /// --listen must be reachable on port 443
+        #[arg(long, value_name = "NAME", requires = "listen", conflicts_with_all = ["tls_cert", "tls_key"])]
+        domain: Option<String>,
+        /// Use this certificate chain (PEM) for HTTPS instead
+        #[arg(long, value_name = "PATH", requires_all = ["listen", "tls_key"])]
+        tls_cert: Option<PathBuf>,
+        /// The certificate's private key (PEM)
+        #[arg(long, value_name = "PATH", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
     },
 }
 

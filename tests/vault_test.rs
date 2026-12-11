@@ -1,5 +1,7 @@
 //! The vault through the real binary: `omar passwd`, `omar unlock` and
-//! `omar secret` against a real runtime session, which starts locked.
+//! `omar secret` against a real runtime session, which starts locked; and
+//! the daemon's HTTP API, which asks for a sign-in or the session's local
+//! token once root has a password.
 
 use serde_json::Value;
 use std::io::Write;
@@ -106,6 +108,29 @@ impl Drop for Session {
     }
 }
 
+/// GET `path` from the session's daemon, with the local token if given: the
+/// status code.
+fn http(session: &Session, path: &str, token: Option<&str>) -> u16 {
+    use std::io::Read;
+    let address = session.record["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .to_string();
+    let mut stream = std::net::TcpStream::connect(&address).unwrap();
+    let auth = token.map_or(String::new(), |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
 fn ok(output: Output) -> String {
     assert!(output.status.success(), "{}", text(&output));
     text(&output)
@@ -126,24 +151,51 @@ fn fails(output: Output, says: &str) {
 
 #[test]
 fn secrets_go_through_a_locked_then_unlocked_session() {
+    use std::os::unix::fs::PermissionsExt;
     let mut session = Session::up();
-    // No vault yet.
+    // No password, so no vault: nothing to unlock, and the API asks nothing.
     fails(session.omar(&["unlock"], "pw\n"), "omar passwd");
     fails(session.omar(&["secret", "ls"], ""), "locked");
-    ok(run(omar(session.home.path()).arg("passwd"), "pw\n"));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(session.vault())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    // The session started before the vault existed: still locked.
-    fails(
-        session.omar(&["secret", "set", "stripe/key"], VALUE),
-        "locked",
+    assert!(!session.vault().exists());
+    assert_eq!(http(&session, "/v1/chats", None), 200);
+
+    // The first store asks for root's password first: it makes the vault
+    // and unlocks the session with it, then saves the value.
+    let first = ok(session.omar(&["secret", "set", "first"], "pw\nfirst-value-1\n"));
+    assert!(
+        first.contains("No password is set yet") && first.contains("Saved secret first"),
+        "{first}"
     );
+    let mode = std::fs::metadata(session.vault())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(ok(session.omar(&["secret", "ls"], "")).contains("first"));
+
+    // Now the HTTP API wants a sign-in (browsers) or the session's local
+    // token (local tools), which only this user can read.
+    let directory = PathBuf::from(session.record["directory"].as_str().unwrap());
+    let token_file = directory.join("serve.token");
+    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    assert_eq!(http(&session, "/v1/chats", None), 401);
+    assert_eq!(http(&session, "/v1/chats", Some("forged")), 401);
+    assert_eq!(http(&session, "/v1/chats", Some(&token)), 200);
+    // The login screen itself, and the health check, are open.
+    assert_eq!(http(&session, "/auth/me", None), 401);
+    assert_eq!(http(&session, "/health", None), 200);
+    // The CLI talks over the control socket, as before.
+    assert!(ok(run(omar(session.home.path()).arg("ls"), "")).contains(&session.name()));
+    ok(session.omar(&["info"], ""));
+    ok(session.omar(&["attach", "--web", "--print-url"], ""));
+    ok(session.omar(&["secret", "rm", "first"], ""));
+
+    // A restart starts locked, with a new local token.
+    session.restart();
+    fails(session.omar(&["secret", "ls"], ""), "locked");
+    assert_eq!(http(&session, "/v1/chats", Some(&token)), 401);
     fails(session.omar(&["unlock"], "wrong\n"), "wrong password");
     fails(session.omar(&["secret", "ls"], ""), "locked");
     assert!(ok(session.omar(&["unlock"], "pw\n")).contains("Unlocked"));
@@ -226,7 +278,6 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     // Never in plain text on disk, nor in the runtime's log.
     let raw = std::fs::read_to_string(session.vault()).unwrap();
     assert!(!raw.contains("SENTINEL") && !raw.contains("\"pw\""));
-    let directory = PathBuf::from(session.record["directory"].as_str().unwrap());
     let log = std::fs::read_to_string(directory.join("logs/runtime.log")).unwrap_or_default();
     assert!(!log.contains("SENTINEL"), "{log}");
 
@@ -248,8 +299,13 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     session.restart();
     fails(session.omar(&["secret", "ls"], ""), "locked");
 
-    // A new password: the old one stops working, every secret stays.
-    ok(run(omar(session.home.path()).arg("passwd"), "pw\nnew-pw\n"));
+    // A new password, and a new vault key: the old password stops working,
+    // the running session is locked again, every secret stays.
+    ok(session.omar(&["unlock"], "pw\n"));
+    ok(session.omar(&["secret", "ls"], ""));
+    let rotated = ok(run(omar(session.home.path()).arg("passwd"), "pw\nnew-pw\n"));
+    assert!(rotated.contains("running sessions are locked"), "{rotated}");
+    fails(session.omar(&["secret", "ls"], ""), "locked");
     fails(session.omar(&["unlock"], "pw\n"), "wrong password");
     ok(session.omar(&["unlock"], "new-pw\n"));
     assert!(ok(session.omar(&["secret", "ls"], "")).contains("stripe/key"));
