@@ -537,13 +537,15 @@ export async function startFakeServe({
       if (request.method === "GET") return json(response, 200, chat.workspace);
       if (request.method === "POST") {
         const update = JSON.parse(await readBody(request));
-        const edits = update.draft != null || update.clear_draft === true;
+        const edits = update.draft != null || update.clear_draft === true || update.discard_proposal != null;
         if (edits && update.revision !== chat.workspace.revision) return json(response, 409, { error: "This workflow changed in another tab. Reload before saving; your local edits have been kept." });
         const sequence = chat.messages.filter(message => message.design).at(-1)?.sequence ?? 0;
         if (update.draft && update.draft.proposal_sequence !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before saving your edits." });
+        if (update.discard_proposal != null && update.discard_proposal !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before discarding." });
         if (update.name != null) chat.workspace.name = update.name.trim();
         if (update.draft != null) chat.workspace.draft = update.draft;
         if (update.clear_draft) chat.workspace.draft = null;
+        if (update.discard_proposal != null) { chat.workspace.draft = null; chat.workspace.discarded_proposal = update.discard_proposal; }
         if (edits) chat.workspace.revision++;
         chat.updated_at = Date.now();
         return json(response, 200, chat.workspace);

@@ -57,6 +57,10 @@ pub struct WorkflowState {
     pub revision: u64,
     pub name: Option<String>,
     pub draft: Option<WorkflowDraft>,
+    /// Sequence of the last proposal the operator discarded; 0 when none. The
+    /// transcript keeps the message, so a reload must not show it again.
+    #[serde(default)]
+    pub discarded_proposal: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -74,6 +78,9 @@ pub struct WorkflowUpdate {
     pub draft: Option<WorkflowDraft>,
     #[serde(default)]
     pub clear_draft: bool,
+    /// Discard the proposal with this sequence, and any draft edited from it.
+    #[serde(default)]
+    pub discard_proposal: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -285,7 +292,9 @@ impl History {
             .iter_mut()
             .find(|c| c.id == id)
             .context("unknown chat")?;
-        anyhow::ensure!((update.draft.is_none() && !update.clear_draft) || chat.workspace.revision == update.revision,
+        let changes_draft =
+            update.draft.is_some() || update.clear_draft || update.discard_proposal.is_some();
+        anyhow::ensure!(!changes_draft || chat.workspace.revision == update.revision,
             "This workflow changed in another tab. Reload before saving; your local edits have been kept.");
         if let Some(name) = update.name {
             anyhow::ensure!(
@@ -294,19 +303,18 @@ impl History {
             );
             chat.workspace.name = Some(name.trim().to_string());
         }
-        let changes_draft = update.draft.is_some() || update.clear_draft;
+        let latest = chat
+            .messages
+            .iter()
+            .filter(|m| m.design.is_some())
+            .map(|m| m.sequence)
+            .max()
+            .unwrap_or(0);
         if let Some(draft) = update.draft {
             anyhow::ensure!(
                 draft.filename.len() <= 240 && !draft.filename.trim().is_empty(),
                 "Invalid filename"
             );
-            let latest = chat
-                .messages
-                .iter()
-                .filter(|m| m.design.is_some())
-                .map(|m| m.sequence)
-                .max()
-                .unwrap_or(0);
             anyhow::ensure!(
                 draft.proposal_sequence == latest,
                 "A newer proposal is available. Reload before saving your edits."
@@ -315,6 +323,14 @@ impl History {
         }
         if update.clear_draft {
             chat.workspace.draft = None;
+        }
+        if let Some(sequence) = update.discard_proposal {
+            anyhow::ensure!(
+                sequence == latest,
+                "A newer proposal is available. Reload before discarding."
+            );
+            chat.workspace.draft = None;
+            chat.workspace.discarded_proposal = sequence;
         }
         if changes_draft {
             chat.workspace.revision += 1;
@@ -760,6 +776,7 @@ mod tests {
                     name: Some("Private name".into()),
                     draft: None,
                     clear_draft: false,
+                    discard_proposal: None,
                 },
             )
             .unwrap();
@@ -1001,6 +1018,7 @@ mod tests {
                     name: Some("My campaign".into()),
                     draft: Some(draft.clone()),
                     clear_draft: false,
+                    discard_proposal: None,
                 },
             )
             .unwrap();
@@ -1028,11 +1046,64 @@ mod tests {
                     revision: 0,
                     name: None,
                     draft: Some(draft),
-                    clear_draft: false
+                    clear_draft: false,
+                    discard_proposal: None,
                 }
             )
             .is_err());
         assert_eq!(History::load(path).unwrap().active().workspace.revision, 1);
+    }
+
+    #[test]
+    fn a_discarded_proposal_stays_discarded_after_restart_and_keeps_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.json");
+        let mut history = History::load(path.clone()).unwrap();
+        let id = history.active_id.clone();
+        let design = crate::serve::ProposedDesign {
+            lemmas: String::new(),
+            properties: Vec::new(),
+            program: "proposed workflow".into(),
+            files: Default::default(),
+            inputs: Default::default(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-grand-test.v1.json"
+            ))
+            .unwrap(),
+        };
+        let proposal = |history: &mut History| {
+            history
+                .append(ChatMessage {
+                    role: ChatRole::Assistant,
+                    design: Some(design.clone()),
+                    ..message("Here is a design")
+                })
+                .unwrap()
+                .sequence
+        };
+        let first = proposal(&mut history);
+        let discard = |revision, sequence| WorkflowUpdate {
+            revision,
+            name: None,
+            draft: None,
+            clear_draft: false,
+            discard_proposal: Some(sequence),
+        };
+        // Only the latest proposal can be discarded, from the latest revision.
+        assert!(history.save_workspace(&id, discard(0, first + 1)).is_err());
+        assert!(history.save_workspace(&id, discard(5, first)).is_err());
+        let saved = history.save_workspace(&id, discard(0, first)).unwrap();
+        assert_eq!((saved.discarded_proposal, saved.revision), (first, 1));
+
+        let mut reloaded = History::load(path.clone()).unwrap();
+        let chat = reloaded.active();
+        assert_eq!(chat.workspace.discarded_proposal, first);
+        assert!(chat.workspace.draft.is_none());
+        assert!(chat.messages[0].design.is_some(), "the transcript is kept");
+
+        // A later proposal is newer than the discard, so it shows.
+        let second = proposal(&mut reloaded);
+        assert!(reloaded.active().workspace.discarded_proposal < second);
     }
 
     #[test]
@@ -1091,6 +1162,7 @@ mod tests {
                         name: Some(format!("{backend} workflow")),
                         draft: Some(draft),
                         clear_draft: false,
+                        discard_proposal: None,
                     },
                 )
                 .unwrap();
