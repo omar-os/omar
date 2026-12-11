@@ -1198,7 +1198,8 @@ private def validate (program : Program) : Except String Program := do
     if reaction.body.isSome || reaction.handler.isSome then
       for port in program.ports do
         if containsName reaction.triggers port.name || containsName reaction.effects port.name then
-          if port.type.startsWith "list<" || port.type.startsWith "option<" then
+          if port.type.startsWith "list<" || port.type.startsWith "option<" ||
+              port.type.startsWith "json schema " then
             let what := if reaction.body.isSome then s!"code reaction '{reaction.id}'"
               else s!"the deadline handler of '{reaction.id}'"
             throw s!"{what} cannot use port '{port.name}' of type \
@@ -1596,6 +1597,87 @@ def stringEnumSchema (source : String) : Except String EnumSchema := do
     seen := seen.push value
   pure { values, title := metadata[1]!, description := metadata[2]! }
 
+/-- Supported JSON value contracts. Annotations are retained for agents; validation
+    keywords outside this subset are errors. References stay inside the imported file. -/
+private partial def checkJsonSchema (schema root : Json) (depth : Nat := 0) : Except String Unit := do
+  if depth > 64 then throw "JSON Schema nesting exceeds 64 levels"
+  let fields ← schema.getObj?
+  let kind := (schema.getObjValAs? String "type").toOption.getD ""
+  if fields.contains "type" && !(["object", "array", "string", "integer", "number", "boolean", "null"].contains kind) then
+    throw s!"unsupported JSON Schema type '{kind}'"
+  for (key, value) in fields.toArray do
+    match key with
+    | "type" | "enum" | "const" | "default" => pure ()
+    | "$defs" =>
+        for (_, child) in (← value.getObj?).toArray do
+          checkJsonSchema child root (depth + 1)
+    | "$ref" =>
+        let reference ← value.getStr?
+        unless reference.startsWith "#/$defs/" do
+          throw "only local #/$defs/ references are supported"
+        let name := reference.drop 8 |>.toString
+        if name.contains '/' || name.contains '%' ||
+            ((name.replace "~0" "").replace "~1" "").contains '~' then
+          throw s!"invalid local definition reference '{reference}'"
+        let definitions ← (← root.getObjVal? "$defs").getObj?
+        unless definitions.contains ((name.replace "~1" "/").replace "~0" "~") do
+          throw s!"unresolved local definition reference '{reference}'"
+    | "anyOf" =>
+        let choices ← value.getArr?
+        if choices.isEmpty then throw "anyOf must not be empty"
+        for child in choices do
+          checkJsonSchema child root (depth + 1)
+    | "title" | "description" => let _ ← value.getStr?; pure ()
+    | "$schema" =>
+        let dialect ← value.getStr?
+        if !(["https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/schema#",
+            "http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft-07/schema#",
+            "http://json-schema.org/draft-07/schema", "https://json-schema.org/draft-07/schema"].contains dialect) then
+          throw s!"unsupported JSON Schema dialect '{dialect}'"
+    | "properties" =>
+        if kind != "object" then throw "properties requires object type"
+        let children ← value.getObj?
+        for (name, child) in children.toArray do
+          match checkJsonSchema child root (depth + 1) with
+          | .ok () => pure ()
+          | .error error => throw s!"property '{name}': {error}"
+    | "required" =>
+        if kind != "object" then throw "required requires object type"
+        let mut seen : Array String := #[]
+        for entry in (← value.getArr?) do
+          let name ← entry.getStr?
+          if seen.contains name then throw s!"duplicate required property '{name}'"
+          seen := seen.push name
+    | "additionalProperties" =>
+        if kind != "object" then throw "additionalProperties requires object type"
+        if !(value.getBool?).isOk then
+          checkJsonSchema value root (depth + 1)
+    | "items" =>
+        if kind != "array" then throw "items requires array type"
+        checkJsonSchema value root (depth + 1)
+    | _ => throw s!"unsupported JSON Schema keyword '{key}'"
+  if fields.contains "enum" then
+    let entries ← (← schema.getObjVal? "enum").getArr?
+    if entries.isEmpty then throw "enum must not be empty"
+    let mut seen : Array Json := #[]
+    for value in entries do
+      if seen.contains value then throw s!"duplicate JSON Schema enum value {value}"
+      seen := seen.push value
+
+private def importedSchema (source : String) : Except String (String × Option String × Option String) := do
+  let schema ← Json.parse source
+  let fields ← schema.getObj?
+  -- Preserve the original bytecode and CLI text input behavior for string enums.
+  if (schema.getObjValAs? String "type").toOption == some "string" && fields.contains "enum" &&
+      fields.toArray.all (fun (key, _) => ["type", "enum", "$schema", "title", "description"].contains key) then
+    let old ← stringEnumSchema source
+    pure ("string in " ++ (Json.arr (old.values.map toJson)).compress, old.title, old.description)
+  else
+    checkJsonSchema schema schema
+    pure ("json schema " ++ schema.compress,
+      (schema.getObjValAs? String "title").toOption,
+      (schema.getObjValAs? String "description").toOption)
+
 /-- Imports precede team declarations. The compiler CLI resolves paths; pure
     callers supply schema contents explicitly, without filesystem access. -/
 private partial def parseSchemaImports (acc : Array (String × String)) :
@@ -1658,11 +1740,10 @@ def elaborateSourceWithSchemas (programName source : String)
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
       | some (_, contents) => pure contents
       | none => throw s!"schema type '{name}': no contents supplied for '{path}'"
-    let schema ← match stringEnumSchema contents with
+    let (type, title, description) ← match importedSchema contents with
       | .ok schema => pure schema
       | .error error => throw s!"schema type '{name}' from '{path}': {error}"
-    pure { name, type := "string in " ++ (Json.arr (schema.values.map toJson)).compress
-           title := schema.title, description := schema.description : SchemaType }
+    pure { name, type, title, description : SchemaType }
   let aliases := types.map fun declared => (declared.name, declared.type)
   let program ← parse programName tokens aliases
   pure { program with types }

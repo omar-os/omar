@@ -1,0 +1,259 @@
+//! The deliberately bounded JSON Schema subset carried by port contracts.
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
+
+/// Check bytecode as strictly as the compiler: unknown keywords must never be
+/// silently ignored, and references must never read a file or make a request.
+fn check_subset(schema: &Value, root: &Value, depth: usize) -> Result<()> {
+    ensure!(depth <= 64, "JSON Schema nesting exceeds 64 levels");
+    let fields = schema.as_object().context("a schema must be an object")?;
+    let ty = fields.get("type").and_then(Value::as_str);
+    if let Some(kind) = fields.get("type") {
+        ensure!(
+            kind.as_str().is_some_and(|ty| [
+                "object", "array", "string", "integer", "number", "boolean", "null"
+            ]
+            .contains(&ty)),
+            "unsupported JSON Schema type {kind}"
+        );
+    }
+    for (key, value) in fields {
+        match key.as_str() {
+            "type" | "enum" | "const" | "default" => {}
+            "$defs" => {
+                for child in value
+                    .as_object()
+                    .context("$defs must be an object")?
+                    .values()
+                {
+                    check_subset(child, root, depth + 1)?;
+                }
+            }
+            "$ref" => {
+                let reference = value.as_str().context("$ref must be a string")?;
+                let name = reference
+                    .strip_prefix("#/$defs/")
+                    .context("only local #/$defs/ references are supported")?;
+                ensure!(
+                    !name.contains(['/', '%'])
+                        && !name.replace("~0", "").replace("~1", "").contains('~'),
+                    "invalid local definition reference {reference:?}"
+                );
+                ensure!(
+                    root.pointer(&reference[1..]).is_some(),
+                    "unresolved local definition reference {reference:?}"
+                );
+            }
+            "anyOf" => {
+                let choices = value.as_array().context("anyOf must be an array")?;
+                ensure!(!choices.is_empty(), "anyOf must not be empty");
+                for child in choices {
+                    check_subset(child, root, depth + 1)?;
+                }
+            }
+            "title" | "description" => ensure!(value.is_string(), "schema {key} must be a string"),
+            "$schema" => {
+                let dialect = value.as_str().context("$schema must be a string")?;
+                let dialect = dialect.strip_suffix('#').unwrap_or(dialect);
+                ensure!(
+                    [
+                        "https://json-schema.org/draft/2020-12/schema",
+                        "http://json-schema.org/draft-07/schema",
+                        "https://json-schema.org/draft-07/schema"
+                    ]
+                    .contains(&dialect),
+                    "unsupported JSON Schema dialect '{dialect}'"
+                );
+            }
+            "properties" if ty == Some("object") => {
+                for (name, child) in value.as_object().context("properties must be an object")? {
+                    check_subset(child, root, depth + 1)
+                        .with_context(|| format!("property {name:?}"))?;
+                }
+            }
+            "required" if ty == Some("object") => {
+                let entries = value.as_array().context("required must be an array")?;
+                let mut names = std::collections::BTreeSet::new();
+                for entry in entries {
+                    let name = entry.as_str().context("required entries must be strings")?;
+                    ensure!(names.insert(name), "duplicate required property {name:?}");
+                }
+            }
+            "additionalProperties" if ty == Some("object") => {
+                if !value.is_boolean() {
+                    check_subset(value, root, depth + 1).context("additionalProperties")?;
+                }
+            }
+            "items" if ty == Some("array") => {
+                check_subset(value, root, depth + 1).context("array items")?
+            }
+            _ => bail!("unsupported JSON Schema keyword '{key}' for type {ty:?}"),
+        }
+    }
+    if let Some(values) = fields.get("enum") {
+        let values = values.as_array().context("enum must be an array")?;
+        ensure!(!values.is_empty(), "enum must not be empty");
+        for (index, value) in values.iter().enumerate() {
+            ensure!(
+                !values[..index].contains(value),
+                "duplicate JSON Schema enum value {value}"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn compile(source: &str) -> Result<jsonschema::Validator> {
+    let schema: Value = serde_json::from_str(source).context("invalid embedded JSON Schema")?;
+    check_subset(&schema, &schema, 0)?;
+    // The supported keywords have the same meaning in draft 7 and 2020-12.
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&schema)
+        .map_err(|error| anyhow::anyhow!("invalid JSON Schema: {error}"))
+}
+
+pub fn validate(source: &str, value: &Value) -> Result<()> {
+    compile(source)?.validate(value).map_err(|error| {
+        anyhow::anyhow!(
+            "JSON Schema validation failed at {}: {error}",
+            error.instance_path()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_objects_arrays_required_and_closed_objects() {
+        let schema = json!({"type":"object","required":["items"],"additionalProperties":false,"properties":{
+            "items":{"type":"array","items":{"type":"object","required":["title","kind"],"properties":{
+                "title":{"type":"string"},"kind":{"type":"string","enum":["paper","release"]},"score":{"type":"number"}
+            }}}
+        }}).to_string();
+        for value in [
+            json!({"items":[]}),
+            json!({"items":[{"title":"雪","kind":"paper","score":1.5,"extra":true}]}),
+        ] {
+            validate(&schema, &value).unwrap();
+        }
+        for value in [
+            json!({}),
+            json!({"items":{},"extra":1}),
+            json!({"items":[{"title":"x"}]}),
+            json!({"items":[{"title":42,"kind":"paper"}]}),
+            json!({"items":[{"title":"x","kind":"other"}]}),
+        ] {
+            assert!(validate(&schema, &value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn primitives_numeric_enums_and_json_values_not_encoded_strings() {
+        for (schema, valid, invalid) in [
+            (
+                json!({"type":"integer","enum":[1,2]}),
+                json!(1.0),
+                json!(1.5),
+            ),
+            (json!({"type":"number"}), json!(2.5), json!("2.5")),
+            (json!({"type":"boolean"}), json!(false), json!(0)),
+            (json!({"type":"null"}), Value::Null, json!("null")),
+            (json!({"type":"string"}), json!(""), Value::Null),
+            (json!({"type":"array"}), json!([1, "x", null]), json!("[]")),
+            (
+                json!({"type":"object","required":["x"]}),
+                json!({"x":null}),
+                json!("{\"x\":null}"),
+            ),
+        ] {
+            validate(&schema.to_string(), &valid).unwrap();
+            assert!(validate(&schema.to_string(), &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn pydantic_exports_validate_without_python_or_schema_rewriting() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../tests/topology/src/schemas/pydantic.json"))
+                .unwrap();
+        for case in cases["fixtures"].as_array().unwrap() {
+            let source = case["schema"].to_string();
+            compile(&source).unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+            for sample in case["samples"].as_array().unwrap() {
+                assert_eq!(
+                    validate(&source, &sample["value"]).is_ok(),
+                    sample["valid"].as_bool().unwrap(),
+                    "{}: {sample}",
+                    case["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn defaults_are_annotations_and_never_fill_or_coerce_values() {
+        let schema = r#"{"type":"object","properties":{"count":{"type":"integer","default":3}}}"#;
+        let value = json!({});
+        validate(schema, &value).unwrap();
+        assert_eq!(value, json!({}));
+        assert!(validate(schema, &json!({"count":"3"})).is_err());
+        // Annotation data is not a schema to traverse or fetch.
+        compile(r#"{"default":{"$ref":"https://example.com/data"}}"#).unwrap();
+    }
+
+    #[test]
+    fn references_are_checked_without_fetching_or_following_annotations() {
+        for schema in [
+            json!({"$ref":"https://example.com/schema"}),
+            json!({"$ref":"file:///etc/passwd"}),
+            json!({"$ref":"other.json#/$defs/T"}),
+            json!({"$ref":"#/$defs/Missing","$defs":{}}),
+            json!({"$ref":"#/default","default":{"$ref":"https://example.com/schema"}}),
+            json!({"$defs":{"Unused":{"type":"string","format":"email"}}}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T/nope"}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/%54"}),
+            json!({"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T~2"}),
+            json!({"anyOf":[]}),
+            json!({"anyOf":[42]}),
+            json!({"$defs":[]}),
+        ] {
+            assert!(compile(&schema.to_string()).is_err(), "{schema}");
+        }
+        let escaped = r##"{"$defs":{"a/b~c":{"type":"string"}},"$ref":"#/$defs/a~1b~0c"}"##;
+        validate(escaped, &json!("ok")).unwrap();
+        assert!(validate(escaped, &json!(2)).is_err());
+    }
+
+    #[test]
+    fn integer_literals_remain_exact_beyond_u64() {
+        let bound = "18446744073709551617";
+        let source = format!(r#"{{"type":"integer","const":{bound}}}"#);
+        let valid: Value = serde_json::from_str(bound).unwrap();
+        let invalid: Value = serde_json::from_str("18446744073709551618").unwrap();
+        validate(&source, &valid).unwrap();
+        assert!(validate(&source, &invalid).is_err());
+        assert_eq!(valid.to_string(), bound);
+    }
+
+    #[test]
+    fn unsupported_keywords_and_bad_schemas_fail_closed() {
+        for schema in [
+            json!({"type":"object","properties":{"x":{"type":"string","minLength":1}}}),
+            json!({"type":"array","maxItems":5}),
+            json!({"type":"string","$ref":"file:///etc/passwd"}),
+            json!({"type":"string","$schema":"https://example.com/schema"}),
+            json!({"type":["string","null"]}),
+            json!({"type":"object","required":[1]}),
+            json!({"type":"object","required":["x","x"]}),
+            json!({"type":"string","enum":[]}),
+            json!({"type":"string","enum":["x","x"]}),
+            json!({"type":"object","additionalProperties":42}),
+        ] {
+            assert!(compile(&schema.to_string()).is_err(), "{schema}");
+        }
+    }
+}

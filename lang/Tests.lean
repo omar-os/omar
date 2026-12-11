@@ -771,8 +771,14 @@ def testExternalSchemas : IO Unit := do
       (item.getObjValAs? String "declared").toOption.isSome)) false
   assertEqual "schema name does not rewrite agent"
     (instructions.any (fun item => (item.getObjValAs? String "name").toOption == some "review.Decision")) true
+  for valid in ["{}",
+      "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}],\"default\":null}",
+      "{\"$defs\":{\"T\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/T\"}"] do
+    match compileSourceWithSchemas "Review" source #[ ("schemas/decision.json", valid) ] with
+    | .ok _ => pure ()
+    | .error error => throw (IO.userError s!"supported Pydantic schema: {error}")
   for invalid in [
-      "{}", "[]", "{\"type\":\"object\",\"enum\":[\"a\"]}",
+      "[]", "{\"type\":\"unknown\"}",
       "{\"type\":\"string\",\"enum\":[]}",
       "{\"type\":\"string\",\"enum\":[1]}",
       "{\"type\":\"string\",\"enum\":[\"a\",\"a\"]}",

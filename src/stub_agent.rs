@@ -180,8 +180,41 @@ fn effect_types(fields: &BTreeMap<String, String>) -> Result<BTreeMap<String, St
         .collect())
 }
 
+/// A minimal sample for the supported schema subset, when satisfiable.
+fn schema_stub(schema: &Value) -> Value {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .find(|value| crate::schema::validate(&schema.to_string(), value).is_ok())
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    match schema["type"].as_str() {
+        Some("object") => {
+            let mut object = serde_json::Map::new();
+            for field in schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                object.insert(field.to_owned(), schema_stub(&schema["properties"][field]));
+            }
+            Value::Object(object)
+        }
+        Some("array") => json!([]),
+        Some("string") => json!("stub"),
+        Some("integer" | "number") => json!(0),
+        Some("boolean") => json!(false),
+        _ => Value::Null,
+    }
+}
+
 /// The simplest value the runtime's validator accepts for a declared type.
 fn stub_value(ty: &str) -> Value {
+    if let Some(source) = ty.strip_prefix("json schema ") {
+        return schema_stub(&serde_json::from_str(source).expect("verified schema"));
+    }
     // A refined string admits only what it lists, so "stub" may be illegal.
     // verify rejects an empty refinement before the stub is launched.
     if let Some(allowed) = crate::topology::string_enum(ty) {
@@ -250,6 +283,13 @@ mod tests {
         let list = stub_value("list<int>");
         assert_eq!(list.as_array().map(|items| items.len()), Some(1));
         assert_eq!(list[0].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn object_schema_stub_satisfies_its_contract() {
+        let ty = r#"json schema {"type":"object","required":["title","items","mode","ok"],"additionalProperties":false,"properties":{"title":{"type":"string"},"items":{"type":"array","items":{"type":"number"}},"mode":{"type":"integer","enum":[1,2]},"ok":{"type":"boolean"}}}"#;
+        let value = stub_value(ty);
+        crate::schema::validate(ty.strip_prefix("json schema ").unwrap(), &value).unwrap();
     }
 
     #[test]
