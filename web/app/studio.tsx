@@ -320,7 +320,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const historyRailButtonRef = useRef<HTMLButtonElement>(null);
   const historyDrawer = useHistoryDrawer();
   useEffect(() => {
-    if (historyDrawer && !switchingChat && serveUrl !== historyUrl) historyButtonRef.current?.focus();
+    // Not from the composer: the operator may have started typing while the chat loaded.
+    if (historyDrawer && !switchingChat && serveUrl !== historyUrl && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();
   }, [historyDrawer, serveUrl, historyUrl, switchingChat]);
   const historyVisible = !isDemo && (historyDrawer ? drawerOpen : historyOpen);
   function closeHistory() {
@@ -338,6 +339,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   const conversationIdRef = useRef<string | null>(null);
   const [conversationId, setConversationId] = useState("");
+  /** The chat a message goes to is settled once it is selected: the composer
+      takes input and sends while that chat is still loading. A send is
+      addressed to the selected chat's own URL, so it can never reach the chat
+      still on screen, and its echo waits in that chat's replay. */
+  const composerReady = !selectingChat && (isDemo || selectedId !== null || conversationId !== "");
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
   /** The web agent whose port panel is open. A program may declare several,
@@ -563,9 +569,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setFilesOpen(false);
     setConfirming(false);
     setPhase("idle");
-    setPrompt("");
-    setQuotes([]);
-    clearAttachments();
     setError("");
     setTerminalAgent(null);
     setPanelAgent(null);
@@ -575,6 +578,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setTab("source");
     // Keep the operator's split widths when replacing one topology with another.
   }, []);
+
+  /** The composer belongs to the chat it is aimed at, which changes at the
+      click, before that chat has loaded: what is typed from then on is kept. */
+  function switchingChange(switching: boolean) {
+    setSelectingChat(switching);
+    if (!switching) return;
+    setPrompt("");
+    setQuotes([]);
+    clearAttachments();
+    // Components of the diagram still on screen mean nothing to the next chat.
+    setSelection([]);
+  }
 
   useEffect(() => {
     const thread = threadRef.current;
@@ -649,7 +664,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     event.preventDefault();
     const request = prompt.trim();
     const uploading = attachments.some((attachment) => !attachment.path);
-    if (readOnly || (!request && quotes.length === 0 && attachments.length === 0) || uploading || (switchingChat || (!isDemo && !conversationId)) || phase === "spawning") return;
+    if (readOnly || (!request && quotes.length === 0 && attachments.length === 0) || uploading || !composerReady || phase === "spawning") return;
     const selected = selection;
     const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
     // Sent mid-turn, the message queues behind the reply in progress, which
@@ -1788,7 +1803,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <ChatHistory
             serveUrl={historyUrl}
             activeId={selectedId ?? conversationId}
-            onSwitchingChange={setSelectingChat}
+            onSwitchingChange={switchingChange}
             readOnly={readOnly}
             offline={daemon.state === "offline"}
             mobile={historyDrawer}
@@ -1818,7 +1833,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       <section
         ref={workspaceRef}
         className="workspace"
-        inert={switchingChat}
+        inert={!composerReady}
         aria-busy={switchingChat}
         style={{ gridTemplateColumns: columns }}
       >
@@ -1855,7 +1870,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           }}
         >
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
-          <header className="conversation-header">
+          <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
             <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView("traces")}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
@@ -1871,7 +1886,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>Retry now</button>
             </div>
           ) : null}
-          <div className="messages" ref={threadRef}>
+          <div className="messages" ref={threadRef} inert={switchingChat}>
             {messages.length > 0 ? <div className="date-divider">Conversation</div> : null}
             {messages.length === 0 && snapshot ? (
               <p className="builder-status">
@@ -1901,7 +1916,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           ) : null}
 
           {selection.length > 0 && !readOnly ? (
-            <div className="selection-bar">
+            <div className="selection-bar" inert={switchingChat}>
               <span className="selection-label">
                 [{selection.join(", ")}] selected
               </span>
@@ -1951,7 +1966,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             ) : null}
             <textarea
               ref={composerRef}
-              disabled={switchingChat || (!isDemo && !conversationId)}
+              disabled={!composerReady}
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               onPaste={(event) => {
@@ -1974,7 +1989,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               aria-label="Describe a workflow"
             />
             <div>
-              <div className="composer-tools">
+              <div className="composer-tools" inert={switchingChat}>
                 {phase === "review" && !canRun ? (
                   // Why deploying is unavailable, which is about this composer's
                   // reach rather than about the workflow. The run's own state
@@ -2033,7 +2048,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   aria-label="Draft workflow"
                   // The draft stays in the box; only sending waits for the
                   // runtime. Sent while the assistant is replying, it queues.
-                  disabled={(switchingChat || (!isDemo && !conversationId)) || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
+                  disabled={!composerReady || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
                   title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Shift+Enter)" : "Shift+Enter to send, Enter for a new line"}
                 >
                   <WorkflowIcon name="send" size={19} />
@@ -2061,7 +2076,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
 
         {showWorkflow ? (
-        <section className="diagram-panel">
+        <section className="diagram-panel" inert={switchingChat}>
           <div className="trace-switch" role="group" aria-label="Workflow view">
             <button type="button" aria-pressed={!traceMode && !splitMode} onClick={() => changeView("topology")}><WorkflowIcon name="workflow" size={15}/> Topology</button>
             <button type="button" aria-pressed={traceMode} onClick={() => changeView("traces")}><WorkflowIcon name="layers" size={15}/> Trace</button>
@@ -2199,7 +2214,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
 
         {snapshot ? (
-        <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`}>
+        <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`} inert={switchingChat}>
           <div className="tabs" role="tablist">
             <button
               role="tab"
