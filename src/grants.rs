@@ -84,8 +84,9 @@ pub fn vault_reads(state: &VmState, stored: &[String], sandboxed: bool) -> BTree
 pub enum Refusal {
     #[error(
         "this program reads {} from the vault, but no password is set, so there is no vault. \
-         Store each with omar secret set NAME (it asks for a password first)",
-        list(.0)
+         Make it with omar passwd, then {}",
+        list(.0),
+        set(.0)
     )]
     NoVault(Vec<String>),
     /// The CLI recognises this one and asks for the password.
@@ -96,8 +97,9 @@ pub enum Refusal {
     )]
     Locked(Vec<String>),
     #[error(
-        "the vault has no {}, which this program reads. Store each with omar secret set NAME",
-        list(.0)
+        "the vault has no {}, which this program reads. Store it: {}",
+        list(.0),
+        set(.0)
     )]
     Missing(Vec<String>),
 }
@@ -107,6 +109,15 @@ pub const LOCKED: &str = "the vault is locked, and this program reads ";
 
 fn list(names: &[String]) -> String {
     names.join(", ")
+}
+
+/// The commands that store `names`.
+fn set(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("omar secret set {name}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// A run's values from the vault, by entry name. Shared by everything that
@@ -411,10 +422,20 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        assert!(refusal(&holder).contains("no password is set"));
+        let none = refusal(&holder);
+        assert!(none.contains("no password is set"), "{none}");
+        assert!(none.contains("omar passwd, then omar secret set"), "{none}");
         crate::vault::Vault::at(dir.path()).create("pw").unwrap();
         // The entry is missing: said before asking to unlock, which would not help.
-        assert!(refusal(&holder).contains("the vault has no app/stripe_key"));
+        let missing = refusal(&holder);
+        assert!(
+            missing.contains("the vault has no app/stripe_key"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("omar secret set app/stripe_key"),
+            "{missing}"
+        );
         holder.unlock("pw").unwrap();
         holder
             .set("app/stripe_key", b"sk_test_grants_value")
