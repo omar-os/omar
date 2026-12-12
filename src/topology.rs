@@ -60,6 +60,9 @@ pub enum Instruction {
         /// `Claude(model = "...")`; absent for the CLI's own default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// What its team's `env` lines grant it; absent for none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env: Vec<EnvVar>,
     },
     DefinePort {
         name: String,
@@ -276,6 +279,87 @@ pub const LIFETIME_BYTECODE: u32 = 2;
 /// tag the program said to handle.
 pub const HANDLER_BYTECODE: u32 = 3;
 
+/// The bytecode version a program with an `env` grant carries: an older
+/// runtime would start its agents without what the program grants them.
+pub const ENV_BYTECODE: u32 = 4;
+
+/// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
+/// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
+/// its value) and `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Names a grant may not set, because they steer the agent's process rather
+/// than hand it data. omarc's `envDeniedNames` says why each is here.
+pub const ENV_DENIED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "TERM",
+    "TMPDIR",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "SSH_AUTH_SOCK",
+];
+
+/// Prefixes likewise: the dynamic loaders, OMAR's own, tmux's, exported shell
+/// functions, and where CLIs find their config and logins.
+pub const ENV_DENIED_PREFIXES: &[&str] = &["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"];
+
+/// Vault entries that are OMAR's: its own records, the messaging tokens, and
+/// backend API keys, which each agent gets only for its own backend.
+pub const VAULT_RESERVED: &[&str] = &[crate::vault::RESERVED, "slack/", "backends/"];
+
+/// Whether a program may set `name`: a POSIX name, not a denied one.
+fn check_env_var(agent: &str, var: &EnvVar) -> Result<()> {
+    let name = &var.name;
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        bail!("agent '{agent}' has env '{name}', which is not an environment variable name");
+    }
+    if ENV_DENIED.contains(&name.as_str())
+        || ENV_DENIED_PREFIXES.iter().any(|p| name.starts_with(p))
+    {
+        bail!("agent '{agent}' has env '{name}', which a program may not set");
+    }
+    match (&var.vault, &var.value) {
+        (Some(id), None) => {
+            crate::vault::check_name(id)?;
+            if let Some(reserved) = VAULT_RESERVED.iter().find(|p| id.starts_with(*p)) {
+                bail!("agent '{agent}' has env '{name}' from vault entry '{id}', which is OMAR's own ({reserved}*)");
+            }
+        }
+        (None, Some(_)) => {}
+        _ => bail!(
+            "agent '{agent}' has env '{name}' with neither or both of a vault entry and a value"
+        ),
+    }
+    Ok(())
+}
+
 /// A model name a worker's command line can carry: no space, quote or control
 /// character, and not mistakable for a flag. omarc enforces the same.
 pub fn valid_model(model: &str) -> bool {
@@ -297,6 +381,9 @@ pub struct AgentState {
     pub lifetime: Option<Lifetime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// What its team's `env` lines grant it, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
 }
 
 /// A team instantiated by `main`, and the team it came from.
@@ -746,7 +833,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
+    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -827,8 +914,23 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 instance,
                 lifetime,
                 model,
+                env,
             } => {
                 check_instance(&state, "agent", name, instance)?;
+                if !env.is_empty() && bytecode.version < ENV_BYTECODE {
+                    bail!(
+                        "agent '{name}' has env grants, which need bytecode version {ENV_BYTECODE}"
+                    );
+                }
+                for (index, var) in env.iter().enumerate() {
+                    check_env_var(name, var)?;
+                    if env[..index].iter().any(|earlier| earlier.name == var.name) {
+                        bail!("agent '{name}' is granted env '{}' twice", var.name);
+                    }
+                }
+                if !env.is_empty() && !needs_agent_process(backend) {
+                    bail!("agent '{name}' is a Web agent: it has no process to set env in");
+                }
                 require_identifier("agent", name)?;
                 if backend.trim().is_empty() {
                     bail!("agent '{name}' has an empty backend");
@@ -886,6 +988,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             instance: instance.clone(),
                             lifetime: *lifetime,
                             model: model.clone(),
+                            env: env.clone(),
                         },
                     )
                     .is_some()
@@ -2253,7 +2356,11 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    // Run records keep a run's vault values as `[secret NAME]`.
+    fs::write(
+        &tmp,
+        crate::redact::bytes(&serde_json::to_vec_pretty(value)?),
+    )?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -4186,7 +4293,7 @@ fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
 /// stdout is reserved for bounded protocol frames; backend panes/logs stay in VM.
 pub fn sandbox_worker() -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
-    let init: crate::sandbox::Init =
+    let mut init: crate::sandbox::Init =
         serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
     anyhow::ensure!(
         init.protocol == crate::sandbox::PROTOCOL,
@@ -4218,6 +4325,11 @@ pub fn sandbox_worker() -> Result<()> {
         checkpoint_policy: None,
         keep_workspaces: true,
         program_path: None,
+        // The host read them; only this instance's agents' come in `init`.
+        secrets: Arc::new(crate::grants::Secrets::from_values(
+            &init.state,
+            std::mem::take(&mut init.secrets),
+        )),
     };
     let server = InvocationServer::start()?;
     // Check runs go back to the host with each result: the host keeps the
@@ -4252,7 +4364,7 @@ pub fn sandbox_worker() -> Result<()> {
                 && launch.get("launch").and_then(Value::as_bool) == Some(true),
             "expected sandbox launch after setup"
         );
-        let launcher = AgentLauncher::new(
+        let mut launcher = AgentLauncher::new(
             &init.state,
             &client,
             &runtime_dir,
@@ -4262,6 +4374,7 @@ pub fn sandbox_worker() -> Result<()> {
             trusted.clone(),
             init.resumed_from.as_ref(),
         );
+        launcher.sandboxed = true;
         spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
         let executor = DispatchExecutor {
             state: &init.state,
@@ -4355,6 +4468,9 @@ pub struct TopologyRunConfig<'a> {
     /// The program file, recorded in checkpoints so a resume can place
     /// generated code beside it. `None` for a program that arrived over HTTP.
     pub program_path: Option<&'a Path>,
+    /// What the run read from the vault for its agents' environments,
+    /// resolved before it starts (`grants::Secrets::resolve`).
+    pub secrets: Arc<crate::grants::Secrets>,
 }
 
 /// Where a run's invocations are answered, and the secret that authorises it.
@@ -4777,6 +4893,26 @@ pub fn run_topology(bytecode: &Bytecode, config: TopologyRunConfig<'_>) -> Resul
     launch(&state, bytecode, config, None)
 }
 
+/// The program a paused run of `team` would resume with, and whether it
+/// runs in sandboxes: what `resume_topology` will launch, read without
+/// changing anything.
+pub fn paused_program(
+    omar_dir: &Path,
+    ea_id: crate::ea::EaId,
+    team: &str,
+) -> Result<(VmState, bool)> {
+    let runtime_dir = deploy::dir_for(omar_dir, ea_id, team);
+    let record = deploy::DeploymentRecord::load(&runtime_dir)?
+        .with_context(|| format!("no deployment '{team}'"))?;
+    let store = checkpoint::Store::new(&runtime_dir);
+    let point = store
+        .resume_point()?
+        .with_context(|| format!("deployment '{team}' has no complete checkpoint"))?;
+    let (_, _, program) = store.load(&point.id)?;
+    let state = verify(&serde_json::from_value(program)?)?;
+    Ok((state, record.sandbox_template.is_some()))
+}
+
 /// Continue a paused team from its resume point: the head a rollback chose,
 /// else its latest checkpoint. Files come back as new workspaces restored
 /// from the captured versions; agents start fresh conversations and are
@@ -5095,7 +5231,7 @@ fn launch(
                     timestamp: tag.0,
                     microstep: tag.1
                 });
-                let line = format!("{line}\n");
+                let line = format!("{}\n", crate::redact::text(&line.to_string()));
                 if let (Ok(_writing), Ok(mut file)) = (
                     writing.lock(),
                     fs::OpenOptions::new()
@@ -5153,6 +5289,7 @@ fn launch(
                     root: config.omar_dir.to_path_buf(),
                     retry: config.retry,
                     resumed_from: resumed_from.clone(),
+                    secrets: config.secrets.for_instance(&state, instance),
                 };
                 let timeout = sandbox_init_timeout(&init);
                 worker.request(serde_json::to_value(init)?, timeout)?;
@@ -5649,6 +5786,11 @@ struct AgentLauncher {
     /// Set by an operator's hard stop: no worker is started after it, and a
     /// running body or topology-only request is abandoned.
     abort: Arc<AtomicBool>,
+    /// The values the agents' `env` grants and backend keys need.
+    secrets: Arc<crate::grants::Secrets>,
+    /// Inside a sandbox VM: the environment is the VM's own plus the grants,
+    /// and backend keys are sbx's proxy's to supply.
+    sandboxed: bool,
 }
 
 impl AgentLauncher {
@@ -5707,6 +5849,8 @@ impl AgentLauncher {
                 .collect(),
             trusted,
             abort: Arc::default(),
+            secrets: config.secrets.clone(),
+            sandboxed: false,
         }
     }
 
@@ -5794,12 +5938,24 @@ impl AgentLauncher {
         if let Some(attempt) = attempt {
             environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
         }
+        // What the program grants it, and its own backend's key from the
+        // vault. On the host it starts without other backends' keys; a VM
+        // never had the host's.
+        let granted = crate::tmux::Granted {
+            set: self.secrets.environment(name, agent, self.sandboxed)?,
+            remove: if self.sandboxed {
+                Vec::new()
+            } else {
+                crate::grants::foreign_keys(agent)
+            },
+        };
         self.client.new_session_with_backend_env(
             &session,
             &command,
             Some(workdir),
             Some(backend),
             &environment,
+            &granted,
         )?;
         // Raced the hard stop's teardown: either it saw this session, or this
         // sees the stop and kills it.
@@ -8243,6 +8399,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -8252,6 +8409,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -8261,6 +8419,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        env: Vec::new(),
                     },
                 ),
             ]),
@@ -8501,6 +8660,64 @@ mod tests {
         assert_eq!(inputs.len(), 1);
     }
 
+    /// The VM checks a grant as omarc does, so bytecode from elsewhere cannot
+    /// set what a program may not.
+    #[test]
+    fn env_grants_are_verified_like_omarc_checks_them() {
+        let program = |version: u32, backend: &str, env: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"T","instructions":[
+                  {{"op":"begin_plan","team":"T"}},
+                  {{"op":"declare_instance","name":"t","team":"T","parent":""}},
+                  {{"op":"spawn_agent","instance":"t","name":"t.a","backend":"{backend}","env":{env}}},
+                  {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        let ok =
+            r#"[{"name":"STRIPE_KEY","vault":"stripe/api_key"},{"name":"MODE","value":"test"}]"#;
+        let state = program(ENV_BYTECODE, "Claude", ok).unwrap();
+        assert_eq!(state.agents["t.a"].env.len(), 2);
+        assert_eq!(
+            state.agents["t.a"].env[0].vault.as_deref(),
+            Some("stripe/api_key")
+        );
+        let refused = |version, backend, env| {
+            program(version, backend, env)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        // An older runtime would drop the grants; the version makes it refuse.
+        let old = refused(3, "Claude", ok);
+        assert!(old.contains("need bytecode version 4"), "{old}");
+        for (env, expected) in [
+            (r#"[{"name":"PATH","value":"/x"}]"#, "may not set"),
+            (r#"[{"name":"LD_PRELOAD","value":"x"}]"#, "may not set"),
+            (r#"[{"name":"OMAR_TEMP","value":"x"}]"#, "may not set"),
+            (
+                r#"[{"name":"1BAD","value":"x"}]"#,
+                "not an environment variable name",
+            ),
+            (r#"[{"name":"K","vault":"omar/login/root"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"slack/bot_token"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"backends/claude"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"../x"}]"#, "invalid secret name"),
+            (
+                r#"[{"name":"K","vault":"a","value":"b"}]"#,
+                "neither or both",
+            ),
+            (
+                r#"[{"name":"K","value":"a"},{"name":"K","value":"b"}]"#,
+                "twice",
+            ),
+            (r#"[{"name":"K","secret":"a"}]"#, "unknown field"),
+        ] {
+            let error = refused(ENV_BYTECODE, "Claude", env);
+            assert!(error.contains(expected), "{env}: {error}");
+        }
+        assert!(refused(ENV_BYTECODE, "Web", ok).contains("Web agent"));
+    }
+
     #[test]
     fn agents_that_would_share_a_tmux_session_are_rejected() {
         // tmux flattens '.' to '_', so these two would answer for each other.
@@ -8513,6 +8730,7 @@ mod tests {
                 instance: String::new(),
                 lifetime: None,
                 model: None,
+                env: Vec::new(),
             },
         );
 
@@ -8672,7 +8890,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(4, r#","within":1"#).is_err());
+        assert!(program(5, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -11269,6 +11487,7 @@ mod tests {
             root: root.path().into(),
             retry: Duration::from_secs(300),
             resumed_from: None,
+            secrets: Default::default(),
         };
         assert_eq!(sandbox_init_timeout(&init), Duration::MAX);
         init.state.instances.get_mut("a").unwrap().setup = None;
@@ -12789,6 +13008,7 @@ mod tests {
                 keep_workspaces: false,
                 program_path: None,
                 trace_path: None,
+                secrets: Default::default(),
             },
             None,
         )
@@ -13045,7 +13265,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
@@ -13107,6 +13327,8 @@ mod tests {
             setups: BTreeSet::new(),
             trusted: Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::at(None))),
             abort: Arc::default(),
+            secrets: Default::default(),
+            sandboxed: false,
         };
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
             &state.team,

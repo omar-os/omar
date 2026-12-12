@@ -2010,7 +2010,27 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 }
                 error
             };
-            let mut run=rpc(&s,json!({"op":"start","ea":ea,"request":body}),Duration::from_secs(120)).map_err(discard)?;
+            let start = || rpc(&s,json!({"op":"start","ea":ea,"request":body.clone()}),Duration::from_secs(120));
+            let mut run = match start() {
+                // The program reads the vault and the session has it locked:
+                // a person at a terminal types the password, as `omar unlock`
+                // asks for it; anything else is told how.
+                Err(error) if error.to_string().contains(crate::grants::LOCKED) => {
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        eprintln!("{error}");
+                        crate::vault::cli::unlock(&s).and_then(|()| start()).map_err(discard)?
+                    } else if owned {
+                        return Err(discard(error.context(format!(
+                            "this run's new session starts locked: start one with omar up -s NAME, \
+                             unlock it with omar unlock -s NAME, then omar run -s NAME {}",
+                            options.program.display()
+                        ))));
+                    } else {
+                        return Err(error.context(format!("omar unlock -s {} unlocks it", s.name)));
+                    }
+                }
+                result => result.map_err(discard)?,
+            };
             if owned { run["session"] = json!(s.name); }
             for note in run["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) { eprintln!("{note}"); }
             // One structured result: the admission record, or with --fg the terminal record.

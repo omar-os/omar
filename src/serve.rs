@@ -449,6 +449,8 @@ struct Context_ {
     command: Arc<Mutex<String>>,
     address: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    /// What runs read `env` grants and backend keys from.
+    vault: Arc<crate::vault::Holder>,
 }
 
 impl Context_ {
@@ -948,6 +950,9 @@ impl Serve {
             .values()
             .max_by_key(|run| (run.status.holds_team(), run.started_at))
             .map(|run| run.run_id.clone());
+        let vault = Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+            &vault_home(omar_dir),
+        )));
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
@@ -979,6 +984,7 @@ impl Serve {
             ))),
             address,
             shutdown: shutdown.clone(),
+            vault: vault.clone(),
         });
         let workspaces = Arc::new(Workspaces {
             history,
@@ -997,12 +1003,7 @@ impl Serve {
             presence: Mutex::new(Presence::default()),
             launch_ea: AtomicBool::new(false),
             shutdown,
-            login: Arc::new(crate::login::Login::new(
-                Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
-                    &vault_home(omar_dir),
-                ))),
-                omar_dir,
-            )?),
+            login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
         });
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
@@ -2883,6 +2884,7 @@ fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &s
         None,
         None,
         &[(SIGN_IN_ACTION_VAR.to_string(), action.to_string())],
+        &Default::default(),
     )
 }
 
@@ -3144,6 +3146,7 @@ impl Workspaces {
             ))),
             address: self.settings.address,
             shutdown: self.shutdown.clone(),
+            vault: self.login.vault().clone(),
         });
         contexts.insert(id.to_string(), context.clone());
         Ok(context)
@@ -3996,7 +3999,7 @@ fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()>
         "id: {}\nevent: {}\ndata: {}\n",
         message.sequence,
         kind,
-        serde_json::to_string(message)?
+        crate::redact::text(&serde_json::to_string(message)?)
     )?;
     Ok(())
 }
@@ -4171,6 +4174,13 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Ok(template) => template,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // What the program reads from the vault, read now: a locked vault or a
+    // missing entry refuses the run before anything starts.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = secrets.resolve(&context.vault, &state, request.sandbox_template.is_some())
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
 
     // Only a submitted design is published to messaging: catalog runs and
     // unapproved drafts must not create or replace builder entries.
@@ -4241,6 +4251,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         program_path,
         inputs,
         &request,
+        secrets,
         ready_sender,
     );
 
@@ -4587,6 +4598,7 @@ fn panel_answer(context: &Arc<Context_>, run_id: &str, body: &[u8]) -> (u16, Val
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_run_thread(
     context: &Arc<Context_>,
     run_id: &str,
@@ -4594,6 +4606,7 @@ fn spawn_run_thread(
     program_path: std::path::PathBuf,
     inputs: Vec<String>,
     request: &StartRunRequest,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
@@ -4652,6 +4665,7 @@ fn spawn_run_thread(
                 checkpoint_policy,
                 keep_workspaces,
                 program_path: Some(&program_path),
+                secrets,
             },
         );
         finish_run(&context, &run_id, outcome);
@@ -5163,6 +5177,24 @@ fn mutate_run(context: &Arc<Context_>, id: &str, body: &[u8]) -> (u16, Value) {
         Ok(bytecode) => bytecode,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // A grant the vault cannot answer would leave the run paused: refused
+    // before it pauses. The values are read when it resumes.
+    if !request.dry_run {
+        let sandboxed = crate::deploy::DeploymentRecord::load(&crate::deploy::dir_for(
+            &context.omar_dir,
+            context.ea_id,
+            &team,
+        ))
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.sandbox_template.is_some());
+        if let Err(error) = topology::verify(&bytecode)
+            .and_then(|state| crate::grants::check(&context.vault, &state, sandboxed))
+        {
+            let _ = fs::remove_dir_all(&staged);
+            return (409, json!({"error": format!("{error:#}")}));
+        }
+    }
     // The program the run would continue with: a paused run's resume point
     // holds its source, a running one is executing what was last staged.
     // The compiler plans the change from it.
@@ -5395,6 +5427,14 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             json!({"error": format!("the run's program is no longer staged in {}", run_dir.display())}),
         );
     };
+    // Read again: a paused run let go of its values. Refused here, the run
+    // stays paused, to resume once the vault is unlocked.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
+        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -5416,7 +5456,7 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, ready_sender);
+    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -5773,6 +5813,7 @@ fn spawn_resume_thread(
     run_id: &str,
     team: &str,
     program_path: std::path::PathBuf,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
@@ -5819,6 +5860,7 @@ fn spawn_resume_thread(
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: Some(&program_path),
+                secrets,
             },
             &team,
         );
@@ -5952,10 +5994,12 @@ fn write_json_with(
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     };
+    // Everything Mission Control is answered with shows a run's vault
+    // values as `[secret NAME]`.
     let payload = if status == 204 {
         Vec::new()
     } else {
-        serde_json::to_vec(body)?
+        crate::redact::bytes(&serde_json::to_vec(body)?).into_owned()
     };
     write!(
         stream,
@@ -6480,6 +6524,7 @@ mod tests {
                     instance: String::new(),
                     lifetime: None,
                     model: None,
+                    env: Vec::new(),
                 },
             )]),
             ports: BTreeMap::from([

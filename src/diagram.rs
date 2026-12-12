@@ -124,6 +124,11 @@ pub struct DiagramAgent {
     /// The model it was told to run, when the program named one.
     #[serde(default)]
     pub model: Option<String>,
+    /// What its team's `env` lines grant it, by name: a literal's value, or
+    /// the vault entry's name, never a vault value. Its own backend's
+    /// sign-in it gets without a line, and no other backend's.
+    #[serde(default)]
+    pub env: Vec<crate::topology::EnvVar>,
     /// A `per` agent's conversation windows, oldest first, each as of its
     /// latest change: `invocations` (each with its `reaction`), `attempt_id`,
     /// `native_session_id`, `outcome`, `cleanup_status` and the rest of the
@@ -310,6 +315,7 @@ impl DiagramSnapshot {
                 instance: agent.instance.clone(),
                 lifetime: agent.lifetime,
                 model: agent.model.clone(),
+                env: agent.env.clone(),
                 attempts: Vec::new(),
             })
             .collect();
@@ -991,7 +997,10 @@ fn handle_client(
             stream.write_all(body)?;
         }
         ("GET", "/v1/diagram") => {
-            let body = serde_json::to_vec(&*snapshot.read().expect("diagram snapshot poisoned"))?;
+            let body = crate::redact::bytes(&serde_json::to_vec(
+                &*snapshot.read().expect("diagram snapshot poisoned"),
+            )?)
+            .into_owned();
             write_headers(
                 &mut stream,
                 "200 OK",
@@ -1019,7 +1028,8 @@ fn handle_client(
             loop {
                 match receiver.recv_timeout(Duration::from_secs(15)) {
                     Ok(event) => {
-                        let payload = serde_json::to_string(&event)?;
+                        let payload =
+                            crate::redact::text(&serde_json::to_string(&event)?).into_owned();
                         if writeln!(
                             stream,
                             "id: {}\nevent: {}\ndata: {}\n",
@@ -1148,6 +1158,7 @@ mod tests {
                     instance: String::new(),
                     lifetime: None,
                     model: None,
+                    env: Vec::new(),
                 },
             )]),
             ports: BTreeMap::from([
@@ -1239,6 +1250,7 @@ mod tests {
                     instance: "writer".to_string(),
                     lifetime: None,
                     model: None,
+                    env: Vec::new(),
                 },
             )]),
             ports: BTreeMap::from([

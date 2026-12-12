@@ -3,6 +3,7 @@ use std::io::Write;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use super::Session;
 
@@ -56,6 +57,14 @@ const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
 /// How long a startup navigation key may go unanswered before it is resent.
 const STARTUP_KEY_RETRY: Duration = Duration::from_secs(1);
+
+/// What OMAR sets in an agent's environment, and removes from it, beyond
+/// what every pane gets. See `TmuxClient::new_session_with_backend_env`.
+#[derive(Default)]
+pub struct Granted {
+    pub set: Vec<(String, Zeroizing<String>)>,
+    pub remove: Vec<&'static str>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TmuxClient {
@@ -213,6 +222,56 @@ impl TmuxClient {
         Ok(String::from_utf8_lossy(&output.stdout).into())
     }
 
+    /// Run one command line that tmux reads from stdin rather than argv,
+    /// each argument single-quoted for tmux's config parser (a bare `;`
+    /// still separates commands), so nothing in it is expanded.
+    fn run_on_stdin(&self, args: &[&str]) -> Result<()> {
+        // Sized up front, so no reallocation leaves an unwiped copy behind.
+        let size = args.iter().map(|arg| arg.len() * 5 + 3).sum::<usize>() + 1;
+        let mut line = Zeroizing::new(String::with_capacity(size));
+        for arg in args {
+            if *arg == ";" {
+                line.push_str(" ;");
+            } else {
+                line.push_str(" '");
+                for c in arg.chars() {
+                    match c {
+                        '\'' => line.push_str("'\"'\"'"),
+                        c => line.push(c),
+                    }
+                }
+                line.push('\'');
+            }
+        }
+        line.push('\n');
+        // `start-server`: with none running yet, `source-file` has nothing to
+        // talk to.
+        let mut child = self
+            .command()
+            .args(["start-server", ";", "source-file", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("Failed to execute tmux - is tmux installed?")?;
+        let written = child
+            .stdin
+            .take()
+            .context("tmux stdin")?
+            .write_all(line.as_bytes());
+        let output = child.wait_with_output()?;
+        written.context("write to tmux")?;
+        if !output.status.success() {
+            // What tmux says names the line, never its values: they are quoted
+            // arguments it could not run, and it does not echo them.
+            anyhow::bail!(
+                "tmux error: {}",
+                crate::redact::text(&String::from_utf8_lossy(&output.stderr))
+            );
+        }
+        Ok(())
+    }
+
     /// List all sessions matching the prefix
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let output = self.run(&[
@@ -278,9 +337,10 @@ impl TmuxClient {
 
     /// Capture the last N lines of a pane's output, including ANSI escape
     /// sequences (suitable for display in a colored dashboard).
+    /// Like every capture, with a run's vault values shown as `[secret NAME]`.
     pub fn capture_pane(&self, target: &str, lines: i32) -> Result<String> {
         let target = exact_pane_target(target);
-        self.run(&[
+        let output = self.run(&[
             "capture-pane",
             "-e",
             "-t",
@@ -288,7 +348,8 @@ impl TmuxClient {
             "-p",
             "-S",
             &(-lines).to_string(),
-        ])
+        ])?;
+        Ok(crate::redact::text(&output).into_owned())
     }
 
     /// Capture the last N lines of a pane's output as plain text (no ANSI
@@ -305,7 +366,10 @@ impl TmuxClient {
             "-S",
             &(-lines).to_string(),
         ])?;
-        Ok(tail_pane_lines(output, lines))
+        Ok(tail_pane_lines(
+            crate::redact::text(&output).into_owned(),
+            lines,
+        ))
     }
 
     /// Get the name of the command currently running in a pane.
@@ -695,9 +759,14 @@ impl TmuxClient {
         workdir: Option<&str>,
         backend: Option<&str>,
     ) -> Result<()> {
-        self.new_session_with_backend_env(name, command, workdir, backend, &[])
+        self.new_session_with_backend_env(name, command, workdir, backend, &[], &Granted::default())
     }
 
+    /// `environment` goes on tmux's command line; `granted` never does: when
+    /// there is any, the whole `new-session` is sent to tmux on stdin
+    /// (`source-file -`), so a value is never in any process's argv, where
+    /// `ps` would show it. `granted.remove` names variables the pane's process
+    /// starts without (`env -u`).
     pub(crate) fn new_session_with_backend_env(
         &self,
         name: &str,
@@ -705,6 +774,7 @@ impl TmuxClient {
         workdir: Option<&str>,
         backend: Option<&str>,
         environment: &[(String, String)],
+        granted: &Granted,
     ) -> Result<()> {
         let (cols, rows) = agent_dimensions(crossterm::terminal::size().ok());
         let cols = cols.to_string();
@@ -736,6 +806,20 @@ impl TmuxClient {
         for value in &env {
             args.extend(["-e", value]);
         }
+        let granted_env: Vec<Zeroizing<String>> = granted
+            .set
+            .iter()
+            .map(|(key, value)| Zeroizing::new(format!("{key}={}", value.as_str())))
+            .collect();
+        for value in &granted_env {
+            args.extend(["-e", value.as_str()]);
+        }
+        if !granted.remove.is_empty() {
+            args.push("env");
+            for key in &granted.remove {
+                args.extend(["-u", key]);
+            }
+        }
         // Execute the provided command through a shell so the full string is
         // interpreted consistently (including quoted args and shell metacharacters)
         // instead of relying on tmux's shell-command parser heuristics.
@@ -759,7 +843,11 @@ impl TmuxClient {
                 palette,
             ]);
         }
-        self.run(&args)?;
+        if granted.set.is_empty() {
+            self.run(&args)?;
+        } else {
+            self.run_on_stdin(&args)?;
+        }
         self.run(&["set-option", "-t", name, "history-limit", "10000"])?;
         // Record which backend this session was launched with. Everything that
         // later needs to know reads it back instead of guessing from the pane,
@@ -1050,6 +1138,58 @@ impl TmuxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grant reaches the pane's environment through tmux's stdin, intact
+    /// whatever it holds, and a removed variable is gone from it.
+    #[test]
+    fn granted_values_reach_the_pane_over_stdin_and_removed_ones_do_not() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = crate::manager::tests::short_tempdir();
+        let client = TmuxClient::on_socket(dir.path().join("s").display().to_string());
+        struct Server(TmuxClient);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.run(&["kill-server"]);
+            }
+        }
+        let _server = Server(client.clone());
+        // Everything tmux's parser would otherwise act on.
+        let value = "it's \"$HOME\" #{session_name}; ~x \\ %if\nline2";
+        let out = dir.path().join("out");
+        let granted = Granted {
+            set: vec![("GRANTED".into(), Zeroizing::new(value.into()))],
+            remove: vec!["OMAR_TEST_FOREIGN_KEY"],
+        };
+        client
+            .new_session_with_backend_env(
+                "granted",
+                &format!(
+                    "printf '%s|%s' \"$GRANTED\" \"${{OMAR_TEST_FOREIGN_KEY-unset}}\" > {}; sleep 30",
+                    out.display()
+                ),
+                None,
+                None,
+                &[("OMAR_TEST_FOREIGN_KEY".into(), "leaked".into())],
+                &granted,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!("{value}|unset")
+        );
+    }
 
     #[test]
     fn cleanup_requires_reachable_server_and_propagates_unexpected_errors() {

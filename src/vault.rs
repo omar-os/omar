@@ -849,6 +849,16 @@ impl Vault {
             .collect()
     }
 
+    /// Every record's name. Needs no key: names are not secret (see the
+    /// module's known limits), and a run decides from them whether it needs
+    /// the vault unlocked at all. Empty when there is no vault.
+    pub fn names(&self) -> Result<Vec<String>> {
+        if !self.exists() {
+            return Ok(Vec::new());
+        }
+        Ok(self.load()?.records.into_keys().collect())
+    }
+
     /// Remove a secret; whether there was one. Needs no key: anyone who can
     /// write the file can already delete from it.
     pub fn remove(&self, name: &str) -> Result<bool> {
@@ -1076,6 +1086,21 @@ impl Holder {
             vault.get_many(key, &[])?;
             vault.remove(name)
         })
+    }
+
+    /// Every record's name; see `Vault::names`.
+    pub fn names(&self) -> Result<Vec<String>> {
+        self.vault.names()
+    }
+
+    /// Several records' values, in order, None for one that is missing.
+    /// OMAR's own records are never read through this.
+    pub fn read(&self, names: &[&str]) -> Result<Vec<Option<Zeroizing<Vec<u8>>>>> {
+        ensure!(
+            !names.iter().any(|name| name.starts_with(RESERVED)),
+            "{RESERVED}* names are OMAR's own"
+        );
+        self.with_key(|vault, key| vault.get_many(key, names))
     }
 
     /// One of OMAR's own records (`omar/*`).

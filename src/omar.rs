@@ -12,6 +12,7 @@ mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
+mod grants;
 mod knowledge;
 mod login;
 mod manager;
@@ -32,6 +33,7 @@ mod properties;
 #[cfg(test)]
 mod protocol;
 mod reaction;
+mod redact;
 mod sandbox;
 mod scheduler;
 mod serve;
