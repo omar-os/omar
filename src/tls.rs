@@ -60,15 +60,21 @@ impl ResolvesServerCert for Certificates {
     }
 }
 
-/// ring, as reqwest already uses. rustls deprecates it for lacking a
-/// post-quantum key exchange (X25519MLKEM768), which only its aws-lc-rs
-/// provider has, at the cost of a C build; the key exchange here is X25519.
-#[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// rustls's aws-lc-rs provider, whose key exchange prefers hybrid
+/// post-quantum X25519MLKEM768 and falls back to classical X25519. Installed
+/// as the process default on first use: reqwest and the Slack WebSocket
+/// client take their TLS from it.
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    // Losing a race to another thread installing the same provider is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    rustls::crypto::CryptoProvider::get_default()
+        .expect("a provider was just installed")
+        .clone()
 }
 
-/// A certificate chain and its private key, from PEM.
 fn certified(chain: &[u8], key: &[u8]) -> Result<CertifiedKey> {
     let chain = CertificateDer::pem_slice_iter(chain)
         .collect::<Result<Vec<_>, _>>()
@@ -371,6 +377,72 @@ mod tests {
         let mut answer = [0u8; 4];
         tls.read_exact(&mut answer).unwrap();
         assert_eq!(&answer, b"pong");
+        running.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn key_exchange_is_post_quantum_hybrid_with_a_classical_fallback() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        let dir = tempfile::tempdir().unwrap();
+        let (chain, key) = self_signed("omar.test");
+        std::fs::write(dir.path().join("cert.pem"), &chain).unwrap();
+        std::fs::write(dir.path().join("key.pem"), &key).unwrap();
+        let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_address = backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in backend.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0u8; 4];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(&request).unwrap();
+            }
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let address = serve(
+            "127.0.0.1:0".parse().unwrap(),
+            backend_address,
+            Source::Files {
+                cert: dir.path().join("cert.pem"),
+                key: dir.path().join("key.pem"),
+            },
+            running.clone(),
+        )
+        .unwrap();
+        // Which group a client offering only `groups` ends up with.
+        let negotiate = |groups: &[rustls::NamedGroup]| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups.retain(|kx| groups.contains(&kx.name()));
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(
+                    CertificateDer::pem_slice_iter(chain.as_bytes())
+                        .next()
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connection =
+                rustls::ClientConnection::new(Arc::new(config), "omar.test".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                connection,
+                std::net::TcpStream::connect(address).unwrap(),
+            );
+            tls.write_all(b"ping").unwrap();
+            let mut answer = [0u8; 4];
+            tls.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, b"ping");
+            tls.conn.negotiated_key_exchange_group().unwrap().name()
+        };
+        assert_eq!(negotiate(&[X25519MLKEM768]), X25519MLKEM768);
+        assert_eq!(negotiate(&[X25519]), X25519);
+        // A client offering both gets the hybrid.
+        assert_eq!(negotiate(&[X25519MLKEM768, X25519]), X25519MLKEM768);
         running.store(false, Ordering::Relaxed);
     }
 

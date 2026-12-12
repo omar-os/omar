@@ -389,6 +389,7 @@ fn build_main() -> Result<(PathBuf, String)> {
 /// The latest release's tag, from where /releases/latest redirects. This
 /// needs no API call, so no rate limit.
 async fn latest(base: &str) -> Result<String> {
+    crate::tls::provider();
     let response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -421,6 +422,7 @@ async fn download(base: &str, tag: &str, staging: &Path) -> Result<PathBuf> {
         other => bail!("no omar release for {other}"),
     };
     let name = format!("omar-{os}-{arch}.tar.gz");
+    crate::tls::provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()?;

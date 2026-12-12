@@ -68,6 +68,7 @@ pub trait Runtime: Send + Sync {
 }
 
 pub fn client() -> Result<reqwest::Client> {
+    crate::tls::provider();
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
