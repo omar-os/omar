@@ -59,8 +59,15 @@ fn text(output: &Output) -> String {
 
 impl Session {
     fn up() -> Self {
+        Self::up_with(|_, _| {})
+    }
+
+    /// `omar up`, with `setup` given the new home and the command first.
+    fn up_with(setup: impl FnOnce(&Path, &mut Command)) -> Self {
         let home = tempfile::tempdir().expect("tempdir");
-        let output = run(omar(home.path()).args(["up", "--no-ea", "--json"]), "");
+        let mut up = omar(home.path());
+        setup(home.path(), &mut up);
+        let output = run(up.args(["up", "--no-ea", "--json"]), "");
         assert!(output.status.success(), "omar up: {}", text(&output));
         Self {
             record: serde_json::from_slice(&output.stdout).expect("session record"),
@@ -337,4 +344,44 @@ fn the_first_password_tells_the_username_to_sign_in_with() {
         set.contains("Password set. Sign in to Mission Control with username root"),
         "{set}"
     );
+}
+
+/// `omar secret set backends/<name>` stores a backend's key only once the
+/// test prompt `omar connect` runs does not fail, run by the session with
+/// the CLI it would launch: here a fake claude that rejects every key and
+/// says it back, which the error shows taken out.
+#[test]
+fn a_backend_key_is_refused_when_its_test_prompt_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let session = Session::up_with(|home, up| {
+        let bin = home.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\necho \"Invalid API key: $ANTHROPIC_API_KEY\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        up.env("PATH", format!("{}:{path}", bin.display()));
+    });
+    // No backend's key to keep: refused before a password is even asked.
+    fails(
+        session.omar(&["secret", "set", "backends/pi"], VALUE),
+        "pi takes no API key from the vault",
+    );
+    let rejected = session.omar(
+        &["secret", "set", "backends/claude"],
+        &format!("pw\n{VALUE}\n"),
+    );
+    fails(
+        rejected.clone(),
+        "claude's test prompt failed with this key, so it was not saved: Invalid API key: [the key]",
+    );
+    assert!(!text(&rejected).contains("SENTINEL"), "{}", text(&rejected));
+    let listed = ok(session.omar(&["secret", "ls"], ""));
+    assert!(!listed.contains("backends/claude"), "{listed}");
+    // Any other name is kept as typed, with no test.
+    ok(session.omar(&["secret", "set", "stripe/key"], VALUE));
 }

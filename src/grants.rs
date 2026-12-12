@@ -69,6 +69,34 @@ pub fn vault_key_backends() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// The backend whose API key the vault entry `name` is: `None` for a name
+/// outside `backends/`, refused for one that is not a backend whose key the
+/// vault holds ([`vault_key_backends`]), since nothing would read it.
+pub fn key_backend(name: &str) -> Result<Option<&'static dyn crate::backend::Backend>> {
+    let Some(backend) = name.strip_prefix("backends/") else {
+        return Ok(None);
+    };
+    let keyed: Vec<_> = vault_key_backends()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    match crate::backend::by_name(backend) {
+        Some(found) if found.kind().name() == backend && keyed.contains(&backend) => Ok(Some(found)),
+        Some(found) if keyed.contains(&found.kind().name()) => anyhow::bail!(
+            "{name}: name it {}",
+            backend_vault_id(found.kind().name())
+        ),
+        Some(_) => anyhow::bail!(
+            "{name}: {backend} takes no API key from the vault; sign it in with omar connect. backends/ holds only the keys of {}",
+            keyed.join(", ")
+        ),
+        None => anyhow::bail!(
+            "{name}: no backend is named {backend:?}; backends/ holds only the keys of {}",
+            keyed.join(", ")
+        ),
+    }
+}
+
 /// Runs a backend's test prompt with an API key: `connection::check_key`,
 /// or a fake in tests.
 pub type KeyChecker = fn(&dyn crate::backend::Backend, &str) -> crate::backend::KeyCheck;

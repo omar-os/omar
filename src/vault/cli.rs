@@ -180,11 +180,19 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
         SecretAction::Set { name } => {
             harden_process();
             super::check_name(name)?;
+            // A backend's key is tested first, as `omar connect` does.
+            let backend = crate::grants::key_backend(name)?;
             if let Some(password) = create_if_missing()? {
                 unlock_session(session, &password)?;
             }
             let value = base64(read_value(name)?.as_bytes());
-            rpc(
+            if let Some(backend) = backend {
+                println!(
+                    "Checking {} with a test prompt and this key…",
+                    backend.kind().name()
+                );
+            }
+            let saved = rpc(
                 session,
                 VaultOp {
                     op: "secret_set",
@@ -192,9 +200,19 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                     value: Some(&value),
                     ..VaultOp::default()
                 },
-                Duration::from_secs(30),
+                // The test prompt has 90s.
+                Duration::from_secs(if backend.is_some() { 120 } else { 30 }),
             )?;
-            println!("Saved secret {name}.");
+            match backend {
+                Some(backend) => crate::backend::connect::print_saved(
+                    backend,
+                    &match saved["untested"].as_str() {
+                        Some(why) => crate::grants::KeySaved::Untested(why.to_string()),
+                        None => crate::grants::KeySaved::Tested,
+                    },
+                ),
+                None => println!("Saved secret {name}."),
+            }
         }
         SecretAction::Rm { name } => {
             let removed = call(json!({"op": "secret_rm", "name": name}))?;
@@ -290,8 +308,9 @@ pub const OPERATIONS: [&str; 4] = ["unlock", "secret_set", "secret_ls", "secret_
 /// The runtime's end of a vault operation: `frame` is the whole control
 /// frame, in the caller's wiped buffer; secrets are read from it in place.
 /// The caller has checked the operation is in OPERATIONS and the peer is
-/// this user.
-pub fn control(holder: &Holder, frame: &[u8]) -> Result<Value> {
+/// this user. A backend's API key is stored only if `check` does not fail
+/// it (`crate::grants::save_backend_key`).
+pub fn control(holder: &Holder, frame: &[u8], check: crate::grants::KeyChecker) -> Result<Value> {
     #[derive(Deserialize)]
     struct Frame<'a> {
         #[serde(borrow)]
@@ -311,8 +330,21 @@ pub fn control(holder: &Holder, frame: &[u8]) -> Result<Value> {
         }
         "secret_set" => {
             let name = name()?;
-            holder.set(name, &decode(operation.value, "value")?)?;
-            Ok(json!({"saved": name}))
+            let value = decode(operation.value, "value")?;
+            let Some(backend) = crate::grants::key_backend(name)? else {
+                holder.set(name, &value)?;
+                return Ok(json!({"saved": name}));
+            };
+            let key = std::str::from_utf8(&value)
+                .map_err(|_| anyhow::anyhow!("the API key is not UTF-8 text"))?;
+            Ok(
+                match crate::grants::save_backend_key(holder, backend, key, check)? {
+                    crate::grants::KeySaved::Tested => json!({"saved": name}),
+                    crate::grants::KeySaved::Untested(why) => {
+                        json!({"saved": name, "untested": why})
+                    }
+                },
+            )
         }
         "secret_ls" => Ok(json!(holder.list()?)),
         "secret_rm" => Ok(json!({"removed": holder.remove(name()?)?})),
@@ -326,6 +358,87 @@ mod tests {
 
     fn frame(operation: VaultOp) -> Vec<u8> {
         serde_json::to_vec(&json!({ "operation": operation })).unwrap()
+    }
+
+    /// For a secret that is no backend's key: there is nothing to test.
+    fn untested(_: &dyn crate::backend::Backend, _: &str) -> crate::backend::KeyCheck {
+        panic!("only a backend's key has a test prompt")
+    }
+
+    /// `omar secret set backends/<name>` takes the path `omar connect` → a
+    /// does: the key is stored only if its test prompt does not fail.
+    #[test]
+    fn a_backend_key_set_on_the_socket_is_tested_like_omar_connect() {
+        use crate::backend::KeyCheck;
+        fn fake(backend: &dyn crate::backend::Backend, key: &str) -> KeyCheck {
+            assert_eq!(backend.kind().name(), "claude");
+            match key {
+                "sk-works" => KeyCheck::Works,
+                "sk-offline" => KeyCheck::Untested("claude is not installed here".into()),
+                _ => KeyCheck::Failed("Invalid API key: [the key]".into()),
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        Vault::at(home.path()).create("pw").unwrap();
+        let holder = Holder::new(Vault::at(home.path()));
+        holder.unlock("pw").unwrap();
+        let set = |name: &str, value: &str, check: crate::grants::KeyChecker| {
+            let value = base64(value.as_bytes());
+            control(
+                &holder,
+                &frame(VaultOp {
+                    op: "secret_set",
+                    name: Some(name),
+                    value: Some(&value),
+                    ..VaultOp::default()
+                }),
+                check,
+            )
+        };
+        let stored = |name: &str| {
+            holder.read(&[name]).unwrap()[0]
+                .as_deref()
+                .map(|value| String::from_utf8(value.to_vec()).unwrap())
+        };
+
+        let rejected = format!("{:#}", set("backends/claude", "sk-typo", fake).unwrap_err());
+        assert_eq!(
+            rejected,
+            "claude's test prompt failed with this key, so it was not saved: Invalid API key: [the key]"
+        );
+        assert_eq!(stored("backends/claude"), None);
+
+        assert_eq!(
+            set("backends/claude", "sk-offline", fake).unwrap(),
+            json!({"saved": "backends/claude", "untested": "claude is not installed here"})
+        );
+        assert_eq!(stored("backends/claude").as_deref(), Some("sk-offline"));
+        assert_eq!(
+            set("backends/claude", "sk-works", fake).unwrap(),
+            json!({"saved": "backends/claude"})
+        );
+        assert_eq!(stored("backends/claude").as_deref(), Some("sk-works"));
+
+        // No key for these to read: refused before any test prompt.
+        for (name, said) in [
+            ("backends/pi", "pi takes no API key from the vault"),
+            (
+                "backends/opencode",
+                "opencode takes no API key from the vault",
+            ),
+            ("backends/nope", "no backend is named \"nope\""),
+            ("backends/Claude", "name it backends/claude"),
+        ] {
+            let error = format!("{:#}", set(name, "sk-works", untested).unwrap_err());
+            assert!(error.contains(said), "{error}");
+            assert_eq!(stored(name), None);
+        }
+        // Any other name is stored as given.
+        assert_eq!(
+            set("stripe/api_key", "sk_test", untested).unwrap(),
+            json!({"saved": "stripe/api_key"})
+        );
+        assert_eq!(stored("stripe/api_key").as_deref(), Some("sk_test"));
     }
 
     #[test]
@@ -345,7 +458,7 @@ mod tests {
             ..VaultOp::default()
         });
         assert!(!String::from_utf8_lossy(&unlock).contains("SENTINEL"));
-        control(&holder, &unlock).unwrap();
+        control(&holder, &unlock, untested).unwrap();
         let value = "line\n\"SENTINEL\"\\";
         let encoded = base64(value.as_bytes());
         control(
@@ -356,6 +469,7 @@ mod tests {
                 value: Some(&encoded),
                 ..VaultOp::default()
             }),
+            untested,
         )
         .unwrap();
         let key = Vault::at(home.path()).unlock(ROOT, password).unwrap();
@@ -374,7 +488,7 @@ mod tests {
             br#"{"operation":{"op":"secret_set","name":"k","value":"SENTINEL\n"}}"#,
             br#"{"operation":{"op":"unlock","password":"SENTINEL\"x"}}"#,
         ] {
-            let error = format!("{:#}", control(&holder, bad).unwrap_err());
+            let error = format!("{:#}", control(&holder, bad, untested).unwrap_err());
             assert!(!error.contains("SENTINEL"), "{error}");
         }
     }

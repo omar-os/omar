@@ -1229,7 +1229,11 @@ fn vault_operation(server: &Serve, operation: &Value, frame: &[u8]) -> Option<Re
     if !crate::vault::cli::OPERATIONS.contains(&op) {
         return None;
     }
-    Some(crate::vault::cli::control(server.vault(), frame))
+    Some(crate::vault::cli::control(
+        server.vault(),
+        frame,
+        crate::backend::connection::check_key,
+    ))
 }
 
 fn handle_operation(

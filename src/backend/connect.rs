@@ -489,11 +489,22 @@ fn store_key(
     key: &str,
     check: crate::grants::KeyChecker,
 ) -> Result<()> {
+    println!(
+        "Checking {} with a test prompt and this key…",
+        backend.kind().name()
+    );
+    let saved = crate::grants::save_backend_key(vault, backend, key, check)?;
+    print_saved(backend, &saved);
+    Ok(())
+}
+
+/// What [`crate::grants::save_backend_key`] did with `backend`'s key, for
+/// `omar connect` and `omar secret set backends/<name>`.
+pub(crate) fn print_saved(backend: &dyn Backend, saved: &crate::grants::KeySaved) {
     let name = backend.kind().name();
-    println!("Checking {name} with a test prompt and this key…");
     let entry = crate::grants::backend_vault_id(name);
     let var = crate::grants::backend_key_var(backend).unwrap_or_default();
-    match crate::grants::save_backend_key(vault, backend, key, check)? {
+    match saved {
         crate::grants::KeySaved::Tested => println!(
             "{} {name}'s API key works; saved in the vault as {entry}. Workflow agents get it as ${var}.",
             "✓".green()
@@ -503,7 +514,6 @@ fn store_key(
             "!".yellow()
         ),
     }
-    Ok(())
 }
 
 /// Have `backend`'s CLI sign itself out, then check that it took.
