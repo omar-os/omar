@@ -2987,6 +2987,121 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 1rem;
 }
 
+/* The vault's named secrets, on the Backends page's frame. */
+.secrets-panel {
+  width: min(640px, 100%);
+}
+
+.secrets-host-notice {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 0.9rem;
+}
+
+.secrets-notice {
+  margin-bottom: 12px;
+  color: var(--text);
+}
+
+.secrets-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.secrets-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.secrets-form input,
+.secret-inline input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.secrets-form > button {
+  align-self: flex-start;
+  border-color: transparent;
+  background: var(--purple);
+  color: white;
+}
+
+.secrets-add {
+  flex-direction: row;
+}
+
+.secrets-add input {
+  flex: 1;
+  min-width: 0;
+}
+
+.secrets-heading {
+  margin: 14px 0 4px;
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.secret-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.secret-name {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.secret-hint {
+  font-family: var(--font-mono, monospace);
+}
+
+.secret-inline {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.secret-confirm {
+  margin-top: 4px;
+  color: #e0777f;
+  font-size: 0.9rem;
+}
+
+.backends-panel li button.danger-button {
+  background: #b4424c;
+}
+
+.backend-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.backend-key input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
 /* Saved conversations share the runtime's scope, including across reloads. */
 .history-button {
   display: inline-flex;
@@ -3513,4 +3628,72 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   margin-left: 4px;
   color: var(--text-3);
   font-size: 0.6875rem;
+}
+
+/* The login screen, once root has a password (`omar passwd`). */
+.gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--ink);
+  color: var(--text-2);
+}
+
+.gate-card {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 24px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.gate-card h1 {
+  font-size: 1.35rem;
+  color: var(--text);
+}
+
+.gate-form {
+  display: grid;
+  gap: 12px;
+}
+
+.gate-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-2);
+}
+
+.gate-form input {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.gate-form button[type="submit"] {
+  height: 34px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--purple);
+  color: white;
+  font: inherit;
+}
+
+.gate-form button:disabled {
+  opacity: 0.5;
+}
+
+.gate-note {
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.gate-error {
+  color: var(--danger);
 }

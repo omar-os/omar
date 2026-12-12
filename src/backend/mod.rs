@@ -14,7 +14,7 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::manager::McpLaunchContext;
-pub use connection::Connection;
+pub use connection::{Connection, KeyCheck};
 
 pub(crate) mod antigravity;
 pub(crate) mod claude;
@@ -325,6 +325,12 @@ pub trait Backend: Send + Sync {
     /// which proves a sign-in works (`connection::check_sign_in`).
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         None
+    }
+    /// The variable `connection::check_key` puts an API key in for the
+    /// test prompt: the first of `credential_vars`, unless the headless run
+    /// reads its key elsewhere.
+    fn key_check_var(&self) -> Option<&'static str> {
+        self.credential_vars().first().copied()
     }
 
     fn kind(&self) -> Kind;

@@ -1964,6 +1964,27 @@ test("settings open the Backends page", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Backends" })).toContainText("2 of 6 connected.");
 });
 
+test("the gear's Settings menu opens the assistant's Memory", async ({ page }) => {
+  await useFakeServe(page);
+  const settings = page.getByRole("button", { name: "Settings" });
+  // A gear, not the sun that stood for the theme alone.
+  await expect(settings.locator("svg.settings-gear")).toBeVisible();
+  // Memory is no longer a button of its own beside it.
+  await expect(page.locator(".conversation-actions").getByRole("button", { name: "Memory", exact: true })).toHaveCount(0);
+  await settings.click();
+  await expect(page.getByRole("menuitemradio", { name: "Dark" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  const memory = page.getByRole("dialog", { name: "Assistant memory" });
+  await expect(memory).toBeVisible();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeHidden();
+  // Closed, it opens again from the menu.
+  await memory.getByRole("button", { name: "Close" }).click();
+  await expect(memory).toBeHidden();
+  await settings.click();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  await expect(memory).toBeVisible();
+});
+
 test("a runtime without backend status still switches", async ({ page }) => {
   await useFakeServe(page);
   await page.route("**/v1/agent/backends", (route) =>

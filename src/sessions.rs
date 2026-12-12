@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::{
     fs::PermissionsExt,
@@ -22,6 +22,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Runtime identity must not leak into a new session, but adapter settings
 /// are user configuration and must survive foreground/background launches.
@@ -66,6 +67,68 @@ pub struct UpOptions {
     /// Attach the terminal dashboard once the runtime is ready
     #[arg(long)]
     pub tui: bool,
+    /// `omar serve --listen`: Mission Control over HTTPS too.
+    #[arg(skip)]
+    pub https: Option<Https>,
+}
+
+/// Where and with which certificate to serve HTTPS (`crate::tls`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Https {
+    pub listen: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+}
+
+impl Https {
+    fn source(&self) -> crate::tls::Source {
+        match (&self.domain, &self.cert, &self.key) {
+            (Some(domain), _, _) => crate::tls::Source::Acme {
+                domain: domain.clone(),
+            },
+            (None, Some(cert), Some(key)) => crate::tls::Source::Files {
+                cert: cert.clone(),
+                key: key.clone(),
+            },
+            _ => unreachable!("clap requires --domain or both files"),
+        }
+    }
+
+    /// The address browsers use.
+    fn url(&self) -> String {
+        let host = self
+            .domain
+            .clone()
+            .unwrap_or_else(|| self.listen.ip().to_string());
+        match self.listen.port() {
+            443 => format!("https://{host}"),
+            port => format!("https://{host}:{port}"),
+        }
+    }
+}
+
+/// `--listen ADDR` without HTTPS may only move the plain listener on
+/// loopback; anything wider needs HTTPS and root's password, since every
+/// browser must then sign in over an encrypted connection.
+fn check_listen(listen: SocketAddr, tls: bool) -> Result<()> {
+    if listen.ip().is_loopback() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        tls,
+        "refusing to serve {listen} over plain HTTP: the password would cross the network readable. \
+         Add --domain NAME (a Let's Encrypt certificate) or --tls-cert/--tls-key"
+    );
+    anyhow::ensure!(
+        crate::vault::Vault::at(&home_root()).exists(),
+        "refusing to serve {listen} with no password: anyone who reaches it could run programs here. \
+         Set root's password first: omar passwd"
+    );
+    Ok(())
 }
 impl Default for UpOptions {
     fn default() -> Self {
@@ -78,6 +141,7 @@ impl Default for UpOptions {
             startup_timeout: 60,
             web: false,
             tui: false,
+            https: None,
         }
     }
 }
@@ -157,6 +221,9 @@ pub struct Session {
     /// The read-only Mission Control, when the session serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_url: Option<String>,
+    /// Mission Control over HTTPS (`omar serve --listen`), behind sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
     pub socket: PathBuf,
     pub directory: PathBuf,
     pub executable: PathBuf,
@@ -171,6 +238,8 @@ struct Launch {
     address: SocketAddr,
     #[serde(default)]
     view_address: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    https: Option<Https>,
     no_ea: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
@@ -366,26 +435,103 @@ fn ea_selector(cli: &Cli) -> String {
                 .to_string()
         })
 }
-fn read_frame(stream: impl Read) -> Result<Value> {
-    let mut raw = String::new();
-    BufReader::new(stream.take(MAX_FRAME + 1)).read_line(&mut raw)?;
+/// One control frame (a line) in a buffer wiped on drop: vault frames carry
+/// passwords and secret values. It grows by copying into a bigger wiped
+/// buffer, so no unwiped copy is left behind.
+fn read_frame_bytes(mut stream: impl Read) -> Result<Zeroizing<Vec<u8>>> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(4096));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    while !frame.ends_with(b"\n") && frame.len() as u64 <= MAX_FRAME {
+        let read = match stream.read(&mut chunk[..]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let take = chunk[..read]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(read, |newline| newline + 1);
+        if frame.len() + take > frame.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity(
+                (frame.len() + take).max(frame.capacity() * 2),
+            ));
+            bigger.extend_from_slice(&frame);
+            frame = bigger;
+        }
+        frame.extend_from_slice(&chunk[..take]);
+    }
     anyhow::ensure!(
-        raw.len() as u64 <= MAX_FRAME && raw.ends_with('\n'),
+        frame.len() as u64 <= MAX_FRAME && frame.ends_with(b"\n"),
         "invalid or oversized control frame"
     );
-    Ok(serde_json::from_str(&raw)?)
+    Ok(frame)
+}
+fn read_frame(stream: impl Read) -> Result<Value> {
+    Ok(serde_json::from_slice(&read_frame_bytes(stream)?)?)
+}
+/// One value as a control frame (JSON and a newline), in a wiped buffer of
+/// the exact size, so it never reallocates and leaves an unwiped copy.
+fn encode_frame(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(count.0 + 1));
+    serde_json::to_writer(&mut *frame, value)?;
+    frame.push(b'\n');
+    Ok(frame)
+}
+/// A request, parsed from its frame. A vault operation keeps only its `op`
+/// here: its password or value stays in the wiped frame, which
+/// `vault::cli::control` reads in place, never as a `Value`.
+fn parse_request(frame: &[u8]) -> Result<Request> {
+    #[derive(Deserialize)]
+    struct Op {
+        op: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        protocol: u32,
+        id: String,
+        incarnation: String,
+        operation: Op,
+    }
+    match serde_json::from_slice::<Header>(frame) {
+        Ok(Header {
+            protocol,
+            id,
+            incarnation,
+            operation: Op { op: Some(op) },
+        }) if crate::vault::cli::OPERATIONS.contains(&op.as_str()) => Ok(Request {
+            protocol,
+            id,
+            incarnation,
+            operation: json!({ "op": op }),
+        }),
+        _ => Ok(serde_json::from_slice(frame)?),
+    }
 }
 /// Accepted sockets inherit the listener's nonblocking flag on macOS.
 /// A complete schema bundle may arrive in several writes, so the reader must
 /// wait for the bounded frame rather than treating a temporary gap as EOF.
-fn read_control_request(stream: &UnixStream) -> Result<Request> {
+fn read_control_request(stream: &UnixStream) -> Result<(Request, Zeroizing<Vec<u8>>)> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    Ok(serde_json::from_value(read_frame(stream)?)?)
+    let frame = read_frame_bytes(stream)?;
+    Ok((parse_request(&frame)?, frame))
 }
 
-pub fn rpc(session: &Session, operation: Value, timeout: Duration) -> Result<Value> {
+pub fn rpc(session: &Session, operation: impl Serialize, timeout: Duration) -> Result<Value> {
     anyhow::ensure!(
         session.protocol == PROTOCOL,
         "unsupported session protocol {}; use that session's CLI build",
@@ -395,13 +541,19 @@ pub fn rpc(session: &Session, operation: Value, timeout: Duration) -> Result<Val
         .with_context(|| format!("session '{}' is not reachable", session.name))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let request = Request {
+    #[derive(Serialize)]
+    struct Outgoing<'a, O> {
+        protocol: u32,
+        id: &'a str,
+        incarnation: &'a str,
+        operation: O,
+    }
+    stream.write_all(&encode_frame(&Outgoing {
         protocol: PROTOCOL,
-        id: session.name.clone(),
-        incarnation: session.incarnation.clone(),
+        id: &session.name,
+        incarnation: &session.incarnation,
         operation,
-    };
-    writeln!(stream, "{}", serde_json::to_string(&request)?)?;
+    })?)?;
     let response = read_frame(stream)?;
     anyhow::ensure!(
         response["id"] == session.name && response["incarnation"] == session.incarnation,
@@ -760,6 +912,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         pid: 0,
         url: String::new(),
         view_url: None,
+        https_url: None,
         socket,
         directory: directory.clone(),
         executable,
@@ -774,6 +927,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             session: session.clone(),
             address: loopback(options.port.unwrap_or(0)),
             view_address: options.view_address,
+            https: options.https.clone(),
             no_ea: options.no_ea,
             json: foreground && cli.json,
         },
@@ -1069,6 +1223,19 @@ fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()>
     Ok(())
 }
 
+/// `omar unlock` and `omar secret`: only from this user, and never logged.
+fn vault_operation(server: &Serve, operation: &Value, frame: &[u8]) -> Option<Result<Value>> {
+    let op = operation["op"].as_str()?;
+    if !crate::vault::cli::OPERATIONS.contains(&op) {
+        return None;
+    }
+    Some(crate::vault::cli::control(
+        server.vault(),
+        frame,
+        crate::backend::connection::check_key,
+    ))
+}
+
 fn handle_operation(
     server: &Serve,
     scheduler: &crate::scheduler::Scheduler,
@@ -1247,6 +1414,8 @@ impl Drop for RuntimeCleanup {
     }
 }
 async fn daemon(directory: &Path) -> Result<()> {
+    // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
+    crate::vault::harden_process();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let mut session = launch.session;
     session.pid = std::process::id();
@@ -1306,6 +1475,15 @@ async fn daemon(directory: &Path) -> Result<()> {
         Some(address) => Some(format!("http://{}", server.start_viewer(address)?)),
         None => None,
     };
+    session.https_url = match &launch.https {
+        Some(https) => {
+            // Checked again here, as the session may restart long after.
+            check_listen(https.listen, true)?;
+            server.serve_https(https.listen, https.source())?;
+            Some(https.url())
+        }
+        None => None,
+    };
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -1326,19 +1504,28 @@ async fn daemon(directory: &Path) -> Result<()> {
                 std::thread::spawn(move || {
                     let request = read_control_request(&stream);
                     // `down` must not queue behind a stuck operation it exists to end.
-                    let direct = request.as_ref().is_ok_and(|r| {
+                    let direct = request.as_ref().is_ok_and(|(r, _)| {
                         matches!(r.operation["op"].as_str(), Some("hello" | "down"))
                     });
                     let _operation = (!direct).then(|| operations.lock().unwrap());
                     let mut record = session.lock().unwrap().clone();
                     let before = record.state.clone();
-                    let result = request.and_then(|request| {
+                    let result = request.and_then(|(request, frame)| {
                         anyhow::ensure!(
                             request.protocol == PROTOCOL
                                 && request.id == record.name
                                 && request.incarnation == record.incarnation,
                             "session identity/protocol mismatch"
                         );
+                        // The socket's directory is already private; this
+                        // also turns away another user who could reach it.
+                        anyhow::ensure!(
+                            crate::vault::peer_is_owner(&stream),
+                            "this session belongs to another machine user"
+                        );
+                        if let Some(result) = vault_operation(&server, &request.operation, &frame) {
+                            return result;
+                        }
                         if request.operation["op"] == "down" {
                             let forced = request.operation["force"].as_bool().unwrap_or(false);
                             return begin_shutdown(&server, &session, &mut record, &force, forced);
@@ -1531,6 +1718,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         if let Some(view_url) = &session.view_url {
             println!("View:   {view_url} (read-only, no credential)");
         }
+        if let Some(https_url) = &session.https_url {
+            println!("HTTPS:  {https_url} (sign in as root)");
+        }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
             session.name, session.name, session.name
@@ -1699,12 +1889,33 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         return Some(attach_dashboard().await);
     }
     let result = match &cli.command {
-        Some(Commands::Serve { name, port, no_ea, ui }) => {
+        Some(Commands::Serve { name, port, no_ea, ui, listen, domain, tls_cert, tls_key }) => {
             // The runtime serves Mission Control whenever the build has it; `--ui` insists on it.
             if *ui && !crate::web_assets::is_bundled() { return Some(Err(anyhow::anyhow!("{}", crate::web_assets::MISSING))); }
-            launch(cli, UpOptions { name: name.clone(), port: *port, no_ea: *no_ea, ..UpOptions::default() }, true).map(|_| ())
+            let tls = domain.is_some() || tls_cert.is_some();
+            let mut port = *port;
+            let mut https = None;
+            if let Some(listen) = *listen {
+                if let Err(error) = check_listen(listen, tls) { return Some(Err(error)); }
+                if tls {
+                    https = Some(Https { listen, domain: domain.clone(), cert: tls_cert.clone(), key: tls_key.clone() });
+                } else if port.is_some() {
+                    return Some(Err(anyhow::anyhow!("--listen on loopback without HTTPS is the plain address: give it or --port, not both")));
+                } else if listen.ip() != std::net::Ipv4Addr::LOCALHOST {
+                    return Some(Err(anyhow::anyhow!("plain HTTP stays on 127.0.0.1: --listen 127.0.0.1:PORT, or add HTTPS")));
+                } else {
+                    // Plain HTTP on loopback: the session's own address.
+                    port = Some(listen.port());
+                }
+            }
+            launch(cli, UpOptions { name: name.clone(), port, no_ea: *no_ea, https, ..UpOptions::default() }, true).map(|_| ())
         },
         Some(Commands::SessionDaemon { directory }) => daemon(directory).await,
+        Some(Commands::Passwd) => crate::vault::cli::passwd(),
+        Some(Commands::Unlock) => target(cli).and_then(|s| crate::vault::cli::unlock(&s)),
+        Some(Commands::Secret { action }) => {
+            target(cli).and_then(|s| crate::vault::cli::secret(&s, action, cli.json))
+        }
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
         Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
@@ -1803,7 +2014,27 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                 }
                 error
             };
-            let mut run=rpc(&s,json!({"op":"start","ea":ea,"request":body}),Duration::from_secs(120)).map_err(discard)?;
+            let start = || rpc(&s,json!({"op":"start","ea":ea,"request":body.clone()}),Duration::from_secs(120));
+            let mut run = match start() {
+                // The program reads the vault and the session has it locked:
+                // a person at a terminal types the password, as `omar unlock`
+                // asks for it; anything else is told how.
+                Err(error) if error.to_string().contains(crate::grants::LOCKED) => {
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        eprintln!("{error}");
+                        crate::vault::cli::unlock(&s).and_then(|()| start()).map_err(discard)?
+                    } else if owned {
+                        return Err(discard(error.context(format!(
+                            "this run's new session starts locked: start one with omar up -s NAME, \
+                             unlock it with omar unlock -s NAME, then omar run -s NAME {}",
+                            options.program.display()
+                        ))));
+                    } else {
+                        return Err(error.context(format!("omar unlock -s {} unlocks it", s.name)));
+                    }
+                }
+                result => result.map_err(discard)?,
+            };
             if owned { run["session"] = json!(s.name); }
             for note in run["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) { eprintln!("{note}"); }
             // One structured result: the admission record, or with --fg the terminal record.
@@ -1995,7 +2226,7 @@ mod tests {
             sender.write_all(&frame[128..]).unwrap();
             sender.write_all(b"\n").unwrap();
         });
-        let request = read_control_request(&receiver).unwrap();
+        let (request, _) = read_control_request(&receiver).unwrap();
         writer.join().unwrap();
         assert_eq!(request.operation, operation);
     }
@@ -2005,5 +2236,28 @@ mod tests {
         assert!(read_frame(&b"{}"[..]).is_err());
         assert_eq!(read_frame(&b"{}\n"[..]).unwrap(), json!({}));
         assert!(read_frame(vec![b'x'; MAX_FRAME as usize + 1].as_slice()).is_err());
+    }
+
+    #[test]
+    fn vault_secrets_stay_in_the_wiped_frame_never_in_a_value() {
+        let request = |operation: Value| {
+            encode_frame(&json!({"protocol": PROTOCOL, "id": "s", "incarnation": "i", "operation": operation}))
+                .unwrap()
+        };
+        let frame = request(json!({"op": "secret_set", "name": "k", "value": "U0VOVElORUw="}));
+        assert_eq!(frame.capacity(), frame.len());
+        assert_eq!(*frame.last().unwrap(), b'\n');
+        let parsed = parse_request(&read_frame_bytes(frame.as_slice()).unwrap()).unwrap();
+        assert_eq!(parsed.operation, json!({"op": "secret_set"}));
+        let other = parse_request(&request(json!({"op": "hello", "x": 1}))).unwrap();
+        assert_eq!(other.operation, json!({"op": "hello", "x": 1}));
+        // Frames longer than one read grow without loss; reading stops at the newline.
+        let big = request(json!({"op": "hello", "pad": "x".repeat(20_000)}));
+        let mut two = big.to_vec();
+        two.extend_from_slice(b"{}\n");
+        assert_eq!(
+            read_frame_bytes(two.as_slice()).unwrap().as_slice(),
+            big.as_slice()
+        );
     }
 }

@@ -1,0 +1,14 @@
+// Only the coder gets the Stripe key; the reviewer reads the code it wrote.
+team Payments[coder : Claude, reviewer : Codex] {
+    input request : string
+    action change : string
+    output verdict : string
+
+    env STRIPE_KEY(coder) = vault("stripe/api_key")
+    env STRIPE_MODE(coder, reviewer) = "test"
+
+    task coder(request) -> change "Implement $(request) against Stripe's test mode."
+    task reviewer(change) -> verdict "Review $(change)."
+}
+
+main { pay = Payments() }

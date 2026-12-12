@@ -35,7 +35,7 @@ use crate::properties::{ProofProblem, PropertyVerdict};
 use crate::serve::{
     ChatMessage, ChatRole, MutationRecord, MutationStatus, ProposedDesign, RunRecord, RunStatus,
 };
-use crate::topology::{Lifetime, LifetimeUnit, PortKind};
+use crate::topology::{EnvVar, Lifetime, LifetimeUnit, PortKind};
 
 /// Where the generated file lives, relative to the repository root.
 pub const GENERATED_PATH: &str = "web/app/lib/protocol-generated.ts";
@@ -210,6 +210,7 @@ pub fn generate() -> String {
         DiagramTag::decl(&config),
         DiagramInstance::decl(&config),
         Lifetime::decl(&config),
+        EnvVar::decl(&config),
         DiagramAgent::decl(&config),
         DiagramPort::decl(&config),
         DiagramTimer::decl(&config),

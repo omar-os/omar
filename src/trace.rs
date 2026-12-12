@@ -54,10 +54,12 @@ impl Journal {
         if self.size >= LIMIT {
             return Ok(());
         }
-        let mut line = serde_json::to_vec(&json!({
+        // A run's vault values are kept as `[secret NAME]`.
+        let mut line = crate::redact::bytes(&serde_json::to_vec(&json!({
             "segment": self.segment, "elapsed_us": self.origin.elapsed().as_micros() as u64,
             "event": event,
-        }))?;
+        }))?)
+        .into_owned();
         line.push(b'\n');
         if self.size + line.len() as u64 >= LIMIT {
             // Persist a marker: the reader can distinguish a capped trace from a quiet run.

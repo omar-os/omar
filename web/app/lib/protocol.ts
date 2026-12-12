@@ -51,6 +51,7 @@ export {
 import { CHAT_ROLES, RUN_STATUSES } from "./protocol-generated.ts";
 import type {
   ChatMessage,
+  DiagramAgent,
   Lifetime,
   DiagramEvent,
   DiagramPort,
@@ -64,6 +65,19 @@ export const DIAGRAM_PROTOCOL_VERSION = 1;
 /** A lifetime as the program spells it: `per tag`, `per 5 tasks`. */
 export function lifetimeLabel(lifetime: Lifetime): string {
   return lifetime.count === 1 ? `per ${lifetime.unit}` : `per ${lifetime.count} ${lifetime.unit}s`;
+}
+
+/**
+ * What OMAR sets in an agent's environment, one line each: its `env` grants
+ * by name (a literal's value, a vault entry's name, never a vault value), then
+ * its own backend's sign-in, which it gets without a line.
+ */
+export function environmentLines(agent: Pick<DiagramAgent, "backend" | "env">): string[] {
+  // A snapshot from before grants existed has none.
+  const grants = (agent.env ?? []).map((grant) =>
+    grant.vault != null ? `${grant.name} ← vault ${grant.vault} (secret)` : `${grant.name} = ${JSON.stringify(grant.value ?? "")}`,
+  );
+  return [...grants, `${agent.backend} sign-in: its own, implicit; no other backend's key`];
 }
 
 /** Version of the `omar serve` run-admission API, distinct from the diagram protocol. */

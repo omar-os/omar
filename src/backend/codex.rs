@@ -93,6 +93,12 @@ impl Backend for Codex {
             files: &["auth.json"],
         })
     }
+    /// `codex exec` reads an API key from CODEX_API_KEY only; it ignores
+    /// OPENAI_API_KEY (codex-cli 0.163). A workflow agent gets its vault key
+    /// here too, and [`API_KEY_PROVIDER`] makes its interactive Codex use it.
+    fn key_check_var(&self) -> Option<&'static str> {
+        Some(API_KEY_VAR)
+    }
     /// The check runs in an empty directory, which is no git repository.
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec![
@@ -633,6 +639,28 @@ pub(crate) fn codex_launch_reasoning_effort(base_command: &str) -> (String, Opti
     (base_command.to_string(), None)
 }
 
+/// Where Codex's API key is read from: `codex exec` reads it, and OMAR
+/// delivers a vault key in it.
+const API_KEY_VAR: &str = "CODEX_API_KEY";
+
+/// Interactive Codex (app-server and TUI) reads no key from the environment,
+/// neither CODEX_API_KEY nor OPENAI_API_KEY (codex-cli 0.163): signed out it
+/// shows its sign-in screen, signed in it uses the stored login. So when a
+/// workflow agent's pane has [`API_KEY_VAR`], this shell selects a provider
+/// that is OpenAI's API with its key read from that variable (`env_key`), as
+/// `"$@"` for both commands. The key never goes to a file, and the operator's
+/// Codex home is not changed.
+fn api_key_provider() -> String {
+    let provider = format!(
+        "model_providers.omar-api-key={{name=\"OpenAI\",base_url=\"https://api.openai.com/v1\",env_key=\"{API_KEY_VAR}\",wire_api=\"responses\"}}"
+    );
+    format!(
+        "if [ -n \"${{{API_KEY_VAR}:-}}\" ]; then set -- -c {} -c {}; fi; ",
+        shell_single_quote(&provider),
+        shell_single_quote("model_provider=\"omar-api-key\"")
+    )
+}
+
 /// Isolate the live connection, not the user's saved conversations. Both the
 /// server and TUI inherit the operator's CODEX_HOME (or Codex's normal default).
 /// Only transient socket and prompt files live under OMAR's runtime directory.
@@ -687,7 +715,13 @@ pub(crate) fn codex_server_command(
         })
         .unwrap_or_default();
     let endpoint = shell_single_quote(&format!("unix://{}", socket.display()));
-    let mut tui = format!("{tui_command} {NO_UPDATE_CHECK} --remote {endpoint}");
+    // Only a workflow agent is given a key from the vault.
+    let (key_provider, key_flags) = if context.topology.is_some() {
+        (api_key_provider(), " \"$@\"")
+    } else {
+        (String::new(), "")
+    };
+    let mut tui = format!("{tui_command} {NO_UPDATE_CHECK}{key_flags} --remote {endpoint}");
     if let Some(words) =
         super::saved_conversation(context, "codex").and_then(|_| shlex::split(tui_command))
     {
@@ -704,14 +738,14 @@ pub(crate) fn codex_server_command(
                 .collect::<Vec<_>>()
                 .join(" ");
             tui.push_str(&format!(
-                " || {} {NO_UPDATE_CHECK} --remote {endpoint}",
+                " || {} {NO_UPDATE_CHECK}{key_flags} --remote {endpoint}",
                 ensure_codex_runtime_flags(&fresh)
             ));
         }
     }
     Some(format!(
-        "export OMAR_CODEX_SOCKET={socket}; \
-         {server_command}{hook_trust} app-server --listen {endpoint} {overrides}{effort}{memories} \
+        "export OMAR_CODEX_SOCKET={socket}; {key_provider}\
+         {server_command}{hook_trust} app-server --listen {endpoint} {overrides}{effort}{memories}{key_flags} \
          -c \"developer_instructions=$(cat {prompt_file})\" >{log} 2>&1 & \
          omar_srv=$!; omar_waited=0; \
          while [ ! -S \"$OMAR_CODEX_SOCKET\" ] && [ \"$omar_waited\" -lt 100 ] \
@@ -1137,6 +1171,53 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(history).unwrap(),
             "persistent conversation"
+        );
+    }
+
+    /// Interactive Codex ignores CODEX_API_KEY, so a workflow agent given one
+    /// (its vault key) selects a provider that reads it; without one, or for
+    /// an agent no workflow launched, Codex keeps its own sign-in.
+    #[test]
+    fn a_workflow_codex_agent_uses_the_api_key_it_is_given() {
+        let flags = |key: Option<&str>| {
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("{}printf '%s\\n' \"$@\"", api_key_provider()))
+                .env_remove("CODEX_API_KEY");
+            if let Some(key) = key {
+                sh.env("CODEX_API_KEY", key);
+            }
+            String::from_utf8(sh.output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(
+            flags(Some("sk-fake")),
+            "-c\n\
+             model_providers.omar-api-key={name=\"OpenAI\",base_url=\"https://api.openai.com/v1\",env_key=\"CODEX_API_KEY\",wire_api=\"responses\"}\n\
+             -c\nmodel_provider=\"omar-api-key\"\n"
+        );
+        assert_eq!(flags(None), "\n");
+        assert_eq!(flags(Some("")), "\n");
+        // The variable the key is delivered in is the one the key test uses.
+        assert_eq!(Codex.key_check_var(), Some(API_KEY_VAR));
+
+        let dir = short_tempdir();
+        let mut context = test_mcp_context(dir.path());
+        let ea = codex_server_command(&context, "hi", None, "codex").unwrap();
+        assert!(!ea.contains("$@"), "{ea}");
+        context.topology = Some(crate::manager::TopologyMcpContext {
+            team: "T".into(),
+            agent: "t.coder".into(),
+            endpoint: "http://127.0.0.1:1".into(),
+            token: "token".into(),
+            attempt: None,
+        });
+        let worker = codex_server_command(&context, "hi", None, "codex").unwrap();
+        assert!(worker.contains("; fi; codex app-server"), "{worker}");
+        let (server, tui) = worker.split_once(" >").unwrap();
+        assert!(server.contains(" \"$@\" "), "{worker}");
+        assert!(
+            tui.contains("codex -c check_for_update_on_startup=false \"$@\" --remote"),
+            "{worker}"
         );
     }
 

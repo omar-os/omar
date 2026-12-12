@@ -119,7 +119,8 @@ pub(crate) async fn http_fixture(
 #[tokio::test]
 async fn slack_api_uses_thread_and_disables_mentions_and_unfurls() {
     let (base, server) = http_fixture("200 OK", json!({"ok":true}).to_string()).await;
-    let mut api = SlackApi::new("test-bot".into(), "test-app".into()).unwrap();
+    let mut api =
+        SlackApi::new("test-bot".to_string().into(), "test-app".to_string().into()).unwrap();
     api.base = base;
     let d = Destination {
         platform: "slack".into(),
@@ -153,7 +154,11 @@ async fn slack_errors_never_expose_provider_body_or_tokens() {
         json!({"ok":false,"error":"secret-response"}).to_string(),
     )
     .await;
-    let mut api = SlackApi::new("secret-token".into(), "app-token".into()).unwrap();
+    let mut api = SlackApi::new(
+        "secret-token".to_string().into(),
+        "app-token".to_string().into(),
+    )
+    .unwrap();
     api.base = base;
     let error = api
         .call("apps.connections.open", json!({}), true)
@@ -200,7 +205,7 @@ async fn runtime_and_slack_do_not_follow_redirects() {
     assert!(runtime.call("/v1/runs", Some(&json!({}))).await.is_err());
     server.await.unwrap();
     let (base, server) = http_fixture("302 Found", json!({"ok":true}).to_string()).await;
-    let mut api = SlackApi::new("bot".into(), "app".into()).unwrap();
+    let mut api = SlackApi::new("bot".to_string().into(), "app".to_string().into()).unwrap();
     api.base = base;
     assert!(api.call("auth.test", json!({}), false).await.is_err());
     server.await.unwrap();
@@ -422,7 +427,8 @@ async fn responses(
     replies: Vec<(&'static str, &'static str, Value)>,
 ) -> (SlackApi, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut api = SlackApi::new("test-bot".into(), "test-app".into()).unwrap();
+    let mut api =
+        SlackApi::new("test-bot".to_string().into(), "test-app".to_string().into()).unwrap();
     api.base = format!("http://{}/", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let mut wires = vec![];
@@ -521,7 +527,7 @@ async fn slack_retries_only_explicit_rate_limits_and_preserves_app_token_choice(
         json!({"ok":false,"error":"private"}).to_string(),
     )
     .await;
-    let mut api = SlackApi::new("bot".into(), "app".into()).unwrap();
+    let mut api = SlackApi::new("bot".to_string().into(), "app".to_string().into()).unwrap();
     api.base = base;
     assert_eq!(
         api.call("chat.postMessage", json!({}), false)

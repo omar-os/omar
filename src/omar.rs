@@ -12,7 +12,9 @@ mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
+mod grants;
 mod knowledge;
+mod login;
 mod manager;
 mod mcp;
 mod memory;
@@ -31,6 +33,7 @@ mod properties;
 #[cfg(test)]
 mod protocol;
 mod reaction;
+mod redact;
 mod sandbox;
 mod scheduler;
 mod serve;
@@ -41,11 +44,13 @@ mod supervision;
 mod terminal;
 #[cfg(test)]
 mod test_tmux;
+mod tls;
 mod tmux;
 mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod vault;
 mod web_assets;
 mod workspace;
 
@@ -144,6 +149,18 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
+    /// Set root's password. The first time, this makes the encrypted vault
+    /// (~/.omar/vault) it unlocks; after that it changes the password
+    Passwd,
+    /// Unlock the vault in a running session (`-s NAME`). Every session
+    /// starts locked, after any restart, so this asks each time
+    Unlock,
+    /// Keep secrets in the encrypted vault, through a running, unlocked
+    /// session (`-s NAME`). Values are never shown again, only their last 4
+    Secret {
+        #[command(subcommand)]
+        action: vault::cli::SecretAction,
+    },
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
@@ -444,6 +461,24 @@ enum Commands {
         /// Insist on the bundled Mission Control, served from this same address
         #[arg(long)]
         ui: bool,
+
+        /// Also serve Mission Control over HTTPS on this address, e.g.
+        /// 0.0.0.0:443, with --domain or --tls-cert/--tls-key. An address
+        /// other than loopback needs root's password set (`omar passwd`):
+        /// every browser then signs in
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<std::net::SocketAddr>,
+        /// Get and renew the HTTPS certificate for this domain from Let's
+        /// Encrypt (TLS-ALPN-01): the domain must point at this machine, and
+        /// --listen must be reachable on port 443
+        #[arg(long, value_name = "NAME", requires = "listen", conflicts_with_all = ["tls_cert", "tls_key"])]
+        domain: Option<String>,
+        /// Use this certificate chain (PEM) for HTTPS instead
+        #[arg(long, value_name = "PATH", requires_all = ["listen", "tls_key"])]
+        tls_cert: Option<PathBuf>,
+        /// The certificate's private key (PEM)
+        #[arg(long, value_name = "PATH", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
     },
 }
 
@@ -661,7 +696,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Rollback { .. }
             | Commands::SessionDaemon { .. }
             | Commands::SessionExec { .. }
-            | Commands::Serve { .. },
+            | Commands::Serve { .. }
+            | Commands::Passwd
+            | Commands::Unlock
+            | Commands::Secret { .. },
         ) => unreachable!(),
         Some(Commands::Spawn {
             name,

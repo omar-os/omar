@@ -17,8 +17,15 @@ function applyTheme(theme: Theme) {
   }
 }
 
+/** Signed in on the login screen, as root. */
+export type Account = {
+  user: string;
+  onSignOut: () => void;
+};
+
 /**
- * Settings for this browser, which today means the theme.
+ * Settings: this browser's theme, and the daemon's backends, secrets and the
+ * assistant's memory where it has them.
  *
  * Dark is the default and the server render, so the attribute is only ever
  * added for light. The choice outlives the page through local storage and is
@@ -27,9 +34,17 @@ function applyTheme(theme: Theme) {
  */
 export function SettingsMenu({
   onOpenBackends,
+  onOpenSecrets,
+  onOpenMemory,
+  account,
 }: {
   /** Opens the Backends page; absent where nothing can be connected. */
   onOpenBackends?: () => void;
+  /** Opens the Secrets page; absent on a read-only view. */
+  onOpenSecrets?: () => void;
+  /** Opens the assistant's Memory manager; absent on a read-only view. */
+  onOpenMemory?: () => void;
+  account?: Account;
 } = {}) {
   // Read off the document rather than storage: the layout script has already
   // applied the stored choice by the time this runs. Nothing visible depends
@@ -69,15 +84,21 @@ export function SettingsMenu({
         title="Settings"
         onClick={() => setOpen((was) => !was)}
       >
-        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-          <circle cx="10" cy="10" r="3" fill="none" stroke="currentColor" strokeWidth="1.6" />
-          <path
-            d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-          />
+        {/* A gear: the menu holds more than the theme. */}
+        <svg
+          className="settings-gear"
+          viewBox="0 0 24 24"
+          width="16"
+          height="16"
+          aria-hidden="true"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
         </svg>
       </button>
       {open ? (
@@ -108,6 +129,51 @@ export function SettingsMenu({
                 }}
               >
                 Connect backends…
+              </button>
+            </>
+          ) : null}
+          {onOpenSecrets ? (
+            <>
+              <span className="settings-heading">Vault</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenSecrets();
+                }}
+              >
+                Secrets…
+              </button>
+            </>
+          ) : null}
+          {onOpenMemory ? (
+            <>
+              <span className="settings-heading">Assistant</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenMemory();
+                }}
+              >
+                Memory…
+              </button>
+            </>
+          ) : null}
+          {account ? (
+            <>
+              <span className="settings-heading">Signed in as {account.user}</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  account.onSignOut();
+                }}
+              >
+                Sign out
               </button>
             </>
           ) : null}

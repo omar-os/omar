@@ -63,6 +63,8 @@ sandbox?: string, };
 
 export type Lifetime = { unit: LifetimeUnit, count: number, };
 
+export type EnvVar = { name: string, vault?: string | null, value?: string | null, };
+
 export type DiagramAgent = { id: string, name: string, backend: string,
 /**
  * The container it is drawn inside.
@@ -77,6 +79,12 @@ lifetime: Lifetime | null,
  * The model it was told to run, when the program named one.
  */
 model: string | null,
+/**
+ * What its team's `env` lines grant it, by name: a literal's value, or
+ * the vault entry's name, never a vault value. Its own backend's
+ * sign-in it gets without a line, and no other backend's.
+ */
+env: Array<EnvVar>,
 /**
  * A `per` agent's conversation windows, oldest first, each as of its
  * latest change: `invocations` (each with its `reaction`), `attempt_id`,
