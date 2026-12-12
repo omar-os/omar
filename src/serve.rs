@@ -36,6 +36,8 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// The diagram server binds early in `run_topology`, so this only covers
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `ea start` waits for the assistant it launched to take messages.
+const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Where the composer uploads an image. Browsers never expose a picked file's
 /// real path, so the runtime saves a copy the local assistant can open.
@@ -762,22 +764,27 @@ impl Serve {
         );
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         let context = self.workspaces.get(&id)?;
-        let _operation = context.chat_operation.lock().unwrap();
-        let _assistant = context.assistant.wait();
         let name = crate::ea::ea_manager_session(ea, &context.session_prefix);
         let client = TmuxClient::new("");
-        if !client.has_session(&name)? {
-            // The EA's `assistant-command` file is its explicit override
-            // (`ea create --agent` writes it); a start honours its current content.
-            let command = {
-                let mut current = context.command.lock().unwrap();
-                let chosen = assistant_command(&context.omar_dir, ea, &current);
-                *current = chosen.clone();
-                chosen
-            };
-            relaunch_ea(&context, &command)?;
+        {
+            let _operation = context.chat_operation.lock().unwrap();
+            let _assistant = context.assistant.wait();
+            if !client.has_session(&name)? {
+                // The EA's `assistant-command` file is its explicit override
+                // (`ea create --agent` writes it); a start honours its current content.
+                let command = {
+                    let mut current = context.command.lock().unwrap();
+                    let chosen = assistant_command(&context.omar_dir, ea, &current);
+                    *current = chosen.clone();
+                    chosen
+                };
+                relaunch_ea(&context, &command)?;
+            }
+            context.chat.lock().unwrap().needs_relaunch = false;
         }
-        context.chat.lock().unwrap().needs_relaunch = false;
+        // `ea start` returns a running assistant, so a caller can reach it at
+        // once. Waited for outside the chat's locks: sends and replies go on.
+        client.wait_backend_ready(&name, MANAGER_START_READY_TIMEOUT)?;
         Ok(json!({"session": name, "ea_id":ea}))
     }
 

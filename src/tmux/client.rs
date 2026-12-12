@@ -449,6 +449,30 @@ impl TmuxClient {
         }
     }
 
+    /// Wait, sending nothing, until a just-launched backend could take a
+    /// delivery: its startup gates are past and the socket its launch
+    /// provisioned (codex app-server, protocol runner) accepts connections.
+    pub fn wait_backend_ready(&self, session: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        self.finish_backend_startup(session, timeout)?;
+        let socket = self.session_delivery(session).and_then(|stamp| {
+            crate::backend::codex::from_stamp(&stamp)
+                .or_else(|| crate::backend::managed::from_stamp(&stamp))
+        });
+        let Some(socket) = socket else {
+            return Ok(());
+        };
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{session} did not open {} within {timeout:?}",
+                socket.display()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     fn startup_state(&self, session: &str, option: &str) -> Option<String> {
         let value = self
             .run(&[
@@ -1651,6 +1675,40 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     }
 
     /// Cleanup guard: kill the named tmux session on drop (even on panic).
+    #[test]
+    fn backend_ready_waits_for_its_delivery_socket_to_accept() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("app.sock");
+        let session = format!("omar-test-backend-ready-{}", std::process::id());
+        let _guard = SessionGuard(session.clone());
+        let client = TmuxClient::new("");
+        client.new_session(&session, "sleep 60", None).unwrap();
+        client
+            .set_session_delivery(&session, &format!("codex:{}", socket.display()))
+            .unwrap();
+        // Never opened: the wait gives up instead of returning a dead backend.
+        let error = client
+            .wait_backend_ready(&session, Duration::from_millis(300))
+            .unwrap_err();
+        assert!(error.to_string().contains("did not open"), "{error}");
+        // Opened late, as a backend does while it starts.
+        let path = socket.clone();
+        let opener = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            std::os::unix::net::UnixListener::bind(path).unwrap()
+        });
+        let start = Instant::now();
+        client
+            .wait_backend_ready(&session, Duration::from_secs(10))
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        drop(opener.join().unwrap());
+    }
+
     struct SessionGuard(String);
     impl Drop for SessionGuard {
         fn drop(&mut self) {
