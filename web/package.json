@@ -15,7 +15,8 @@
     "test:e2e": "playwright test",
     "test:conformance": "node --test tests/conformance.test.mjs",
     "test:serve-ui": "node --test tests/serve-ui.test.mjs",
-    "test:login-ui": "node --test tests/login-ui.test.mjs"
+    "test:login-ui": "node --test tests/login-ui.test.mjs",
+    "test:secrets-ui": "node --test tests/secrets-ui.test.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.1",

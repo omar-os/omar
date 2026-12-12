@@ -128,6 +128,8 @@ jobs:
       - run: .github/scripts/install-packages.sh tmux
         working-directory: .
       - run: npm run test:login-ui
+      # The Secrets page and the Backends page's API key, same session kind.
+      - run: npm run test:secrets-ui
 
   e2e:
     name: Web E2E
