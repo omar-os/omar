@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { deleteWarning, describeChanged, hint, managedNote } from "../app/lib/secrets-client.ts";
+import { backendKeyNote, deleteWarning, describeChanged, hint, managedNote } from "../app/lib/secrets-client.ts";
 
 test("a secret is hinted at by its last four, a short one not at all", () => {
   assert.equal(hint({ last4: "1234" }), "…1234");
@@ -53,4 +53,15 @@ test("OMAR's own entries say where they are changed", () => {
   assert.match(managedNote("backends"), /Backends page/);
   assert.match(managedNote("slack"), /omar messaging slack login/);
   assert.equal(managedNote(null), null);
+});
+
+test("a saved backend key says whether its test prompt answered", () => {
+  assert.equal(
+    backendKeyNote("Claude", { saved: "backends/claude" }),
+    "Claude's API key works: its test prompt answered. Saved in the vault.",
+  );
+  assert.equal(
+    backendKeyNote("Claude", { saved: "backends/claude", untested: "no answer within 90s" }),
+    "Saved Claude's API key in the vault, but could not test it: no answer within 90s",
+  );
 });

@@ -15,7 +15,9 @@
 //! - `POST /v1/secrets/remove {name}`.
 //! - `POST /v1/secrets/backend {backend, value}` and
 //!   `POST /v1/secrets/backend/remove {backend}`: a backend's API key, at
-//!   `backends/<backend>` (`crate::grants::backend_vault_id`).
+//!   `backends/<backend>`, stored once its test prompt works
+//!   (`crate::grants::save_backend_key`): `{saved}`, with `untested` saying
+//!   why when the prompt never reached the vendor; 422 when it failed.
 //!
 //! Entries under OMAR's prefixes (`topology::VAULT_RESERVED`) are listed
 //! read-only, with where they are managed, except `omar/*`, which the vault
@@ -68,12 +70,14 @@ struct Form<'a> {
 }
 
 /// One request; `route` is what follows `/v1/secrets` (empty for the list).
+/// `check` runs a backend key's test prompt.
 pub fn handle(
     login: &Login,
     method: &str,
     route: &str,
     body: &[u8],
     workflows: impl FnOnce() -> Vec<Workflow>,
+    check: crate::grants::KeyChecker,
 ) -> Reply {
     let vault = login.vault();
     if method == "GET" && route.is_empty() {
@@ -104,8 +108,15 @@ pub fn handle(
         "/remove" => remove(login, &form.name),
         "/backend" => backend_name(&form.backend).and_then(|name| {
             ensure_value(&value)?;
-            vault.set(&name, value.as_bytes())?;
-            Ok(json!({"saved": name}))
+            let backend = crate::backend::by_name(&form.backend).expect("a vault key backend");
+            Ok(
+                match crate::grants::save_backend_key(vault, backend, &value, check)? {
+                    crate::grants::KeySaved::Tested => json!({"saved": name}),
+                    crate::grants::KeySaved::Untested(why) => {
+                        json!({"saved": name, "untested": why})
+                    }
+                },
+            )
         }),
         "/backend/remove" => backend_name(&form.backend)
             .and_then(|name| Ok(json!({"removed": vault.remove(&name)?}))),
@@ -289,6 +300,7 @@ struct Refused(u16, String);
 fn failure(error: &anyhow::Error) -> Reply {
     let status = match (error.downcast_ref::<Refused>(), super::kind(error)) {
         (Some(Refused(status, _)), _) => *status,
+        _ if error.is::<crate::grants::KeyRejected>() => 422,
         (_, Some(VaultError::Locked)) => 423,
         (_, Some(VaultError::Missing)) => 409,
         (_, Some(VaultError::Tampered(_) | VaultError::Unsupported(_))) => 500,

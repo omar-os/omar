@@ -3,7 +3,8 @@
  * session and Chromium. From no password: set one (the page names the
  * username, as `omar passwd` does), add a secret, rotate it, delete it with
  * a warning naming the saved workflow that reads it; store Claude's API key
- * from the Backends page. A value, once saved, never comes back: not in any
+ * from the Backends page, once a typo's test prompt fails (a fake `claude`
+ * answers it). A value, once saved, never comes back: not in any
  * response the page receives, not in the page.
  *
  * Needs a runtime built with the bundle in it:
@@ -16,7 +17,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
@@ -30,6 +31,8 @@ const PASSWORD = "correct horse battery";
 const FIRST = "sk_test_FAKE51demoStripeKey1234";
 const ROTATED = "sk_test_FAKE51demoStripeKey9876";
 const BACKEND = "sk-ant-FAKE-demo-anthropic-key-5555";
+// A mistyped key: its test prompt fails and it is never stored.
+const TYPO = "sk-ant-FAKE-demo-anthropic-kye-5555";
 const VALUES = [FIRST, ROTATED, BACKEND];
 
 const root = mkdtempSync(resolve(tmpdir(), "omar-secrets-ui-"));
@@ -37,6 +40,22 @@ const env = { ...process.env, HOME: root, OMAR_HOME: join(root, "omar"), TMUX_TM
 delete env.TMUX;
 delete env.TMUX_PANE;
 mkdirSync(env.TMUX_TMPDIR);
+// A fake `claude` answering only the key test prompt, first on PATH: it
+// works with BACKEND and, like the real CLI, names any other key it rejects.
+// Anything else (--version) fails, so Claude still reads as not installed.
+const bin = join(root, "bin");
+mkdirSync(bin);
+writeFileSync(
+  join(bin, "claude"),
+  `#!/bin/sh
+[ "$1" = "-p" ] || exit 1
+[ "$ANTHROPIC_API_KEY" = "${BACKEND}" ] && { echo OK; exit 0; }
+echo "Invalid API key: $ANTHROPIC_API_KEY · Fix external API key" >&2
+exit 1
+`,
+);
+chmodSync(join(bin, "claude"), 0o755);
+env.PATH = `${bin}:${env.PATH}`;
 
 function omar(args, input) {
   const result = spawnSync(OMAR_BIN, args, { encoding: "utf8", env, input, timeout: 60_000 });
@@ -218,8 +237,16 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     await backends.getByText("API keys: sign in inside pi").waitFor();
 
     await backends.getByRole("button", { name: "Use an API key for Claude" }).click();
-    await backends.locator('input[type="password"]').fill(BACKEND);
+    // A typo: its test prompt fails, the error says why, nothing is stored.
+    const field = backends.locator('input[type="password"]');
+    await field.fill(TYPO);
     await backends.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("alert").getByText("Invalid API key: [the key]").waitFor();
+    assert.doesNotMatch(omar(["secret", "ls", "-s", "demo"]), /backends\/claude/);
+    if (VIDEO) await page.waitForTimeout(1500);
+    await field.fill(BACKEND);
+    await backends.getByRole("button", { name: "Save" }).click();
+    await backends.getByText("Claude Code's API key works").waitFor();
     await backends.getByText("API key in the vault …5555").waitFor();
     await backends.getByText("ANTHROPIC_API_KEY").first().waitFor();
     assertNeverShown(await shown(page));
@@ -241,6 +268,9 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
 
     // Nothing the daemon sent either page held a value.
     assert.ok(bodies.length > 10, `only ${bodies.length} responses seen`);
-    for (const body of bodies) assertNeverShown(body);
+    for (const body of bodies) {
+      assertNeverShown(body);
+      assert.ok(!body.includes(TYPO), "the rejected key came back");
+    }
   });
 });

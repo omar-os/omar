@@ -93,6 +93,11 @@ impl Backend for Codex {
             files: &["auth.json"],
         })
     }
+    /// `codex exec` reads an API key from CODEX_API_KEY only; it ignores
+    /// OPENAI_API_KEY (codex-cli 0.163).
+    fn key_check_var(&self) -> Option<&'static str> {
+        Some("CODEX_API_KEY")
+    }
     /// The check runs in an empty directory, which is no git repository.
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec![

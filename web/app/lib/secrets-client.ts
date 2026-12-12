@@ -59,9 +59,23 @@ export async function removeSecret(serveUrl: string, name: string): Promise<void
   await post(serveUrl, "/remove", { name });
 }
 
-/** A backend's API key, kept in the vault at `backends/<backend>`. */
-export async function saveBackendKey(serveUrl: string, backend: string, value: string): Promise<void> {
-  await post(serveUrl, "/backend", { backend, value });
+/**
+ * How saving a backend's key went: stored once its test prompt worked, or,
+ * with `untested`, stored though the prompt never reached the vendor (why).
+ * A key whose prompt failed is refused (422), and not stored.
+ */
+export type BackendKeySaved = { saved: string; untested?: string };
+
+/** A backend's API key, kept in the vault at `backends/<backend>` once its test prompt works. */
+export async function saveBackendKey(serveUrl: string, backend: string, value: string): Promise<BackendKeySaved> {
+  return (await post(serveUrl, "/backend", { backend, value })) as BackendKeySaved;
+}
+
+/** What the Backends page says once a backend's key is saved. */
+export function backendKeyNote(label: string, result: BackendKeySaved): string {
+  return result.untested
+    ? `Saved ${label}'s API key in the vault, but could not test it: ${result.untested}`
+    : `${label}'s API key works: its test prompt answered. Saved in the vault.`;
 }
 
 export async function removeBackendKey(serveUrl: string, backend: string): Promise<void> {

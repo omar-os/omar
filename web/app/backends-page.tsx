@@ -12,6 +12,7 @@ import {
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
 import {
+  backendKeyNote,
   fetchSecrets,
   hint,
   removeBackendKey,
@@ -115,6 +116,8 @@ export function BackendsPage({
   const [keyFor, setKeyFor] = useState<string | null>(null);
   const [key, setKey] = useState("");
   const [keyNote, setKeyNote] = useState("");
+  // While a typed key's test prompt runs.
+  const [testingKey, setTestingKey] = useState(false);
 
   const refreshVault = useCallback(async () => {
     try {
@@ -139,13 +142,20 @@ export function BackendsPage({
   async function storeKey(event: FormEvent, backend: string) {
     event.preventDefault();
     setError("");
+    const label = backendLabel(backend);
+    setTestingKey(true);
+    setKeyNote(`Checking ${label} with a test prompt and this key…`);
     try {
-      await saveBackendKey(serveUrl, backend, key);
+      const saved = await saveBackendKey(serveUrl, backend, key);
       setKey("");
       setKeyFor(null);
-      setKeyNote(`Saved ${backendLabel(backend)}'s API key in the vault.`);
+      setKeyNote(backendKeyNote(label, saved));
     } catch (cause) {
+      // Not saved: the form stays open with the key, to fix a typo.
+      setKeyNote("");
       setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setTestingKey(false);
     }
     await refreshVault();
   }
@@ -195,7 +205,9 @@ export function BackendsPage({
             value={key}
             onChange={(event) => setKey(event.target.value)}
           />
-          <button type="submit" disabled={!key}>Save</button>
+          <button type="submit" disabled={!key || testingKey}>
+            {testingKey ? "Testing…" : "Save"}
+          </button>
           <button type="button" className="secondary-button" onClick={() => { setKeyFor(null); setKey(""); }}>
             Cancel
           </button>

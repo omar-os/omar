@@ -409,6 +409,8 @@ struct Workspaces {
     shutdown: Arc<AtomicBool>,
     /// Who may use this daemon once root has a password: see `crate::login`.
     login: Arc<crate::login::Login>,
+    /// Runs a backend API key's test prompt; tests swap in a fake.
+    key_check: Mutex<crate::grants::KeyChecker>,
 }
 
 /// Session configuration is independent of any EA's live context.
@@ -1004,6 +1006,7 @@ impl Serve {
             launch_ea: AtomicBool::new(false),
             shutdown,
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
+            key_check: Mutex::new(crate::backend::connection::check_key),
         });
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
@@ -1663,9 +1666,15 @@ fn handle_client(
             }
             // Holds values and passwords: wiped on drop.
             let body = Zeroizing::new(raw_body);
-            return match crate::vault::web::handle(login, &method, rest, &body, || {
-                saved_workflows(&workspaces)
-            }) {
+            let check = *workspaces.key_check.lock().unwrap();
+            return match crate::vault::web::handle(
+                login,
+                &method,
+                rest,
+                &body,
+                || saved_workflows(&workspaces),
+                check,
+            ) {
                 crate::vault::web::Reply::Json(status, value) => {
                     write_json(&mut stream, status, &value, origin)
                 }
@@ -9558,11 +9567,38 @@ while True:
             );
             assert_eq!(code, 400, "{name}");
         }
+        // The test prompt, faked: only the key ending 5555 works.
+        fn fake_check(_: &dyn crate::backend::Backend, key: &str) -> crate::backend::KeyCheck {
+            if key.ends_with("5555") {
+                crate::backend::KeyCheck::Works
+            } else {
+                crate::backend::KeyCheck::Failed("Invalid API key · Fix external API key".into())
+            }
+        }
+        *server.workspaces.key_check.lock().unwrap() = fake_check;
         let backend = |backend: &str| json!({"backend": backend, "value": values[2]});
         let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("pi"));
         assert_eq!(code, 400, "pi has no single key");
-        let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("claude"));
+        // A typo fails its test prompt and is not kept.
+        let (code, typo, _) = call(
+            "POST",
+            "/v1/secrets/backend",
+            &signed_in,
+            json!({"backend": "claude", "value": "sk-ant-FAKE-backend-key-555"}),
+        );
+        assert_eq!(code, 422);
+        assert!(
+            typo["error"].as_str().unwrap().contains("Invalid API key"),
+            "{typo}"
+        );
+        assert!(!server
+            .vault()
+            .names()
+            .unwrap()
+            .contains(&"backends/claude".to_string()));
+        let (code, saved, _) = call("POST", "/v1/secrets/backend", &signed_in, backend("claude"));
         assert_eq!(code, 200);
+        assert_eq!(saved, json!({"saved": "backends/claude"}));
         let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
         let stored = list["secrets"].as_array().unwrap();
         let claude = stored

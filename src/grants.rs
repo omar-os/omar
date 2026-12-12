@@ -68,6 +68,62 @@ pub fn vault_key_backends() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// Runs a backend's test prompt with an API key: `connection::check_key`,
+/// or a fake in tests.
+pub type KeyChecker = fn(&dyn crate::backend::Backend, &str) -> crate::backend::KeyCheck;
+
+/// How [`save_backend_key`] stored a key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeySaved {
+    /// Its test prompt worked.
+    Tested,
+    /// Stored without a test: the prompt never reached the vendor, so it
+    /// says nothing about the key. Why.
+    Untested(String),
+}
+
+/// A key whose test prompt failed: not stored.
+#[derive(Debug, thiserror::Error)]
+#[error("{backend}'s test prompt failed with this key, so it was not saved: {said}")]
+pub struct KeyRejected {
+    pub backend: &'static str,
+    pub said: String,
+}
+
+/// Store `key` as `backend`'s API key, at [`backend_vault_id`], once its test
+/// prompt shows it works: the one path the Backends page and `omar connect`
+/// both take. A failed prompt stores nothing ([`KeyRejected`]), so a typo
+/// shows at once; one that never reached the vendor (offline, timed out, CLI
+/// not installed here) stores it and says so, since the key may be fine.
+pub fn save_backend_key(
+    vault: &crate::vault::Holder,
+    backend: &dyn crate::backend::Backend,
+    key: &str,
+    check: KeyChecker,
+) -> Result<KeySaved> {
+    let name = backend.kind().name();
+    anyhow::ensure!(
+        vault_key_backends().iter().any(|(each, _)| *each == name),
+        "{name} takes no API key from the vault"
+    );
+    anyhow::ensure!(!key.is_empty(), "the API key is empty");
+    // Locked: say so before a test prompt that could take a minute.
+    anyhow::ensure!(vault.is_unlocked(), crate::vault::VaultError::Locked);
+    let saved = match check(backend, key) {
+        crate::backend::KeyCheck::Works => KeySaved::Tested,
+        crate::backend::KeyCheck::Untested(why) => KeySaved::Untested(why),
+        crate::backend::KeyCheck::Failed(said) => {
+            return Err(KeyRejected {
+                backend: name,
+                said,
+            }
+            .into())
+        }
+    };
+    vault.set(&backend_vault_id(name), key.as_bytes())?;
+    Ok(saved)
+}
+
 /// The vault entries a program's `env NAME(...) = vault("id")` lines name,
 /// read from its source without compiling it, for the Secrets page to say
 /// which saved workflows use a secret. Like `topology::imports_of`, a scan:
@@ -352,6 +408,61 @@ fn labels(state: &VmState) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_key_is_kept_only_when_its_test_prompt_does_not_fail() {
+        use crate::backend::KeyCheck;
+        fn fake(_: &dyn crate::backend::Backend, key: &str) -> KeyCheck {
+            match key {
+                "works" => KeyCheck::Works,
+                "offline" => KeyCheck::Untested("no answer within 90s".into()),
+                _ => KeyCheck::Failed("Invalid API key".into()),
+            }
+        }
+        fn unexpected(_: &dyn crate::backend::Backend, _: &str) -> KeyCheck {
+            panic!("no test prompt for a locked vault or a backend without a key")
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::vault::Vault::at(dir.path()).create("pw").unwrap();
+        let holder = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
+        let claude = crate::backend::by_name("claude").unwrap();
+        let stored = |holder: &crate::vault::Holder| {
+            holder.read(&["backends/claude"]).unwrap()[0]
+                .as_deref()
+                .map(|value| String::from_utf8(value.to_vec()).unwrap())
+        };
+        // Locked: refused before any test prompt.
+        let locked = save_backend_key(&holder, claude, "works", unexpected).unwrap_err();
+        assert!(matches!(
+            locked.downcast_ref(),
+            Some(crate::vault::VaultError::Locked)
+        ));
+        holder.unlock("pw").unwrap();
+        let pi = crate::backend::by_name("pi").unwrap();
+        assert!(save_backend_key(&holder, pi, "works", unexpected).is_err());
+
+        let typo = save_backend_key(&holder, claude, "wroks", fake).unwrap_err();
+        assert!(typo.is::<KeyRejected>());
+        assert_eq!(
+            typo.to_string(),
+            "claude's test prompt failed with this key, so it was not saved: Invalid API key"
+        );
+        assert_eq!(stored(&holder), None);
+
+        assert_eq!(
+            save_backend_key(&holder, claude, "offline", fake).unwrap(),
+            KeySaved::Untested("no answer within 90s".into())
+        );
+        assert_eq!(stored(&holder).as_deref(), Some("offline"));
+        assert_eq!(
+            save_backend_key(&holder, claude, "works", fake).unwrap(),
+            KeySaved::Tested
+        );
+        assert_eq!(stored(&holder).as_deref(), Some("works"));
+        // A failed replacement keeps the key that worked.
+        assert!(save_backend_key(&holder, claude, "wroks", fake).is_err());
+        assert_eq!(stored(&holder).as_deref(), Some("works"));
+    }
 
     #[test]
     fn a_saved_workflow_names_the_vault_entries_its_env_lines_read() {
