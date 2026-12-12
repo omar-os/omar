@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { DESIGN, SHORT, history } from "./chat-fixtures.mjs";
-import { openTabs, settleOn, switchTo } from "./mission-control";
+import { chatRow, openTabs, settleOn, switchTo } from "./mission-control";
 import { NetworkProbe } from "./probe";
 import { record } from "./results";
 import { startRuntime } from "./runtime";
@@ -13,9 +13,10 @@ import { startRuntime } from "./runtime";
  * on a chat's first use after the runtime starts. Each repetition therefore
  * gets a fresh runtime, so every "first" message really is one.
  *
- * "right after switching" sends as soon as the chat is on screen, while the
- * assistant the chat stream's arrival started may still be starting;
- * "after reading" waits a few seconds first.
+ * "right after switching" clicks the chat, then types and sends as soon as
+ * the composer takes it, while the chat may still be loading and the
+ * assistant its stream's arrival started may still be starting; "after
+ * reading" waits for the chat to be on screen, then a few seconds more.
  */
 
 const PORT = Number(process.env.PERF_PORT ?? 7472);
@@ -61,9 +62,13 @@ test("send a message on a large chat: own message visible", async ({ browser }) 
         await settleOn(page, SHORT.title, messageCount(SHORT.id));
         await page.waitForTimeout(1500);
         const switched = Date.now();
-        const { settled } = await switchTo(page, DESIGN.title, messageCount(DESIGN.id));
-        expect(settled).toBe(true);
-        await page.waitForTimeout(variant.waitMs);
+        if (variant.waitMs) {
+          const { settled } = await switchTo(page, DESIGN.title, messageCount(DESIGN.id));
+          expect(settled).toBe(true);
+          await page.waitForTimeout(variant.waitMs);
+        } else {
+          await chatRow(page, DESIGN.title).click();
+        }
         probe.start();
         const sentAfterSwitchMs = Date.now() - switched;
         runtime.takeWrites();

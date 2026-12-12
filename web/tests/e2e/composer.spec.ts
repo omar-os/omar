@@ -228,3 +228,98 @@ test("images dragged from the desktop onto the conversation are attached", async
   await expect(chips()).toHaveCount(2);
   await expect(page).toHaveURL(/127\.0\.0\.1|localhost/);
 });
+
+/** The two chats, after `Review the release plan` and then a new workflow: ids by role. */
+async function twoChats(page: import("@playwright/test").Page) {
+  const box = page.getByLabel("Describe a workflow");
+  await box.fill("Review the release plan");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  const history = page.getByRole("complementary", { name: "Chat history" });
+  await history.getByRole("button", { name: "New workflow", exact: true }).click();
+  await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "false");
+  await expect(page.locator(".messages .message")).toHaveCount(0);
+  const listing = await (await page.request.get(`${fake.url}/v1/chats`)).json() as { conversations: { id: string; message_count: number }[] };
+  const first = listing.conversations.find((chat) => chat.message_count > 0)!.id;
+  const second = listing.conversations.find((chat) => chat.message_count === 0)!.id;
+  const row = (title: string) => page.locator("button.workflow-select", { has: page.locator(".workflow-title", { hasText: title }) });
+  const firstRow = row("Review the release plan");
+  const secondRow = row("New chat");
+  return { first, second, firstRow, secondRow };
+}
+
+/** Texts the runtime holds for a chat. */
+async function chatTexts(page: import("@playwright/test").Page, id: string): Promise<string[]> {
+  const chat = await (await page.request.get(`${fake.url}/chats/${id}/v1/chat`)).json() as { messages: { text: string }[] };
+  return chat.messages.map((message) => message.text);
+}
+
+/** Holds the given chat's saved-workflow load, which loading it waits for, until released. */
+async function slowLoad(page: import("@playwright/test").Page, id: string) {
+  let release = () => {};
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`**/chats/${id}/v1/workflow`, async (route) => {
+    await released;
+    await route.continue().catch(() => {});
+  });
+  return release;
+}
+
+function chatPosts(page: import("@playwright/test").Page): string[] {
+  const posts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/v1/chat")) posts.push(new URL(request.url()).pathname);
+  });
+  return posts;
+}
+
+test("a message sent while the chosen chat loads goes to that chat, not the one on screen", async ({ page }) => {
+  await open(page);
+  const { first, second, firstRow } = await twoChats(page);
+  const box = page.getByLabel("Describe a workflow");
+  const send = page.getByLabel("Draft workflow");
+  const release = await slowLoad(page, first);
+  const posts = chatPosts(page);
+
+  await firstRow.click();
+  // Typing and sending wait for nothing but the choice of chat.
+  await expect(box).toBeEnabled();
+  await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "true");
+  await box.fill("Sent before it loaded");
+  await send.click();
+  await expect(box).toHaveValue("");
+  await expect.poll(() => chatTexts(page, first)).toContain("Sent before it loaded");
+  expect(posts).toEqual([`/chats/${first}/v1/chat`]);
+  // The second chat is still on screen; the message is not shown in it.
+  await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator(".messages")).not.toContainText("Sent before it loaded");
+
+  release();
+  await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "false");
+  await expect(page.locator(".message.operator").filter({ hasText: "Sent before it loaded" })).toHaveCount(1);
+  await expect(page.locator(".messages")).toContainText("Review the release plan");
+  expect(await chatTexts(page, second)).not.toContain("Sent before it loaded");
+});
+
+test("a message sent mid-switch stays with its chat when the operator switches away", async ({ page }) => {
+  await open(page);
+  const { first, second, firstRow, secondRow } = await twoChats(page);
+  const box = page.getByLabel("Describe a workflow");
+  await slowLoad(page, first);
+  const posts = chatPosts(page);
+
+  await firstRow.click();
+  await box.fill("Meant for the first chat");
+  await page.getByLabel("Draft workflow").click();
+  await expect.poll(() => chatTexts(page, first)).toContain("Meant for the first chat");
+  // Back to the second chat before the first has loaded.
+  await secondRow.click();
+  await expect(page.locator(".workspace")).toHaveAttribute("aria-busy", "false");
+  await box.fill("Meant for the second chat");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".message.operator").filter({ hasText: "Meant for the second chat" })).toBeVisible();
+  await expect(page.locator(".messages")).not.toContainText("Meant for the first chat");
+  expect(posts).toEqual([`/chats/${first}/v1/chat`, `/chats/${second}/v1/chat`]);
+  expect(await chatTexts(page, second)).not.toContain("Meant for the first chat");
+  expect(await chatTexts(page, first)).not.toContain("Meant for the second chat");
+});
