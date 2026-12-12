@@ -782,8 +782,9 @@ impl Serve {
             }
             context.chat.lock().unwrap().needs_relaunch = false;
         }
-        // `ea start` returns a running assistant, so a caller can reach it at
-        // once. Waited for outside the chat's locks: sends and replies go on.
+        // `ea start` returns once the assistant's delivery socket, if it has
+        // one, accepts connections, so a caller can reach it at once. Waited
+        // for outside the chat's locks: sends and replies go on.
         client.wait_backend_ready(&name, MANAGER_START_READY_TIMEOUT)?;
         Ok(json!({"session": name, "ea_id":ea}))
     }

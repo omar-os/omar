@@ -449,12 +449,12 @@ impl TmuxClient {
         }
     }
 
-    /// Wait, sending nothing, until a just-launched backend could take a
-    /// delivery: its startup gates are past and the socket its launch
-    /// provisioned (codex app-server, protocol runner) accepts connections.
+    /// Wait, sending nothing, until the socket a just-launched backend's
+    /// launch provisioned (codex app-server, protocol runner) accepts
+    /// connections. A backend without one has nothing to wait for here:
+    /// delivery itself resolves its startup gates.
     pub fn wait_backend_ready(&self, session: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
-        self.finish_backend_startup(session, timeout)?;
         let socket = self.session_delivery(session).and_then(|stamp| {
             crate::backend::codex::from_stamp(&stamp)
                 .or_else(|| crate::backend::managed::from_stamp(&stamp))
