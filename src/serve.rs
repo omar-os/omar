@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,8 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// The diagram server binds early in `run_topology`, so this only covers
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `ea start` waits for the assistant it launched to take messages.
+const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Where the composer uploads an image. Browsers never expose a picked file's
 /// real path, so the runtime saves a copy the local assistant can open.
@@ -448,11 +450,82 @@ struct Context_ {
     agent_token: Mutex<String>,
     /// Serialize sends, replies and backend changes within this EA.
     chat_operation: Mutex<()>,
+    /// Serialize what reaches the assistant's process: relaunches, stops and
+    /// deliveries. Taken after `chat_operation` when both are held, never
+    /// before. A send publishes and takes its ticket under `chat_operation`,
+    /// then releases that lock before waiting its turn, so deliveries keep
+    /// publish order while a slow start blocks neither the next publish nor
+    /// the assistant's replies.
+    assistant: Turns,
     /// The command the assistant runs, and where to reach this server when it
     /// is relaunched on a different backend.
     command: Arc<Mutex<String>>,
     address: SocketAddr,
     shutdown: Arc<AtomicBool>,
+}
+
+/// A lock granted in the order it was asked for, like a ticket lock: a
+/// holder of another lock can take its place here, release that lock, and
+/// only then wait.
+#[derive(Default)]
+struct Turns {
+    /// Tickets issued, and the ticket being served.
+    state: Mutex<(u64, u64)>,
+    served: Condvar,
+}
+
+/// A place in the queue of `Turns`.
+struct Ticket<'a> {
+    turns: &'a Turns,
+    number: u64,
+}
+
+/// Holding the lock; dropping it serves the next ticket.
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn ticket(&self) -> Ticket<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        state.0 += 1;
+        Ticket {
+            turns: self,
+            number: state.0 - 1,
+        }
+    }
+
+    fn wait(&self) -> Turn<'_> {
+        self.ticket().wait()
+    }
+
+    fn take(&self, number: u64) -> Turn<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        while state.1 != number {
+            state = self.served.wait(state).expect("turns poisoned");
+        }
+        Turn(self)
+    }
+}
+
+impl<'a> Ticket<'a> {
+    fn wait(self) -> Turn<'a> {
+        let (turns, number) = (self.turns, self.number);
+        std::mem::forget(self);
+        turns.take(number)
+    }
+}
+
+/// An unused ticket still takes its turn, or every later one would wait forever.
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        drop(self.turns.take(self.number));
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("turns poisoned").1 += 1;
+        self.0.served.notify_all();
+    }
 }
 
 impl Context_ {
@@ -691,21 +764,28 @@ impl Serve {
         );
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         let context = self.workspaces.get(&id)?;
-        let _operation = context.chat_operation.lock().unwrap();
         let name = crate::ea::ea_manager_session(ea, &context.session_prefix);
         let client = TmuxClient::new("");
-        if !client.has_session(&name)? {
-            // The EA's `assistant-command` file is its explicit override
-            // (`ea create --agent` writes it); a start honours its current content.
-            let command = {
-                let mut current = context.command.lock().unwrap();
-                let chosen = assistant_command(&context.omar_dir, ea, &current);
-                *current = chosen.clone();
-                chosen
-            };
-            relaunch_ea(&context, &command)?;
+        {
+            let _operation = context.chat_operation.lock().unwrap();
+            let _assistant = context.assistant.wait();
+            if !client.has_session(&name)? {
+                // The EA's `assistant-command` file is its explicit override
+                // (`ea create --agent` writes it); a start honours its current content.
+                let command = {
+                    let mut current = context.command.lock().unwrap();
+                    let chosen = assistant_command(&context.omar_dir, ea, &current);
+                    *current = chosen.clone();
+                    chosen
+                };
+                relaunch_ea(&context, &command)?;
+            }
+            context.chat.lock().unwrap().needs_relaunch = false;
         }
-        context.chat.lock().unwrap().needs_relaunch = false;
+        // `ea start` returns once the assistant's delivery socket, if it has
+        // one, accepts connections, so a caller can reach it at once. Waited
+        // for outside the chat's locks: sends and replies go on.
+        client.wait_backend_ready(&name, MANAGER_START_READY_TIMEOUT)?;
         Ok(json!({"session": name, "ea_id":ea}))
     }
 
@@ -976,6 +1056,7 @@ impl Serve {
             })),
             agent_token: Mutex::new(agent_token.clone()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 omar_dir,
                 workspace_ea,
@@ -1137,6 +1218,7 @@ impl Serve {
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        let _assistant = context.assistant.wait();
         let ea_id = self.ea_id;
         let name = crate::ea::load_registry(omar_dir)
             .into_iter()
@@ -1863,10 +1945,9 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         if workspaces.launch_ea.load(Ordering::Relaxed) {
             let context = context.clone();
             thread::spawn(move || {
-                let _operation = context
-                    .chat_operation
-                    .lock()
-                    .expect("chat operation poisoned");
+                // Not the operation lock: a send published meanwhile is shown
+                // at once and delivered once this start is done.
+                let _assistant = context.assistant.wait();
                 let Ok(_admission) = context.admit() else {
                     return;
                 };
@@ -2609,6 +2690,7 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
     match relaunch_ea(context, &command) {
@@ -2864,6 +2946,7 @@ impl Workspaces {
                 .chat_operation
                 .lock()
                 .expect("chat operation poisoned");
+            let _assistant = context.assistant.wait();
             if !context.chat.lock().expect("chat poisoned").owned {
                 continue;
             }
@@ -2953,6 +3036,7 @@ impl Workspaces {
             })),
             agent_token: Mutex::new(Uuid::new_v4().to_string()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 &self.settings.omar_dir,
                 ea_id,
@@ -3087,6 +3171,8 @@ fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool)
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        // A send still delivering is not yet `busy`; wait for it.
+        let _assistant = context.assistant.wait();
         if context.chat.lock().expect("chat poisoned").busy {
             return (
                 409,
@@ -3292,7 +3378,7 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
 }
 
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
@@ -3335,7 +3421,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch, was_busy) = {
+    let resume = {
         let chat = context.chat.lock().expect("serve chat poisoned");
         if request
             .conversation_id
@@ -3363,7 +3449,36 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         } else {
             String::new()
         };
-        (resume, chat.needs_relaunch, chat.busy)
+        resume
+    };
+    // Shown to the operator before the assistant is started or reached:
+    // only delivery waits for it.
+    let message = match context.publish_with_selection(
+        ChatRole::Operator,
+        request.text.clone(),
+        false,
+        None,
+        request.selection.clone(),
+    ) {
+        Ok(message) => message,
+        Err(error) => return (500, json!({"error": format!("{error:#}")})),
+    };
+    // Taken before the operation lock is released, so an earlier send is
+    // delivered first, and archiving, approval and backend changes, which
+    // take both locks, wait for this delivery as they waited for the send.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
+    // Read now, not at publish: an earlier send or the chat's opening may
+    // have relaunched the assistant or given it the context meanwhile.
+    let (relaunch, resume, was_busy) = {
+        let chat = context.chat.lock().expect("serve chat poisoned");
+        let resume = if chat.needs_context {
+            resume
+        } else {
+            String::new()
+        };
+        (chat.needs_relaunch, resume, chat.busy)
     };
     if relaunch {
         let command = context
@@ -3383,16 +3498,6 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             .expect("serve chat poisoned")
             .needs_relaunch = false;
     }
-    let message = match context.publish_with_selection(
-        ChatRole::Operator,
-        request.text.clone(),
-        false,
-        None,
-        request.selection.clone(),
-    ) {
-        Ok(message) => message,
-        Err(error) => return (500, json!({"error": format!("{error:#}")})),
-    };
     context.chat.lock().expect("serve chat poisoned").busy = true;
     match deliver_to_ea(
         context,
@@ -3847,6 +3952,8 @@ fn approve_chat_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    // A send still delivering is not yet `busy`; wait for it.
+    let _assistant = context.assistant.wait();
     if context.chat.lock().expect("chat poisoned").busy {
         return (
             409,
@@ -6850,6 +6957,116 @@ mod tests {
             .is_empty());
         // The hidden ID remains in the list for stale tabs to leave this chat.
         assert!(request(server.address(), "GET", "/v1/chats", None).contains(&id));
+    }
+
+    #[test]
+    fn an_operator_message_is_published_before_the_assistant_finishes_relaunching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("sendfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        // Exits at once; no real assistant is started.
+        *context.command.lock().unwrap() = "true".into();
+        context.chat.lock().unwrap().needs_relaunch = true;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // The relaunch reads the agent token, so holding it keeps the
+        // relaunch from finishing: a slow assistant start.
+        let starting = context.agent_token.lock().unwrap();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Hello"}"#)
+        });
+        let broadcast = received.recv_timeout(Duration::from_secs(10));
+        let saved = context
+            .history
+            .lock()
+            .unwrap()
+            .conversation(&context.conversation_id)
+            .messages
+            .iter()
+            .any(|message| message.role == ChatRole::Operator && message.text == "Hello");
+        drop(starting);
+        let (status, _) = send.join().unwrap();
+        let _ = TmuxClient::new("").kill_session(&session);
+        let broadcast = broadcast.expect("message broadcast while the assistant was starting");
+        assert_eq!(broadcast.role, ChatRole::Operator);
+        assert_eq!(broadcast.text, "Hello");
+        assert!(saved, "message saved while the assistant was starting");
+        // `true` is no assistant: the failed delivery is still reported.
+        assert_eq!(status, 502);
+    }
+
+    #[test]
+    fn turns_are_served_in_ticket_order_and_an_unused_ticket_does_not_stall_them() {
+        let turns = Arc::new(Turns::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = turns.wait();
+        let first = turns.ticket();
+        let unused = turns.ticket();
+        let second = turns.ticket();
+        let waiters: Vec<_> = [(second, "second"), (first, "first")]
+            .into_iter()
+            .map(|(ticket, name)| {
+                // Tickets borrow `turns`; move a number across the thread instead.
+                let number = ticket.number;
+                std::mem::forget(ticket);
+                let (turns, order) = (turns.clone(), order.clone());
+                thread::spawn(move || {
+                    let _turn = turns.take(number);
+                    order.lock().unwrap().push(name);
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        assert!(order.lock().unwrap().is_empty(), "nothing runs while held");
+        drop(held);
+        drop(unused);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    #[test]
+    fn publishing_and_replies_do_not_wait_for_the_assistant_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        // No session of this name exists, so delivery fails without reaching
+        // any assistant.
+        config.dashboard.session_prefix = format!("replyfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        context.chat.lock().unwrap().needs_relaunch = false;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // An assistant still starting, as the chat's opening relaunch holds it.
+        let starting = context.assistant.wait();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"First"}"#)
+        });
+        let first = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first.text, "First");
+        // The next send is shown too, queued behind the first's delivery.
+        let next = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Second"}"#)
+        });
+        let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(second.text, "Second");
+        let reply = json!({"token": server.agent_token, "text": "Answer", "progress": true});
+        assert_eq!(
+            agent_reply(&context, reply.to_string().as_bytes()).0,
+            202,
+            "a reply is published while the assistant is starting"
+        );
+        assert_eq!(received.try_recv().unwrap().text, "Answer");
+        drop(starting);
+        send.join().unwrap();
+        next.join().unwrap();
     }
 
     #[test]

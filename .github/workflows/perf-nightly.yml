@@ -1,0 +1,60 @@
+name: Perf Nightly
+
+# Mission Control responsiveness on main, posted as one comment per night on
+# the "CI Health" issue with the change since the previous night. Pull
+# requests run the same suite as the Web workflow's `perf` job, without the
+# comment.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+defaults:
+  run:
+    working-directory: web
+
+jobs:
+  perf:
+    name: Perf Nightly
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - run: .github/scripts/install-packages.sh tmux
+        working-directory: .
+      - run: npm ci
+      - run: npm run build:spa
+      - run: cargo build --bin omar --features ui
+        working-directory: .
+      - run: .github/scripts/bound-apt.sh
+        working-directory: .
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium
+      # Over-budget numbers are what the comment is for; report them anyway.
+      - run: npm run test:perf
+        continue-on-error: true
+      - name: Comment on CI Health
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ../.github/scripts/report-perf-nightly.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-results
+          path: web/perf-results/
+          retention-days: 30
