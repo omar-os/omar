@@ -22,12 +22,13 @@ pub fn backend_vault_id(backend: &str) -> String {
 }
 
 /// The variable a backend reads its API key from, for a backend that takes
-/// one key. Not for the multi-provider CLIs (pi, opencode), whose key depends
-/// on the provider they are pointed at.
-fn backend_key_var(backend: &dyn crate::backend::Backend) -> Option<&'static str> {
-    let vars = backend.credential_vars();
-    (vars != crate::backend::connection::PROVIDER_KEYS)
-        .then(|| vars.first().copied())
+/// one key: the one its key test puts the key in (`key_check_var`), so a key
+/// that passed the test is delivered where it was tested. Not for the
+/// multi-provider CLIs (pi, opencode), whose key depends on the provider they
+/// are pointed at.
+pub(crate) fn backend_key_var(backend: &dyn crate::backend::Backend) -> Option<&'static str> {
+    (backend.credential_vars() != crate::backend::connection::PROVIDER_KEYS)
+        .then(|| backend.key_check_var())
         .flatten()
 }
 
@@ -487,7 +488,7 @@ team Payments[coder : Claude, reviewer : Claude] {
             vault_key_backends(),
             vec![
                 ("claude", "ANTHROPIC_API_KEY"),
-                ("codex", "OPENAI_API_KEY"),
+                ("codex", "CODEX_API_KEY"),
                 ("cursor", "CURSOR_API_KEY"),
             ]
         );
@@ -523,10 +524,12 @@ team Payments[coder : Claude, reviewer : Claude] {
         let claude = foreign_keys(&agent("claude", vec![]));
         assert!(!claude.contains(&"ANTHROPIC_API_KEY"));
         assert!(claude.contains(&"OPENAI_API_KEY"));
+        assert!(claude.contains(&"CODEX_API_KEY"));
         assert!(claude.contains(&"CURSOR_API_KEY"));
         let codex = foreign_keys(&agent("Codex", vec![]));
         assert!(codex.contains(&"ANTHROPIC_API_KEY"));
         assert!(!codex.contains(&"OPENAI_API_KEY"));
+        assert!(!codex.contains(&"CODEX_API_KEY"));
         // A grant of another backend's variable is the program's choice.
         let granted = foreign_keys(&agent("claude", vec![vault("OPENAI_API_KEY")]));
         assert!(!granted.contains(&"OPENAI_API_KEY"));
@@ -644,12 +647,16 @@ team Payments[coder : Claude, reviewer : Claude] {
                 &crate::vault::Vault::at(dir.path())
                     .unlock("root", "pw")
                     .unwrap(),
-                &[("backends/claude", b"sk-ant-backend-key-value")],
+                &[
+                    ("backends/claude", b"sk-ant-backend-key-value"),
+                    ("backends/codex", b"sk-proj-codex-key-value"),
+                ],
             )
             .unwrap();
         let mut state = empty_state();
         state.agents.insert("t.a".into(), agent("claude", vec![]));
         state.agents.insert("t.b".into(), agent("codex", vec![]));
+        state.agents.insert("t.c".into(), agent("cursor", vec![]));
         let secrets = Secrets::default();
         secrets.resolve(&holder, &state, false).unwrap();
         let a = secrets
@@ -657,9 +664,18 @@ team Payments[coder : Claude, reviewer : Claude] {
             .unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].0, "ANTHROPIC_API_KEY");
+        assert_eq!(*a[0].1, "sk-ant-backend-key-value");
+        // Codex's in the variable Codex reads (and its key test used), not
+        // OPENAI_API_KEY, which codex-cli ignores.
+        let b = secrets
+            .environment("t.b", &state.agents["t.b"], false)
+            .unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, "CODEX_API_KEY");
+        assert_eq!(*b[0].1, "sk-proj-codex-key-value");
         // Never another backend's.
         assert!(secrets
-            .environment("t.b", &state.agents["t.b"], false)
+            .environment("t.c", &state.agents["t.c"], false)
             .unwrap()
             .is_empty());
         // In a sandbox, sbx's proxy has it.

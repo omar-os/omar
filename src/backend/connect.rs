@@ -492,11 +492,7 @@ fn store_key(
     let name = backend.kind().name();
     println!("Checking {name} with a test prompt and this key…");
     let entry = crate::grants::backend_vault_id(name);
-    let var = backend
-        .credential_vars()
-        .first()
-        .copied()
-        .unwrap_or_default();
+    let var = crate::grants::backend_key_var(backend).unwrap_or_default();
     match crate::grants::save_backend_key(vault, backend, key, check)? {
         crate::grants::KeySaved::Tested => println!(
             "{} {name}'s API key works; saved in the vault as {entry}. Workflow agents get it as ${var}.",
