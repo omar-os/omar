@@ -115,6 +115,11 @@ struct Sealed {
     alg: String,
     nonce: Bytes,
     data: Bytes,
+    /// Records only: when the value was last set, in Unix seconds, for the
+    /// Secrets page. Plain and not bound into the seal: editing it changes
+    /// only the date shown. Absent on records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changed: Option<u64>,
 }
 
 /// A password KDF's id, parameters and salt, for one purpose of one password.
@@ -394,6 +399,7 @@ fn seal(alg: &str, key: &[u8], aad: &[u8], plain: &[u8]) -> Sealed {
         other => unreachable!("only a known AEAD seals, not {other:?}"),
     };
     Sealed {
+        changed: None,
         alg: alg.to_string(),
         nonce: Bytes(nonce),
         data: Bytes(data),
@@ -575,6 +581,9 @@ fn kind(error: &anyhow::Error) -> Option<&VaultError> {
 pub struct Entry {
     pub name: String,
     pub last4: Option<String>,
+    /// When it was last set, in Unix seconds, if the vault knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<u64>,
 }
 
 /// Record names: path-like segments of letters, digits, `.`, `_` and `-`,
@@ -619,13 +628,30 @@ fn open_record(store: &Store, key: &MasterKey, name: &str) -> Result<Option<Zero
     Ok(Some(value))
 }
 
-fn seal_record(store: &Store, key: &MasterKey, name: &str, value: &[u8]) -> Sealed {
-    seal(
-        SEAL,
-        &key.bytes,
-        &record_aad(&store.id.0, name, SEAL),
-        value,
-    )
+/// `changed`: when the value was set; a re-seal of the same value keeps it.
+fn seal_record(
+    store: &Store,
+    key: &MasterKey,
+    name: &str,
+    value: &[u8],
+    changed: Option<u64>,
+) -> Sealed {
+    Sealed {
+        changed,
+        ..seal(
+            SEAL,
+            &key.bytes,
+            &record_aad(&store.id.0, name, SEAL),
+            value,
+        )
+    }
+}
+
+/// Now, in Unix seconds.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// The vault file under one OMAR home.
@@ -700,7 +726,8 @@ impl Vault {
                 .collect();
             for name in old {
                 let value = open_record(store, key, &name)?.expect("listed above");
-                let sealed = seal_record(store, key, &name, &value);
+                let changed = store.records[&name].changed;
+                let sealed = seal_record(store, key, &name, &value, changed);
                 store.records.insert(name, sealed);
             }
             Ok(())
@@ -722,13 +749,19 @@ impl Vault {
                     values.push((
                         name.clone(),
                         open_record(store, &old, name)?.expect("a record"),
+                        store.records[name].changed,
                     ));
                 }
             }
             let master = MasterKey::generate(store);
             store.records = values
                 .iter()
-                .map(|(name, value)| (name.clone(), seal_record(store, &master, name, value)))
+                .map(|(name, value, changed)| {
+                    (
+                        name.clone(),
+                        seal_record(store, &master, name, value, *changed),
+                    )
+                })
                 .collect();
             // Only root has a wrap until team accounts (#408), which must
             // re-wrap the new key for every user.
@@ -777,7 +810,7 @@ impl Vault {
         self.change(|store| {
             ensure!(key.opens(store), VaultError::Locked);
             for (name, value) in records {
-                let sealed = seal_record(store, key, name, value);
+                let sealed = seal_record(store, key, name, value, Some(now()));
                 store.records.insert(name.to_string(), sealed);
             }
             Ok(())
@@ -820,7 +853,7 @@ impl Vault {
             match change(value.as_deref().map(Vec::as_slice))? {
                 Some(new) => {
                     check_value(&new)?;
-                    let sealed = seal_record(store, key, name, &new);
+                    let sealed = seal_record(store, key, name, &new, Some(now()));
                     store.records.insert(name.to_string(), sealed);
                 }
                 None => {
@@ -844,6 +877,7 @@ impl Vault {
                 Ok(Entry {
                     name: name.clone(),
                     last4: last4(&value),
+                    changed: store.records[name].changed,
                 })
             })
             .collect()
@@ -1033,6 +1067,14 @@ impl Holder {
         self.vault.exists()
     }
 
+    /// Root's first password, set from Mission Control: makes the vault
+    /// and keeps it unlocked here, as `omar secret set` does for its session.
+    pub fn create(&self, password: &str) -> Result<()> {
+        let key = self.vault.create(password)?;
+        *self.key.lock().unwrap() = Some(key);
+        Ok(())
+    }
+
     pub fn unlock(&self, password: &str) -> Result<()> {
         let key = self.vault.unlock(ROOT, password)?;
         *self.key.lock().unwrap() = Some(key);
@@ -1121,6 +1163,7 @@ impl Holder {
 }
 
 pub mod cli;
+pub mod web;
 
 #[cfg(test)]
 mod tests;

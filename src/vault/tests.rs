@@ -44,19 +44,16 @@ fn secrets_round_trip_through_a_fresh_unlock() {
         b"sk_live_0123456789"
     );
     assert!(vault.get(&key, "missing").unwrap().is_none());
+    let listed = vault.list(&key).unwrap();
     assert_eq!(
-        vault.list(&key).unwrap(),
-        vec![
-            Entry {
-                name: "pin".into(),
-                last4: None
-            },
-            Entry {
-                name: "stripe/api_key".into(),
-                last4: Some("6789".into())
-            },
-        ]
+        listed
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.last4.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("pin", None), ("stripe/api_key", Some("6789"))]
     );
+    // Each knows when it was set.
+    assert!(listed.iter().all(|entry| entry.changed.is_some()));
     vault.set(&key, "pin", b"rotated-pin-99").unwrap();
     assert_eq!(
         vault.get(&key, "pin").unwrap().unwrap().as_slice(),
@@ -356,6 +353,9 @@ fn changing_the_password_rotates_the_master_key_and_keeps_every_secret() {
         );
     }
     assert!(!after.records.contains_key(&login_record(ROOT)));
+    // Re-sealing is not a change of value: the date shown stays.
+    assert_eq!(after.records["k"].changed, before.records["k"].changed);
+    assert!(after.records["k"].changed.is_some());
     assert!(vault.check_signin(ROOT, "new").unwrap());
     assert!(!vault.check_signin(ROOT, "old").unwrap());
 }

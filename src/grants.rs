@@ -57,6 +57,37 @@ pub fn foreign_keys(agent: &AgentState) -> Vec<&'static str> {
     keys.into_iter().collect()
 }
 
+/// The backends whose API key the vault can hold (`backends/<name>`, which
+/// the Backends page writes), each with the variable its agents get it as.
+/// pi and opencode are not here: they talk to many providers, each with its
+/// own key variable, so one stored key would not say which to set.
+pub fn vault_key_backends() -> Vec<(&'static str, &'static str)> {
+    crate::backend::ALL
+        .iter()
+        .filter_map(|backend| Some((backend.kind().name(), backend_key_var(*backend)?)))
+        .collect()
+}
+
+/// The vault entries a program's `env NAME(...) = vault("id")` lines name,
+/// read from its source without compiling it, for the Secrets page to say
+/// which saved workflows use a secret. Like `topology::imports_of`, a scan:
+/// omarc is the authority, and a line this misses only goes unlisted.
+pub fn vault_ids_in_source(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let line = line.split("//").next().unwrap_or_default().trim();
+            let rest = line.strip_prefix("env")?;
+            rest.starts_with(char::is_whitespace).then_some(())?;
+            let (_, value) = rest.split_once('=')?;
+            let id = value.trim().strip_prefix("vault")?.trim_start();
+            let id = id.strip_prefix('(')?.trim_start().strip_prefix('"')?;
+            let (id, _) = id.split_once('"')?;
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect()
+}
+
 /// The vault entries a run of `state` reads: every `vault(...)` grant, and,
 /// on the host, each agent's own backend key where the vault holds one
 /// (`stored`: the vault's record names). In a sandbox backend keys go through
@@ -321,6 +352,35 @@ fn labels(state: &VmState) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_workflow_names_the_vault_entries_its_env_lines_read() {
+        let source = r#"
+team Payments[coder : Claude, reviewer : Claude] {
+    env STRIPE_KEY(coder) = vault("stripe/api_key")
+    env  GH (coder, reviewer)=vault ( "github/token" ) // why
+    env STRIPE_MODE(coder) = "test"
+    // env OLD(coder) = vault("old/key")
+    task coder(hourly) -> change "Never read vault("prompt/text") here."
+    environment = vault("not/an_env_line")
+}"#;
+        assert_eq!(
+            vault_ids_in_source(source),
+            BTreeSet::from(["github/token".into(), "stripe/api_key".into()])
+        );
+    }
+
+    #[test]
+    fn only_single_key_backends_keep_their_api_key_in_the_vault() {
+        assert_eq!(
+            vault_key_backends(),
+            vec![
+                ("claude", "ANTHROPIC_API_KEY"),
+                ("codex", "OPENAI_API_KEY"),
+                ("cursor", "CURSOR_API_KEY"),
+            ]
+        );
+    }
 
     fn agent(backend: &str, env: Vec<EnvVar>) -> AgentState {
         AgentState {

@@ -1648,6 +1648,30 @@ fn handle_client(
         {
             return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
         }
+        if let Some(rest) = route
+            .strip_prefix("/v1/secrets")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            if method == "POST" && !same_origin {
+                return write_json(&mut stream, 403, &json!({"error": "origin rejected"}), None);
+            }
+            // Holds values and passwords: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            return match crate::vault::web::handle(login, &method, rest, &body, || {
+                saved_workflows(&workspaces)
+            }) {
+                crate::vault::web::Reply::Json(status, value) => {
+                    write_json(&mut stream, status, &value, origin)
+                }
+                crate::vault::web::Reply::SignedIn(value, token) => write_json_with(
+                    &mut stream,
+                    200,
+                    &value,
+                    origin,
+                    &login_cookie(&cookie_name, &token),
+                ),
+            };
+        }
     }
     let scoped_id = if let Some(rest) = path.strip_prefix("/chats/") {
         let Some((id, route)) = rest.split_once('/') else {
@@ -2500,7 +2524,7 @@ fn auth(
     cookie_name: &str,
     same_origin: bool,
 ) -> Result<()> {
-    use crate::login::{SignIn, LOGIN_SECONDS, USER};
+    use crate::login::{SignIn, USER};
     if method == "POST" && !same_origin {
         return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
     }
@@ -2524,13 +2548,13 @@ fn auth(
             let Form { user, password } = serde_json::from_slice(body).unwrap_or_default();
             let password = Zeroizing::new(password.into_owned());
             match login.sign_in(&user, &password) {
-                Ok(SignIn::Token(token)) => {
-                    let cookie = Zeroizing::new(format!(
-                        "Set-Cookie: {cookie_name}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={LOGIN_SECONDS}\r\nCache-Control: no-store\r\n",
-                        token.as_str()
-                    ));
-                    write_json_with(stream, 200, &json!({"user": USER}), None, &cookie)
-                }
+                Ok(SignIn::Token(token)) => write_json_with(
+                    stream,
+                    200,
+                    &json!({"user": USER}),
+                    None,
+                    &login_cookie(cookie_name, &token),
+                ),
                 Ok(SignIn::WrongPassword) => write_json(
                     stream,
                     401,
@@ -2561,12 +2585,53 @@ fn auth(
     }
 }
 
+/// The header lines that keep a sign-in in this browser.
+fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
+        crate::login::LOGIN_SECONDS
+    ))
+}
+
+/// Every saved workflow's program, for the Secrets page: each chat's own
+/// workflow and those it approved, in chats that are not removed.
+fn saved_workflows(workspaces: &Workspaces) -> Vec<crate::vault::web::Workflow> {
+    let history = workspaces.history.lock().expect("history poisoned");
+    let mut workflows = Vec::new();
+    for chat in &history.conversations {
+        if history.is_removed(&chat.id) || history.is_deleted(&chat.id) {
+            continue;
+        }
+        let workflow = |name: &str, program: &str| crate::vault::web::Workflow {
+            name: name.to_string(),
+            chat: chat.id.clone(),
+            chat_title: chat.title.clone(),
+            program: program.to_string(),
+        };
+        if let Some(draft) = &chat.workspace.draft {
+            let name = chat.workspace.name.as_deref().unwrap_or(&chat.title);
+            workflows.push(workflow(name, &draft.design.program));
+        }
+        for (team, request) in &chat.approved_workflows {
+            if let Some(program) = request.get("program").and_then(Value::as_str) {
+                workflows.push(workflow(team, program));
+            }
+        }
+    }
+    workflows
+}
+
 fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
-    (method != "GET" || panel || workspaces || route == "/v1/workflows" || route == "/v1/memory")
-        .then_some("read-only view")
+    (method != "GET"
+        || panel
+        || workspaces
+        || route == "/v1/workflows"
+        || route == "/v1/memory"
+        || route.starts_with("/v1/secrets"))
+    .then_some("read-only view")
 }
 
 /// Forward one read to a run's diagram server, which binds loopback only, and
@@ -9317,6 +9382,256 @@ while True:
         );
         assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
         assert_eq!(get(&with_cookie), 401);
+    }
+
+    #[test]
+    fn the_secrets_api_takes_values_in_and_never_gives_them_back() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let own = format!("Origin: http://{address}\r\n");
+        let values = [
+            "sk_test_FAKE_first_value_1234",
+            "sk_test_FAKE_rotated_value_9876",
+            "sk-ant-FAKE-backend-key-5555",
+        ];
+        let mut responses = Vec::new();
+        let mut call = |method: &str, path: &str, headers: &str, body: Value| {
+            let body = if method == "GET" {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let response = request_with(address, method, path, headers, &body);
+            responses.push(response.clone());
+            let json = response
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+                .unwrap_or(Value::Null);
+            (status(&response), json, response)
+        };
+
+        // No password: the page offers to set one; nothing can be stored yet.
+        let (code, list, _) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(list["password"], false);
+        assert_eq!(list["secrets"], json!([]));
+        let add = |name: &str, value: &str, replace: bool| json!({"name": name, "value": value, "replace": replace});
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 409);
+        let evil = "Origin: https://evil.example\r\n";
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            evil,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 403);
+        assert!(!server.vault().has_password());
+
+        // Setting it names the user, unlocks, and signs this browser in.
+        let (code, set, raw) = call(
+            "POST",
+            "/v1/secrets/password",
+            &own,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 200, "{raw}");
+        assert!(set["message"].as_str().unwrap().contains("username root"));
+        assert!(server.vault().is_unlocked());
+        let name = format!("omar_login_{}", address.port());
+        let cookie = raw
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let signed_in = format!("Cookie: {name}={cookie}\r\n{own}");
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            &signed_in,
+            json!({"password": "x"}),
+        );
+        assert_eq!(code, 409, "only the first password is set here");
+
+        // From now on the API needs the sign-in.
+        let (code, ..) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 401);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 401);
+
+        // Add, and the list shows only the last four.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], false),
+        );
+        assert_eq!(code, 409, "adding never overwrites");
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["unlocked"], true);
+        let secret = &list["secrets"][0];
+        assert_eq!(secret["name"], "stripe/api_key");
+        assert_eq!(secret["last4"], "1234");
+        assert!(secret["changed"].as_u64().is_some());
+        assert_eq!(secret["managedBy"], Value::Null);
+        assert_eq!(secret["workflows"], json!([]));
+
+        // A saved workflow that reads it is named.
+        {
+            let mut history = server.workspaces.history.lock().unwrap();
+            let id = history.active_id.clone();
+            history
+                .approve_workflow(
+                    &id,
+                    "Payments",
+                    json!({"program": "team Payments[coder : Claude] {\n  env STRIPE_KEY(coder) = vault(\"stripe/api_key\")\n}"}),
+                )
+                .unwrap();
+        }
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["workflows"][0]["name"], "Payments");
+
+        // Rotate replaces the value; it needs one to replace.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], true),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("missing/key", values[1], true),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["last4"], "9876");
+        assert_eq!(
+            server.vault().read(&["stripe/api_key"]).unwrap()[0]
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(values[1].as_bytes())
+        );
+
+        // OMAR's own entries are not this page's to change; a backend's key
+        // goes through its own route, to the name the runtime reads.
+        for name in ["backends/claude", "slack/bot_token", "omar/login/root"] {
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets",
+                &signed_in,
+                add(name, values[2], false),
+            );
+            assert_eq!(code, 400, "{name}");
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets/remove",
+                &signed_in,
+                json!({"name": name}),
+            );
+            assert_eq!(code, 400, "{name}");
+        }
+        let backend = |backend: &str| json!({"backend": backend, "value": values[2]});
+        let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("pi"));
+        assert_eq!(code, 400, "pi has no single key");
+        let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("claude"));
+        assert_eq!(code, 200);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        let stored = list["secrets"].as_array().unwrap();
+        let claude = stored
+            .iter()
+            .find(|s| s["name"] == "backends/claude")
+            .unwrap();
+        assert_eq!(claude["managedBy"], "backends");
+        assert_eq!(claude["last4"], "5555");
+        assert!(list["backends"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"backend": "claude", "var": "ANTHROPIC_API_KEY"})));
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/backend/remove",
+            &signed_in,
+            json!({"backend": "claude"}),
+        );
+        assert_eq!(code, 200);
+
+        // Delete.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"], json!([]));
+
+        // `omar passwd` signs the browser out and locks this daemon; a local
+        // tool sees the lock, not a crash.
+        call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("kept/key", values[0], false),
+        );
+        crate::vault::Vault::at(&home)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let (code, ..) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(code, 401);
+        let token = crate::login::local_token(&home).unwrap();
+        let local = format!("Authorization: Bearer {}\r\n", token.as_str());
+        let (code, list, _) = call("GET", "/v1/secrets", &local, Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(
+            (list["password"].clone(), list["unlocked"].clone()),
+            (json!(true), json!(false))
+        );
+        let (code, locked, _) = call(
+            "POST",
+            "/v1/secrets",
+            &local,
+            add("other/key", values[0], false),
+        );
+        assert_eq!((code, locked["locked"].clone()), (423, json!(true)));
+
+        // The read-only view never has them.
+        assert!(view_refusal("GET", "/v1/secrets").is_some());
+
+        for response in &responses {
+            for value in values {
+                assert!(!response.contains(value), "a value came back: {response}");
+            }
+        }
     }
 
     #[test]
