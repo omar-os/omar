@@ -1648,7 +1648,13 @@ fn handle_client(
         {
             return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
         }
-        if let Some(rest) = route
+        // The vault is the session's, not a chat's: a chat-scoped page
+        // (`/chats/<id>/v1/secrets`) reaches the same one.
+        let unscoped = route
+            .strip_prefix("/chats/")
+            .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
+            .unwrap_or(route);
+        if let Some(rest) = unscoped
             .strip_prefix("/v1/secrets")
             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         {
@@ -9623,6 +9629,10 @@ while True:
             add("other/key", values[0], false),
         );
         assert_eq!((code, locked["locked"].clone()), (423, json!(true)));
+
+        // A chat-scoped page reaches the same vault.
+        let (code, list, _) = call("GET", "/chats/any/v1/secrets", &local, Value::Null);
+        assert_eq!((code, list["password"].clone()), (200, json!(true)));
 
         // The read-only view never has them.
         assert!(view_refusal("GET", "/v1/secrets").is_some());

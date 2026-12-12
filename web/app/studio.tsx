@@ -15,6 +15,7 @@ import { firingComponents } from "./lib/run-trace";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
+import { SecretsPage } from "./secrets-page";
 import { MemoryManager } from "./memory-manager";
 import { SettingsMenu, type Account } from "./settings-menu";
 import { DiagramCanvas } from "./diagram/diagram-canvas";
@@ -309,6 +310,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   /** The agent whose terminal is open, if any. */
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
   const [backendsOpen, setBackendsOpen] = useState(false);
+  const [secretsOpen, setSecretsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -1827,7 +1829,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header">
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView("traces")}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} account={account} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{!showWorkflow && !isDemo && <button type="button" onClick={() => changeView("traces")}>Trace</button>}{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} account={account} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2318,6 +2320,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} /> : null}
       {backendsOpen && !readOnly ? (
         <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setBackendsOpen(false)} />
+      ) : null}
+      {secretsOpen && !readOnly ? (
+        <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />
       ) : null}
       {terminalAgent ? (
         <AgentTerminal

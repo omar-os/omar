@@ -33,10 +33,13 @@ export type Account = {
  */
 export function SettingsMenu({
   onOpenBackends,
+  onOpenSecrets,
   account,
 }: {
   /** Opens the Backends page; absent where nothing can be connected. */
   onOpenBackends?: () => void;
+  /** Opens the Secrets page; absent on a read-only view. */
+  onOpenSecrets?: () => void;
   account?: Account;
 } = {}) {
   // Read off the document rather than storage: the layout script has already
@@ -116,6 +119,21 @@ export function SettingsMenu({
                 }}
               >
                 Connect backends…
+              </button>
+            </>
+          ) : null}
+          {onOpenSecrets ? (
+            <>
+              <span className="settings-heading">Vault</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenSecrets();
+                }}
+              >
+                Secrets…
               </button>
             </>
           ) : null}

@@ -2987,6 +2987,121 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 1rem;
 }
 
+/* The vault's named secrets, on the Backends page's frame. */
+.secrets-panel {
+  width: min(640px, 100%);
+}
+
+.secrets-host-notice {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 0.9rem;
+}
+
+.secrets-notice {
+  margin-bottom: 12px;
+  color: var(--text);
+}
+
+.secrets-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.secrets-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.secrets-form input,
+.secret-inline input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.secrets-form > button {
+  align-self: flex-start;
+  border-color: transparent;
+  background: var(--purple);
+  color: white;
+}
+
+.secrets-add {
+  flex-direction: row;
+}
+
+.secrets-add input {
+  flex: 1;
+  min-width: 0;
+}
+
+.secrets-heading {
+  margin: 14px 0 4px;
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.secret-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.secret-name {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.secret-hint {
+  font-family: var(--font-mono, monospace);
+}
+
+.secret-inline {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.secret-confirm {
+  margin-top: 4px;
+  color: #e0777f;
+  font-size: 0.9rem;
+}
+
+.backends-panel li button.danger-button {
+  background: #b4424c;
+}
+
+.backend-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.backend-key input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
 /* Saved conversations share the runtime's scope, including across reloads. */
 .history-button {
   display: inline-flex;
