@@ -486,6 +486,43 @@ def rejectionCases : Array (String × String × String) := #[
     contextTeam "context ops()", "lists no agents"),
   ("a context listing an agent twice",
     contextTeam "context ops(a, a)", "lists an agent twice"),
+  -- An `env` grant names agents of its own team, a variable a program may
+  -- set, and a vault entry that is not OMAR's own.
+  ("an env grant listing an unknown agent",
+    contextTeam "env FOO(a, ghost) = \"x\"", "env 'FOO' lists 'ghost', which is not an agent of team 'T'"),
+  ("an env grant listing no agents",
+    contextTeam "env FOO() = \"x\"", "env 'FOO' lists no agents"),
+  ("an env grant listing an agent twice",
+    contextTeam "env FOO(a, a) = \"x\"", "env 'FOO' lists an agent twice"),
+  ("an env name set twice for one agent",
+    contextTeam "env FOO(a) = \"x\" env FOO(b, a) = vault(\"k\")", "env 'FOO' is granted to 'a' twice"),
+  ("an env grant to a Web agent",
+    "team T[a : Codex, panel : Web] { input go : int output out : string
+       env FOO(panel) = \"x\"
+       task a(go) -> out \"Do $(go)\" }
+     main { t = T() }", "env 'FOO' lists 'panel', a Web agent"),
+  ("an env grant of PATH",
+    contextTeam "env PATH(a) = \"/tmp\"", "env 'PATH' would change how the agent's process runs"),
+  ("an env grant of a loader variable",
+    contextTeam "env LD_PRELOAD(a) = \"x.so\"", "env 'LD_PRELOAD' would change"),
+  ("an env grant of OMAR's own variable",
+    contextTeam "env OMAR_WORKTREE(a) = \"/\"", "env 'OMAR_WORKTREE' would change"),
+  ("an env grant of a tmux variable",
+    contextTeam "env TMUX_PANE(a) = \"%1\"", "env 'TMUX_PANE' would change"),
+  ("an env grant of OMAR's login record",
+    contextTeam "env L(a) = vault(\"omar/login/root\")", "is OMAR's own (omar/*)"),
+  ("an env grant of the Slack token",
+    contextTeam "env S(a) = vault(\"slack/bot_token\")", "is OMAR's own (slack/*)"),
+  ("an env grant of a backend's key",
+    contextTeam "env K(a) = vault(\"backends/codex\")", "is OMAR's own (backends/*)"),
+  ("an env grant of a malformed vault name",
+    contextTeam "env K(a) = vault(\"stripe//key\")", "is not a vault entry name"),
+  ("an env grant of a vault name that climbs",
+    contextTeam "env K(a) = vault(\"../vault\")", "is not a vault entry name"),
+  ("an env grant with an unquoted vault name",
+    contextTeam "env K(a) = vault(stripe)", "write vault(\"name\")"),
+  ("an env grant without a value",
+    contextTeam "env K(a) = 3", "is a string or vault(\"name\")"),
   ("a context named like a port",
     contextTeam "context go(a)", "context 't.go' is also a port"),
   ("a context named like a state variable",
@@ -548,6 +585,56 @@ def testContexts : IO Unit := do
   | .ok _ => pure ()
   | .error message => throw (IO.userError s!"port named context: {message}")
   IO.println "context tests passed"
+
+/-- `env NAME(agents) = …` reaches the bytecode on each listed agent, the vault
+    entry by name only, and makes it version 4. A grant is the declaring
+    team's: a nested team's agents get nothing from it. -/
+def testEnv : IO Unit := do
+  let source := "team Inner[c : Codex] { input go : int output out : int
+       env ONLY_INNER(c) = \"inner\"
+       task c(go) -> out \"Do $(go)\" }
+     team T[a : Codex, b : Codex] { input go : int output out : string
+       env STRIPE_KEY(a) = vault(\"stripe/api_key\")
+       env MODE(a, b) = \"test\"
+       i = Inner()
+       task a(go) -> out \"Do $(go)\" }
+     main { t = T() }"
+  match lex source >>= parse "T" with
+  | .ok program =>
+      let env (agent : String) := (program.agents.find? (·.name == agent)).map (·.env)
+      assertEqual "a's grants" (env "t.a" == some #[
+        { name := "STRIPE_KEY", source := .vault "stripe/api_key" },
+        { name := "MODE", source := .literal "test" }]) true
+      assertEqual "b's grants" (env "t.b" == some #[{ name := "MODE", source := .literal "test" }]) true
+      -- Nested: only what its own team granted.
+      assertEqual "nested grants" (env "t.i.c" == some #[{ name := "ONLY_INNER", source := .literal "inner" }]) true
+      let model := Omar.Model.ofProgram program
+      assertEqual "model grants" model.grants.length 4
+      assertEqual "model vault grant" (model.grants.contains
+        { agent := "t.a", name := "STRIPE_KEY", source := .vault "stripe/api_key" }) true
+  | .error message => throw (IO.userError s!"env: {message}")
+  match compileSource "T" source with
+  | .ok bytecode =>
+      assertEqual "env version" (mentions bytecode "\"version\": 4") true
+      assertEqual "env field" (mentions bytecode
+        "\"env\": [{\"name\":\"STRIPE_KEY\",\"vault\":\"stripe/api_key\"},{\"name\":\"MODE\",\"value\":\"test\"}]") true
+  | .error message => throw (IO.userError s!"env bytecode: {message}")
+  -- Without a grant, nothing changes: no field, the old version.
+  match compileSource "T" (contextTeam "") with
+  | .ok bytecode =>
+      assertEqual "no env field" (mentions bytecode "\"env\"") false
+      assertEqual "no env version" (mentions bytecode "\"version\": 1") true
+  | .error message => throw (IO.userError s!"no env: {message}")
+  -- A credential-looking literal compiles, with a warning on stderr.
+  match compileSource "T" (contextTeam "env KEY(a) = \"sk_live_123\"") with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"literal credential: {message}")
+  -- A port may still be called `env`, and connect.
+  match lex "team W { input env : int output dst : int env -> dst } main { w = W() }"
+      >>= parse "W" with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"port named env: {message}")
+  IO.println "env tests passed"
 
 /-- Every type state may have has a literal to start from. -/
 def testStateLiterals : IO Unit :=
@@ -1158,6 +1245,26 @@ def testProve : IO Unit := do
     throw (IO.userError s!"a statement about a missing port was accepted: {reprStr (misspelled.problems.map (·.message))}")
   -- The mistake is reported where it is, counting from the theorem.
   assertEqual "wrong proof's line" ((verdict "wrong").map (·.problems.map (·.line) |>.contains 4)) (some true)
+  -- What OMAR injects into which agent is proved from the grants.
+  let source ← IO.FS.readFile "../tests/verification/Payments.omar"
+  let program ← match elaborateSourceWithSchemas "Payments" source #[] with
+    | .ok program => pure program
+    | .error message => throw (IO.userError message)
+  let request ← match Json.parse (← IO.FS.readFile "../tests/verification/payments-properties.json")
+      >>= fromJson? (α := Omar.Prove.Request) with
+    | .ok request => pure request
+    | .error message => throw (IO.userError message)
+  let wrong : Omar.Prove.Property := {
+    name := "reviewer_gets_the_key"
+    statement := "e.injected \"pay.reviewer\" \"STRIPE_KEY\" = some (.vault \"stripe/api_key\")"
+    proof := "by\n  sorry" }
+  let verdicts ← Omar.Prove.check (Omar.Model.render (Omar.Model.ofProgram program))
+    { request with properties := request.properties.push wrong } ".lake/prove-env-test"
+  for name in ["stripe_key_only_in_coder", "reviewer_gets_no_vault_secret"] do
+    let some v := verdicts.find? (·.name == name) | throw (IO.userError s!"no verdict for {name}")
+    if !v.proved then throw (IO.userError s!"{name} not proved: {reprStr (v.problems.map (·.message))}")
+  if (verdicts.find? (·.name == "reviewer_gets_the_key")).any (·.proved) then
+    throw (IO.userError "a grant the program does not make was proved")
 
 /-- `agent : Backend per tag`: the default, every form of the lifetime, what
     is refused, and that only a lifetime changes the bytecode. -/
@@ -1384,6 +1491,7 @@ def main : IO UInt32 := do
     testStateLiterals
     testPromptReads
     testContexts
+    testEnv
     testPromptExamples
     testShutdown
     testSetup

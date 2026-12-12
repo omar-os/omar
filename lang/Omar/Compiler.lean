@@ -315,6 +315,21 @@ structure Lifetime where
   count : Nat
   deriving Repr, BEq
 
+/-- Where an `env` variable's value comes from: a vault entry, read when the
+    run starts and never written into bytecode, or a literal the source
+    carries. -/
+inductive EnvSource where
+  | vault : String -> EnvSource
+  | literal : String -> EnvSource
+  deriving Repr, BEq
+
+/-- One variable OMAR sets in an agent's environment when it starts the
+    agent's process. -/
+structure EnvVar where
+  name : String
+  source : EnvSource
+  deriving Repr, BEq
+
 structure Agent where
   name : String
   backend : String
@@ -322,6 +337,10 @@ structure Agent where
   /-- `Claude(model = "...")`: the model its worker runs, else the CLI's own
       default. -/
   model : Option String := none
+  /-- What `env NAME(agent) = …` lines of its own team grant it, in
+      declaration order. Nothing else is granted: not by a nested team, not
+      by a sibling. -/
+  env : Array EnvVar := #[]
   /-- The instance it belongs to. Every program instantiates, so this is never
       empty by the time elaboration is done. -/
   instance_ : String := ""
@@ -826,17 +845,75 @@ private def parseActionDelay : Parser (Option Nat)
       pure (some delay, rest)
   | tokens => pure (none, tokens)
 
-/-- `a, b)`: the names a `context` lists, through the closing parenthesis. -/
-private partial def parseNames (acc : Array String) : Parser (Array String)
+/-- `a, b)`: the names a `context` or an `env` lists, through the closing
+    parenthesis. `what` is how an error names the declaration. -/
+private partial def parseNames (what : String) (acc : Array String) : Parser (Array String)
   | Token.sym ")" :: rest =>
-      if acc.isEmpty then throw "a context lists no agents; name the agents that share it"
+      if acc.isEmpty then throw s!"{what} lists no agents; name the agents that get it"
       else pure (acc, rest)
   | tokens => do
       let (name, rest) ← word tokens
       match rest with
-      | Token.sym "," :: rest => parseNames (acc.push name) rest
-      | Token.sym ")" :: _ => parseNames (acc.push name) rest
-      | _ => throw s!"expected ',' or ')' after '{name}' in a context's agents"
+      | Token.sym "," :: rest => parseNames what (acc.push name) rest
+      | Token.sym ")" :: _ => parseNames what (acc.push name) rest
+      | _ => throw s!"expected ',' or ')' after '{name}' in {what}'s agents"
+
+/-- `env NAME(a, b) = …` before it is attached to the agents it lists. -/
+structure EnvGrant where
+  name : String
+  agents : Array String
+  source : EnvSource
+  deriving Repr
+
+/-- An environment variable name, as POSIX shells take one. -/
+def validEnvName (name : String) : Bool :=
+  match name.toList with
+  | first :: rest => (first.isAlpha || first == '_') && rest.all (fun c => c.isAlphanum || c == '_')
+  | [] => false
+
+/-- Names a grant may not set, because they steer the agent's process rather
+    than hand it data. Mirrored by `topology::ENV_DENIED` in the runtime.
+    Exact names: where binaries and libraries are found (`PATH`), who and
+    where the process is, which is where CLIs keep their logins (`HOME`,
+    `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`), the pane's terminal (`TERM`),
+    the instance's temp directory OMAR sets (`TMPDIR`), code a shell runs or
+    behaviour it changes at start (`IFS`, `ENV`, `BASH_ENV`, `CDPATH`,
+    `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`), code every Node CLI
+    loads, Claude's and Codex's included (`NODE_OPTIONS`, `NODE_PATH`), and
+    the operator's SSH agent (`SSH_AUTH_SOCK`). -/
+def envDeniedNames : Array String := #[
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "TMPDIR",
+  "IFS", "ENV", "BASH_ENV", "CDPATH", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4",
+  "NODE_OPTIONS", "NODE_PATH", "SSH_AUTH_SOCK"]
+
+/-- Prefixes likewise: the dynamic loaders (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`
+    and the rest), OMAR's own variables (`OMAR_WORKTREE`, its attempt marker),
+    tmux's (`TMUX`, `TMUX_PANE`), exported shell functions (`BASH_FUNC_`), and
+    where CLIs find their config and login files (`XDG_`). -/
+def envDeniedPrefixes : Array String := #["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"]
+
+def envDenied (name : String) : Bool :=
+  envDeniedNames.contains name || envDeniedPrefixes.any fun p => name.startsWith p
+
+/-- A vault entry's name as the vault takes it (`vault::check_name`): path-like
+    segments of letters, digits, `.`, `_` and `-`, at most 128 bytes. -/
+def validVaultId (id : String) : Bool :=
+  !id.isEmpty && id.utf8ByteSize ≤ 128 && (id.splitOn "/").all fun segment =>
+    !segment.isEmpty && segment != "." && segment != ".." &&
+      segment.all fun c => (c.isAlphanum && c.toNat < 128) || c == '.' || c == '_' || c == '-'
+
+/-- Vault entries that are OMAR's, never a program's to hand out: its own
+    records (`omar/`, the browser logins), the messaging tokens (`slack/`),
+    and backend API keys (`backends/`), which each agent gets only for its
+    own backend, implicitly. -/
+def vaultReserved : Array String := #["omar/", "slack/", "backends/"]
+
+/-- Prefixes of well-known credentials. A literal starting with one is most
+    likely a secret written into the source, where anyone who reads the
+    program sees it. -/
+def credentialPrefixes : Array String := #[
+  "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "ghp_", "gho_", "ghs_", "github_pat_",
+  "xoxb-", "xoxp-", "xoxa-", "AKIA"]
 
 private partial def parseDeclarations
     (aliases : Array (String × String))
@@ -847,34 +924,34 @@ private partial def parseDeclarations
     (reactions : Array Reaction)
     (instances : Array Instance)
     (states : Array StateVar)
-    (setup : Option String) (tokens : List Token) :
+    (setup : Option String) (envs : Array EnvGrant) (tokens : List Token) :
       Except String
         (Array Port × Array Timer × Array Connection × Array Reaction × Array Instance ×
-          Array StateVar × Option String × List Token) := do
+          Array StateVar × Option String × Array EnvGrant × List Token) := do
   let (title, description, tokens) := match tokens with
     | Token.annotation title description :: rest => (title, description, rest)
     | _ => (none, none, tokens)
   match tokens with
   | Token.sym "}" :: rest =>
-      pure (ports, timers, connections, reactions, instances, states, setup, rest)
+      pure (ports, timers, connections, reactions, instances, states, setup, envs, rest)
   -- `a = A();` ends with an optional semicolon; it separates declarations and
   -- means nothing else.
   | Token.sym ";" :: rest =>
-      parseDeclarations aliases reactionIndex ports timers connections reactions instances states setup rest
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states setup envs rest
   | Token.word "input" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .input, type, declared := declaredName type spelled })
-        timers connections reactions instances states setup rest
+        timers connections reactions instances states setup envs rest
   | Token.word "output" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .output, type, declared := declaredName type spelled })
-        timers connections reactions instances states setup rest
+        timers connections reactions instances states setup envs rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
@@ -883,9 +960,9 @@ private partial def parseDeclarations
           let ((type, spelled), tail) ← parseType aliases tail
           parseDeclarations aliases reactionIndex
             (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled })
-            timers connections reactions instances states setup tail
+            timers connections reactions instances states setup envs tail
       | _ =>
-          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states setup rest
+          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states setup envs rest
   | Token.word "timer" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -893,7 +970,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "," rest
       let (period, rest) ← delayValue rest
       let (_, rest) ← expectSym ")" rest
-      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states setup rest
+      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states setup envs rest
   -- `state round : int = 0`: a value a code body keeps between invocations.
   | Token.word "state" :: rest => do
       let (name, rest) ← word rest
@@ -902,14 +979,14 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "=" rest
       let (initial, rest) ← literal rest
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
-        (states.push { name, type, initial }) setup rest
+        (states.push { name, type, initial }) setup envs rest
   -- `setup {=bash ... =}`: run once in each instance's workspace before its
   -- agents launch. One per team, and a script that says nothing is a mistake.
   | Token.word "setup" :: Token.shell script :: rest => do
       if setup.isSome then throw "team declares more than one setup; combine the scripts in one"
       if script.trimAscii.isEmpty then throw "setup script is empty"
       parseDeclarations aliases reactionIndex ports timers connections reactions instances states
-        (some script) rest
+        (some script) envs rest
   | Token.word "setup" :: Token.code _ :: _ =>
       throw "a setup runs bash: write `setup {=bash ... =}`"
   | Token.word "setup" :: Token.text _ :: _ =>
@@ -918,19 +995,35 @@ private partial def parseDeclarations
   -- handed before they run and asked to update after. Matched with the name
   -- and `(` after it, so a port named `context` still connects.
   | Token.word "context" :: Token.word name :: Token.sym "(" :: rest => do
-      let (agents, rest) ← parseNames #[] rest
+      let (agents, rest) ← parseNames "a context" #[] rest
       let (directive, rest) := match rest with
         | Token.text text :: tail => (some text, tail)
         | _ => (none, rest)
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
         (states.push { name, type := "string", initial := .str "", sharedBy := agents, directive })
-        setup rest
+        setup envs rest
+  -- `env STRIPE_KEY(coder) = vault("stripe/api_key")` or `= "literal"`: a
+  -- variable OMAR sets in the listed agents' environment when it starts them.
+  -- Matched with the name and `(` after it, so a port named `env` still
+  -- connects.
+  | Token.word "env" :: Token.word name :: Token.sym "(" :: rest => do
+      let (agents, rest) ← parseNames s!"env '{name}'" #[] rest
+      let (_, rest) ← expectSym "=" rest
+      let (source, rest) ← match rest with
+        | Token.word "vault" :: Token.sym "(" :: Token.text id :: Token.sym ")" :: tail =>
+            pure (EnvSource.vault id, tail)
+        | Token.word "vault" :: _ =>
+            throw s!"env '{name}': write vault(\"name\"), the vault entry's name as a string"
+        | Token.text value :: tail => pure (EnvSource.literal value, tail)
+        | _ => throw s!"env '{name}' is a string or vault(\"name\")"
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states
+        setup (envs.push { name, agents, source }) rest
   | Token.word name :: Token.sym "=" :: rest => do
       let (team, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
       let (args, rest) ← parseArgs #[] rest
       parseDeclarations aliases reactionIndex ports timers connections reactions
-        (instances.push { name, team, args }) states setup rest
+        (instances.push { name, team, args }) states setup envs rest
   | Token.word "task" :: rest => do
       let (agent, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -949,7 +1042,7 @@ private partial def parseDeclarations
         id := s!"reaction.{reactionIndex}"
         agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup envs rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
   | Token.word "reaction" :: rest => do
       let (_, rest) ← expectSym "(" rest
@@ -972,7 +1065,7 @@ private partial def parseDeclarations
         agent := "", triggers, effects, contract, prompt := "", body := some body, within,
         handler, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup envs rest
   | Token.word first :: rest => do
       -- An endpoint is either a port of this team or `instance.port` of one it
       -- instantiated. Both are one name once the instance path is prepended,
@@ -988,9 +1081,52 @@ private partial def parseDeclarations
             let (value, tail) ← delayValue tail
             pure (some value, tail)
         | _ => pure (none, rest)
-      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup rest
+      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup envs rest
   | token :: _ => throw s!"unexpected token in team body: {reprStr token}"
   | [] => throw "unterminated team body"
+
+/-- Check a team's `env` lines and give each listed agent its variables. Only
+    this team's agents can be listed, so a grant never reaches a nested or a
+    sibling team. -/
+private def grantEnv (team : String) (agents : Array Agent) (envs : Array EnvGrant) :
+    Except String (Array Agent) := do
+  for grant in envs do
+    let what := s!"env '{grant.name}'"
+    if !validEnvName grant.name then
+      throw s!"{what} is not an environment variable name: use letters, digits and '_', \
+        not starting with a digit"
+    if envDenied grant.name then
+      throw s!"{what} would change how the agent's process runs, not hand it data; \
+        OMAR does not let a program set it (nor {", ".intercalate envDeniedNames.toList}, \
+        or names starting {", ".intercalate envDeniedPrefixes.toList})"
+    for agent in grant.agents do
+      match agents.find? (·.name == agent) with
+      | none => throw s!"{what} lists '{agent}', which is not an agent of team '{team}'"
+      -- Answered from Mission Control's panel: no process to set it in.
+      | some found =>
+          if found.backend.toLower == "web" then
+            throw s!"{what} lists '{agent}', a Web agent; it has no process to set it in"
+    if grant.agents.toList.eraseDups.length != grant.agents.size then
+      throw s!"{what} lists an agent twice"
+    match grant.source with
+    | .vault id =>
+        if !validVaultId id then
+          throw s!"{what}: vault(\"{id}\") is not a vault entry name: use letters, digits, \
+            '.', '_' and '-', in segments split by '/'"
+        if let some reserved := vaultReserved.find? fun p => id.startsWith p then
+          throw s!"{what}: vault(\"{id}\") is OMAR's own ({reserved}*), not a program's to grant"
+    | .literal value =>
+        if let some known := credentialPrefixes.find? fun p => value.trimAscii.toString.startsWith p then
+          dbg_trace s!"warning: {what} is a literal that looks like a credential ({known}…); \
+            anyone who reads the program sees it. Keep it in the vault instead: \
+            omar secret set NAME, then env {grant.name}(…) = vault(\"NAME\")"
+          pure ()
+  agents.mapM fun agent => do
+    let mine := envs.filter (·.agents.contains agent.name)
+    let names := mine.map (·.name)
+    if let some twice := names.find? (fun n => (names.filter (· == n)).size > 1) then
+      throw s!"env '{twice}' is granted to '{agent.name}' twice; an agent gets one value per name"
+    pure { agent with env := mine.map fun grant => { name := grant.name, source := grant.source } }
 
 private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := fun tokens => do
   let (_, tokens) ← expectWord "team" tokens
@@ -1010,8 +1146,9 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
         pure (agents, rest)
     | _ => pure (#[], tokens)
   let (_, tokens) ← expectSym "{" tokens
-  let (ports, timers, connections, reactions, instances, states, setup, tokens) ←
-    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] none tokens
+  let (ports, timers, connections, reactions, instances, states, setup, envs, tokens) ←
+    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] none #[] tokens
+  let agents ← grantEnv name agents envs
   -- `shutdown` is the runtime's, so a team cannot declare something by that
   -- name, and reacting to it is what declares it.
   for var in states do
@@ -1477,7 +1614,13 @@ def instructionTexts (program : Program) : Array String :=
       | none => [])
       ++ (match agent.model with
         | some model => [("model", toJson model)]
-        | none => []))
+        | none => [])
+      -- The vault entry's name, never its value: bytecode is a cache of the
+      -- source, and the source holds no secret.
+      ++ (if agent.env.isEmpty then [] else [("env", Json.arr (agent.env.map fun var =>
+        Json.mkObj ([("name", toJson var.name)] ++ match var.source with
+          | .vault id => [("vault", toJson id)]
+          | .literal value => [("value", toJson value)])))]))
   let ports := program.ports.map fun port =>
     let fields := [
       ("instance", toJson port.instance_),
@@ -1551,9 +1694,12 @@ def instructionTexts (program : Program) : Array String :=
     with one is refused by a runtime that would otherwise drop the `lifetime`
     it does not know and keep the conversation the program said to throw
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
-    dropped one would fail or skip a tag the program said to handle. -/
+    dropped one would fail or skip a tag the program said to handle. Version 4
+    adds agents' `env`: a runtime that dropped it would start agents without
+    what the program grants them. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.reactions.any (·.handler.isSome) then 3
+  if program.agents.any (!·.env.isEmpty) then 4
+  else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
 private def renderBytecode (version : Nat) (team : String) (instructions : Array String) : String :=

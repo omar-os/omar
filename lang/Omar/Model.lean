@@ -78,6 +78,11 @@ def ofProgram (program : Omar.Program) : Topology where
   reactions := program.reactions.toList.map fun r =>
     { id := r.id, owner := r.instance_, agent := r.agent, triggers := r.triggers.toList
       contract := contract r.contract }
+  grants := program.agents.toList.flatMap fun a => a.env.toList.map fun v =>
+    { agent := a.name, name := v.name
+      source := match v.source with
+        | .vault id => .vault id
+        | .literal value => .literal value }
 
 /-! ## Printing the model as Lean source -/
 
@@ -106,6 +111,10 @@ private def clauseText (c : Clause) : String :=
   s!"\{ alternatives := [{String.intercalate ", " (c.alternatives.map effect)}], \
     optional := {c.optional} }"
 
+private def source : Source → String
+  | .vault id => s!".vault {str id}"
+  | .literal value => s!".literal {str value}"
+
 /-- The model as a Lean definition named `topology`. -/
 def render (t : Topology) : String :=
   let instances := t.instances.map fun i =>
@@ -124,6 +133,8 @@ def render (t : Topology) : String :=
     s!"\{ id := {str r.id}, owner := {str r.owner}, agent := {str r.agent},\n      \
       triggers := [{String.intercalate ", " (r.triggers.map str)}],\n      \
       contract := [{String.intercalate ", " (r.contract.map clauseText)}] }"
+  let grants := t.grants.map fun g =>
+    s!"\{ agent := {str g.agent}, name := {str g.name}, source := {source g.source} }"
   s!"/-- `{t.name}` as `omarc` compiled it: the structure the semantics speaks of,
     without prompts or code bodies. -/
 def topology : Omar.Reactor.Topology where
@@ -134,6 +145,7 @@ def topology : Omar.Reactor.Topology where
   timers := {list timers}
   connections := {list connections}
   reactions := {list reactions}
+  grants := {list grants}
 "
 
 end Omar.Model
