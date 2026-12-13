@@ -10,8 +10,9 @@ import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
+import "./trace-workspace.css";
 import { TraceExplorer } from "./trace-explorer";
-import { firingComponents } from "./lib/run-trace";
+import { firingComponents, type TraceSpan, tagLabel as firingTag } from "./lib/run-trace";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
@@ -235,8 +236,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const traceMode = workspaceView === "traces";
   /** Topology and trace side by side, the trace's picked event lit on the diagram. */
   const splitMode = workspaceView === "split";
+  const [legend, setLegend] = useState(false);
+  const [nodePick, pickNode] = useState<{ id: string; revision: number } | null>(null);
   function changeView(view: "traces" | "split" | "topology") {
     setWorkspaceView(view);
+    setInspected(null);
+    setTraceReaction(null);
+    setFiring(undefined);
+    pickNode(null);
     const url = new URL(window.location.href);
     if (view !== "topology") {
       url.searchParams.set("view", view);
@@ -412,11 +419,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   }, [steps, stepIndex, snapshot]);
   /** The trace's picked event, beside the diagram: the reaction that fired and what triggered it. */
   const [traceReaction, setTraceReaction] = useState<string | null>(null);
+  const [firing, setFiring] = useState<TraceSpan>();
+  const focusFiring = useCallback((reaction: string | null, event?: TraceSpan) => {
+    setTraceReaction(reaction);
+    setFiring(event);
+  }, []);
   const traceHighlight = useMemo(() => {
     if (!splitMode || !traceReaction || !snapshot) return undefined;
-    const lit = firingComponents(snapshot, traceReaction);
+    const lit = firingComponents(snapshot, traceReaction, firing);
     return lit.size ? lit : undefined;
-  }, [splitMode, traceReaction, snapshot]);
+  }, [splitMode, traceReaction, snapshot, firing]);
   const properties = useMemo(() => design?.properties ?? [], [design]);
   const property = propertyPick && propertyPick.design === design ? propertyPick.name : null;
   const setProperty = (name: string | null) =>
@@ -1754,10 +1766,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     requestAnimationFrame(() => composerRef.current?.focus());
   }
 
-  const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? setTraceReaction : undefined}/>;
+  const traceExplorer = <TraceExplorer nodePick={nodePick} key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? focusFiring : undefined}/>;
 
   return (
-    <main className="studio-shell">
+    <main className={"studio-shell" + (splitMode ? " trace-workspace" : "") + (legend ? " legend-open" : "")}>
       <div className="visually-hidden" aria-live="polite">
         <span className={`daemon ${daemon.state}`} aria-label="Runtime mode">
           {isDemo ? "demo topology" : historyUrl}{daemon.state === "offline" ? " · unreachable" : ""}
@@ -2051,6 +2063,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             <button type="button" aria-pressed={splitMode} onClick={() => changeView("split")}><WorkflowIcon name="columns" size={15}/> Side by side</button>
           </div>
           {traceMode ? traceExplorer : <div className={splitMode ? "workspace-split" : "workspace-single"}><div className="workspace-topology">{snapshot ? <>
+          {splitMode && !failure && !timelineOpen && <div className={canConfirm ? "map-title with-actions" : "map-title"}><WorkflowIcon name="workflow" size={17}/><strong>Workflow</strong>
+            <span>{snapshot.reactions.length} steps</span>
+            <button type="button" aria-expanded={legend} onClick={() => setLegend(!legend)}>Legend <WorkflowIcon name="chevron" size={12}/></button>
+          </div>}
           <div className="diagram-heading">
             <div>
               {/* The panel draws a proposal before a run and the run after it,
@@ -2105,13 +2121,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           </div> : null}
           <div className="topology-body">
           <DiagramCanvas
+            compactLabels={splitMode}
             snapshot={snapshot}
             selection={selection}
-            onToggleComponent={toggleComponent}
-            onInspectComponent={(component) => setInspected((current) => current === component ? null : component)}
+            onToggleComponent={splitMode ? component => {
+              if (!snapshot.reactions.some(r => r.id === "reaction::" + component)) toggleComponent(component);
+            } : toggleComponent}
+            onInspectComponent={(component) => {
+              if (splitMode && snapshot.reactions.some(r => r.id === "reaction::" + component)) {
+                pickNode(previous => ({ id: component, revision: (previous?.revision ?? 0) + 1 }));
+                setInspected(null);
+              } else setInspected(current => current === component ? null : component);
+            }}
             // Agents outlive the run that spawned them, so a finished run can
             // still be opened; before a run there is nothing behind the node.
-            highlight={traceHighlight ?? (timelineOpen ? highlighted : undefined)}
+            highlight={traceHighlight ?? (!splitMode && timelineOpen ? highlighted : undefined)}
             focus={shownTab === "properties" ? propertyFocus : undefined}
             onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
             // A web agent has no pane; double-clicking it opens the panel it is
@@ -2120,6 +2144,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
           {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep} /> : null}
           </div>
+          {splitMode && !runControls && !timelineOpen && <div className="map-caption">
+            {traceReaction ? <><span className="split-pip"/><strong>{snapshot.reactions.find(r=>r.id==="reaction::"+traceReaction)?.title ?? traceReaction}</strong><span>{firing ? "Tag "+firingTag(firing.tag) : "Selected in trace"}</span></> :
+              <>Select a step on the diagram to find its events.</>}
+          </div>}
           {timelineOpen ? (
             <Timeline
               steps={steps}

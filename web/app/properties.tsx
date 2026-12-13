@@ -5,7 +5,7 @@ import { tokenizeLean } from "./lib/lean-syntax";
 import type { PropertyVerdict } from "./lib/protocol";
 
 /** A theorem as Lean source, numbered, with the lines Lean objected to marked. */
-function LeanCode({ source, problems }: { source: string; problems: Set<number> }) {
+export function LeanCode({ source, problems }: { source: string; problems: Set<number> }) {
   const lines = useMemo(() => {
     // Tokenized whole, then split, so a comment spanning lines stays one.
     const rows: { kind: string; text: string }[][] = [[]];
