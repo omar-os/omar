@@ -12,7 +12,33 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 const PAGE: usize = 200;
 const CAPPED: &[u8] = b"{\"truncated\":true}\n";
 
+/// The checked claims belong to this run's compiled program. Keep them
+/// outside the bounded event log so a long theorem cannot evict events.
+pub fn save_properties(
+    path: &Path,
+    program: &crate::topology::Bytecode,
+    verdicts: &[crate::properties::PropertyVerdict],
+) -> Result<()> {
+    let checks: Vec<_> = verdicts
+        .iter()
+        .map(|v| {
+            json!({
+                "name": v.name, "description": v.description, "proved": v.proved,
+                "mentions": v.mentions, "theorem": v.theorem,
+            })
+        })
+        .collect();
+    crate::topology::write_json_atomic(
+        &path.with_extension("proofs.json"),
+        &json!({
+            "program": crate::checkpoint::sha256(&serde_json::to_vec(program)?),
+            "properties": checks,
+        }),
+    )
+}
+
 pub struct Journal {
+    checked_program: Option<String>,
     file: File,
     size: u64,
     pub(crate) segment: String,
@@ -43,6 +69,7 @@ impl Journal {
             };
         }
         Ok(Self {
+            checked_program: None,
             file,
             size,
             segment: uuid::Uuid::new_v4().to_string(),
@@ -50,16 +77,29 @@ impl Journal {
         })
     }
 
+    // A resumed segment can run different bytecode after a mutation.
+    pub fn bind_program(&mut self, path: &Path, program: &crate::topology::Bytecode) -> Result<()> {
+        if path.with_extension("proofs.json").is_file() {
+            self.checked_program = Some(crate::checkpoint::sha256(&serde_json::to_vec(program)?));
+        }
+        Ok(())
+    }
+
     pub fn record(&mut self, event: &crate::diagram::DiagramEvent) -> Result<()> {
         if self.size >= LIMIT {
             return Ok(());
         }
         // A run's vault values are kept as `[secret NAME]`.
-        let mut line = crate::redact::bytes(&serde_json::to_vec(&json!({
+        let mut row = json!({
             "segment": self.segment, "elapsed_us": self.origin.elapsed().as_micros() as u64,
             "event": event,
-        }))?)
-        .into_owned();
+        });
+        if matches!(event.kind, crate::diagram::DiagramEventKind::RunStarted) {
+            if let Some(hash) = &self.checked_program {
+                row["program"] = json!(hash);
+            }
+        }
+        let mut line = crate::redact::bytes(&serde_json::to_vec(&row)?).into_owned();
         line.push(b'\n');
         if self.size + line.len() as u64 >= LIMIT {
             // Persist a marker: the reader can distinguish a capped trace from a quiet run.
@@ -168,6 +208,25 @@ pub fn read(path: &Path, suffix: &str, failed: bool) -> (u16, Value) {
     };
     match page(path, cursor) {
         Ok(mut page) => {
+            let starts = page["rows"].as_array().expect("trace page rows");
+            if starts.iter().any(|row| row["program"].is_string()) {
+                if let Some(proofs) = std::fs::read(path.with_extension("proofs.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                {
+                    let segments: Vec<_> = starts
+                        .iter()
+                        .filter(|row| {
+                            row["program"].is_string() && row["program"] == proofs["program"]
+                        })
+                        .map(|row| &row["segment"])
+                        .collect();
+                    if !segments.is_empty() {
+                        page["verification"] =
+                            json!({"segments": segments, "properties": proofs["properties"]});
+                    }
+                }
+            }
             if failed {
                 for row in page["rows"].as_array_mut().expect("trace page rows") {
                     if failed_receipt(&directory, row) {
@@ -342,6 +401,52 @@ pub fn details(root: &Path, invocation: u64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proofs_follow_the_checked_program_across_resumes_only() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run.jsonl");
+        let program = crate::topology::Bytecode {
+            version: 1,
+            team: "Review".into(),
+            instructions: vec![],
+        };
+        let property = serde_json::from_value(json!({
+            "name": "needs_review", "proved": true, "source": "whole file",
+            "theorem": "theorem needs_review", "mentions": ["flow.reaction.2"]
+        }))
+        .unwrap();
+        let record = |code: &crate::topology::Bytecode| {
+            let mut journal = Journal::open(&path).unwrap();
+            journal.bind_program(&path, code).unwrap();
+            journal
+                .record(&crate::diagram::DiagramEvent {
+                    protocol_version: 1,
+                    sequence: 1,
+                    team: code.team.clone(),
+                    tag: None,
+                    kind: crate::diagram::DiagramEventKind::RunStarted,
+                    payload: json!({}),
+                })
+                .unwrap();
+            journal.segment
+        };
+        record(&program);
+        assert!(read(&path, "0", false).1.get("verification").is_none());
+        save_properties(&path, &program, &[property]).unwrap();
+        let checked = record(&program);
+        let resumed = record(&program);
+        record(&crate::topology::Bytecode {
+            team: "Changed".into(),
+            ..program
+        });
+        let page = read(&path, "0", false).1;
+        let checks = &page["verification"];
+        assert_eq!(checks["segments"], json!([checked, resumed]));
+        assert_eq!(checks["properties"][0]["proved"], true);
+        assert!(checks["properties"][0].get("source").is_none());
+    }
+
     #[test]
     fn invocation_evidence_is_scoped_and_keeps_provider_fields_optional() {
         let root = tempfile::tempdir().unwrap();

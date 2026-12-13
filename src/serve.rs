@@ -445,6 +445,8 @@ struct Context_ {
     /// whose program has no `Web` agent, which is what makes the panel routes
     /// 404 rather than offer an empty panel.
     panels: Panels,
+    // Only operator rechecks can supersede the proposal's original Lean verdicts.
+    last_check: Mutex<Option<CheckedProgram>>,
     /// Mutations waiting for their run to pause: the new program, compiled,
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
@@ -975,6 +977,7 @@ impl Serve {
             sandbox: config.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            last_check: Mutex::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -3215,6 +3218,7 @@ impl Workspaces {
             sandbox: self.settings.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            last_check: Mutex::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -3957,6 +3961,8 @@ fn agent_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     ) {
         return (500, json!({"error": format!("{error:#}")}));
     }
+    // A new proposal starts a fresh set of properties, even on identical sources.
+    *context.last_check.lock().expect("property check poisoned") = None;
     recovery::kick(context);
     (202, json!({"status": "proposed"}))
 }
@@ -3979,6 +3985,12 @@ fn prove_properties(
     staged.finish(outcome)
 }
 
+struct CheckedProgram {
+    program: String,
+    files: BTreeMap<String, String>,
+    verdicts: Vec<crate::properties::PropertyVerdict>,
+}
+
 /// Check properties without proposing anything: how the assistant works a
 /// proof out, and how the operator re-checks after editing the program.
 fn check_properties(context: &Arc<Context_>, body: &[u8], agent: bool) -> (u16, Value) {
@@ -3995,7 +4007,17 @@ fn check_properties(context: &Arc<Context_>, body: &[u8], agent: bool) -> (u16, 
         &request.lemmas,
         &request.properties,
     ) {
-        Ok(verdicts) => (200, json!({"verdicts": verdicts})),
+        Ok(verdicts) => {
+            if !agent {
+                *context.last_check.lock().expect("property check poisoned") =
+                    Some(CheckedProgram {
+                        program: request.program,
+                        files: request.files,
+                        verdicts: verdicts.clone(),
+                    });
+            }
+            (200, json!({"verdicts": verdicts}))
+        }
         Err(error) => (400, json!({"error": error})),
     }
 }
@@ -4284,18 +4306,17 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 
     // Only a submitted design is published to messaging: catalog runs and
     // unapproved drafts must not create or replace builder entries.
-    {
+    let proposed = {
         let mut history = context.history.lock().expect("history poisoned");
         let proposed = history
             .conversation(&context.conversation_id)
             .messages
             .iter()
-            .any(|m| {
-                m.design
-                    .as_ref()
-                    .is_some_and(|d| d.program == request.program && d.files == request.files)
-            });
-        if proposed {
+            .rev()
+            .filter_map(|m| m.design.as_ref())
+            .find(|d| d.program == request.program && d.files == request.files)
+            .map(|d| d.properties.clone());
+        if proposed.is_some() {
             let bundle = match serde_json::to_value(&request) {
                 Ok(bundle) => bundle,
                 Err(error) => return (500, json!({"error":error.to_string()})),
@@ -4308,6 +4329,24 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                     json!({"error":format!("could not save approved workflow: {error}")}),
                 );
             }
+        }
+        proposed
+    };
+    // A draft can contain edits or client-supplied verdicts. Only capture a
+    // server check for these exact sources, before the run can be mutated.
+    let checked = context
+        .last_check
+        .lock()
+        .expect("property check poisoned")
+        .as_ref()
+        .filter(|c| c.program == request.program && c.files == request.files)
+        .map(|c| c.verdicts.clone())
+        .or(proposed);
+    if let Some(verdicts) = checked.filter(|v| !v.is_empty()) {
+        if let Err(error) =
+            crate::trace::save_properties(&trace_path(context, &run_id), &bytecode, &verdicts)
+        {
+            eprintln!("Could not record formal properties: {error:#}");
         }
     }
 
@@ -5056,13 +5095,26 @@ fn list_checkpoints(context: &Arc<Context_>, id: &str) -> (u16, Value) {
 /// the editor draws for a draft, available to a client that reloaded or
 /// never saw the draft.
 fn run_timeline(context: &Arc<Context_>, id: &str) -> (u16, Value) {
-    let present: std::collections::BTreeSet<String> = {
-        let runs = context.runs.lock().expect("serve runs poisoned");
-        match runs.get(id) {
-            Some(record) => record.present.iter().cloned().collect(),
-            None => return (404, json!({"error": "unknown run"})),
-        }
+    // A recorded run can outlive the control plane. Use its stored admission
+    // inputs without making the archived run controllable again.
+    let present = context
+        .runs
+        .lock()
+        .expect("serve runs poisoned")
+        .get(id)
+        .map(|record| record.present.clone())
+        .or_else(|| {
+            if Uuid::parse_str(id).is_err() || !trace_path(context, id).is_file() {
+                return None;
+            }
+            let bytes = fs::read(run_record_path(context, id)).ok()?;
+            let record: RunRecord = serde_json::from_slice(&bytes).ok()?;
+            (record.run_id == id).then_some(record.present)
+        });
+    let Some(present) = present else {
+        return (404, json!({"error": "unknown run"}));
     };
+    let present = present.into_iter().collect();
     let staged = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
         .join("serve")
         .join(id)
@@ -5082,7 +5134,17 @@ fn run_timeline(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     match topology::verify(&bytecode) {
         Ok(state) => {
             let (steps, truncated) = topology::timeline(&state, &present, MAX_TIMELINE_STEPS);
-            (200, json!({"steps": steps, "truncated": truncated}))
+            // Titles and triggers must come from this program, even when
+            // the operator is already editing another version.
+            let reactions: BTreeMap<_, _> = state
+                .reactions
+                .iter()
+                .map(|(id, r)| (id, json!({"title": r.title, "triggers": r.triggers})))
+                .collect();
+            (
+                200,
+                json!({"steps": steps, "truncated": truncated, "reactions": reactions}),
+            )
         }
         Err(error) => (409, json!({"error": format!("{error:#}")})),
     }
@@ -6710,6 +6772,9 @@ mod tests {
             .lock()
             .unwrap()
             .insert(other.run_id.clone(), other);
+        // The archived record is found, even though no program is staged.
+        assert_eq!(run_timeline(context, &archived.run_id).0, 409);
+        assert_eq!(run_timeline(context, "../invalid").0, 404);
         let history = trace_runs(context);
         assert_eq!(history.len(), 2);
         assert!(history.iter().any(|r| r.run_id == archived.run_id));

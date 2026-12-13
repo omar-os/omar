@@ -5133,7 +5133,7 @@ fn launch(
         .map(|address| DiagramServer::start(&state, address))
         .transpose()?;
     if let (Some(server), Some(path)) = (&mut diagram_server, &config.trace_path) {
-        if let Err(error) = server.record_trace(path) {
+        if let Err(error) = server.record_trace(path, bytecode) {
             eprintln!("Could not start run trace: {error:#}");
         }
     }

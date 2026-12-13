@@ -13,6 +13,7 @@ type IconName =
   | "layers"
   | "plus"
   | "search"
+  | "shield"
   | "send"
   | "sparkles"
   | "workflow"
@@ -22,6 +23,7 @@ type IconName =
 
 export function WorkflowIcon({ name, size = 18 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
+    shield: <path d="M12 2 3.5 5.5V11c0 5 3.5 8.5 8.5 11 5-2.5 8.5-6 8.5-11V5.5L12 2Zm-4 9 3 3 5-5" />,
     arrow: <><path d="m5 12 14 0M14 7l5 5-5 5" /></>,
     bolt: <path d="m13 2-8 11h7l-1 9 8-12h-7l1-8Z" />,
     chevron: <path d="m9 18 6-6-6-6" />,

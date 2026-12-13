@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSpans, extendFutureLimit, firingComponents, futureEvents, stepSelection, tagLabel } from "../app/lib/run-trace.ts";
+import { buildSpans, forecastSteps, replayPoints, guaranteesFor, extendFutureLimit, firingComponents, futureEvents, stepSelection, tagLabel } from "../app/lib/run-trace.ts";
 
 test("interleaved invocations at one tag and resumed IDs retain their own values", () => {
   const row = (segment, id, kind, payload = {}) => ({
@@ -72,6 +72,13 @@ test("a recorded event lights its reaction, its triggers and the trigger edges",
   };
   assert.deepEqual([...firingComponents(graph, "flow.respond")].sort(),
     ["port::flow.request", "reaction::flow.respond", "t1", "t2", "timer::flow.beat"]);
+  // A selected firing highlights its actual input and written branch.
+  const firing = {
+    start: { event: { payload: { inputs: { "flow.request": 0 } } } },
+    end: { event: { payload: { writes: { "flow.out": false } } } },
+  };
+  assert.deepEqual([...firingComponents(graph, "flow.respond", firing)].sort(),
+    ["e1", "port::flow.out", "port::flow.request", "reaction::flow.respond", "t2"]);
   // The trace's prefixed name is the same reaction.
   assert.ok(firingComponents(graph, "reaction::flow.other").has("t3"));
   // An id that carries the instance the runtime's name does not.
@@ -90,4 +97,51 @@ test("arrow traversal steps through displayed events and holds at the ends", () 
   assert.equal(stepSelection(keys, "x", 1), "a");
   assert.equal(stepSelection(keys, "x", -1), "c");
   assert.equal(stepSelection([], "x", 1), "x");
+});
+
+test("guarantees follow checked segments and named reactions, with port-only rules on observed ports", () => {
+  const span = { segment: "original", reaction: "flow.reaction.2",
+    start: { event: { payload: { inputs: { "flow.critique": "ok" } } } },
+    end: { event: { payload: { writes: { "flow.result": "done" } } } } };
+  const checks = { segments: ["original"], properties: [
+    { proved: true, mentions: ["flow.reaction.2"] },
+    { proved: true, mentions: ["flow.result"] },
+    { proved: true, mentions: ["flow.critique"] },
+    { proved: true, mentions: ["flow.reaction.1", "flow.critique"] },
+    { proved: true, mentions: [] },
+    { proved: false, mentions: ["flow.reaction.2"] },
+  ] };
+  assert.deepEqual(guaranteesFor(span, checks), checks.properties.slice(0, 3));
+  assert.deepEqual(guaranteesFor({ ...span, segment: "mutated" }, checks), []);
+  assert.deepEqual(guaranteesFor(span), []);
+});
+
+test("look ahead uses only the queue known before a tag and merges matching projections", () => {
+  const plan = [
+    { ...at(0), reactions: ["flow.draft"] },
+    { ...at(0, 1), reactions: ["flow.review", "flow.log"] },
+    { ...at(0, 2), reactions: ["flow.review"] },
+  ];
+  const rows = [
+    queue({tag: at(0), events: [{name: "request", reactions: ["reaction::flow.draft"]}]}),
+    ev("tag_advanced", at(0)), ev("reaction_started", at(0)),
+    queue({tag: at(0, 1), events: ["plan","policy"].map(name => ({name, reactions: ["reaction::flow.review"]}))}),
+    ev("tag_advanced", at(0, 1)), ev("reaction_started", at(0, 1)), ev("run_completed", null),
+  ];
+  const points = replayPoints(rows);
+  assert.deepEqual(points.map(p => p.offset), [1, 4]);
+  const start = forecastSteps(rows.slice(0, points[0].offset), plan, 10);
+  assert.deepEqual(start.map(s => s.source), ["queue","workflow","workflow","workflow"]);
+  const next = forecastSteps(rows.slice(0, points[1].offset), plan, 10);
+  assert.deepEqual(next.map(s => s.reaction), ["flow.review","flow.log","flow.review"]);
+  assert.deepEqual(next[0].triggers, ["plan","policy"]);
+  assert.deepEqual(next[2].triggers, []);
+});
+
+test("a resumed segment never inherits an earlier timer or logical clock", () => {
+  const rows = [queue(tick(5)), ev("tag_advanced", at(100)), {...ev("run_started", null), segment:"b"}];
+  assert.deepEqual(futureEvents(rows, 10), []);
+  assert.deepEqual(replayPoints(rows), []);
+  assert.deepEqual(futureEvents([queue(tick(5)), ev("run_hard_stopped", null)], 10), []);
+  assert.deepEqual(forecastSteps([queue(tick(5))], [], 3).map(s=>s.source), ["queue","timer","timer"]);
 });

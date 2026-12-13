@@ -591,11 +591,17 @@ export async function fetchRunSnapshot(
   return assertDiagramSnapshot(await response.json());
 }
 
+export type RunTimeline = {
+  steps: TimelineStep[];
+  truncated: boolean;
+  reactions?: Record<string, { title: string | null; triggers: string[] }>;
+};
+
 export async function fetchRunTimeline(
   serveUrl: string,
   runId: string,
   signal?: AbortSignal,
-): Promise<{ steps: TimelineStep[]; truncated: boolean }> {
+): Promise<RunTimeline> {
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/runs/${encodeURIComponent(runId)}/timeline`,
@@ -604,9 +610,11 @@ export async function fetchRunTimeline(
   if (!response.ok) throw new Error(await readError(response));
   const body = (await response.json()) as {
     steps?: unknown;
+    reactions?: RunTimeline["reactions"];
     truncated?: unknown;
   };
   return {
+    reactions: body.reactions,
     steps: Array.isArray(body.steps) ? (body.steps as TimelineStep[]) : [],
     truncated: body.truncated === true,
   };

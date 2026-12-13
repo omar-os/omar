@@ -924,8 +924,13 @@ impl DiagramServer {
         self.address
     }
 
-    pub fn record_trace(&mut self, path: &std::path::Path) -> Result<()> {
-        let journal = crate::trace::Journal::open(path)?;
+    pub fn record_trace(
+        &mut self,
+        path: &std::path::Path,
+        program: &crate::topology::Bytecode,
+    ) -> Result<()> {
+        let mut journal = crate::trace::Journal::open(path)?;
+        journal.bind_program(path, program)?;
         self.publisher.evidence_directory = Some(path.with_extension("").join(&journal.segment));
         self.publisher.journal = Some(Arc::new(Mutex::new(Some(journal))));
         Ok(())

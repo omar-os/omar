@@ -1441,7 +1441,31 @@ function countdownLabel(remaining: number): string {
   return left === "due" ? left : `in ${left}`;
 }
 
+/** At overview scale, spend the space on the name and balance it across two lines. */
+function CompactTitle({ reaction }: { reaction: ReactionView }) {
+  const words = reaction.name.split(" ");
+  let lines = [reaction.name];
+  if (words.length > 1 && reaction.name.length > 14) {
+    let best = Infinity;
+    for (let i = 1; i < words.length; i++) {
+      const pair = [words.slice(0, i).join(" "), words.slice(i).join(" ")];
+      const longest = Math.max(...pair.map(line => line.length));
+      if (longest < best) {
+        best = longest;
+        lines = pair;
+      }
+    }
+  }
+  const { width, height } = reaction.box;
+  const font = Math.min(35, (width - 28) / (Math.max(...lines.map(line => line.length)) * .52));
+  return <text className="omar-reaction-name" style={{ fontSize: font }} textAnchor="middle">
+    {lines.map((line, i) => <tspan key={i} x={width / 2}
+      y={height / 2 + font * (.34 + 1.15 * (i - (lines.length - 1) / 2))}>{line}</tspan>)}
+  </text>;
+}
+
 export function DiagramCanvas({
+  compactLabels = false,
   snapshot,
   selection = [],
   onToggleComponent,
@@ -1451,6 +1475,7 @@ export function DiagramCanvas({
   highlight,
   focus,
 }: {
+  compactLabels?: boolean;
   snapshot: DiagramSnapshot;
   selection?: string[];
   onToggleComponent?: (component: string) => void;
@@ -2007,6 +2032,7 @@ export function DiagramCanvas({
                       })}
                     />
                   ))}
+                  {compactLabels && view.scale < 0.56 ? <CompactTitle reaction={reaction}/> : <>
                   <rect
                     className="omar-reaction-badge"
                     x={17}
@@ -2039,6 +2065,7 @@ export function DiagramCanvas({
                     <BackendMark backend={reaction.backend} />
                   </g>
                   <text className="omar-reaction-meta" x={REACTION_TEXT_X + 22} y={91}>{reaction.meta}</text>
+                  </>}
                   {/* An agent that resets its conversation says when, small and
                       apart from the backend and status it would crowd. */}
                   {reaction.lifetime ? (

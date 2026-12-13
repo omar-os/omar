@@ -188,7 +188,7 @@ export async function startFakeServe({
       const steps = entry.snapshot.reactions.map((reaction, index) => ({
         timestamp: 0,
         microstep: index,
-        events: [],
+        events: reaction.triggers.map(id => id.replace(/^(port|timer)::/, "")),
         reactions: [reaction.id],
       }));
       return json(response, 200, { steps, truncated: false });
@@ -397,14 +397,20 @@ export async function startFakeServe({
       const entry = chat.runs.get(decodeURIComponent(trace[1]));
       if (!entry) return json(response, 404, { error: "unknown run" });
       const rows = golden.reactions.flatMap((reaction, index) => {
-        const tag = { timestamp: index * 1_000_000_000, microstep: 0 };
-        const payload = { reaction: `reaction::${reaction.name}`, invocation_id: String(index + 1) };
-        return ["reaction_started", "reaction_completed"].map((kind, step) => ({
-          segment: "s0", elapsed_us: index * 1000 + step,
-          event: { sequence: index * 2 + step, kind, tag, payload: step ? { ...payload, writes: {} } : { ...payload, title: reaction.title ?? reaction.name, backend: "Code", inputs: {} } },
+        const tag = { timestamp: 0, microstep: index };
+        const payload = { reaction: reaction.id, invocation_id: String(index + 1) };
+        const events = reaction.triggers.map(id => ({ name: id.replace(/^(port|timer)::/, ""), reactions: [reaction.id] }));
+        return [
+          { kind: "queue_changed", tag: null, payload: { queued: [{ tag, events }] } },
+          { kind: "reaction_started", tag, payload: { ...payload, title: reaction.title ?? reaction.name, backend: "Code", inputs: {} } },
+          { kind: "reaction_completed", tag, payload: { ...payload, writes: {} } },
+        ].map((event, step) => ({
+          segment: "s0", elapsed_us: index * 1000 + step, event: { sequence: index * 3 + step, ...event },
         }));
       });
-      return json(response, 200, { rows: Number(trace[2]) ? [] : rows, cursor: 1, more: false, truncated: false });
+      const verification = !Number(trace[2]) && entry.properties?.length
+        ? { segments: ["s0"], properties: entry.properties } : undefined;
+      return json(response, 200, { verification, rows: Number(trace[2]) ? [] : rows, cursor: 1, more: false, truncated: false });
     }
     if (request.method === "GET" && /^\/v1\/runs\/[^/]+\/trace\/invocations\//.test(url.pathname)) {
       return json(response, 404, { error: "no evidence recorded" });
@@ -1056,6 +1062,7 @@ export async function startFakeServe({
         finished_at: null,
         error: null,
       },
+      properties: chat.messages.findLast(m => m.design?.program === request.program)?.design?.properties,
       // What the run executes, so a mutation can tell an edit from none.
       program: request.program,
       filename: request.filename,
