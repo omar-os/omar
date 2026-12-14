@@ -45,6 +45,8 @@ test("a hidden tab closes its chat stream, and showing it keeps the transcript a
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
+  // The proposal's last message lands after the deploy gate; count once it has.
+  await expect(page.locator(".messages")).toContainText("It is in your queue for approval.");
   const messages = await page.locator(".messages article.message").count();
 
   // An unsaved edit to the proposal: a full restore would replace it with
