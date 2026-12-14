@@ -3279,7 +3279,10 @@ test("workflow names save on Enter or blur, cancel on Escape, and survive reload
   await name.fill("Launch review");
   await name.press("Enter");
   await expect(history.locator(".workflow-title")).toHaveText("Launch review");
-  await expect(page.locator(".conversation-crumb")).toContainText("Launch review");
+  // The top bar shows the title alone, with no "Workflow builder /" prefix.
+  await expect(page.locator(".conversation-crumb")).toHaveText("Launch review");
+  // The sidebar heading is just "Workflows": no WORKSPACE label, no count.
+  await expect(history.locator(".sidebar-heading")).toHaveText("Workflows");
   await history.locator(".workflow-title").dblclick();
   await name.fill("Cancelled title");
   await name.press("Escape");
