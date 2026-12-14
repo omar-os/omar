@@ -9812,9 +9812,9 @@ while True:
         let https = server
             .serve_https(
                 "127.0.0.1:0".parse().unwrap(),
-                crate::tls::Source::Files {
-                    cert: dir.path().join("cert.pem"),
-                    key: dir.path().join("key.pem"),
+                crate::tls::Source::SelfSigned {
+                    host: "omar.test".into(),
+                    dir: dir.path().into(),
                 },
             )
             .unwrap();
