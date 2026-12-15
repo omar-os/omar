@@ -169,7 +169,7 @@ jobs:
             web/test-results/
           retention-days: 7
 
-  # Responsiveness: action -> visible on screen, against a real `omar serve
+  # Responsiveness: action -> visible on screen, against a real `omar up --fg
   # --ui` with a synthetic 760 KB history and several tabs on one origin.
   # Numbers are uploaded either way; the nightly posts them to CI Health.
   perf:
