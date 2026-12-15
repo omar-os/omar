@@ -10,6 +10,12 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
+  // Draw under notches (the shell pads by the safe-area insets), and shrink
+  // the layout for the on-screen keyboard so the composer stays above it.
+  // Carried in `width` because vinext drops `viewportFit` and
+  // `interactiveWidget`; keep in step with spa/index.html.
+  width: "device-width, viewport-fit=cover, interactive-widget=resizes-content",
+  initialScale: 1,
   themeColor: "#08080a",
 };
 

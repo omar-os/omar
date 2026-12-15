@@ -484,3 +484,70 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .chat-history .delete-workflow-actions button { padding: 10px 14px; }
 .chat-history .delete-workflow-actions .confirm-workflow-delete { color: #fff; background: #a62e3c; border-color: #a62e3c; }
 .chat-history .delete-workflow-actions .confirm-workflow-delete:hover:not(:disabled) { background: #be3545; border-color: #be3545; }
+
+/* Compact layout (tablet and phone): panes take turns, switched by the tab bar.
+   Above 1100px none of this applies and the resizable columns are unchanged. */
+.pane-tabs { display: none; }
+@media (max-width: 1100px) {
+  .workspace[data-pane] { display: grid; grid-template-columns: minmax(300px, 42%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; }
+  .workspace[data-pane] > .builder-panel { grid-column: 1; grid-row: 1 / span 2; min-height: 0; }
+  .workspace[data-pane] > .diagram-panel,
+  .workspace[data-pane] > .inspector-panel { grid-column: 2; grid-row: 1; min-height: 0; }
+  .workspace[data-pane="source"] > .inspector-panel { display: flex; border-left: 0; }
+  .workspace[data-pane="source"] > .diagram-panel,
+  .workspace[data-pane="workflow"] > .inspector-panel,
+  .workspace[data-pane] > .resizer,
+  .workspace[data-pane] > .resizer-handle { display: none; }
+  .pane-tabs { grid-column: 2; grid-row: 2; display: flex; gap: 4px; padding: 6px 8px; border-top: 1px solid var(--line); background: var(--panel); }
+  .pane-tabs button { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 0 10px; color: var(--muted); border: 0; border-radius: 10px; background: transparent; font-size: 0.9375rem; font-weight: 600; }
+  .pane-tabs button[aria-pressed="true"] { color: var(--text); background: var(--purple-soft); }
+  .pane-tabs button:focus-visible { outline: 2px solid var(--purple); outline-offset: -2px; }
+  .pane-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--purple); }
+  /* A narrower column: stats wrap instead of overprinting, and the legend
+     stops short of the zoom buttons. */
+  .diagram-heading .run-stats { flex-wrap: wrap; row-gap: 6px; }
+  .run-stats span { flex-shrink: 0; }
+  .diagram-legend { right: 170px; flex-wrap: wrap; }
+}
+@media (max-width: 760px) {
+  .workspace[data-pane] { grid-template-columns: minmax(0, 1fr); overflow: hidden; }
+  .workspace[data-pane] > .builder-panel,
+  .workspace[data-pane] > .diagram-panel,
+  .workspace[data-pane] > .inspector-panel { grid-column: 1; grid-row: 1; }
+  .workspace[data-pane] > .builder-panel { flex: initial; border-right: 0; border-bottom: 0; }
+  .workspace[data-pane] > .diagram-panel { flex: initial; }
+  .workspace[data-pane]:not([data-pane="chat"]) > .builder-panel,
+  .workspace[data-pane="chat"] > .diagram-panel,
+  .workspace[data-pane="chat"] > .inspector-panel { display: none; }
+  .pane-tabs { grid-column: 1; }
+  /* The keyboard needs the room while typing. */
+  .studio-shell:has(.prompt-box textarea:focus) .pane-tabs { display: none; }
+  /* One row the width of the canvas, left of the zoom buttons, rather than a
+     block over the diagram. */
+  .diagram-legend { right: 170px; overflow-x: auto; flex-wrap: nowrap; white-space: nowrap; scrollbar-width: none; }
+  .trace-switch { overflow-x: auto; scrollbar-width: none; }
+}
+
+/* Notches and home indicators. Zero everywhere else. */
+.studio-shell { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+
+/* Touch: iOS zooms into any field under 16px, and fingers need ~44px targets. */
+@media (pointer: coarse) {
+  /* Important: every field's own rule is more specific than this one. */
+  input, select, textarea { font-size: max(16px, 1em) !important; }
+  .history-button, .settings-trigger, .conversation-fold, .send-button, .attach-button,
+  .chat-history header .history-fold, .history-archive-toggle, .workflow-sort-trigger,
+  .chat-history li .workflow-archive { min-width: 44px; min-height: 44px; }
+  .backend-trigger, .terminal-button, .trace-switch button, .tabs button, .trace-copy,
+  .trace-subtabs button, .terminal-heading button, .primary-button, .secondary-button,
+  .timeline-handle, .trace-tag { min-height: 44px; }
+  .diagram-zoom button { min-width: 44px; min-height: 44px; }
+}
+/* A tap leaves :hover stuck on touch screens; this one turns the bar pale. */
+@media (hover: none) { .timeline-handle:hover { background: var(--panel-2); } }
+
+/* Composer tools are icons, drawn like the image button beside them. */
+.composer-tools .terminal-button { display: grid; width: 34px; padding: 0; place-items: center; color: var(--text-3); }
+.composer-tools .terminal-button:hover:not(:disabled) { color: var(--accent-text); }
+.backend-trigger svg { flex-shrink: 0; }
+@media (pointer: coarse) { .composer-tools .terminal-button { min-width: 44px; } }

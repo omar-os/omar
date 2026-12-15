@@ -7,6 +7,7 @@ import {
   switchBackend,
   type BackendStatus,
 } from "./lib/runtime-client";
+import { WorkflowIcon } from "./workflow-icon";
 
 /** How each backend is written for a human. */
 const LABELS: Record<string, string> = {
@@ -165,13 +166,15 @@ export function BackendMenu({
         className="backend-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-label={`Assistant: ${current ? backendLabel(current) : "unknown"}`}
+        title={current ? backendLabel(current) : "Assistant"}
         onClick={() => {
           // Status is asked afresh on each open; nothing switches until then.
           if (!open) setStatusState("loading");
           setOpen(!open);
         }}
       >
-        {current ? backendLabel(current) : "Assistant"}
+        <WorkflowIcon name="robot" size={18} />
         <span aria-hidden="true">{open ? "▾" : "▴"}</span>
       </button>
 

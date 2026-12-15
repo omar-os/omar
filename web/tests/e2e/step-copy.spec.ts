@@ -37,6 +37,7 @@ test("descriptive titles survive reload and full explanations are readable in st
     await page.reload();
     await expect(page.locator(".omar-reaction-name").nth(1)).toHaveText("Check the plan for risks");
     await page.setViewportSize({width:390, height:844});
+    await page.getByRole("navigation", {name:"Panes"}).getByRole("button", {name:/^Workflow/}).click();
     await page.locator(".omar-reaction").nth(1).press("Enter");
     await expect(inspector.locator(".inspector-description")).toContainText("Return findings for the final revision.");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
