@@ -62,12 +62,14 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
   // or ended, and the page says how.
   useEffect(() => {
     const id = remembered();
+    // Nothing to follow: the daemon is asked only once the dialog opens.
+    if (!id) return;
     let cancelled = false;
     void fetchUpgrade(url)
       .then((current) => {
         if (cancelled) return;
         setInfo(current);
-        if (!id || current.status?.id !== id) return;
+        if (current.status?.id !== id) return;
         if (!upgradeFinished(current.status)) {
           setWatching(id);
         } else {
@@ -81,7 +83,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
         show();
       })
       .catch(() => {
-        if (cancelled || !id) return;
+        if (cancelled) return;
         // Still restarting: keep following it.
         setOffline(true);
         setWatching(id);
