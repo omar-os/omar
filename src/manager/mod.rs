@@ -3,10 +3,10 @@
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
 #[cfg(test)]
-use std::time::Instant;
+use std::thread;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::ea::{self, EaId};
@@ -670,8 +670,8 @@ pub fn ensure_manager_session(
         crate::backend::command_name(command),
     )?;
 
-    // Give it time to start
-    thread::sleep(Duration::from_secs(2));
+    // No wait for the backend here: delivery waits until it is ready
+    // (`deliver_prompt`: startup gates, then its channel, with a timeout).
     Ok((session, result))
 }
 

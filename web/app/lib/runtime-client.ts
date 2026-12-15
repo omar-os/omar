@@ -14,6 +14,7 @@ import {
   type RunRequest,
 } from "./protocol.ts";
 import { attachmentName } from "./composer.ts";
+import { whileVisible } from "./while-visible.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -262,29 +263,32 @@ export function subscribeToChat(
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
 ): () => void {
-  const stream = new EventSource(
-    `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
-  );
-  stream.addEventListener("conversation", (raw) => {
-    onConversation?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+  // Every tab holds this stream; a hidden one gives its connection back.
+  return whileVisible(() => {
+    const stream = new EventSource(
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
     );
-  });
-  stream.addEventListener("chat_state", (raw) => {
-    onState?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
-    );
-  });
-  stream.onopen = () => onConnectionChange(true);
-  stream.onerror = () => onConnectionChange(false);
-  for (const kind of ["message", "design_proposed"]) {
-    stream.addEventListener(kind, (raw) => {
-      onMessage(
-        assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+    stream.addEventListener("conversation", (raw) => {
+      onConversation?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
       );
     });
-  }
-  return () => stream.close();
+    stream.addEventListener("chat_state", (raw) => {
+      onState?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+      );
+    });
+    stream.onopen = () => onConnectionChange(true);
+    stream.onerror = () => onConnectionChange(false);
+    for (const kind of ["message", "design_proposed"]) {
+      stream.addEventListener(kind, (raw) => {
+        onMessage(
+          assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+        );
+      });
+    }
+    return () => stream.close();
+  }, () => onConnectionChange(false));
 }
 
 /** A view port serves the same pages but refuses every write. */

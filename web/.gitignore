@@ -48,3 +48,6 @@ next-env.d.ts
 
 # Emitted by `tsc --noEmit`.
 *.tsbuildinfo
+
+# Perf suite output (npm run test:perf)
+/perf-results/

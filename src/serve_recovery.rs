@@ -180,10 +180,15 @@ fn drain_with(
     context: &Arc<Context_>,
     deliver: impl FnOnce(&Arc<Context_>, &str, &[String]) -> Result<()>,
 ) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    // Relaunches and delivers, and a send still delivering is not yet `busy`:
+    // queued behind earlier sends, without holding up the next publish.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
     if context.shutdown.load(Ordering::SeqCst) {
         return;
     }
