@@ -2273,6 +2273,10 @@ fn handle_client(
                 .trim_end_matches("/activate");
             select_chat(&workspaces, Some(id))
         }
+        ("GET", "/v1/upgrade") => (200, upgrade_info(&crate::sessions::home_root())),
+        ("POST", "/v1/upgrade") => {
+            start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
+        }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections()),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
@@ -2724,6 +2728,56 @@ fn saved_workflows(workspaces: &Workspaces) -> Vec<crate::vault::web::Workflow> 
         }
     }
     workflows
+}
+
+/// The session runtime this server is, which an upgrade restarts. A bare
+/// `omar serve` is not restarted by one, so it cannot follow one through.
+fn upgrade_session() -> Result<crate::sessions::Session> {
+    anyhow::ensure!(
+        crate::sessions::is_managed(),
+        "only a session runtime can be upgraded from Mission Control; run omar upgrade in a terminal"
+    );
+    crate::sessions::resolve(&std::env::var("OMAR_SESSION_ID")?)
+}
+
+/// `GET /v1/upgrade`: the build this server runs, why it cannot be upgraded
+/// from here if it cannot, and the last upgrade, which may still be running.
+fn upgrade_info(home: &Path) -> Value {
+    let session = upgrade_session();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": session
+            .as_ref()
+            .ok()
+            .map(|session| session.build_id.chars().take(12).collect::<String>()),
+        "refusal": match &session {
+            Ok(session) => crate::upgrade::detached_refusal(&session.source_executable),
+            Err(error) => Some(format!("{error:#}")),
+        },
+        "status": crate::upgrade::status(home),
+    })
+}
+
+/// `POST /v1/upgrade {"target": "latest" | "dev" | "0.4.6"}`: start
+/// `omar upgrade` with the omar this session was started from.
+fn start_upgrade(home: &Path, body: &[u8]) -> (u16, Value) {
+    match upgrade_session() {
+        Ok(session) => start_upgrade_with(home, &session.source_executable, body),
+        Err(error) => (409, json!({"error": format!("{error:#}")})),
+    }
+}
+
+fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Value) {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let target = body["target"].as_str().unwrap_or("latest").trim();
+    match crate::upgrade::start_detached(home, executable, target) {
+        Ok(status) => (202, json!(status)),
+        Err(crate::upgrade::Refused::Busy(status)) => (
+            409,
+            json!({"error": "an upgrade is already in progress", "status": status}),
+        ),
+        Err(crate::upgrade::Refused::Invalid(error)) => (400, json!({"error": error})),
+    }
 }
 
 fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
@@ -9287,6 +9341,7 @@ while True:
             ("GET", "/v1/runs/r/panel"),
             ("POST", "/v1/workflow"),
             ("GET", "/v1/memory"),
+            ("POST", "/v1/upgrade"),
         ] {
             let response = request(view, method, path, Some("{}"));
             assert!(
@@ -9301,6 +9356,40 @@ while True:
         // A viewer can't conjure a chat (or the EA one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
+    }
+
+    #[test]
+    fn the_upgrade_api_reports_this_build() {
+        let server = test_server();
+        let response = request(server.address(), "GET", "/v1/upgrade", None);
+        assert_eq!(status(&response), 200, "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert!(body.get("status").is_some() && body.get("refusal").is_some());
+    }
+
+    #[test]
+    fn an_upgrade_starts_once_and_a_second_is_refused_while_it_runs() {
+        let home = std::env::temp_dir().join(format!("omar-serve-upgrade-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join("bin")).unwrap();
+        // Stands in for omar: runs long enough to be the upgrade in progress.
+        let omar = home.join("bin/omar");
+        fs::write(&omar, "#!/bin/sh\nsleep 3\n").unwrap();
+        fs::set_permissions(&omar, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (code, body) = start_upgrade_with(&home, &omar, br#"{"target":"next week"}"#);
+        assert_eq!(
+            (code, body["error"].as_str().unwrap()),
+            (400, "not a version: next week")
+        );
+        let (code, started) = start_upgrade_with(&home, &omar, br#"{"target":"dev"}"#);
+        assert_eq!(code, 202, "{started}");
+        assert_eq!(
+            (started["target"].as_str(), started["stage"].as_str()),
+            (Some("dev"), Some("resolving"))
+        );
+        let (code, refused) = start_upgrade_with(&home, &omar, b"{}");
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["status"]["id"], started["id"]);
     }
 
     #[test]

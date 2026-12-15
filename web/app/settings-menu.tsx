@@ -24,8 +24,8 @@ export type Account = {
 };
 
 /**
- * Settings: this browser's theme, and the daemon's backends, secrets and the
- * assistant's memory where it has them.
+ * Settings: this browser's theme, and the daemon's backends, secrets, the
+ * assistant's memory and upgrading OMAR where it has them.
  *
  * Dark is the default and the server render, so the attribute is only ever
  * added for light. The choice outlives the page through local storage and is
@@ -36,6 +36,7 @@ export function SettingsMenu({
   onOpenBackends,
   onOpenSecrets,
   onOpenMemory,
+  onOpenUpgrade,
   account,
 }: {
   /** Opens the Backends page; absent where nothing can be connected. */
@@ -44,6 +45,8 @@ export function SettingsMenu({
   onOpenSecrets?: () => void;
   /** Opens the assistant's Memory manager; absent on a read-only view. */
   onOpenMemory?: () => void;
+  /** Opens Upgrade OMAR; absent on a read-only view. */
+  onOpenUpgrade?: () => void;
   account?: Account;
 } = {}) {
   // Read off the document rather than storage: the layout script has already
@@ -159,6 +162,21 @@ export function SettingsMenu({
                 }}
               >
                 Memory…
+              </button>
+            </>
+          ) : null}
+          {onOpenUpgrade ? (
+            <>
+              <span className="settings-heading">OMAR</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenUpgrade();
+                }}
+              >
+                Upgrade OMAR…
               </button>
             </>
           ) : null}
