@@ -4,7 +4,7 @@ import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, us
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
 import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
-import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
+import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
@@ -326,6 +326,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const historyButtonRef = useRef<HTMLButtonElement>(null);
   const historyRailButtonRef = useRef<HTMLButtonElement>(null);
   const historyDrawer = useHistoryDrawer();
+  // Below desktop width the panes take turns instead of sharing columns: on a
+  // tablet the conversation stays beside whichever of topology or source is
+  // picked; on a phone one pane fills the screen. A tab bar switches them.
+  const compact = useMediaQuery("(max-width: 1100px)");
+  const phone = useMediaQuery("(max-width: 760px)");
+  const [pane, setPane] = useState<"chat" | "workflow" | "source">("chat");
+  // Errors (a refused deploy, say) are reported in the conversation, so a
+  // phone showing another pane brings it forward.
+  const [shownError, setShownError] = useState(error);
+  if (error !== shownError) {
+    setShownError(error);
+    if (error && phone) setPane("chat");
+  }
   useEffect(() => {
     // Not from the composer: the operator may have started typing while the chat loaded.
     if (historyDrawer && !switchingChat && serveUrl !== historyUrl && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();
@@ -1768,11 +1781,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     ? `${conversationTrack} auto minmax(0, 1fr)${snapshot ? ` auto ${inspectorWidth}px` : ""}`
     : "minmax(0, 1fr)";
 
+  // The chat tab exists only on a phone; on a tablet the chat is always shown.
+  const shownPane = !showWorkflow ? "chat" : pane === "source" && !snapshot ? "workflow" : pane === "chat" && !phone ? "workflow" : pane;
+  const paned = compact && showWorkflow;
+
   function editSource() {
     setFilesOpen(false);
     setInspected(null);
     setTab("source");
     setInspector(DEFAULT_INSPECTOR);
+    setPane("source");
   }
 
   const assistantTerminal = (
@@ -1782,8 +1800,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       onClick={() => setTerminalAgent(ASSISTANT)}
       disabled={daemon.state !== "live" || switchingChat || !conversationId}
       aria-haspopup="dialog"
+      aria-label="Inspect terminal"
+      title="Inspect terminal"
     >
-      Inspect terminal
+      <WorkflowIcon name="terminal" size={18} />
     </button>
   );
 
@@ -1842,12 +1862,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         className="workspace"
         inert={!composerReady}
         aria-busy={switchingChat}
-        style={{ gridTemplateColumns: columns }}
+        data-pane={paned ? shownPane : undefined}
+        style={paned ? undefined : { gridTemplateColumns: columns }}
       >
         <aside
           className={[
             "builder-panel",
-            showWorkflow && builderWidth === 0 ? "collapsed" : "",
+            showWorkflow && builderWidth === 0 && !paned ? "collapsed" : "",
             // Alone in the window, so the thread is read as a column rather
             // than stretched across it.
             showWorkflow ? "" : "solo",
@@ -1880,7 +1901,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
             <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} />{showWorkflow ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2024,8 +2045,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     onClick={() => setFilesOpen(true)}
                     disabled={switchingChat || daemon.state !== "live"}
                     aria-haspopup="dialog"
+                    aria-label="Files & versions"
+                    title="Files & versions"
                   >
-                    Files & versions
+                    <WorkflowIcon name="folder" size={18} />
                   </button>
                 ) : null}
               </div>
@@ -2221,7 +2244,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
 
         {snapshot ? (
-        <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`} inert={switchingChat}>
+        <aside className={`inspector-panel${inspectorWidth === 0 && !paned ? " collapsed" : ""}`} inert={switchingChat}>
           <div className="tabs" role="tablist">
             <button
               role="tab"
@@ -2322,6 +2345,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             </div>
           )}
         </aside>
+        ) : null}
+        {paned ? (
+          <nav className="pane-tabs" aria-label="Panes">
+            {phone ? <button type="button" aria-pressed={shownPane === "chat"} onClick={() => setPane("chat")}><WorkflowIcon name="message" size={20} />Chat</button> : null}
+            <button type="button" aria-pressed={shownPane === "workflow"} onClick={() => setPane("workflow")}>
+              <WorkflowIcon name="workflow" size={20} />Workflow
+              {/* Deploy lives in this pane, so a waiting proposal is flagged from the others. */}
+              {canConfirm && snapshot?.status === "ready" && shownPane !== "workflow" ? <span className="pane-dot"><span className="visually-hidden">, ready to run</span></span> : null}
+            </button>
+            {snapshot ? <button type="button" aria-pressed={shownPane === "source"} onClick={() => setPane("source")}><WorkflowIcon name="code" size={20} />Source</button> : null}
+          </nav>
         ) : null}
       </section>
       </div>

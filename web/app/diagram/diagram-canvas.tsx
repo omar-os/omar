@@ -1501,6 +1501,9 @@ export function DiagramCanvas({
   const glideRef = useRef(0);
   // A click that panned the canvas is not a click on what sits under it.
   const draggedRef = useRef(false);
+  // Touch: every finger on the canvas, and the two-finger pinch in progress.
+  const pointersRef = useRef(new Map<number, Point>());
+  const pinchRef = useRef<{ distance: number; mid: Point; view: Viewport } | null>(null);
   const inspectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelInspection = () => {
     if (inspectTimerRef.current !== null) clearTimeout(inspectTimerRef.current);
@@ -1730,10 +1733,29 @@ export function DiagramCanvas({
     });
   }
 
+  /** Distance and midpoint (in canvas coordinates) of the first two fingers. */
+  function pinchOf(canvas: SVGSVGElement) {
+    const [a, b] = [...pointersRef.current.values()];
+    const rect = canvas.getBoundingClientRect();
+    return {
+      distance: Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1),
+      mid: { x: (a.x + b.x) / 2 - rect.left, y: (a.y + b.y) / 2 - rect.top },
+    };
+  }
+
   function handlePointerDown(event: ReactPointerEvent<SVGSVGElement>) {
     if (!view || event.button !== 0) return;
     // Touching the canvas ends any glide; the operator's hand wins.
     cancelAnimationFrame(glideRef.current);
+    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointersRef.current.size === 2) {
+      // A second finger turns the pan into a pinch, anchored where it began.
+      dragRef.current = null;
+      draggedRef.current = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      pinchRef.current = { ...pinchOf(event.currentTarget), view };
+      return;
+    }
     dragRef.current = { x: event.clientX, y: event.clientY, view };
     draggedRef.current = false;
     // Capture is claimed on first movement, not here: a captured pointer
@@ -1742,6 +1764,22 @@ export function DiagramCanvas({
   }
 
   function handlePointerMove(event: ReactPointerEvent<SVGSVGElement>) {
+    if (pointersRef.current.has(event.pointerId)) {
+      pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
+    const pinch = pinchRef.current;
+    if (pinch && pointersRef.current.size >= 2) {
+      const now = pinchOf(event.currentTarget);
+      const scale = clamp(pinch.view.scale * (now.distance / pinch.distance), MIN_SCALE, MAX_SCALE);
+      const ratio = scale / pinch.view.scale;
+      // The point that was under the fingers stays under them as they move.
+      setUserView({
+        scale,
+        x: now.mid.x - (pinch.mid.x - pinch.view.x) * ratio,
+        y: now.mid.y - (pinch.mid.y - pinch.view.y) * ratio,
+      });
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) return;
     if (
@@ -1761,11 +1799,12 @@ export function DiagramCanvas({
   }
 
   function endDrag(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!dragRef.current) return;
-    dragRef.current = null;
+    pointersRef.current.delete(event.pointerId);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    dragRef.current = null;
   }
 
   return (
