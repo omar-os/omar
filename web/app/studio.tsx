@@ -330,6 +330,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const compact = useMediaQuery("(max-width: 1100px)");
   const phone = useMediaQuery("(max-width: 760px)");
   const [pane, setPane] = useState<"chat" | "workflow" | "source">("chat");
+  // Errors (a refused deploy, say) are reported in the conversation, so a
+  // phone showing another pane brings it forward.
+  const [shownError, setShownError] = useState(error);
+  if (error !== shownError) {
+    setShownError(error);
+    if (error && phone) setPane("chat");
+  }
   useEffect(() => {
     // Not from the composer: the operator may have started typing while the chat loaded.
     if (historyDrawer && !switchingChat && serveUrl !== historyUrl && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();

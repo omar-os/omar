@@ -63,6 +63,18 @@ test.describe("phone", () => {
     await expect(page.getByRole("button", { name: "Draft workflow" })).toHaveCSS("min-height", "44px");
   });
 
+  test("a refused deploy brings the conversation, where the error is, forward", async ({ page }) => {
+    await propose(page);
+    await panes(page).getByRole("button", { name: /^Workflow/ }).click();
+    await page.route("**/v1/runs", (route) =>
+      route.request().method() === "POST" ? route.fulfill({ status: 400, json: { error: "missing input 'flow.request'" } }) : route.fallback(),
+    );
+    await page.getByRole("button", { name: "Deploy", exact: true }).click();
+    await page.getByRole("button", { name: "Confirm deploy" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "missing input 'flow.request'" })).toBeInViewport();
+    await expect(panes(page).getByRole("button", { name: "Chat" })).toHaveAttribute("aria-pressed", "true");
+  });
+
   test("two fingers pinch the diagram", async ({ page }) => {
     await propose(page);
     await panes(page).getByRole("button", { name: /^Workflow/ }).click();
