@@ -30,6 +30,8 @@ use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
 #[path = "serve_recovery.rs"]
 mod recovery;
+#[path = "serve_sign_in.rs"]
+mod sign_in;
 use recovery::WorkflowFollowup;
 
 pub const SERVE_PROTOCOL_VERSION: u32 = 1;
@@ -1098,6 +1100,7 @@ impl Serve {
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
         });
+        sign_in::watch(context.clone());
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
         listener.set_nonblocking(true)?;
