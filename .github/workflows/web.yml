@@ -130,6 +130,8 @@ jobs:
       - run: npm run test:login-ui
       # The Secrets page and the Backends page's API key, same session kind.
       - run: npm run test:secrets-ui
+      # Settings' Upgrade OMAR, from a stand-in release page, same session kind.
+      - run: npm run test:upgrade-ui
 
   e2e:
     name: Web E2E

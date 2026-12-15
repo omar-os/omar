@@ -3425,6 +3425,12 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .memory-manager label > :is(input:not([type=checkbox]),textarea,select) { display: block; width: 100%; }
 .memory-manager :is(input,textarea,select,button) { padding: .35rem .55rem; border: 1px solid currentColor; border-radius: .3rem; }
 .memory-manager button { width: fit-content; margin-right: .25rem; }
+.upgrade-dialog label { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.upgrade-dialog label > input:not([type=radio]) { display: inline-block; width: 8rem; }
+.upgrade-dialog label > input[type=radio] { display: inline-block; width: auto; margin: 0; }
+.upgrade-progress { display: grid; gap: .45rem; margin-block: .75rem; }
+.upgrade-progress progress { width: 100%; height: .6rem; accent-color: var(--accent-text, Highlight); }
+.upgrade-progress small { opacity: .75; }
 
 .workflow-save { font-size: .75rem; color: var(--muted); padding: 6px 12px; overflow-wrap: anywhere; }
 .workflow-save button { margin-left: 8px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }

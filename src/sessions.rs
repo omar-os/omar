@@ -26,11 +26,15 @@ use zeroize::Zeroizing;
 
 /// Runtime identity must not leak into a new session, but adapter settings
 /// are user configuration and must survive foreground/background launches.
-fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
+pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
     (key.to_string_lossy().starts_with("OMAR_")
         && key != "OMAR_JEV_MODEL"
         && key != "OMAR_JEV_ON_ERROR"
-        && key != "OMAR_SBX_BIN")
+        && key != "OMAR_SBX_BIN"
+        // Where omar upgrade gets builds, which Mission Control's upgrade
+        // (src/upgrade.rs) starts from inside a session too.
+        && key != "OMAR_RELEASES_URL"
+        && key != "OMAR_SOURCE_URL")
         || key == "TMUX"
         || key == "TMUX_PANE"
         || key == "OMARC_BIN"
