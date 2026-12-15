@@ -930,6 +930,17 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       script: head
+      os: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel"]'
+
+  # Optional: hosted macOS arm64 runners are sometimes never acquired and
+  # GitHub cancels the job. Not in ci-success, so it doesn't block merges.
+  # No continue-on-error: GitHub doesn't allow it on a reusable-workflow call.
+  install-script-macos:
+    name: Install Script
+    uses: ./.github/workflows/install.yml
+    with:
+      script: head
+      os: '["macos-latest"]'
 
   build:
     name: Build
