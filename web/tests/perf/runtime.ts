@@ -1,5 +1,5 @@
 /**
- * A real `omar serve --ui` for the perf suite, isolated from the operator's.
+ * A real `omar up --fg --ui` for the perf suite, isolated from the operator's.
  *
  * Its own HOME (so its own state, tmux server and registry), seeded with the
  * synthetic history from `chat-fixtures.mjs`, and the model-free stub as its
@@ -63,7 +63,7 @@ export async function startRuntime(port: number): Promise<Runtime> {
   const origin = `http://127.0.0.1:${port}`;
   const daemon: ChildProcess = spawn(
     OMAR_BIN,
-    ["--agent", "stub", "serve", "--ui", "-s", SESSION, "--port", String(port)],
+    ["--agent", "stub", "up", "-s", SESSION, "--fg", "--ui", "--port", String(port)],
     { env: cleanEnv(home) as NodeJS.ProcessEnv, cwd: home, stdio: ["ignore", "pipe", "pipe"] },
   );
   // Kept with the state (PERF_KEEP_HOME=1 keeps both) to explain a slow run.
@@ -76,7 +76,7 @@ export async function startRuntime(port: number): Promise<Runtime> {
     try {
       if ((await fetch(`${origin}/health`)).ok) break;
     } catch { /* not up yet */ }
-    if (attempt > 150 || daemon.exitCode !== null) throw new Error(`omar serve did not start:\n${log}`);
+    if (attempt > 150 || daemon.exitCode !== null) throw new Error(`omar up did not start:\n${log}`);
     await new Promise((done) => setTimeout(done, 200));
   }
 
