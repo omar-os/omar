@@ -1,0 +1,111 @@
+import { expect, test, type Page } from "@playwright/test";
+import { FAKE_SERVE_PORT } from "../../playwright.config";
+import { startFakeServe } from "../fake-serve.mjs";
+
+type FakeServe = { close(): Promise<void> };
+let fake: FakeServe;
+
+test.beforeEach(async () => {
+  fake = (await startFakeServe({ port: FAKE_SERVE_PORT })) as FakeServe;
+});
+test.afterEach(async () => {
+  await fake.close();
+});
+
+async function propose(page: Page) {
+  await page.goto("/");
+  await page.getByLabel("Describe a workflow").fill("Review the release plan");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await page.getByLabel("Describe a workflow").fill("The planner");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator('[aria-label="Deploy design"]')).toBeAttached();
+}
+
+const panes = (page: Page) => page.getByRole("navigation", { name: "Panes" });
+
+async function noHorizontalScroll(page: Page) {
+  const width = page.viewportSize()!.width;
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+}
+
+test.describe("phone", () => {
+  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
+
+  test("panes switch from a tab bar, each filling the screen", async ({ page }) => {
+    await propose(page);
+    const nav = panes(page);
+    await expect(nav).toBeInViewport();
+    // The proposal waits in the workflow pane, so its tab says so.
+    await expect(nav.getByRole("button", { name: /^Workflow\W*ready to run$/ })).toBeVisible();
+    await expect(page.getByLabel("Draft workflow")).toBeInViewport();
+    await expect(page.locator(".diagram-panel")).toBeHidden();
+    await noHorizontalScroll(page);
+
+    await nav.getByRole("button", { name: /^Workflow/ }).click();
+    await expect(page.getByRole("button", { name: "Deploy", exact: true })).toBeInViewport();
+    await expect(page.locator(".builder-panel")).toBeHidden();
+    const canvas = await page.locator(".diagram-panel").boundingBox();
+    expect(canvas!.height).toBeGreaterThan(500);
+    await noHorizontalScroll(page);
+
+    await nav.getByRole("button", { name: "Source" }).click();
+    await expect(page.locator(".inspector-panel .cm-content")).toBeInViewport();
+    await expect(page.locator(".diagram-panel")).toBeHidden();
+    await noHorizontalScroll(page);
+
+    // Fingers need ~44px; iOS zooms into fields set under 16px.
+    for (const button of await nav.getByRole("button").all()) {
+      expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    await nav.getByRole("button", { name: "Chat" }).click();
+    await expect(page.getByLabel("Describe a workflow")).toHaveCSS("font-size", "16px");
+    await expect(page.getByRole("button", { name: "Draft workflow" })).toHaveCSS("min-height", "44px");
+  });
+
+  test("two fingers pinch the diagram", async ({ page }) => {
+    await propose(page);
+    await panes(page).getByRole("button", { name: /^Workflow/ }).click();
+    const canvas = page.getByRole("group", { name: /Live topology diagram/ });
+    const layer = canvas.locator(":scope > g").first();
+    await expect(layer).toHaveAttribute("transform", /scale/);
+    const scale = async () => Number((await layer.getAttribute("transform"))!.match(/scale\(([\d.]+)\)/)![1]);
+    const before = await scale();
+    const box = (await canvas.boundingBox())!;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const touch = await page.context().newCDPSession(page);
+    const points = (spread: number) => [
+      { x: cx - spread, y: cy, id: 0 },
+      { x: cx + spread, y: cy, id: 1 },
+    ];
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(30) });
+    for (const spread of [45, 60, 75, 90]) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(spread) });
+    }
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect.poll(scale).toBeGreaterThan(before * 2);
+  });
+});
+
+test.describe("tablet", () => {
+  test.use({ viewport: { width: 768, height: 1024 }, hasTouch: true, isMobile: true });
+
+  test("the conversation stays beside the source, which was unreachable below 1100px", async ({ page }) => {
+    await propose(page);
+    const nav = panes(page);
+    await expect(nav.getByRole("button", { name: "Chat" })).toHaveCount(0);
+    await nav.getByRole("button", { name: "Source" }).click();
+    await expect(page.locator(".inspector-panel .cm-content")).toBeInViewport();
+    await expect(page.getByLabel("Draft workflow")).toBeInViewport();
+    await noHorizontalScroll(page);
+  });
+});
+
+test("desktop keeps its resizable columns and no tab bar", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await propose(page);
+  await expect(panes(page)).toHaveCount(0);
+  await expect(page.locator(".workspace")).toHaveAttribute("style", /grid-template-columns/);
+  await expect(page.locator(".diagram-panel")).toBeVisible();
+});

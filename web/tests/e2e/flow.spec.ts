@@ -33,6 +33,10 @@ async function draftUntilProposed(page: import("@playwright/test").Page) {
   await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
+  // Phone width: the proposal opens in its own pane.
+  await expect(page.locator('[aria-label="Deploy design"]')).toBeAttached();
+  const panes = page.getByRole("navigation", { name: "Panes" });
+  if (await panes.isVisible()) await panes.getByRole("button", { name: /^Workflow/ }).click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
 }
 
@@ -3568,6 +3572,8 @@ for (const width of [1280, 390]) {
     await useFakeServe(page);
     await draftUntilProposed(page);
     await expect(page.locator(".messages")).toContainText("It is in your queue for approval.");
+    // The workflow list opens from the chat pane's header.
+    if (width < 761) await page.getByRole("navigation", {name:"Panes"}).getByRole("button", {name:"Chat"}).click();
     if (width < 901) await page.getByRole("button", {name:"Open chat history", exact:true}).click();
     const history = page.locator("#chat-history");
     const archive = history.getByRole("button", {name:"Archive",exact:true});
