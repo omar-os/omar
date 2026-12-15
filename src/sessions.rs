@@ -71,64 +71,171 @@ pub struct UpOptions {
     /// Attach the terminal dashboard once the runtime is ready
     #[arg(long)]
     pub tui: bool,
-    /// `omar serve --listen`: Mission Control over HTTPS too.
-    #[arg(skip)]
-    pub https: Option<Https>,
+    /// Where browsers reach Mission Control. Kept across restarts; giving
+    /// it again replaces it:
+    ///   https://omar.example.com        listen 0.0.0.0:443, Let's Encrypt certificate, renewed automatically
+    ///   https://omar.example.com:8443   listen 0.0.0.0:8443, Let's Encrypt; it validates on port 443 only,
+    ///                                   so forward 443 to 8443 for issue and renewal
+    ///   https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)
+    ///   http://localhost:8080           listen 127.0.0.1:8080, plain HTTP
+    /// HTTPS beyond loopback needs root's password set first (omar passwd):
+    /// every browser signs in. Plain HTTP is for loopback only, in place of --port
+    #[arg(long, verbatim_doc_comment, value_parser = Endpoint::parse)]
+    pub url: Option<Endpoint>,
+    /// Stay in the foreground: the session's log goes to this terminal and
+    /// Ctrl-C stops it. New sessions only
+    #[arg(long, conflicts_with_all = ["web", "tui"])]
+    pub fg: bool,
+    /// Fail unless this build bundles Mission Control (for tests)
+    #[arg(long, hide = true)]
+    pub ui: bool,
 }
 
-/// Where and with which certificate to serve HTTPS (`crate::tls`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Https {
-    pub listen: SocketAddr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<PathBuf>,
+/// `omar up --url`: where Mission Control is served, by what browsers type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Endpoint {
+    /// `http://` on loopback: the session's own plain address.
+    Plain(SocketAddr),
+    /// `https://`: `url` is what browsers use, `host` names the certificate,
+    /// `listen` is what is bound.
+    Https {
+        url: String,
+        host: String,
+        listen: SocketAddr,
+    },
 }
 
-impl Https {
-    fn source(&self) -> crate::tls::Source {
-        match (&self.domain, &self.cert, &self.key) {
-            (Some(domain), _, _) => crate::tls::Source::Acme {
-                domain: domain.clone(),
-            },
-            (None, Some(cert), Some(key)) => crate::tls::Source::Files {
-                cert: cert.clone(),
-                key: key.clone(),
-            },
-            _ => unreachable!("clap requires --domain or both files"),
+impl Endpoint {
+    /// `scheme://host[:port][/]`, nothing more: Mission Control lives at the
+    /// root. The port defaults to the scheme's.
+    pub fn parse(text: &str) -> Result<Self> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let (https, rest) = if let Some(rest) = text.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = text.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            bail!("{text}: the URL must start with https:// or http://");
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        anyhow::ensure!(
+            !authority.is_empty() && !authority.contains(['/', '?', '#', '@']),
+            "{text}: give only scheme, host and port, e.g. https://omar.example.com"
+        );
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => {
+                let port = port
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .with_context(|| format!("{text}: bad port '{port}'"))?;
+                (host, port)
+            }
+            _ => (authority, if https { 443 } else { 80 }),
+        };
+        let host = host.to_ascii_lowercase();
+        let ip: Option<IpAddr> = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => Some(
+                v6.parse::<Ipv6Addr>()
+                    .with_context(|| format!("{text}: bad IPv6 address"))?
+                    .into(),
+            ),
+            None => host.parse().ok(),
+        };
+        let bind: IpAddr = match ip {
+            Some(ip) if ip.is_unspecified() => {
+                bail!("{text}: name the address browsers use, not {host}")
+            }
+            Some(ip) if ip.is_loopback() => ip,
+            Some(IpAddr::V6(_)) => Ipv6Addr::UNSPECIFIED.into(),
+            Some(IpAddr::V4(_)) => Ipv4Addr::UNSPECIFIED.into(),
+            None => {
+                let label = |l: &str| {
+                    !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                };
+                anyhow::ensure!(host.split('.').all(label), "{text}: bad host '{host}'");
+                if host == "localhost" {
+                    Ipv4Addr::LOCALHOST.into()
+                } else {
+                    Ipv4Addr::UNSPECIFIED.into()
+                }
+            }
+        };
+        let listen = SocketAddr::new(bind, port);
+        if !https {
+            anyhow::ensure!(
+                bind.is_loopback(),
+                "{text}: plain HTTP would carry the password across the network readable; use https://"
+            );
+            return Ok(Self::Plain(listen));
         }
-    }
-
-    /// The address browsers use.
-    fn url(&self) -> String {
-        let host = self
-            .domain
-            .clone()
-            .unwrap_or_else(|| self.listen.ip().to_string());
-        match self.listen.port() {
+        let url = match port {
             443 => format!("https://{host}"),
             port => format!("https://{host}:{port}"),
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']').into();
+        Ok(Self::Https { url, host, listen })
+    }
+
+    /// The saved form: the URL for HTTPS. Plain HTTP is the session's own
+    /// address, which the session record keeps.
+    fn https_url(&self) -> Option<String> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Https { url, .. } => Some(url.clone()),
         }
     }
 }
 
-/// `--listen ADDR` without HTTPS may only move the plain listener on
-/// loopback; anything wider needs HTTPS and root's password, since every
-/// browser must then sign in over an encrypted connection.
-fn check_listen(listen: SocketAddr, tls: bool) -> Result<()> {
-    if listen.ip().is_loopback() {
-        return Ok(());
+/// Let's Encrypt for a domain; self-signed for an IP or localhost, which it
+/// cannot certify.
+fn certificate(host: &str) -> crate::tls::Source {
+    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        crate::tls::Source::SelfSigned {
+            host: host.into(),
+            dir: crate::tls::state_dir(host),
+        }
+    } else {
+        crate::tls::Source::Acme {
+            domain: host.into(),
+        }
     }
+}
+
+/// HTTPS as `omar serve --listen` saved it before `--url`, so such a session
+/// still restarts: a domain becomes its URL; certificate files are no longer
+/// taken, so an IP gets a self-signed certificate instead.
+#[derive(Deserialize)]
+struct LegacyHttps {
+    listen: SocketAddr,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl LegacyHttps {
+    fn url(&self) -> Result<String> {
+        let host = match (&self.domain, self.listen.ip()) {
+            (Some(domain), _) => domain.clone(),
+            (None, ip) if ip.is_unspecified() => bail!(
+                "this session served HTTPS on {} with its own certificate, which omar no longer \
+                 takes; restart it with --url https://ADDRESS",
+                self.listen
+            ),
+            (None, std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+            (None, ip) => ip.to_string(),
+        };
+        Ok(match self.listen.port() {
+            443 => format!("https://{host}"),
+            port => format!("https://{host}:{port}"),
+        })
+    }
+}
+
+/// Mission Control beyond loopback needs root's password: every browser must
+/// then sign in, over an encrypted connection.
+fn check_public(listen: SocketAddr) -> Result<()> {
     anyhow::ensure!(
-        tls,
-        "refusing to serve {listen} over plain HTTP: the password would cross the network readable. \
-         Add --domain NAME (a Let's Encrypt certificate) or --tls-cert/--tls-key"
-    );
-    anyhow::ensure!(
-        crate::vault::Vault::at(&home_root()).exists(),
+        listen.ip().is_loopback() || crate::vault::Vault::at(&home_root()).exists(),
         "refusing to serve {listen} with no password: anyone who reaches it could run programs here. \
          Set root's password first: omar passwd"
     );
@@ -145,7 +252,9 @@ impl Default for UpOptions {
             startup_timeout: 60,
             web: false,
             tui: false,
-            https: None,
+            url: None,
+            fg: false,
+            ui: false,
         }
     }
 }
@@ -225,7 +334,7 @@ pub struct Session {
     /// The read-only Mission Control, when the session serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_url: Option<String>,
-    /// Mission Control over HTTPS (`omar serve --listen`), behind sign-in.
+    /// Mission Control over HTTPS (`omar up --url https://...`), behind sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_url: Option<String>,
     pub socket: PathBuf,
@@ -242,12 +351,26 @@ struct Launch {
     address: SocketAddr,
     #[serde(default)]
     view_address: Option<SocketAddr>,
+    /// `omar up --url https://...`, kept across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    https: Option<Https>,
+    url: Option<String>,
+    /// Before `--url`: read once, then saved as `url`.
+    #[serde(default, skip_serializing)]
+    https: Option<LegacyHttps>,
     no_ea: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
     json: bool,
+}
+impl Launch {
+    /// The HTTPS URL, from `url` or else the pre-`--url` form.
+    fn https_url(&self) -> Result<Option<String>> {
+        match (&self.url, &self.https) {
+            (Some(url), _) => Ok(Some(url.clone())),
+            (None, Some(legacy)) => legacy.url().map(Some),
+            (None, None) => Ok(None),
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -819,6 +942,18 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         cli.ea.is_none(),
         "a new session starts with EA 0; create more with omar --session <session> ea create"
     );
+    // `--ui` insists on the bundled Mission Control; it is served whenever the build has it.
+    if options.ui && !crate::web_assets::is_bundled() {
+        bail!("{}", crate::web_assets::MISSING);
+    }
+    match &options.url {
+        Some(Endpoint::Plain(_)) => anyhow::ensure!(
+            options.port.is_none(),
+            "an http:// --url is the session's own address: give it or --port, not both"
+        ),
+        Some(Endpoint::Https { listen, .. }) => check_public(*listen)?,
+        None => {}
+    }
     let _lock = RegistryLock::acquire()?;
     let existing = discover()?;
     let name = match cli.session.clone().or(options.name) {
@@ -845,6 +980,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
                     compiler.as_deref(),
                     options.port.map(loopback),
                     options.view_address,
+                    options.url.as_ref(),
                     options.startup_timeout,
                 )
                 .map(|started| (started, Some(stopped.clone())));
@@ -929,9 +1065,13 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         &directory.join("launch.json"),
         &Launch {
             session: session.clone(),
-            address: loopback(options.port.unwrap_or(0)),
+            address: match options.url {
+                Some(Endpoint::Plain(address)) => address,
+                _ => loopback(options.port.unwrap_or(0)),
+            },
             view_address: options.view_address,
-            https: options.https.clone(),
+            url: options.url.as_ref().and_then(Endpoint::https_url),
+            https: None,
             no_ea: options.no_ea,
             json: foreground && cli.json,
         },
@@ -1044,13 +1184,15 @@ fn repin_executable(source: &Path, dest: &Path) -> Result<String> {
 /// build. The registry record keeps its name, URL and directory; the runtime
 /// is a new incarnation. `address` None keeps the port the session had, so
 /// clients that know its URL find it again; `view_address` None likewise keeps
-/// its view port, if it had one.
+/// its view port, if it had one. `url` None keeps its `--url`; a new one
+/// replaces it.
 fn relaunch(
     stopped: &Session,
     executable: Option<&Path>,
     compiler: Option<&Path>,
     address: Option<SocketAddr>,
     view_address: Option<SocketAddr>,
+    url: Option<&Endpoint>,
     startup_timeout: u64,
 ) -> Result<Session> {
     let lock = RegistryLock::acquire()?;
@@ -1113,6 +1255,14 @@ fn relaunch(
             .context("Missing runtime socket filename")?,
     );
     launch.session = session.clone();
+    launch.url = match url {
+        Some(url) => url.https_url(),
+        None => launch.https_url()?,
+    };
+    let address = match url {
+        Some(Endpoint::Plain(plain)) => Some(*plain),
+        _ => address,
+    };
     launch.address = match address {
         Some(address) => address,
         None => current
@@ -1421,6 +1571,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
     crate::vault::harden_process();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
+    let https_url = launch.https_url()?;
     let mut session = launch.session;
     session.pid = std::process::id();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1479,12 +1630,22 @@ async fn daemon(directory: &Path) -> Result<()> {
         Some(address) => Some(format!("http://{}", server.start_viewer(address)?)),
         None => None,
     };
-    session.https_url = match &launch.https {
-        Some(https) => {
+    session.https_url = match https_url {
+        Some(url) => {
+            let Endpoint::Https { url, host, listen } = Endpoint::parse(&url)? else {
+                bail!("{url} is not an https:// URL");
+            };
             // Checked again here, as the session may restart long after.
-            check_listen(https.listen, true)?;
-            server.serve_https(https.listen, https.source())?;
-            Some(https.url())
+            check_public(listen)?;
+            let source = certificate(&host);
+            if matches!(source, crate::tls::Source::Acme { .. }) && listen.port() != 443 {
+                eprintln!(
+                    "HTTPS: Let's Encrypt validates {host} on port 443; forward 443 to {} or the certificate cannot be issued",
+                    listen.port()
+                );
+            }
+            server.serve_https(listen, source)?;
+            Some(url)
         }
         None => None,
     };
@@ -1764,6 +1925,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
     if let Some(view_url) = &session.view_url {
         println!("View:   {view_url} (read-only, no credential)");
     }
+    if let Some(https_url) = &session.https_url {
+        println!("HTTPS:  {https_url} (sign in as root)");
+    }
     if paused.is_empty() {
         println!("No paused workflows.");
         return Ok(());
@@ -1852,7 +2016,15 @@ fn open_workspace(cli: &Cli, print_url: bool) -> Result<()> {
         Some(session) => {
             let source = fs::canonicalize(std::env::current_exe()?)?;
             let compiler = executable_on_path(crate::topology::resolve_omarc()).ok();
-            relaunch(session, Some(&source), compiler.as_deref(), None, None, 60)?
+            relaunch(
+                session,
+                Some(&source),
+                compiler.as_deref(),
+                None,
+                None,
+                None,
+                60,
+            )?
         }
         None => {
             launch(
@@ -1879,6 +2051,49 @@ fn topology_write_default(path: &Path, name: &str) -> Result<()> {
     crate::topology::write_json_atomic(path, &name)
 }
 
+/// `omar serve` is gone; name the `omar up` that does what was asked.
+fn serve_removed(
+    name: Option<&String>,
+    port: Option<u16>,
+    no_ea: bool,
+    ui: bool,
+    listen: Option<SocketAddr>,
+    domain: Option<&str>,
+) -> anyhow::Error {
+    let mut command = String::from("omar up");
+    if let Some(name) = name {
+        command += &format!(" -s {name}");
+    }
+    command += " --fg";
+    if no_ea {
+        command += " --no-ea";
+    }
+    if ui {
+        command += " --ui";
+    }
+    match (listen, domain) {
+        (Some(listen), Some(domain)) if listen.port() == 443 => {
+            command += &format!(" --url https://{domain}")
+        }
+        (Some(listen), Some(domain)) => {
+            command += &format!(" --url https://{domain}:{}", listen.port())
+        }
+        (Some(listen), None) if listen.ip().is_loopback() && port.is_none() => {
+            command += &format!(" --url http://{listen}")
+        }
+        (Some(_), None) => command += " --url https://ADDRESS",
+        (None, _) => {}
+    }
+    if let Some(port) = port {
+        command += &format!(" --port {port}");
+    }
+    anyhow::anyhow!(
+        "omar serve was removed. Use: {command}\n\
+         (--fg stays in the foreground; drop it to run in the background. \
+         --url https://HOST serves Mission Control with a certificate omar gets itself)"
+    )
+}
+
 pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
     if !matches!(
         cli.command,
@@ -1893,27 +2108,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         return Some(attach_dashboard().await);
     }
     let result = match &cli.command {
-        Some(Commands::Serve { name, port, no_ea, ui, listen, domain, tls_cert, tls_key }) => {
-            // The runtime serves Mission Control whenever the build has it; `--ui` insists on it.
-            if *ui && !crate::web_assets::is_bundled() { return Some(Err(anyhow::anyhow!("{}", crate::web_assets::MISSING))); }
-            let tls = domain.is_some() || tls_cert.is_some();
-            let mut port = *port;
-            let mut https = None;
-            if let Some(listen) = *listen {
-                if let Err(error) = check_listen(listen, tls) { return Some(Err(error)); }
-                if tls {
-                    https = Some(Https { listen, domain: domain.clone(), cert: tls_cert.clone(), key: tls_key.clone() });
-                } else if port.is_some() {
-                    return Some(Err(anyhow::anyhow!("--listen on loopback without HTTPS is the plain address: give it or --port, not both")));
-                } else if listen.ip() != std::net::Ipv4Addr::LOCALHOST {
-                    return Some(Err(anyhow::anyhow!("plain HTTP stays on 127.0.0.1: --listen 127.0.0.1:PORT, or add HTTPS")));
-                } else {
-                    // Plain HTTP on loopback: the session's own address.
-                    port = Some(listen.port());
-                }
-            }
-            launch(cli, UpOptions { name: name.clone(), port, no_ea: *no_ea, https, ..UpOptions::default() }, true).map(|_| ())
-        },
+        Some(Commands::Serve { name, port, no_ea, ui, listen, domain, .. }) => Err(serve_removed(cli.session.as_ref().or(name.as_ref()), *port, *no_ea, *ui, *listen, domain.as_deref())),
         Some(Commands::SessionDaemon { directory }) => daemon(directory).await,
         Some(Commands::Passwd) => crate::vault::cli::passwd(),
         Some(Commands::Unlock) => target(cli).and_then(|s| crate::vault::cli::unlock(&s)),
@@ -1922,7 +2117,8 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         }
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
-        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
+        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && options.url.is_none() && !options.fg && !options.ui && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
+        Some(Commands::Up(options)) if options.fg => launch(cli, options.clone(), true).map(|_| ()),
         Some(Commands::Up(options)) => launch(cli, options.clone(), false).and_then(|(s, previous)| {
             print_started(&s, previous.as_ref(), cli.json)?;
             if options.web { crate::open_browser(&s.url); }
@@ -2140,6 +2336,163 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_gives_the_address_to_bind_and_the_certificate() {
+        let https = |url: &str, host: &str, listen: &str| Endpoint::Https {
+            url: url.into(),
+            host: host.into(),
+            listen: listen.parse().unwrap(),
+        };
+        for (text, expected) in [
+            // A domain: every interface, Let's Encrypt.
+            (
+                "https://omar.example.com",
+                https(
+                    "https://omar.example.com",
+                    "omar.example.com",
+                    "0.0.0.0:443",
+                ),
+            ),
+            (
+                "https://Omar.Example.COM/",
+                https(
+                    "https://omar.example.com",
+                    "omar.example.com",
+                    "0.0.0.0:443",
+                ),
+            ),
+            (
+                "https://omar.example.com:8443",
+                https(
+                    "https://omar.example.com:8443",
+                    "omar.example.com",
+                    "0.0.0.0:8443",
+                ),
+            ),
+            (
+                "https://omar.example.com:443",
+                https(
+                    "https://omar.example.com",
+                    "omar.example.com",
+                    "0.0.0.0:443",
+                ),
+            ),
+            // An IP, perhaps a cloud NAT's, so not on an interface: every one.
+            (
+                "https://203.0.113.10",
+                https("https://203.0.113.10", "203.0.113.10", "0.0.0.0:443"),
+            ),
+            (
+                "https://[2001:db8::1]:8443",
+                https("https://[2001:db8::1]:8443", "2001:db8::1", "[::]:8443"),
+            ),
+            // Loopback stays on loopback.
+            (
+                "https://127.0.0.1:18443",
+                https("https://127.0.0.1:18443", "127.0.0.1", "127.0.0.1:18443"),
+            ),
+            (
+                "https://localhost:18443",
+                https("https://localhost:18443", "localhost", "127.0.0.1:18443"),
+            ),
+            (
+                "http://localhost:8080",
+                Endpoint::Plain("127.0.0.1:8080".parse().unwrap()),
+            ),
+            (
+                "http://127.0.0.1",
+                Endpoint::Plain("127.0.0.1:80".parse().unwrap()),
+            ),
+            (
+                "http://[::1]:8080",
+                Endpoint::Plain("[::1]:8080".parse().unwrap()),
+            ),
+        ] {
+            assert_eq!(Endpoint::parse(text).unwrap(), expected, "{text}");
+        }
+        assert!(matches!(
+            certificate("omar.example.com"),
+            crate::tls::Source::Acme { .. }
+        ));
+        for host in ["203.0.113.10", "2001:db8::1", "localhost"] {
+            assert!(
+                matches!(certificate(host), crate::tls::Source::SelfSigned { .. }),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_url_that_is_not_just_an_address_or_is_public_plain_http_is_refused() {
+        for (text, reason) in [
+            ("http://203.0.113.10:8080", "plain HTTP"),
+            ("http://omar.example.com", "plain HTTP"),
+            ("http://0.0.0.0:8080", "browsers use"),
+            ("https://0.0.0.0", "browsers use"),
+            ("https://[::]:443", "browsers use"),
+            ("https://omar.example.com/mc", "only scheme"),
+            ("https://omar.example.com/?a=1", "only scheme"),
+            ("https://omar.example.com#top", "only scheme"),
+            ("https://root@omar.example.com", "only scheme"),
+            ("https://", "only scheme"),
+            ("omar.example.com", "must start with"),
+            ("ftp://omar.example.com", "must start with"),
+            ("https://omar.example.com:0", "bad port"),
+            ("https://omar.example.com:99999", "bad port"),
+            ("https://omar.example.com:", "bad port"),
+            ("https://do..ai", "bad host"),
+            ("https://omar_example.com", "bad host"),
+            ("https://[not-v6]", "bad IPv6"),
+        ] {
+            let error = Endpoint::parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn https_saved_by_serve_listen_restarts_as_a_url() {
+        let legacy = |json: &str| serde_json::from_str::<LegacyHttps>(json).unwrap().url();
+        assert_eq!(
+            legacy(r#"{"listen":"0.0.0.0:443","domain":"omar.example.com"}"#).unwrap(),
+            "https://omar.example.com"
+        );
+        assert_eq!(
+            legacy(r#"{"listen":"0.0.0.0:8443","domain":"omar.example.com"}"#).unwrap(),
+            "https://omar.example.com:8443"
+        );
+        // Its own certificate files are no longer taken: the IP gets a self-signed one.
+        assert_eq!(
+            legacy(r#"{"listen":"10.0.1.5:8443","cert":"/c.pem","key":"/k.pem"}"#).unwrap(),
+            "https://10.0.1.5:8443"
+        );
+        // On every interface, no URL says which name browsers used.
+        let error = legacy(r#"{"listen":"0.0.0.0:443","cert":"/c.pem","key":"/k.pem"}"#);
+        assert!(error.unwrap_err().to_string().contains("--url https://"));
+    }
+
+    #[test]
+    fn serve_names_the_up_that_replaces_it() {
+        let name = "old".to_string();
+        let said = |listen: Option<&str>, domain| {
+            serve_removed(
+                Some(&name),
+                None,
+                true,
+                false,
+                listen.map(|l| l.parse().unwrap()),
+                domain,
+            )
+            .to_string()
+        };
+        assert!(said(None, None).contains("Use: omar up -s old --fg --no-ea\n"));
+        assert!(said(Some("0.0.0.0:443"), Some("omar.example.com"))
+            .contains("omar up -s old --fg --no-ea --url https://omar.example.com\n"));
+        assert!(said(Some("0.0.0.0:8443"), Some("omar.example.com"))
+            .contains("--url https://omar.example.com:8443\n"));
+        assert!(said(Some("127.0.0.1:8080"), None).contains("--url http://127.0.0.1:8080\n"));
+        assert!(said(Some("0.0.0.0:443"), None).contains("--url https://ADDRESS\n"));
+    }
 
     #[test]
     fn adapter_settings_survive_new_sessions_but_runtime_identity_does_not() {

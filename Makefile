@@ -30,7 +30,7 @@ check-elan:
 omarc: check-elan
 	cd lang && lake build
 
-# Built with the UI in it, so an installed `omar serve --ui` has something to
+# Built with the UI in it, so an installed `omar up --ui` has something to
 # serve. A plain `cargo build --release` still works and still needs no Node;
 # it just cannot serve the UI.
 build: web-bundle

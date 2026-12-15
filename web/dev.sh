@@ -114,12 +114,12 @@ if ((needs_install)); then
   touch "$script_dir/node_modules"
 fi
 
-printf 'Starting omar serve on %s...\n' "$serve_address"
-serve_args=(serve --port "$serve_port")
+printf 'Starting omar up --fg on %s...\n' "$serve_address"
+serve_args=(up --fg --port "$serve_port")
 [[ ${OMAR_DEV_NO_EA:-0} == 1 ]] && serve_args+=(--no-ea)
 "$repo_root/target/debug/omar" "${serve_args[@]}" &
 serve_pid=$!
-wait_for "http://$serve_address/health" "omar serve" "$serve_pid"
+wait_for "http://$serve_address/health" "omar up --fg" "$serve_pid"
 
 printf 'Starting Mission Control on port %s...\n' "$web_port"
 (cd "$script_dir" && OMAR_SERVE_URL="http://$serve_address" npm run dev -- --port "$web_port") &

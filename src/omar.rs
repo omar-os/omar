@@ -113,8 +113,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Target a runtime session by id or name; for up and serve, the name of
-    /// the session to start, or of a stopped one to restart
+    /// Target a runtime session by id or name; for up, the name of the
+    /// session to start, or of a stopped one to restart
     #[arg(short = 's', long, global = true)]
     session: Option<String>,
 
@@ -444,40 +444,25 @@ enum Commands {
         context_file: PathBuf,
     },
 
-    /// Accept OMAR programs over HTTP and supervise their runs
+    /// Removed: `omar up --fg`, with `--url URL` for an address. Its old
+    /// flags still parse, so the error can name the equivalent.
+    #[command(hide = true)]
     Serve {
-        /// Deprecated: use -s NAME
         #[arg(long, hide = true)]
         name: Option<String>,
-        /// Port for the admission API, on 127.0.0.1
-        #[arg(long)]
+        #[arg(long, hide = true)]
         port: Option<u16>,
-
-        /// Serve the API without starting an executive assistant. The agent
-        /// context is still written, so a test harness can stand in for one.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_ea: bool,
-
-        /// Insist on the bundled Mission Control, served from this same address
-        #[arg(long)]
+        #[arg(long, hide = true)]
         ui: bool,
-
-        /// Also serve Mission Control over HTTPS on this address, e.g.
-        /// 0.0.0.0:443, with --domain or --tls-cert/--tls-key. An address
-        /// other than loopback needs root's password set (`omar passwd`):
-        /// every browser then signs in
-        #[arg(long, value_name = "ADDR")]
+        #[arg(long, hide = true)]
         listen: Option<std::net::SocketAddr>,
-        /// Get and renew the HTTPS certificate for this domain from Let's
-        /// Encrypt (TLS-ALPN-01): the domain must point at this machine, and
-        /// --listen must be reachable on port 443
-        #[arg(long, value_name = "NAME", requires = "listen", conflicts_with_all = ["tls_cert", "tls_key"])]
+        #[arg(long, hide = true)]
         domain: Option<String>,
-        /// Use this certificate chain (PEM) for HTTPS instead
-        #[arg(long, value_name = "PATH", requires_all = ["listen", "tls_key"])]
+        #[arg(long, hide = true)]
         tls_cert: Option<PathBuf>,
-        /// The certificate's private key (PEM)
-        #[arg(long, value_name = "PATH", requires = "tls_cert")]
+        #[arg(long, hide = true)]
         tls_key: Option<PathBuf>,
     },
 }
@@ -960,7 +945,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     ("Backends", &["connect", "disconnect", "backends"]),
     (
         "Sessions",
-        &["up", "ls", "info", "attach", "logs", "down", "rm", "serve"],
+        &["up", "ls", "info", "attach", "logs", "down", "rm"],
     ),
     (
         "Topologies",
@@ -2601,6 +2586,29 @@ fn workflow_guard_denial(input: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_help_shows_each_kind_of_url() {
+        let help = Cli::command()
+            .find_subcommand_mut("up")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for line in [
+            "https://omar.example.com        listen 0.0.0.0:443, Let's Encrypt certificate, renewed automatically",
+            "https://omar.example.com:8443   listen 0.0.0.0:8443, Let's Encrypt; it validates on port 443 only,",
+            "https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)",
+            "http://localhost:8080           listen 127.0.0.1:8080, plain HTTP",
+        ] {
+            assert!(help.contains(line), "{line}\n{help}");
+        }
+        // `serve` is gone from help, and so are the certificate flags.
+        let cli = Cli::command();
+        assert!(cli.find_subcommand("serve").unwrap().is_hide_set());
+        for flag in ["--domain", "--tls-cert", "--listen"] {
+            assert!(!help.contains(flag), "{flag}");
+        }
+    }
 
     #[test]
     fn a_sandbox_sign_in_is_a_note_on_the_backends_status() {

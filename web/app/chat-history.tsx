@@ -213,8 +213,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
       <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
     </header>
     <div className="sidebar-heading">
-      <div><span className="eyebrow">WORKSPACE</span><h2 id="chat-history-title">Workflows</h2></div>
-      <span className="workflow-count">{showArchive ? archivedChats.length : chats.length}</span>
+      <h2 id="chat-history-title">Workflows</h2>
     </div>
     <div className="history-actions">
       {readOnly ? null : <button className="new-workflow" type="button" disabled={loading || switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New workflow</button>}
