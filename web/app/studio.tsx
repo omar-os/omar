@@ -2075,6 +2075,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 <button
                   className="send-button"
                   type="submit"
+                  // Focus leaves the composer only once the click has landed: on a
+                  // phone, blurring it mid-tap closes the keyboard and brings back
+                  // the pane tabs, moving the buttons under the finger first.
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => composerRef.current?.blur()}
                   aria-label="Draft workflow"
                   // The draft stays in the box; only sending waits for the
                   // runtime. Sent while the assistant is replying, it queues.

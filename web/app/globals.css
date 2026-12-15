@@ -2078,6 +2078,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 .attach-button {
   position: relative;
+  overflow: hidden;
   display: grid;
   width: 34px;
   height: 34px;
@@ -2103,9 +2104,14 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 /* Hidden but focusable, so the picker is reachable from the keyboard. */
 .attach-button input {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   opacity: 0;
+  /* Mobile browsers may size a file input past 1px; positioned, it would
+     then sit over the send button and take its taps. The label opens it. */
+  pointer-events: none;
 }
 
 /* The team panel is a backdrop. Left hit-testable it swallows clicks aimed at
