@@ -75,6 +75,43 @@ test.describe("phone", () => {
     await expect(panes(page).getByRole("button", { name: "Chat" })).toHaveAttribute("aria-pressed", "true");
   });
 
+  test("tapping send sends, without the image picker or a layout shift taking the tap", async ({ page }) => {
+    await page.goto("/");
+    const composer = page.getByLabel("Describe a workflow");
+    await composer.fill("Review the release plan");
+    await composer.focus();
+    const send = (await page.getByLabel("Draft workflow").boundingBox())!;
+    const attach = (await page.locator(".attach-button").boundingBox())!;
+    expect(send.x - (attach.x + attach.width)).toBeGreaterThanOrEqual(12);
+    // Nothing of the image picker reaches over the send button.
+    const hits = await page.evaluate(({ x, y, width, height }) => {
+      const owners: string[] = [];
+      for (let dx = 1; dx < width; dx += 4) {
+        for (let dy = 1; dy < height; dy += 4) {
+          owners.push(document.elementFromPoint(x + dx, y + dy)?.closest("button, label")?.className ?? "none");
+        }
+      }
+      return [...new Set(owners)];
+    }, send);
+    // "none" is the rounded corners.
+    expect(hits.filter((owner) => owner !== "none")).toEqual(["send-button"]);
+    let chooser = false;
+    page.on("filechooser", () => { chooser = true; });
+    // The composer keeps focus until the click lands, so the keyboard and pane
+    // tabs stay put mid-tap; the send button is still under the finger then.
+    await page.evaluate(() => {
+      const send = document.querySelector(".send-button")!;
+      document.querySelector(".prompt-box textarea")!.addEventListener("blur", () => {
+        (window as unknown as { blurOnSend: boolean }).blurOnSend = document.activeElement !== send && !!(window as unknown as { clicked?: boolean }).clicked;
+      });
+      send.addEventListener("click", () => { (window as unknown as { clicked: boolean }).clicked = true; }, { capture: true });
+    });
+    await page.touchscreen.tap(send.x + send.width / 2, send.y + send.height / 2);
+    await expect(page.locator(".messages")).toContainText("Which agent should own");
+    expect(chooser).toBe(false);
+    expect(await page.evaluate(() => (window as unknown as { blurOnSend?: boolean }).blurOnSend)).toBe(true);
+  });
+
   test("two fingers pinch the diagram", async ({ page }) => {
     await propose(page);
     await panes(page).getByRole("button", { name: /^Workflow/ }).click();
