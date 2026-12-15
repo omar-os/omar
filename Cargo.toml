@@ -57,7 +57,7 @@ rpassword = "7"
 chacha20poly1305 = "0.10"
 argon2 = { version = "0.5", features = ["zeroize"] }
 
-# HTTPS for `omar serve --listen` (src/tls.rs). rustls with its aws-lc-rs
+# HTTPS for `omar up --url https://...` (src/tls.rs). rustls with its aws-lc-rs
 # provider: hybrid post-quantum key exchange X25519MLKEM768 first, classical
 # X25519 fallback (ring has no ML-KEM). aws-lc-rs wraps AWS-LC, a FIPS-validated
 # C library; it needs a C compiler to build. Every TLS user (reqwest, Slack
@@ -74,7 +74,7 @@ zeroize = "1"
 ctor = "1.0.14"
 tempfile = "3"
 
-# Embeds the Mission Control bundle from `web/dist/spa` so `omar serve --ui`
+# Embeds the Mission Control bundle from `web/dist/spa` so `omar up --ui`
 # can hand it out. Off by default: a plain `cargo build` needs no Node. Build
 # the bundle first with `npm run build:spa` in `web/`.
 [features]

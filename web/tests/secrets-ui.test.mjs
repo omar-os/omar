@@ -65,7 +65,7 @@ function omar(args, input) {
 
 function bundled() {
   if (!existsSync(OMAR_BIN)) return false;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], { encoding: "utf8", env, timeout: 20_000 });
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], { encoding: "utf8", env, timeout: 20_000 });
   return !`${probe.stdout}${probe.stderr}`.includes("no UI in it");
 }
 

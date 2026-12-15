@@ -1,14 +1,15 @@
-//! HTTPS for `omar serve --listen ADDR`. TLS (rustls) ends in the daemon:
+//! HTTPS for `omar up --url https://HOST`. TLS (rustls) ends in the daemon:
 //! each connection is decrypted and relayed to a loopback listener of the
 //! daemon's own (`Serve::serve_https`). The certificate comes from
 //!
-//! - Let's Encrypt (`--domain NAME`): ACME with the TLS-ALPN-01 challenge,
+//! - Let's Encrypt, for a domain: ACME with the TLS-ALPN-01 challenge,
 //!   answered on the listening socket itself, so the domain must point at
-//!   this machine and reach ADDR on port 443. Kept in `~/.omar/tls/NAME/`
+//!   this machine and reach it on port 443. Kept in `~/.omar/tls/HOST/`
 //!   (0600) and renewed when 30 days old. `OMAR_ACME_DIRECTORY` names
 //!   another ACME directory, e.g. Let's Encrypt's staging one for a trial.
-//! - PEM files (`--tls-cert`, `--tls-key`), for a certificate of one's own,
-//!   read once at start.
+//! - Itself, for an IP or localhost, which Let's Encrypt cannot certify: a
+//!   self-signed certificate, made once and kept in the same place, so a
+//!   browser told to trust it is not asked again after a restart.
 //!
 //! The private key is on disk unsealed: the vault cannot hold it, since the
 //! login screen that unlocks the vault is itself served over this TLS.
@@ -35,8 +36,14 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Where the certificate comes from.
 #[derive(Clone, Debug)]
 pub enum Source {
-    Acme { domain: String },
-    Files { cert: PathBuf, key: PathBuf },
+    Acme {
+        domain: String,
+    },
+    /// Made for `host` and kept in `dir`.
+    SelfSigned {
+        host: String,
+        dir: PathBuf,
+    },
 }
 
 /// The certificate in use, and the one TLS-ALPN-01 asks for while an order
@@ -95,12 +102,8 @@ pub fn serve(
     running: Arc<AtomicBool>,
 ) -> Result<SocketAddr> {
     let certificates = Arc::new(Certificates::default());
-    if let Source::Files { cert, key } = &source {
-        let read = |path: &Path| {
-            std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
-        };
-        *certificates.serving.write().unwrap() =
-            Some(Arc::new(certified(&read(cert)?, &read(key)?)?));
+    if let Source::SelfSigned { host, dir } = &source {
+        *certificates.serving.write().unwrap() = Some(Arc::new(kept_self_signed(host, dir)?));
     }
     let listener = std::net::TcpListener::bind(listen).with_context(|| {
         format!("cannot listen on {listen} (a port under 1024 needs CAP_NET_BIND_SERVICE)")
@@ -164,10 +167,27 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `~/.omar/tls/<domain>`: the ACME account, the certificate, its key and
-/// when it was issued.
-fn state_dir(domain: &str) -> PathBuf {
-    crate::sessions::home_root().join("tls").join(domain)
+/// `~/.omar/tls/<host>`: the certificate and its key; for ACME also the
+/// account and when the certificate was issued.
+pub fn state_dir(host: &str) -> PathBuf {
+    crate::sessions::home_root().join("tls").join(host)
+}
+
+/// The certificate kept in `dir`, or a new self-signed one for `host`.
+fn kept_self_signed(host: &str, dir: &Path) -> Result<CertifiedKey> {
+    let saved = std::fs::read(dir.join("cert.pem"))
+        .ok()
+        .zip(std::fs::read(dir.join("key.pem")).ok())
+        .and_then(|(chain, key)| certified(&chain, &key).ok());
+    if let Some(saved) = saved {
+        return Ok(saved);
+    }
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec![host.to_string()])?.self_signed(&key)?;
+    std::fs::create_dir_all(dir)?;
+    write_private(&dir.join("key.pem"), key.serialize_pem().as_bytes())?;
+    write_private(&dir.join("cert.pem"), cert.pem().as_bytes())?;
+    certified(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -341,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn files_are_served_and_each_connection_reaches_the_backend() {
+    fn a_saved_certificate_is_served_and_each_connection_reaches_the_backend() {
         let dir = tempfile::tempdir().unwrap();
         let (chain, key) = self_signed("omar.test");
         std::fs::write(dir.path().join("cert.pem"), &chain).unwrap();
@@ -359,9 +379,9 @@ mod tests {
         let address = serve(
             "127.0.0.1:0".parse().unwrap(),
             backend_address,
-            Source::Files {
-                cert: dir.path().join("cert.pem"),
-                key: dir.path().join("key.pem"),
+            Source::SelfSigned {
+                host: "omar.test".into(),
+                dir: dir.path().into(),
             },
             running.clone(),
         )
@@ -401,9 +421,9 @@ mod tests {
         let address = serve(
             "127.0.0.1:0".parse().unwrap(),
             backend_address,
-            Source::Files {
-                cert: dir.path().join("cert.pem"),
-                key: dir.path().join("key.pem"),
+            Source::SelfSigned {
+                host: "omar.test".into(),
+                dir: dir.path().into(),
             },
             running.clone(),
         )
@@ -444,6 +464,61 @@ mod tests {
         // A client offering both gets the hybrid.
         assert_eq!(negotiate(&[X25519MLKEM768, X25519]), X25519MLKEM768);
         running.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_valid_for_its_ip_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_address = backend.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = backend.accept().unwrap();
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(b"pong").unwrap();
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let address = serve(
+            "127.0.0.1:0".parse().unwrap(),
+            backend_address,
+            Source::SelfSigned {
+                host: "127.0.0.1".into(),
+                dir: dir.path().into(),
+            },
+            running.clone(),
+        )
+        .unwrap();
+        let chain = std::fs::read_to_string(dir.path().join("cert.pem")).unwrap();
+        // rustls checks the certificate names this IP.
+        let connection = rustls::ClientConnection::new(
+            client(&chain, b"http/1.1"),
+            "127.0.0.1".try_into().unwrap(),
+        )
+        .unwrap();
+        let mut tls =
+            rustls::StreamOwned::new(connection, std::net::TcpStream::connect(address).unwrap());
+        tls.write_all(b"ping").unwrap();
+        let mut answer = [0u8; 4];
+        tls.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"pong");
+        running.store(false, Ordering::Relaxed);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(dir.path().join("key.pem"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o077, 0, "the key is private");
+        // A restart serves the same certificate, so a browser told to trust
+        // it is not asked again.
+        let again = kept_self_signed("127.0.0.1", dir.path()).unwrap();
+        assert_eq!(
+            again.cert[0].as_ref(),
+            CertificateDer::pem_slice_iter(chain.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap()
+                .as_ref()
+        );
     }
 
     #[test]
