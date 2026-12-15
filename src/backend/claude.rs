@@ -34,7 +34,7 @@ impl Backend for Claude {
             return None;
         };
         let keys = (|| -> Option<&'static [&'static str]> {
-            if !screen.contains("Enter to confirm") {
+            if !screen.to_ascii_lowercase().contains("enter to confirm") {
                 return None;
             }
             let lines: Vec<_> = screen.lines().map(str::trim).collect();
@@ -706,8 +706,16 @@ mod tests {
             // Prose naming the option is not the option.
             ("Pick Yes, I trust this folder to go on\n❯ No, exit", vec![]),
         ] {
-            let screen = format!("Accessing workspace:\n/tmp/team/worktree\n{options}\nEnter to confirm · Esc to cancel");
-            assert_eq!(super::Claude.startup_gate(&screen).unwrap().keys, expected);
+            for hint in ["Enter to confirm", "enter to confirm", "ENTER TO CONFIRM"] {
+                let screen = format!(
+                    "Accessing workspace:\n/tmp/team/worktree\n{options}\n{hint} · Esc to cancel"
+                );
+                assert_eq!(
+                    super::Claude.startup_gate(&screen).unwrap().keys,
+                    expected,
+                    "{hint}"
+                );
+            }
         }
         let partial = super::Claude
             .startup_gate("Accessing workspace:\nClaude Code\n❯")
@@ -731,13 +739,15 @@ mod tests {
             ("  No, exit\n❯ Yes, I accept", vec!["Enter"]),
             ("  No, exit\n  Yes, I accept", vec![]),
         ] {
-            let screen = format!(
-                "WARNING: Claude Code running in Bypass Permissions mode\n{options}\nEnter to confirm · Esc to cancel"
-            );
-            let gate = super::Claude.startup_gate(&screen).unwrap();
-            assert_eq!(gate.id, "bypass-permissions");
-            assert_eq!(gate.keys, expected);
-            assert_eq!(gate.confirms, expected == ["Enter"]);
+            for hint in ["Enter to confirm", "enter to confirm", "ENTER TO CONFIRM"] {
+                let screen = format!(
+                    "WARNING: Claude Code running in Bypass Permissions mode\n{options}\n{hint} · Esc to cancel"
+                );
+                let gate = super::Claude.startup_gate(&screen).unwrap();
+                assert_eq!(gate.id, "bypass-permissions");
+                assert_eq!(gate.keys, expected, "{hint}");
+                assert_eq!(gate.confirms, expected == ["Enter"]);
+            }
         }
         // Its own words on screen are not a dialog without the confirm hint.
         let partial = super::Claude
