@@ -1798,8 +1798,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       onClick={() => setTerminalAgent(ASSISTANT)}
       disabled={daemon.state !== "live" || switchingChat || !conversationId}
       aria-haspopup="dialog"
+      aria-label="Inspect terminal"
+      title="Inspect terminal"
     >
-      Inspect terminal
+      <WorkflowIcon name="terminal" size={18} />
     </button>
   );
 
@@ -2041,8 +2043,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     onClick={() => setFilesOpen(true)}
                     disabled={switchingChat || daemon.state !== "live"}
                     aria-haspopup="dialog"
+                    aria-label="Files & versions"
+                    title="Files & versions"
                   >
-                    Files & versions
+                    <WorkflowIcon name="folder" size={18} />
                   </button>
                 ) : null}
               </div>

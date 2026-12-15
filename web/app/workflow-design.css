@@ -545,3 +545,9 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 }
 /* A tap leaves :hover stuck on touch screens; this one turns the bar pale. */
 @media (hover: none) { .timeline-handle:hover { background: var(--panel-2); } }
+
+/* Composer tools are icons, drawn like the image button beside them. */
+.composer-tools .terminal-button { display: grid; width: 34px; padding: 0; place-items: center; color: var(--text-3); }
+.composer-tools .terminal-button:hover:not(:disabled) { color: var(--accent-text); }
+.backend-trigger svg { flex-shrink: 0; }
+@media (pointer: coarse) { .composer-tools .terminal-button { min-width: 44px; } }

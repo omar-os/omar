@@ -2438,6 +2438,17 @@ test("the assistant terminal remains available before and after a topology opens
   const backendBounds = (await page.locator(".backend-trigger").boundingBox())!;
   const submitBounds = (await page.getByLabel("Draft workflow").boundingBox())!;
   expect(backendBounds.height).toBe(submitBounds.height);
+  // Outline icons in the text color, on one row; the names stay as labels.
+  const attachBounds = (await page.locator(".attach-button").boundingBox())!;
+  expect(attachBounds.height).toBe(submitBounds.height);
+  await expect(page.locator(".attach-button")).toHaveCSS("border-top-style", "solid");
+  for (const bounds of [inspectBounds, filesBounds, attachBounds, submitBounds]) {
+    expect(Math.abs(bounds.y + bounds.height / 2 - (backendBounds.y + backendBounds.height / 2))).toBeLessThanOrEqual(1);
+  }
+  for (const button of [inspect, files, page.locator(".backend-trigger")]) {
+    await expect(button.locator("svg")).toHaveCount(1);
+    await expect(button).not.toContainText(/[A-Za-z]/);
+  }
   await page.screenshot({ path: "/tmp/omar-chat-layout-desktop.png" });
   await inspect.click();
   const terminal = page.getByRole("dialog", { name: "Terminal for the assistant" });
