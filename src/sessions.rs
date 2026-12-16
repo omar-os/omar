@@ -701,6 +701,10 @@ pub fn prepare_process(cli: &Cli) -> Result<()> {
         std::env::set_var("OMAR_TMUX_SERVER", &launch.session.tmux_server);
         std::env::set_var("OMARC_BIN", directory.join("bin/omarc"));
         std::env::remove_var("TMUX");
+        // Agents draw into tmux and Mission Control's xterm.js, never into the
+        // terminal `omar up` ran in. A launcher's NO_COLOR (Codex's shell tool
+        // sets NO_COLOR=1) would otherwise turn every agent monochrome.
+        std::env::remove_var("NO_COLOR");
     }
     if let Some(session) = dashboard_target(cli)? {
         prepare_dashboard(cli, session)?;
