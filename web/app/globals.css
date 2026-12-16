@@ -2033,6 +2033,44 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   object-fit: contain;
 }
 
+.message-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message-files li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.message-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-file-size {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-file-actions {
+  display: flex;
+  gap: 10px;
+}
+
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -3349,6 +3387,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .artifact-body nav button:disabled { opacity: .45; cursor: default; }
 .artifact-preview { padding: 16px; min-width: 0; overflow: auto; max-height: 55vh; }
 .artifact-preview-title { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; font-size: 0.875rem; }
+.artifact-file-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 .artifact-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--font-mono, monospace); margin: 0; }
 .artifact-image { max-width: 100%; max-height: 400px; object-fit: contain; }
 .artifact-comparison { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }

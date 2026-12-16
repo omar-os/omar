@@ -1,6 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 type FakeServe = { url: string; agentToken: string; close(): Promise<void> };
 
@@ -147,6 +150,36 @@ test("attached images are uploaded and their saved paths sent with the message",
     await expect(sentMessage).not.toContainText("Attached image:");
     await expect(sentMessage.locator(".message-images a")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
   }
+});
+
+test("a file the assistant attaches to a reply can be opened or downloaded", async ({ page }) => {
+  await open(page);
+  const dir = await mkdtemp(join(tmpdir(), "omar-reply-"));
+  const pdf = join(dir, "iOS plan.pdf");
+  const bytes = Buffer.from("%PDF-1.4\n%fake plan\n");
+  await writeFile(pdf, bytes);
+  const reply = await page.request.post(`${fake.url}/v1/agent/reply`, {
+    data: { token: fake.agentToken, text: "Here is the plan.", files: [pdf] },
+  });
+  expect(reply.status()).toBe(202);
+
+  const card = page.getByRole("list", { name: "Attached files" }).getByRole("listitem");
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText("iOS plan.pdf");
+  await expect(card).toContainText(`${bytes.length} B`);
+  // Open shows it in a new tab, which the browser's PDF viewer renders inline.
+  // Headless Chromium has no PDF viewer, so the response is checked instead.
+  const openLink = card.getByRole("link", { name: "Open iOS plan.pdf" });
+  await expect(openLink).toHaveAttribute("target", "_blank");
+  const shown = await page.request.get((await openLink.getAttribute("href"))!);
+  expect(shown.headers()["content-type"]).toBe("application/pdf");
+  expect(shown.headers()["content-disposition"]).toMatch(/^inline;/);
+  expect(await shown.body()).toEqual(bytes);
+  const saved = page.waitForEvent("download");
+  await card.getByRole("link", { name: "Download iOS plan.pdf" }).click();
+  const download = await saved;
+  expect(download.suggestedFilename()).toBe("iOS plan.pdf");
+  expect(await readFile(await download.path())).toEqual(bytes);
 });
 
 test("an image can be sent without any words", async ({ page }) => {

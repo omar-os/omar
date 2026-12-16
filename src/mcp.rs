@@ -2849,6 +2849,11 @@ fn ea_tool_definitions() -> Vec<Value> {
                     "question":{
                         "type":"boolean",
                         "description":"You are waiting on the operator's answer. Mission Control marks the chat \"Input needed\" until they reply. Ends the turn; ignored with progress."
+                    },
+                    "files":{
+                        "type":"array",
+                        "items":{"type":"string"},
+                        "description":"Absolute paths of files to attach, such as a PDF report, for the operator to download or open. Regular files up to 50 MiB; a copy is taken when you send."
                     }
                 },
                 "required":["text"],
@@ -3659,6 +3664,10 @@ mod tests {
         assert_eq!(
             reply["inputSchema"]["properties"]["question"]["type"],
             "boolean"
+        );
+        assert_eq!(
+            reply["inputSchema"]["properties"]["files"]["items"]["type"],
+            "string"
         );
 
         // A plain spawned agent has no serve context, so it must not see them.

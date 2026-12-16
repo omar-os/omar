@@ -13,6 +13,8 @@
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 
 /** Mirrors the daemon's cap; the names reach the assistant's pane. */
@@ -78,6 +80,8 @@ export async function startFakeServe({
   const runs = new Map();
   /** Images attached to messages, by the name the runtime serves them under. */
   const attachments = new Map();
+  /** Files the assistant attached to replies, by id. */
+  const chatFiles = new Map();
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -386,6 +390,8 @@ export async function startFakeServe({
       if (!owner) return json(response, 404, { error: "unknown workspace" });
       if (request.method === "GET" && action === "") return json(response, 200, { workspace: owner.workspaces[0], snapshots: [] });
       if (action === "browse") return json(response, 200, { entries: [{ name: "notes.txt", kind: "file", size: 12 }], truncated: false });
+      if (action === "preview") return json(response, 200, { kind: "text", text: "Fake notes\n", size: 11 });
+      if (request.method === "GET" && action === "raw") return sendFile(response, "notes.txt", Buffer.from("Fake notes\n"), url.searchParams.has("download"));
       return json(response, 404, { error: "unsupported in the fake" });
     }
     // The trace explorer's reads: every reaction fires once, a tag apart.
@@ -516,7 +522,19 @@ export async function startFakeServe({
           return json(response, 403, { error: "forbidden" });
         }
         if (url.pathname === "/v1/agent/reply") {
-          publishChat("assistant", String(payload.text ?? ""), null, payload.progress === true, [], chat);
+          // The runtime keeps a copy of each attached file, as here.
+          let files;
+          try {
+            files = (payload.files ?? []).map((path) => {
+              const bytes = readFileSync(path);
+              const file = { id: randomUUID(), name: basename(path), size: bytes.length };
+              chatFiles.set(file.id, { ...file, bytes });
+              return file;
+            });
+          } catch (error) {
+            return json(response, 400, { error: `cannot attach: ${error.message}` });
+          }
+          publishChat("assistant", String(payload.text ?? ""), null, payload.progress === true, [], chat, false, false, files);
         } else if (url.pathname === "/v1/agent/proposals") {
           const preview = structuredClone(golden);
           preview.status = "ready";
@@ -612,6 +630,12 @@ export async function startFakeServe({
       if (!bytes) return json(response, 404, { error: "not found" });
       response.writeHead(200, { "content-type": "image/png", "content-length": bytes.length, "x-content-type-options": "nosniff" });
       return response.end(bytes);
+    }
+    const kept = /^\/v1\/chat\/files\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && kept) {
+      const file = chatFiles.get(kept[1]);
+      if (!file) return json(response, 404, { error: "not found" });
+      return sendFile(response, file.name, file.bytes, url.searchParams.has("download"));
     }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);
@@ -766,7 +790,7 @@ export async function startFakeServe({
     return last?.role === "assistant" && last.question === true;
   }
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false) {
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = []) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -777,6 +801,7 @@ export async function startFakeServe({
       ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
+      ...(files.length ? { files } : {}),
     };
     if (role === "operator" && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
     chat.messages.push(message);
@@ -1316,6 +1341,19 @@ function readBody(request) {
     request.on("end", () => resolve(body));
     request.on("error", reject);
   });
+}
+
+/** A file to open or, with `download`, save; typed by name as the runtime does. */
+function sendFile(response, name, bytes, download) {
+  const types = { pdf: "application/pdf", txt: "text/plain; charset=utf-8", png: "image/png" };
+  const type = types[name.split(".").pop().toLowerCase()];
+  response.writeHead(200, {
+    "content-type": type ?? "application/octet-stream",
+    "content-disposition": `${type && !download ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+    "content-length": bytes.length,
+    "x-content-type-options": "nosniff",
+  });
+  response.end(bytes);
 }
 
 function json(response, status, body) {

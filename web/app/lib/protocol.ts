@@ -286,7 +286,11 @@ export function assertChatMessage(value: unknown): ChatMessage {
     }
     design = { ...design, files, preview: assertDiagramSnapshot(design.preview) };
   }
-  return { ...message, design, progress, selection, runtime: message.runtime === true } as ChatMessage;
+  // Older daemons predate files, and a malformed entry cannot be offered.
+  const files = Array.isArray(message.files)
+    ? message.files.filter((file) => file && typeof file.id === "string" && typeof file.name === "string" && typeof file.size === "number")
+    : [];
+  return { ...message, design, progress, selection, files, runtime: message.runtime === true } as ChatMessage;
 }
 
 export type RunRequest = {

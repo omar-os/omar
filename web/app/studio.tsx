@@ -54,6 +54,7 @@ import {
   answerPanel,
   ASSISTANT,
   attachmentUrl,
+  chatFileUrl,
   checkServeHealth,
   diagramUrlFor,
   fetchDiagram,
@@ -1929,6 +1930,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 message={message}
                 queued={queued.includes(message.sequence)}
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
+                fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}

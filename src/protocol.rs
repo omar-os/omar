@@ -33,7 +33,8 @@ use crate::diagram::{
 };
 use crate::properties::{ProofProblem, PropertyVerdict};
 use crate::serve::{
-    ChatMessage, ChatRole, MutationRecord, MutationStatus, ProposedDesign, RunRecord, RunStatus,
+    ChatFile, ChatMessage, ChatRole, MutationRecord, MutationStatus, ProposedDesign, RunRecord,
+    RunStatus,
 };
 use crate::topology::{EnvVar, Lifetime, LifetimeUnit, PortKind};
 
@@ -222,6 +223,7 @@ pub fn generate() -> String {
         ProofProblem::decl(&config),
         PropertyVerdict::decl(&config),
         ProposedDesign::decl(&config),
+        ChatFile::decl(&config),
         ChatMessage::decl(&config),
         WorkflowDraft::decl(&config),
         WorkflowState::decl(&config),

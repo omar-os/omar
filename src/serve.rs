@@ -45,6 +45,13 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
 /// A screenshot fits; a video renamed `.png` does not.
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Where a file the assistant attached to a reply is served from:
+/// `/v1/chat/files/<id>`. The runtime keeps its own copy, so the reply still
+/// downloads after the agent's file is moved or deleted.
+const CHAT_FILE_ROUTE: &str = "/v1/chat/files";
+/// Largest file a reply may attach, or the artifacts panel downloads. Both are
+/// read whole into memory to answer.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
@@ -322,6 +329,20 @@ pub struct ChatMessage {
     /// "this one" is unresolvable in text; a selection says which.
     #[serde(default)]
     pub selection: Vec<String>,
+    /// Files the assistant attached to this reply, for the operator to download.
+    /// Optional, like `runtime`, so older saved chats still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, type = "Array<ChatFile>")]
+    pub files: Vec<ChatFile>,
+}
+
+/// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ChatFile {
+    pub id: String,
+    pub name: String,
+    #[ts(type = "number")]
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -355,6 +376,9 @@ struct AgentReply {
     progress: bool,
     #[serde(default)]
     question: bool,
+    /// Absolute paths of files to attach.
+    #[serde(default)]
+    files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -568,6 +592,7 @@ impl Context_ {
             question: false,
             design,
             selection,
+            files: Vec::new(),
         })
     }
 
@@ -581,6 +606,7 @@ impl Context_ {
             question: false,
             design: None,
             selection: Vec::new(),
+            files: Vec::new(),
         })
     }
 
@@ -1386,6 +1412,28 @@ pub fn is_running(address: SocketAddr) -> bool {
         })
 }
 
+/// An artifact's name and bytes, for `GET /v1/workspaces/<id>/raw?path=…`
+/// (`&snapshot=<id>` for a saved version). Only this chat's workspaces.
+fn workspace_file(context: &Context_, id: &str, query: &str) -> Result<(String, Vec<u8>)> {
+    let root = &context.omar_dir;
+    let ws = crate::workspace::Workspace::load(root, id)?;
+    anyhow::ensure!(
+        ws.ea_id == context.ea_id,
+        "workspace belongs to another chat"
+    );
+    let selection = crate::artifacts::Selection {
+        path: query_value(query, "path").unwrap_or_default(),
+        snapshot: query_value(query, "snapshot").filter(|snapshot| !snapshot.is_empty()),
+    };
+    let bytes = crate::artifacts::raw(&ws, root, &selection, MAX_FILE_BYTES)?;
+    let name = Path::new(&selection.path)
+        .file_name()
+        .context("select a file")?
+        .to_string_lossy()
+        .into_owned();
+    Ok((name, bytes))
+}
+
 fn workspace_request(
     workspaces: &Workspaces,
     context: &Context_,
@@ -1978,6 +2026,28 @@ fn handle_client(
             }
             return write_json(&mut stream, status, &body, origin);
         }
+        // A whole artifact, to save or open, answered as bytes.
+        if let Some((id, query)) = (method == "GET")
+            .then(|| path.strip_prefix("/v1/workspaces/")?.split_once("/raw?"))
+            .flatten()
+        {
+            return match workspace_file(&context, id, query) {
+                Ok((name, bytes)) => write_file(
+                    &mut stream,
+                    &name,
+                    query_value(query, "download").is_some(),
+                    "no-store",
+                    &bytes,
+                    origin,
+                ),
+                Err(error) => write_json(
+                    &mut stream,
+                    400,
+                    &json!({"error":format!("{error:#}")}),
+                    origin,
+                ),
+            };
+        }
         let response = workspace_request(&workspaces, &context, &method, &path, &raw_body);
         let (status, body) = match response {
             Ok(body) => (200, body),
@@ -2161,6 +2231,40 @@ fn handle_client(
                     Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
                     Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
                 },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
+    // A file the assistant attached to a reply; `?download=1` saves it rather
+    // than opening it. Held to the Host and origin rules of workspace reads.
+    if method == "GET" {
+        let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+        if let Some(id) = route
+            .strip_prefix(CHAT_FILE_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let local_hosts = [
+                context.address.to_string(),
+                format!("localhost:{}", context.address.port()),
+            ];
+            if access == Access::Full
+                && (!(https || host.as_ref().is_some_and(|h| local_hosts.contains(h)))
+                    || !same_origin)
+            {
+                return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
+            }
+            return match chat_file(&context, id)
+                .and_then(|(file, name)| Some((fs::read(file).ok()?, name)))
+            {
+                Some((bytes, name)) => write_file(
+                    &mut stream,
+                    &name,
+                    query_value(query, "download").is_some(),
+                    "private, max-age=31536000, immutable",
+                    &bytes,
+                    origin,
+                ),
                 None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
             };
         }
@@ -3913,6 +4017,164 @@ fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static 
     })
 }
 
+/// Copy the files a reply attaches into this chat's state directory, each as
+/// `files/<uuid>/<name>`, so the operator downloads what was sent even after the
+/// agent moves or edits the original. Only regular files up to
+/// `MAX_FILE_BYTES` are taken; on any refusal nothing is kept.
+fn keep_files(context: &Context_, paths: &[PathBuf]) -> Result<Vec<ChatFile>> {
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("files");
+    let mut kept: Vec<ChatFile> = Vec::new();
+    let result = paths.iter().try_for_each(|path| {
+        let file =
+            keep_file(&dir, path).with_context(|| format!("cannot attach {}", path.display()))?;
+        kept.push(file);
+        Ok(())
+    });
+    if let Err(error) = result {
+        for file in &kept {
+            let _ = fs::remove_dir_all(dir.join(&file.id));
+        }
+        return Err(error);
+    }
+    Ok(kept)
+}
+
+fn keep_file(dir: &Path, path: &Path) -> Result<ChatFile> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(path.is_absolute(), "give an absolute path");
+    let name = path
+        .file_name()
+        .context("the path names no file")?
+        .to_string_lossy()
+        .into_owned();
+    // NONBLOCK: a FIFO in the file's place must not hang the reply.
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = source.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "not a regular file");
+    anyhow::ensure!(
+        metadata.len() <= MAX_FILE_BYTES,
+        "{} bytes is over the {MAX_FILE_BYTES}-byte limit",
+        metadata.len()
+    );
+    let id = Uuid::new_v4().hyphenated().to_string();
+    let target = dir.join(&id);
+    fs::create_dir_all(&target)?;
+    let copied = fs::File::create_new(target.join(&name))
+        .and_then(|mut copy| std::io::copy(&mut source.take(MAX_FILE_BYTES + 1), &mut copy));
+    match copied {
+        Ok(size) if size <= MAX_FILE_BYTES => Ok(ChatFile { id, name, size }),
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&target);
+            bail!("the file grew past the {MAX_FILE_BYTES}-byte limit")
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(error.into())
+        }
+    }
+}
+
+/// A kept reply file, by the id `keep_files` gave it. Any other id, a path or
+/// `..` included, names nothing, so only that directory is served.
+fn chat_file(context: &Context_, id: &str) -> Option<(PathBuf, String)> {
+    let uuid = Uuid::parse_str(id).ok()?;
+    if uuid.hyphenated().to_string() != id {
+        return None;
+    }
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+        .join("files")
+        .join(id);
+    let entry = fs::read_dir(&dir).ok()?.next()?.ok()?;
+    entry.file_type().ok()?.is_file().then(|| {
+        (
+            entry.path(),
+            entry.file_name().to_string_lossy().into_owned(),
+        )
+    })
+}
+
+/// The type a downloaded file is served as, judged by its name, and whether a
+/// browser may show it in place. Only types that cannot run script on this
+/// origin are shown inline; everything else, HTML and SVG included, is
+/// `application/octet-stream` and only ever saved.
+fn download_type(name: &str) -> (&'static str, bool) {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "pdf" => ("application/pdf", true),
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        "txt" | "md" | "csv" | "log" | "json" => ("text/plain; charset=utf-8", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
+/// `Content-Disposition` for `name`: inline to open in the browser, else
+/// attachment to save. RFC 6266: an ASCII fallback, and the exact name as
+/// UTF-8 in `filename*`.
+fn content_disposition(name: &str, inline: bool) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!(
+        "{}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
+        if inline { "inline" } else { "attachment" }
+    )
+}
+
+/// Percent-decode one query value (`+` is a space, as forms send it).
+fn query_value(query: &str, key: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .find_map(|field| field.strip_prefix(key)?.strip_prefix('='))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                at += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                at += 1;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Mark the message so the EA knows where it came from and how to answer.
 ///
 /// The system prompt alone is not enough: delivered into a pane, an operator
@@ -4043,6 +4305,10 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.token != *context.agent_token.lock().expect("agent token poisoned") {
         return (403, json!({"error": "forbidden"}));
     }
+    let files = match keep_files(context, &reply.files) {
+        Ok(files) => files,
+        Err(error) => return (400, json!({"error": format!("{error:#}")})),
+    };
     // A question ends the turn: it is never a note in passing.
     let question = reply.question && !reply.progress;
     match context.publish_message(ChatMessage {
@@ -4054,6 +4320,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         question,
         design: None,
         selection: Vec::new(),
+        files,
     }) {
         Ok(_) => {
             if !reply.progress {
@@ -6273,6 +6540,31 @@ fn write_json_with(
     Ok(())
 }
 
+/// A file to download or open: a reply's file, or an artifact. `nosniff` keeps
+/// the browser to the type `download_type` chose. Redacted like every JSON
+/// answer, so a vault value in a file reads `[secret NAME]` here too.
+fn write_file(
+    stream: &mut TcpStream,
+    name: &str,
+    download: bool,
+    cache: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let (content_type, inline) = download_type(name);
+    let bytes = crate::redact::bytes(bytes);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: {cache}\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        content_disposition(name, inline && !download),
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 /// An attachment's bytes. `nosniff` keeps the browser to the type named, and
 /// a name is never reused, so the image can be cached for good.
 fn write_image(
@@ -6467,6 +6759,7 @@ mod tests {
                     progress: false,
                     design: None,
                     selection: vec![],
+                    files: Vec::new(),
                 },
             )
             .unwrap();
@@ -6521,6 +6814,7 @@ mod tests {
             progress: false,
             design: None,
             selection: vec![],
+            files: Vec::new(),
         };
         // Ordinary assistant text and unapproved designs are not registrations.
         server
@@ -7616,6 +7910,7 @@ mod tests {
                 question: false,
                 design: None,
                 selection: vec![],
+                files: Vec::new(),
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -9160,6 +9455,271 @@ while True:
         );
     }
 
+    /// Header and body of a byte response.
+    fn split_response(response: &[u8]) -> (String, &[u8]) {
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            &response[split + 4..],
+        )
+    }
+
+    fn reply_with_files(server: &Serve, files: &[&Path]) -> String {
+        let token = server.context.agent_token.lock().unwrap().clone();
+        let reply = json!({"token": token, "text": "The plan", "files": files}).to_string();
+        request(server.address(), "POST", "/v1/agent/reply", Some(&reply))
+    }
+
+    #[test]
+    fn a_reply_attaches_a_file_the_operator_downloads_or_opens() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("iOS plan.pdf");
+        let bytes = b"%PDF-1.4\n\x00\xffnot really a document";
+        fs::write(&pdf, bytes).unwrap();
+        let response = reply_with_files(&server, &[&pdf]);
+        assert!(response.contains(" 202 "), "{response}");
+        let file = {
+            let history = server.context.history.lock().unwrap();
+            let message = history.active().messages.last().unwrap().clone();
+            assert_eq!(message.text, "The plan");
+            message.files[0].clone()
+        };
+        assert_eq!(file.name, "iOS plan.pdf");
+        assert_eq!(file.size, bytes.len() as u64);
+        // A copy: the reply still downloads after the agent's file is gone.
+        fs::remove_file(&pdf).unwrap();
+
+        let opened = get_bytes(server.address(), &format!("/v1/chat/files/{}", file.id));
+        let (head, body) = split_response(&opened);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: application/pdf"), "{head}");
+        assert!(
+            head.contains(
+                r#"Content-Disposition: inline; filename="iOS plan.pdf"; filename*=UTF-8''iOS%20plan.pdf"#
+            ),
+            "{head}"
+        );
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(body, bytes);
+
+        let saved = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/files/{}?download=1",
+                server.context.conversation_id, file.id
+            ),
+        );
+        let (head, body) = split_response(&saved);
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+        assert_eq!(body, bytes);
+    }
+
+    #[test]
+    fn reply_files_must_be_small_regular_files_named_by_absolute_path() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        fs::write(&good, "fine").unwrap();
+        let large = dir.path().join("large.bin");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let fifo = dir.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let missing = dir.path().join("missing.pdf");
+        for files in [
+            vec![Path::new("good.txt")],
+            vec![dir.path()],
+            vec![missing.as_path()],
+            vec![fifo.as_path()],
+            vec![large.as_path()],
+            // One refusal keeps none of the reply's files.
+            vec![good.as_path(), large.as_path()],
+        ] {
+            let response = reply_with_files(&server, &files);
+            assert!(response.contains(" 400 "), "{files:?}: {response}");
+        }
+        assert!(server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .active()
+            .messages
+            .is_empty());
+        let kept =
+            crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir).join("files");
+        assert_eq!(fs::read_dir(&kept).map_or(0, |dir| dir.count()), 0);
+    }
+
+    #[test]
+    fn only_kept_reply_files_are_served_and_only_to_this_site() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("secret.pdf"), b"secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page.html");
+        fs::write(&page, "<script>alert(1)</script>").unwrap();
+        assert!(reply_with_files(&server, &[&page]).contains(" 202 "));
+        let id = server.context.history.lock().unwrap().active().messages[0].files[0]
+            .id
+            .clone();
+        // Active content is only ever saved, never shown on this origin.
+        let (head, _) = split_response(&get_bytes(
+            server.address(),
+            &format!("/v1/chat/files/{id}"),
+        ));
+        assert!(
+            head.contains("Content-Type: application/octet-stream"),
+            "{head}"
+        );
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+
+        let unknown = Uuid::new_v4();
+        for name in [
+            "../secret.pdf".to_string(),
+            "..%2Fsecret.pdf".to_string(),
+            "/etc/passwd".to_string(),
+            unknown.to_string(),
+            id.to_uppercase(),
+            format!("{id}/page.html"),
+            format!("{id}/../../secret.pdf"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/files/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+
+        let route = format!("/v1/chat/files/{id}");
+        let cross_site = request_with(
+            server.address(),
+            "GET",
+            &route,
+            "Origin: https://attacker.example\r\n",
+            "",
+        );
+        assert_eq!(status(&cross_site), 403, "{cross_site}");
+        // A rebound name reaches the loopback port under another Host.
+        let mut stream = TcpStream::connect(server.address()).unwrap();
+        write!(
+            stream,
+            "GET {route} HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut rebound = String::new();
+        stream.read_to_string(&mut rebound).unwrap();
+        assert_eq!(status(&rebound), 403, "{rebound}");
+
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        assert_eq!(status(&request(server.address(), "GET", &route, None)), 401);
+    }
+
+    #[test]
+    fn an_artifact_downloads_whole_from_this_chats_workspaces_only() {
+        let server = test_server();
+        let root = &server.context.omar_dir;
+        let ws =
+            crate::workspace::Workspace::create(root, server.context.ea_id, "run", "writer", None)
+                .unwrap();
+        let tree = ws.worktree(root);
+        fs::create_dir(tree.join("out")).unwrap();
+        // Binary, and over the 512 KiB preview limit.
+        let mut pdf = b"%PDF-1.4\n\x00".to_vec();
+        pdf.resize(600 * 1024, 7);
+        fs::write(tree.join("out/my plan.pdf"), &pdf).unwrap();
+        let snapshot = ws.snapshot(root, "saved").unwrap().id;
+        fs::write(tree.join("out/my plan.pdf"), b"%PDF-1.4 changed").unwrap();
+
+        let raw = |query: &str| {
+            get_bytes(
+                server.address(),
+                &format!("/v1/workspaces/{}/raw?{query}", ws.id),
+            )
+        };
+        let current = raw("path=out%2Fmy%20plan.pdf");
+        let (head, body) = split_response(&current);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: application/pdf"), "{head}");
+        assert!(head.contains(r#"inline; filename="my plan.pdf""#), "{head}");
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        assert_eq!(body, b"%PDF-1.4 changed");
+        let saved = raw(&format!(
+            "path=out/my+plan.pdf&snapshot={snapshot}&download=1"
+        ));
+        let (head, body) = split_response(&saved);
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+        assert_eq!(body, pdf.as_slice());
+
+        std::os::unix::fs::symlink("/etc/passwd", tree.join("link")).unwrap();
+        for query in [
+            "path=..%2F..%2Fetc%2Fpasswd",
+            "path=%2Fetc%2Fpasswd",
+            "path=link",
+            "path=out",
+            "path=.git%2Fconfig",
+            "path=%ZZ",
+            "",
+        ] {
+            let response = String::from_utf8_lossy(&raw(query)).into_owned();
+            assert_eq!(status(&response), 400, "{query}: {response}");
+            assert!(!response.contains("root:"), "{query}: {response}");
+        }
+        let other = crate::workspace::Workspace::create(
+            root,
+            server.context.ea_id + 1,
+            "run",
+            "other",
+            None,
+        )
+        .unwrap();
+        fs::write(other.worktree(root).join("x.txt"), "other chat").unwrap();
+        let denied = get_bytes(
+            server.address(),
+            &format!("/v1/workspaces/{}/raw?path=x.txt", other.id),
+        );
+        let denied = String::from_utf8_lossy(&denied);
+        assert!(
+            denied.contains("workspace belongs to another chat"),
+            "{denied}"
+        );
+        let cross_site = request_with(
+            server.address(),
+            "GET",
+            &format!("/v1/workspaces/{}/raw?path=x.txt", ws.id),
+            "Origin: https://attacker.example\r\n",
+            "",
+        );
+        assert_eq!(status(&cross_site), 403, "{cross_site}");
+    }
+
+    #[test]
+    fn download_names_are_quoted_and_query_values_decoded() {
+        assert_eq!(
+            content_disposition("a\"b\\c ü.pdf", false),
+            r#"attachment; filename="a_b_c _.pdf"; filename*=UTF-8''a%22b%5Cc%20%C3%BC.pdf"#
+        );
+        assert_eq!(download_type("Plan.PDF"), ("application/pdf", true));
+        assert_eq!(download_type("x.svg"), ("application/octet-stream", false));
+        assert_eq!(download_type("x.html"), ("application/octet-stream", false));
+        assert_eq!(
+            query_value("path=a%2Fb+c&download=1", "path").as_deref(),
+            Some("a/b c")
+        );
+        assert_eq!(query_value("xpath=a", "path"), None);
+        assert_eq!(query_value("path=%2", "path"), None);
+    }
+
     #[test]
     fn terminal_handshake_geometry_is_validated() {
         assert_eq!(terminal_dimensions("").unwrap(), None);
@@ -9284,6 +9844,7 @@ while True:
                     question: false,
                     design: Some(design),
                     selection: Vec::new(),
+                    files: Vec::new(),
                 },
             )
             .unwrap()

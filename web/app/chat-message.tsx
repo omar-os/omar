@@ -4,6 +4,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { splitAttachments, splitQuotes } from "./lib/composer";
+import { formatFileSize } from "./lib/runtime-client";
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -18,11 +19,15 @@ import { splitAttachments, splitQuotes } from "./lib/composer";
  *
  * `imageUrl`: where to show an attached image from, given the path the
  * message carries for the assistant; null leaves the path as text.
+ *
+ * `fileUrl`: where to open, or with `download` save, a file the assistant
+ * attached; without it the file is listed but offers no actions.
  */
-export function ChatMessage({ message, queued = false, imageUrl }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
+  fileUrl?: (id: string, download: boolean) => string;
 }) {
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
@@ -66,6 +71,23 @@ export function ChatMessage({ message, queued = false, imageUrl }: {
         {images.filter((image) => !image.url).map(({ path }) => (
           <p key={path} className="message-selection">[Attached image: {path}]</p>
         ))}
+        {message.files?.length ? (
+          <ul className="message-files" aria-label="Attached files">
+            {message.files.map((file) => (
+              <li key={file.id}>
+                <span className="message-file-name" title={file.name}>{file.name}</span>
+                <span className="message-file-size">{formatFileSize(file.size)}</span>
+                {fileUrl ? (
+                  <span className="message-file-actions">
+                    {/* A PDF or image opens in a new tab; anything else is saved. */}
+                    <a href={fileUrl(file.id, false)} target="_blank" rel="noreferrer" aria-label={`Open ${file.name}`}>Open</a>
+                    <a href={fileUrl(file.id, true)} download={file.name} aria-label={`Download ${file.name}`}>Download</a>
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
       </div>
     </article>
   );

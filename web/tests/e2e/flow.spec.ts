@@ -3403,6 +3403,7 @@ test("workspace files refresh, preview snapshots, and dismiss on backdrop or Esc
     if (path.endsWith("/work-one")) return route.fulfill({ json: { snapshots: [{ id: "snap-one", label: "Initial workspace", created_at: 1700000000, sequence: 1 }] } });
     if (path.endsWith("/browse")) return route.fulfill({ json: { entries: [{ name: "CLAUDE.md", kind: "file", size: 32 }], truncated: false } });
     if (path.endsWith("/preview")) return route.fulfill({ json: { kind: "text", text: route.request().postDataJSON().snapshot ? "Saved instructions" : "Current instructions", size: 32 } });
+    if (path.endsWith("/raw")) return route.fulfill({ body: "Saved instructions", headers: { "content-type": "text/plain", "content-disposition": "attachment; filename*=UTF-8''CLAUDE.md" } });
     return route.fulfill({ status: 404, json: { error: "Unexpected workspace operation" } });
   });
   await useFakeServe(page);
@@ -3417,6 +3418,13 @@ test("workspace files refresh, preview snapshots, and dismiss on backdrop or Esc
   await expect(modal).toContainText("Saved version · read-only");
   await modal.getByRole("button", { name: /CLAUDE.md/ }).click();
   await expect(modal.getByLabel("File preview")).toContainText("Saved instructions");
+  // The version shown is the one downloaded, whole.
+  const download = modal.getByRole("link", { name: "Download" });
+  await expect(download).toHaveAttribute("href", /\/v1\/workspaces\/work-one\/raw\?path=CLAUDE.md&snapshot=snap-one&download=1$/);
+  await expect(modal.getByRole("link", { name: "Open" })).toHaveAttribute("target", "_blank");
+  const saved = page.waitForEvent("download");
+  await download.click();
+  expect((await saved).suggestedFilename()).toBe("CLAUDE.md");
   await modal.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(modal.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
   releaseRefresh?.();

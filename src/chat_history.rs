@@ -795,6 +795,7 @@ mod tests {
             question: false,
             design: None,
             selection: vec!["flow.planner".into()],
+            files: Vec::new(),
         }
     }
 
@@ -808,6 +809,7 @@ mod tests {
             progress,
             question,
             selection: Vec::new(),
+            files: Vec::new(),
             ..message(text)
         };
         history.append(message("Draft a review loop")).unwrap();
