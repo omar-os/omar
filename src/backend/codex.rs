@@ -519,7 +519,7 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     // task's check and get_task can wait up to 600 s, so Codex's bound must not
     // cut in first: OMAR's own bound is the task's within(...) or the run timeout.
     Some(format!(
-        "-c features.scheduled_tasks=false -c {} -c {} -c mcp_servers.omar.tool_timeout_sec={}",
+        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={}",
         shell_single_quote(&command_arg),
         shell_single_quote(&args_arg),
         MCP_TOOL_TIMEOUT_SEC
@@ -1047,6 +1047,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
         assert!(overrides.contains("mcp_servers.omar.tool_timeout_sec=86400"));
+    }
+
+    /// Codex 0.178 rejects any `-c` key it does not know and the app-server
+    /// exits before binding its socket; 0.163 and earlier ignored such keys.
+    /// No codex has a `features.scheduled_tasks` flag, so the override OMAR
+    /// once passed here did nothing on old versions and broke new ones.
+    #[test]
+    fn codex_mcp_overrides_pass_no_feature_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
+        assert!(!overrides.contains("features."), "{overrides}");
     }
 
     #[test]

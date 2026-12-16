@@ -1040,7 +1040,7 @@ pub(crate) mod tests {
         assert!(!first.contains("--no-alt-screen"));
         assert!(first.contains("--remote 'unix://"));
         assert!(first.contains("mcp_servers.omar.command"));
-        assert!(first.contains("features.scheduled_tasks=false"));
+        assert!(!first.contains("features.scheduled_tasks"));
         let socket = crate::backend::codex::codex_launch_socket(&first).unwrap();
         assert_ne!(
             Some(socket.clone()),
@@ -1133,7 +1133,7 @@ pub(crate) mod tests {
         let instructions =
             std::fs::read_to_string(socket.parent().unwrap().join("instructions.json")).unwrap();
         assert!(cmd.contains("mcp-server"));
-        assert!(cmd.contains("features.scheduled_tasks=false"));
+        assert!(!cmd.contains("features.scheduled_tasks"));
         assert!(instructions.contains("CapX"));
         assert!(!cmd.contains("CODEX_HOME="));
         assert!(
