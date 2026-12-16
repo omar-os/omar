@@ -778,7 +778,8 @@ impl Serve {
         {
             let _operation = context.chat_operation.lock().unwrap();
             let _assistant = context.assistant.wait();
-            if !client.has_session(&name)? {
+            // A held pane whose process exited is relaunched, like none.
+            if !client.session_has_live_pane(&name)? {
                 // The EA's `assistant-command` file is its explicit override
                 // (`ea create --agent` writes it); a start honours its current content.
                 let command = {
@@ -1304,6 +1305,9 @@ impl Serve {
                 }),
             },
         )?;
+        // `omar up` fails with the reason if the assistant dies at startup.
+        // No client can connect yet, so holding the chat's locks costs none.
+        client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT)?;
         {
             let mut chat = context.chat.lock().expect("chat poisoned");
             chat.needs_relaunch = false;

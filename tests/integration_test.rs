@@ -1442,6 +1442,133 @@ fn test_omar_mcp_server_spawn_agent_raw_command_via_cli() {
     );
 }
 
+/// A Codex whose app-server exits at startup, as 0.178 did on a config
+/// setting it rejects (issue #560).
+fn failing_codex(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("fake-codex");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\ncase \" $* \" in *\" app-server \"*)\n  echo 'Error: unknown configuration field features.bogus' >&2; exit 1 ;;\nesac\nsleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    codex
+}
+
+/// `ea start` fails with the app-server's error instead of reporting an
+/// assistant that is already gone.
+#[test]
+fn test_ea_start_reports_a_backend_that_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+    // Written before the session exists: `up` takes it as the template.
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).unwrap();
+    fs::write(
+        template.join("config.toml"),
+        format!("[agent]\ndefault_command = \"{}\"\n", codex.display()),
+    )
+    .unwrap();
+
+    let output = omar_command(home.path())
+        .args(["ea", "start", "0"])
+        .output()
+        .expect("Failed to run omar ea start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "ea start should fail: {stderr}");
+    assert!(
+        stderr.contains("unknown configuration field features.bogus"),
+        "ea start should carry the app-server's error: {stderr}"
+    );
+    assert!(!tmux_has_session("omar-agent-ea-0"));
+}
+
+/// `omar up` fails when its assistant dies at startup, and the runtime log
+/// says why.
+#[test]
+fn test_up_fails_when_the_assistant_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).unwrap();
+    fs::write(
+        template.join("config.toml"),
+        format!("[agent]\ndefault_command = \"{}\"\n", codex.display()),
+    )
+    .unwrap();
+    let mut command = Command::new(omar_bin());
+    for key in [
+        "TMUX",
+        "TMUX_PANE",
+        "OMAR_SESSION_ID",
+        "OMAR_STATE_DIR",
+        "OMAR_TMUX_SERVER",
+        "OMAR_HOME",
+        "OMAR_EA_ID",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
+        .args(["up", "--json"])
+        .env("HOME", home.path())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run omar up");
+    let logs = runtime_logs(home.path());
+    assert!(
+        !output.status.success(),
+        "omar up should fail: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        logs.contains("omar-agent-ea-0 exited (status 1)")
+            && logs.contains("unknown configuration field features.bogus"),
+        "runtime log should carry the app-server's error: {logs}"
+    );
+}
+
+/// spawn_agent fails with the app-server's error and leaves no session.
+#[test]
+fn test_spawn_agent_reports_a_backend_that_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+
+    let mut server = McpCliServer::start(home.path(), "bash");
+    let name = format!("dies-{}", &Uuid::new_v4().to_string()[..8]);
+    let project_id = register_project(home.path(), "launch failure");
+    let result = server.tool_call_result(
+        "spawn_agent",
+        json!({
+            "name": name,
+            "project_id": project_id,
+            "task": "never runs",
+            "command": codex.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(result["isError"].as_bool(), Some(true), "{result}");
+    let error = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("unknown configuration field features.bogus"),
+        "spawn_agent should carry the app-server's error: {error}"
+    );
+    assert!(!tmux_has_session(&format!("omar-agent-0-{name}")));
+}
+
 #[test]
 fn test_spawn_agent_task_is_durable_and_visible_via_cli() {
     if !tmux_available() {

@@ -30,6 +30,8 @@ use crate::tmux::{DeliveryOptions, HealthState, TmuxClient};
 const JSONRPC_VERSION: &str = "2.0";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const INITIAL_PROMPT_DELIVERY_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Backstop only: a codex launch script gives up on its app-server after 20 s.
+const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_INSTRUCTIONS: &str = concat!(
     "OMAR provides orchestration tools for executive assistant and worker sessions. ",
     "Use these tools for agent delegation, project tracking, scheduled wake-ups, ",
@@ -1486,12 +1488,17 @@ impl OmarMcpServer {
             return Err(anyhow!("Agent '{}' already exists", short_name));
         }
         let tmux_spawn_start = std::time::Instant::now();
-        client.new_session_with_backend(
+        client.launch_session(
             &session_name,
             &manager::scope_agent_command(&command, ea_id, &short_name, &self.context.omar_dir),
             Some(&workdir),
             Some(&backend_name),
         )?;
+        // A backend that dies at startup fails the spawn with its error.
+        if let Err(error) = client.wait_backend_ready(&session_name, SPAWN_READY_TIMEOUT) {
+            let _ = client.kill_session(&session_name);
+            return Err(error);
+        }
         let task_id = if args.supervise.unwrap_or(supports_prompt_delivery) {
             Some(
                 match crate::supervision::register(

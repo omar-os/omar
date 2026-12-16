@@ -2,13 +2,13 @@
  * A real `omar up --fg --ui` for the perf suite, isolated from the operator's.
  *
  * Its own HOME (so its own state, tmux server and registry), seeded with the
- * synthetic history from `chat-fixtures.mjs`, and the model-free stub as its
- * assistant. Every inherited `OMAR_*` variable is dropped: run from inside an
+ * synthetic history from `chat-fixtures.mjs`, and a model-free assistant
+ * (`sleep`). Every inherited `OMAR_*` variable is dropped: run from inside an
  * OMAR session they would point it at that session's state.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, type FSWatcher } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -61,9 +61,12 @@ export async function startRuntime(port: number): Promise<Runtime> {
   const state = resolve(home, ".omar/sessions", SESSION);
   writeHistory(state);
   const origin = `http://127.0.0.1:${port}`;
+  // A model-free assistant that stays up: `omar up` fails if it exits.
+  const config = resolve(home, "perf-config.toml");
+  writeFileSync(config, '[agent]\ndefault_command = "sleep 86400"\n');
   const daemon: ChildProcess = spawn(
     OMAR_BIN,
-    ["--agent", "stub", "up", "-s", SESSION, "--fg", "--ui", "--port", String(port)],
+    ["--config", config, "up", "-s", SESSION, "--fg", "--ui", "--port", String(port)],
     { env: cleanEnv(home) as NodeJS.ProcessEnv, cwd: home, stdio: ["ignore", "pipe", "pipe"] },
   );
   // Kept with the state (PERF_KEEP_HOME=1 keeps both) to explain a slow run.
