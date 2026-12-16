@@ -1,6 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 type FakeServe = { url: string; agentToken: string; close(): Promise<void> };
 
@@ -147,6 +150,64 @@ test("attached images are uploaded and their saved paths sent with the message",
     await expect(sentMessage).not.toContainText("Attached image:");
     await expect(sentMessage.locator(".message-images a")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
   }
+});
+
+test("a reply places its files in its text as download banners, and the Files dialog lists them", async ({ page }) => {
+  await open(page);
+  const dir = await mkdtemp(join(tmpdir(), "omar-reply-"));
+  const pdf = join(dir, "iOS plan.pdf");
+  const csv = join(dir, "results.csv");
+  const bytes = Buffer.from("%PDF-1.4\n%fake plan\n");
+  await writeFile(pdf, bytes);
+  await writeFile(csv, "step,ms\nbuild,1200\n");
+  const reply = await page.request.post(`${fake.url}/v1/agent/reply`, {
+    data: {
+      token: fake.agentToken,
+      text: "Here is the plan:\n\n[the plan](<file:iOS plan.pdf>)\n\nThe old one, [old plan](file:old.pdf), is gone. Timings follow.",
+      files: [pdf, csv],
+    },
+  });
+  expect(reply.status()).toBe(202);
+
+  const message = page.locator(".message.assistant").last();
+  const banners = message.getByRole("group", { name: /^File / });
+  await expect(banners).toHaveCount(2);
+  // Placed where the reply links it: between the two paragraphs.
+  const placed = message.getByRole("group", { name: "File iOS plan.pdf" });
+  await expect(placed).toContainText(`PDF · ${bytes.length} B`);
+  const order = await message.locator(".message-body > *").evaluateAll((nodes) => nodes.map((node) => node.textContent));
+  expect(order[0]).toBe("Here is the plan:");
+  expect(order[1]).toContain("iOS plan.pdf");
+  expect(order[2]).toBe("The old one, old plan, is gone. Timings follow.");
+  // Not placed, so it follows the text; any type gets a banner.
+  expect(order[3]).toContain("results.csv");
+  await expect(message.getByRole("group", { name: "File results.csv" })).toContainText("CSV · 19 B");
+  // A link to a file the reply didn't attach is just its words.
+  await expect(message.getByRole("link", { name: "old plan" })).toHaveCount(0);
+
+  // The name opens it in a new tab, where the browser's PDF viewer renders it
+  // inline. Headless Chromium has no PDF viewer, so the response is checked.
+  const openLink = placed.getByRole("link", { name: "iOS plan.pdf", exact: true });
+  await expect(openLink).toHaveAttribute("target", "_blank");
+  const shown = await page.request.get((await openLink.getAttribute("href"))!);
+  expect(shown.headers()["content-type"]).toBe("application/pdf");
+  expect(shown.headers()["content-disposition"]).toMatch(/^inline;/);
+  expect(await shown.body()).toEqual(bytes);
+  const saved = page.waitForEvent("download");
+  await placed.getByRole("link", { name: "Download iOS plan.pdf" }).click();
+  const download = await saved;
+  expect(download.suggestedFilename()).toBe("iOS plan.pdf");
+  expect(await readFile(await download.path())).toEqual(bytes);
+
+  // The Files dialog lists what the chat shared, with the same banner.
+  await page.getByRole("button", { name: "Files & versions" }).click();
+  const shared = page.getByRole("dialog").getByRole("region", { name: "Shared in chat" });
+  await expect(shared.getByRole("group", { name: /^File / })).toHaveCount(2);
+  const savedCsv = page.waitForEvent("download");
+  await shared.getByRole("link", { name: "Download results.csv" }).click();
+  const csvDownload = await savedCsv;
+  expect(csvDownload.suggestedFilename()).toBe("results.csv");
+  expect(await readFile(await csvDownload.path(), "utf8")).toBe("step,ms\nbuild,1200\n");
 });
 
 test("an image can be sent without any words", async ({ page }) => {

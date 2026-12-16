@@ -207,6 +207,8 @@ lemmas?: string,
  */
 properties?: Array<PropertyVerdict>, };
 
+export type ChatFile = { id: string, name: string, size: number, };
+
 export type ChatMessage = { sequence: number, role: ChatRole, text: string,
 /**
  * Commentary while working, rather than something awaiting an answer.
@@ -226,7 +228,12 @@ question?: boolean, design: ProposedDesign | null,
  * Diagram components the operator had selected when they sent this.
  * "this one" is unresolvable in text; a selection says which.
  */
-selection: Array<string>, };
+selection: Array<string>,
+/**
+ * Files the assistant attached to this reply, for the operator to download.
+ * Optional, like `runtime`, so older saved chats still load.
+ */
+files?: Array<ChatFile>, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**

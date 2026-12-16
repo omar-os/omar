@@ -403,3 +403,10 @@ test("a tag's port values land on the picture without a refetch", () => {
     if (other.name !== port.name) assert.equal(next.ports[index + 1], other);
   }
 });
+
+test("a reply's attached files survive normalization; old replies have none and malformed ones are dropped", () => {
+  const message = { sequence: 1, role: "assistant", text: "The plan", progress: false, design: null, selection: [] };
+  assert.deepEqual(assertChatMessage(message).files, []);
+  const file = { id: "6f1c8a2e-0000-4000-8000-000000000000", name: "plan.pdf", size: 12 };
+  assert.deepEqual(assertChatMessage({ ...message, files: [file, { id: 1, name: "x" }, null] }).files, [file]);
+});

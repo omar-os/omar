@@ -1,9 +1,11 @@
 "use client";
 
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { splitAttachments, splitQuotes } from "./lib/composer";
+import { FILE_TAG, placeFiles } from "./lib/files";
+import { FileWidget } from "./file-widget";
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -18,15 +20,23 @@ import { splitAttachments, splitQuotes } from "./lib/composer";
  *
  * `imageUrl`: where to show an attached image from, given the path the
  * message carries for the assistant; null leaves the path as text.
+ *
+ * `fileUrl`: where to open, or with `download` save, a file the assistant
+ * attached; without it the file is listed but offers no actions. A file shows
+ * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
+ * place follows the text.
  */
-export function ChatMessage({ message, queued = false, imageUrl }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
+  fileUrl?: (id: string, download: boolean) => string;
 }) {
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
   const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];
+  // Only the assistant attaches files.
+  const files = operator ? [] : message.files ?? [];
   const images = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
   return (
     <article
@@ -49,7 +59,14 @@ export function ChatMessage({ message, queued = false, imageUrl }: {
           ? <blockquote key={index} className="message-quote">{part.text}</blockquote>
           : (
             <div key={index} className="message-body">
-              <Markdown remarkPlugins={[remarkGfm]}>{part.text}</Markdown>
+              <Markdown
+                remarkPlugins={[remarkGfm]}
+                rehypePlugins={[placeFiles(files)]}
+                components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
+                  const file = files.find((f) => f.id === node?.properties?.dataFileId);
+                  return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
+                } } as Components}
+              >{part.text}</Markdown>
             </div>
           ))}
         {images.some((image) => image.url) ? (
