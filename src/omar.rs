@@ -36,6 +36,7 @@ mod reaction;
 mod redact;
 mod sandbox;
 mod scheduler;
+mod schema;
 mod serve;
 mod sessions;
 mod setup;
