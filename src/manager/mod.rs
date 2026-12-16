@@ -663,7 +663,7 @@ pub fn ensure_manager_session(
         Some(p) => p.to_string_lossy().into_owned(),
         None => std::env::current_dir()?.to_string_lossy().into_owned(),
     };
-    client.new_session_with_backend(
+    client.launch_session(
         &session,
         &scope_agent_command(&cmd, ea_id, "ea", omar_dir),
         Some(&cwd),
@@ -671,7 +671,9 @@ pub fn ensure_manager_session(
     )?;
 
     // No wait for the backend here: delivery waits until it is ready
-    // (`deliver_prompt`: startup gates, then its channel, with a timeout).
+    // (`deliver_prompt`: startup gates, then its channel, with a timeout);
+    // `omar up` and `ea start` wait in `wait_backend_ready`. Both report a
+    // backend that exited, with what it printed.
     Ok((session, result))
 }
 

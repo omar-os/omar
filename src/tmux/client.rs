@@ -57,6 +57,9 @@ const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
 /// How long a startup navigation key may go unanswered before it is resent.
 const STARTUP_KEY_RETRY: Duration = Duration::from_secs(1);
+/// How long `wait_backend_ready` watches a backend with no socket to wait
+/// for: long enough to see a launch script or a missing command fail.
+const LAUNCH_GRACE: Duration = Duration::from_millis(300);
 
 /// What OMAR sets in an agent's environment, and removes from it, beyond
 /// what every pane gets. See `TmuxClient::new_session_with_backend_env`.
@@ -505,6 +508,8 @@ impl TmuxClient {
                     Err(error) => return Err(error),
                 }
             }
+            // A relaunch nobody waited for may have died at startup.
+            self.check_launch_alive(session)?;
             anyhow::ensure!(
                 Instant::now() < deadline,
                 "no delivery channel available for {session} ({backend}); composer untouched"
@@ -515,26 +520,66 @@ impl TmuxClient {
 
     /// Wait, sending nothing, until the socket a just-launched backend's
     /// launch provisioned (codex app-server, protocol runner) accepts
-    /// connections. A backend without one has nothing to wait for here:
-    /// delivery itself resolves its startup gates.
+    /// connections; a backend without one, for `LAUNCH_GRACE`. Delivery
+    /// itself resolves startup gates. A pane `launch_session` held because
+    /// its process exited fails the wait with what the pane showed.
     pub fn wait_backend_ready(&self, session: &str, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         let socket = self.session_delivery(session).and_then(|stamp| {
             crate::backend::codex::from_stamp(&stamp)
                 .or_else(|| crate::backend::managed::from_stamp(&stamp))
         });
-        let Some(socket) = socket else {
-            return Ok(());
-        };
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        loop {
+            self.check_launch_alive(session)?;
+            let ready = match &socket {
+                Some(socket) => std::os::unix::net::UnixStream::connect(socket).is_ok(),
+                None => start.elapsed() >= LAUNCH_GRACE,
+            };
+            if ready {
+                // Launched: from here an exit closes the pane as usual.
+                let target = exact_pane_target(session);
+                let _ = self.run(&["set-option", "-wu", "-t", &target, "remain-on-exit"]);
+                return Ok(());
+            }
             anyhow::ensure!(
-                Instant::now() < deadline,
-                "{session} did not open {} within {timeout:?}",
-                socket.display()
+                start.elapsed() < timeout,
+                "{session} did not open its delivery socket within {timeout:?}"
             );
             thread::sleep(Duration::from_millis(50));
         }
-        Ok(())
+    }
+
+    /// Fail if the session's process has exited: gone, or a pane held by
+    /// `launch_session` (until `wait_backend_ready` releases it). A held pane
+    /// is read for its error, then closed.
+    fn check_launch_alive(&self, session: &str) -> Result<()> {
+        let target = exact_pane_target(session);
+        let state = match self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{pane_dead}|#{pane_dead_status}",
+        ]) {
+            Ok(state) => state,
+            Err(_) if !self.has_session(session)? => {
+                anyhow::bail!("{session} exited")
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(status) = state.trim().strip_prefix("1|") else {
+            return Ok(());
+        };
+        let output = self
+            .run(&["capture-pane", "-p", "-J", "-S", "-", "-t", &target])
+            .unwrap_or_default();
+        let _ = self.kill_session(session);
+        let output = output
+            .lines()
+            .filter(|line| !line.starts_with("Pane is dead"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("{session} exited (status {status}): {}", output.trim())
     }
 
     fn startup_state(&self, session: &str, option: &str) -> Option<String> {
@@ -619,6 +664,7 @@ impl TmuxClient {
                     &observation,
                 ])?;
             }
+            self.check_launch_alive(session)?;
             anyhow::ensure!(
                 start.elapsed() < timeout,
                 "{name} startup did not become ready for {session}"
@@ -800,6 +846,41 @@ impl TmuxClient {
         environment: &[(String, String)],
         granted: &Granted,
     ) -> Result<()> {
+        self.create_session(name, command, workdir, backend, environment, granted, false)
+    }
+
+    /// Start an agent whose caller then calls `wait_backend_ready`: its pane
+    /// is held if the process exits first, so a backend that dies at startup
+    /// leaves its error on screen for that wait to report.
+    pub(crate) fn launch_session(
+        &self,
+        name: &str,
+        command: &str,
+        workdir: Option<&str>,
+        backend: Option<&str>,
+    ) -> Result<()> {
+        self.create_session(
+            name,
+            command,
+            workdir,
+            backend,
+            &[],
+            &Granted::default(),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_session(
+        &self,
+        name: &str,
+        command: &str,
+        workdir: Option<&str>,
+        backend: Option<&str>,
+        environment: &[(String, String)],
+        granted: &Granted,
+        hold_on_exit: bool,
+    ) -> Result<()> {
         let (cols, rows) = agent_dimensions(crossterm::terminal::size().ok());
         let cols = cols.to_string();
         let rows = rows.to_string();
@@ -866,6 +947,12 @@ impl TmuxClient {
                 "#{==:#{window-style},default}",
                 palette,
             ]);
+        }
+        let hold = hold_on_exit.then(|| exact_pane_target(name));
+        if let Some(hold) = &hold {
+            // Same command queue as `new-session`: tmux applies it before it
+            // handles the exit of even an instant failure.
+            args.extend([";", "set-option", "-w", "-t", hold, "remain-on-exit", "on"]);
         }
         if granted.set.is_empty() {
             self.run(&args)?;
@@ -1847,6 +1934,61 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(250));
         drop(opener.join().unwrap());
+    }
+
+    /// A backend that exits during startup fails the wait with what it
+    /// printed, even when it exits at once; a healthy one is ready after a
+    /// short grace and then closes like any pane when it exits.
+    #[test]
+    fn a_launch_that_exits_fails_the_wait_with_its_output() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = crate::manager::tests::short_tempdir();
+        let client = TmuxClient::on_socket(dir.path().join("s").display().to_string());
+        struct Server(TmuxClient);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.run(&["kill-server"]);
+            }
+        }
+        let _server = Server(client.clone());
+        // Keeps the server up while the failing sessions come and go.
+        client.new_session("keep", "sleep 60", None).unwrap();
+
+        client
+            .launch_session(
+                "dies",
+                "echo 'error: bad -c setting' >&2; exit 3",
+                None,
+                None,
+            )
+            .unwrap();
+        let error = client
+            .wait_backend_ready("dies", Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("error: bad -c setting"), "{error}");
+        assert!(error.contains("status 3"), "{error}");
+        assert!(!client.has_session("dies").unwrap(), "held pane is closed");
+
+        let start = Instant::now();
+        client
+            .launch_session("lives", "sleep 3; exit 3", None, None)
+            .unwrap();
+        client
+            .wait_backend_ready("lives", Duration::from_secs(10))
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while client.has_session("lives").unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "an exit after launch closes the pane"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     struct SessionGuard(String);
