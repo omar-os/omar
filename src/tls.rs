@@ -92,6 +92,20 @@ fn certified(chain: &[u8], key: &[u8]) -> Result<CertifiedKey> {
         .context("the private key does not match the certificate")
 }
 
+/// Why `listen` cannot be bound, in words: a busy port is the common case,
+/// and only a privileged one needs CAP_NET_BIND_SERVICE.
+pub fn bind_error(listen: SocketAddr, error: std::io::Error) -> anyhow::Error {
+    let port = listen.port();
+    let reason = match error.kind() {
+        std::io::ErrorKind::AddrInUse => format!(": port {port} is already in use"),
+        std::io::ErrorKind::PermissionDenied if port < 1024 => {
+            format!(": port {port} is under 1024, which needs root or CAP_NET_BIND_SERVICE")
+        }
+        _ => String::new(),
+    };
+    anyhow::Error::new(error).context(format!("cannot listen on {listen}{reason}"))
+}
+
 /// Listen on `listen` and relay each TLS connection, decrypted, to `backend`
 /// until `running` turns false. Binds before returning, so a busy or
 /// privileged port is an error here, not later.
@@ -105,9 +119,7 @@ pub fn serve(
     if let Source::SelfSigned { host, dir } = &source {
         *certificates.serving.write().unwrap() = Some(Arc::new(kept_self_signed(host, dir)?));
     }
-    let listener = std::net::TcpListener::bind(listen).with_context(|| {
-        format!("cannot listen on {listen} (a port under 1024 needs CAP_NET_BIND_SERVICE)")
-    })?;
+    let listener = std::net::TcpListener::bind(listen).map_err(|e| bind_error(listen, e))?;
     let address = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
@@ -334,6 +346,35 @@ fn challenge_certificate(domain: &str, digest: &[u8]) -> Result<CertifiedKey> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn a_busy_port_is_named_as_busy_not_privileged() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = taken.local_addr().unwrap();
+        let backend = "127.0.0.1:9".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::SelfSigned {
+            host: "127.0.0.1".into(),
+            dir: dir.path().into(),
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let error = format!("{:#}", serve(listen, backend, source, running).unwrap_err());
+        let busy = format!(
+            "cannot listen on {listen}: port {} is already in use",
+            listen.port()
+        );
+        assert!(error.starts_with(&busy), "{error}");
+        assert!(!error.contains("CAP_NET_BIND_SERVICE"), "{error}");
+    }
+
+    #[test]
+    fn only_a_denied_low_port_mentions_the_capability() {
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let low = bind_error("0.0.0.0:443".parse().unwrap(), denied()).to_string();
+        assert!(low.contains("CAP_NET_BIND_SERVICE"), "{low}");
+        let high = bind_error("0.0.0.0:8443".parse().unwrap(), denied()).to_string();
+        assert_eq!(high, "cannot listen on 0.0.0.0:8443");
+    }
 
     /// A self-signed certificate for `name`, as PEM chain and key.
     fn self_signed(name: &str) -> (String, String) {

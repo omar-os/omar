@@ -1159,7 +1159,7 @@ impl Serve {
     /// with this server.
     pub fn start_viewer(&self, address: SocketAddr) -> Result<SocketAddr> {
         let listener = TcpListener::bind(address)
-            .with_context(|| format!("failed to bind the view port at {address}"))?;
+            .map_err(|e| crate::tls::bind_error(address, e).context("the view port"))?;
         let address = listener.local_addr()?;
         self.accept(listener, Access::View, false)?;
         Ok(address)
