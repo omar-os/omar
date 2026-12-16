@@ -1,10 +1,11 @@
 "use client";
 
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { splitAttachments, splitQuotes } from "./lib/composer";
-import { formatFileSize } from "./lib/runtime-client";
+import { FILE_TAG, placeFiles } from "./lib/files";
+import { FileWidget } from "./file-widget";
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -21,7 +22,9 @@ import { formatFileSize } from "./lib/runtime-client";
  * message carries for the assistant; null leaves the path as text.
  *
  * `fileUrl`: where to open, or with `download` save, a file the assistant
- * attached; without it the file is listed but offers no actions.
+ * attached; without it the file is listed but offers no actions. A file shows
+ * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
+ * place follows the text.
  */
 export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   message: ChatMessageModel;
@@ -32,6 +35,8 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
   const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];
+  // Only the assistant attaches files.
+  const files = operator ? [] : message.files ?? [];
   const images = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
   return (
     <article
@@ -54,7 +59,14 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
           ? <blockquote key={index} className="message-quote">{part.text}</blockquote>
           : (
             <div key={index} className="message-body">
-              <Markdown remarkPlugins={[remarkGfm]}>{part.text}</Markdown>
+              <Markdown
+                remarkPlugins={[remarkGfm]}
+                rehypePlugins={[placeFiles(files)]}
+                components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
+                  const file = files.find((f) => f.id === node?.properties?.dataFileId);
+                  return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
+                } } as Components}
+              >{part.text}</Markdown>
             </div>
           ))}
         {images.some((image) => image.url) ? (
@@ -71,23 +83,6 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
         {images.filter((image) => !image.url).map(({ path }) => (
           <p key={path} className="message-selection">[Attached image: {path}]</p>
         ))}
-        {message.files?.length ? (
-          <ul className="message-files" aria-label="Attached files">
-            {message.files.map((file) => (
-              <li key={file.id}>
-                <span className="message-file-name" title={file.name}>{file.name}</span>
-                <span className="message-file-size">{formatFileSize(file.size)}</span>
-                {fileUrl ? (
-                  <span className="message-file-actions">
-                    {/* A PDF or image opens in a new tab; anything else is saved. */}
-                    <a href={fileUrl(file.id, false)} target="_blank" rel="noreferrer" aria-label={`Open ${file.name}`}>Open</a>
-                    <a href={fileUrl(file.id, true)} download={file.name} aria-label={`Download ${file.name}`}>Download</a>
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        ) : null}
       </div>
     </article>
   );

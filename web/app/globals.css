@@ -2033,47 +2033,81 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   object-fit: contain;
 }
 
-.message-files {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 6px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.message-files li {
+/* A file to save, in a reply or the Files dialog. Spans, so it can sit inside
+   a paragraph where the reply places it. */
+.file-widget {
   display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: 560px;
-  padding: 8px 12px;
+  gap: 12px;
+  max-width: 480px;
+  margin: 8px 0;
+  padding: 10px 12px;
   border: 1px solid var(--line-2);
-  border-radius: 8px;
+  border-radius: 10px;
+  background: var(--panel-2);
 }
 
-.message-file-name {
+.file-widget-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  color: var(--text-2);
+  background: var(--code-bg);
+}
+
+.file-widget[data-kind="document"] .file-widget-icon { color: #ff8a80; background: rgba(255, 99, 88, 0.14); }
+.file-widget[data-kind="image"] .file-widget-icon { color: #7fd1a6; background: rgba(76, 190, 130, 0.14); }
+.file-widget[data-kind="archive"] .file-widget-icon { color: #f2c46d; background: rgba(240, 180, 60, 0.14); }
+.file-widget[data-kind="code"] .file-widget-icon { color: #8cc4ff; background: rgba(79, 168, 232, 0.14); }
+
+:root[data-theme="light"] .file-widget[data-kind="document"] .file-widget-icon { color: #c62f24; }
+:root[data-theme="light"] .file-widget[data-kind="image"] .file-widget-icon { color: #23804f; }
+:root[data-theme="light"] .file-widget[data-kind="archive"] .file-widget-icon { color: #9a6a10; }
+:root[data-theme="light"] .file-widget[data-kind="code"] .file-widget-icon { color: #1f6fb0; }
+
+.file-widget-text {
+  display: flex;
   flex: 1;
+  flex-direction: column;
   min-width: 0;
+}
+
+.file-widget-name {
   overflow: hidden;
+  color: var(--text);
   font-weight: 600;
+  text-decoration: none;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.message-file-size {
+/* Link-colored in the chat and the Files dialog alike. */
+.file-widget a.file-widget-name { color: var(--link); }
+.file-widget a.file-widget-name:hover { text-decoration: underline; }
+
+.file-widget-meta {
   color: var(--muted);
   font-size: 12px;
 }
 
-.message-file-actions {
-  display: flex;
-  gap: 12px;
+.file-widget-download {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--link);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
 }
 
-.message-file-actions a {
-  color: var(--link);
-}
+.file-widget-download:hover { border-color: var(--purple); background: var(--purple-soft); }
 
 .composer-attachments {
   display: flex;
@@ -3391,7 +3425,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .artifact-body nav button:disabled { opacity: .45; cursor: default; }
 .artifact-preview { padding: 16px; min-width: 0; overflow: auto; max-height: 55vh; }
 .artifact-preview-title { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; font-size: 0.875rem; }
-.artifact-file-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.artifact-shared { padding: 0 16px 8px; }
+.artifact-shared h3 { margin: 0 0 4px; font-size: 0.875rem; }
 .artifact-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--font-mono, monospace); margin: 0; }
 .artifact-image { max-width: 100%; max-height: 400px; object-fit: contain; }
 .artifact-comparison { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }

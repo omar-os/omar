@@ -2853,7 +2853,7 @@ fn ea_tool_definitions() -> Vec<Value> {
                     "files":{
                         "type":"array",
                         "items":{"type":"string"},
-                        "description":"Absolute paths of files to attach, such as a PDF report, for the operator to download or open. Regular files up to 50 MiB; a copy is taken when you send."
+                        "description":"Absolute paths of files to attach, such as a PDF report, for the operator to download or open. Regular files up to 50 MiB; a copy is taken when you send. Each shows as a download banner. To place one in your text, link its file name with a file: target, e.g. `Here is [the plan](file:ios-plan.pdf).`; write a name with spaces as <file:my plan.pdf>. Files you don't place follow the text."
                     }
                 },
                 "required":["text"],
@@ -3669,6 +3669,11 @@ mod tests {
             reply["inputSchema"]["properties"]["files"]["items"]["type"],
             "string"
         );
+        // Agents learn how to place a file in their text from the tool itself.
+        assert!(reply["inputSchema"]["properties"]["files"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("[the plan](file:ios-plan.pdf)"));
 
         // A plain spawned agent has no serve context, so it must not see them.
         let agent = listed_tools(test_context());

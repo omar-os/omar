@@ -14,6 +14,7 @@
 export type {
   Conversation,
   ConversationSummary,
+  ChatFile,
   ChatMessage,
   ChatRole,
   DiagramAgent,

@@ -3419,9 +3419,11 @@ test("workspace files refresh, preview snapshots, and dismiss on backdrop or Esc
   await modal.getByRole("button", { name: /CLAUDE.md/ }).click();
   await expect(modal.getByLabel("File preview")).toContainText("Saved instructions");
   // The version shown is the one downloaded, whole.
-  const download = modal.getByRole("link", { name: "Download" });
+  const widget = modal.getByLabel("File preview").getByRole("group", { name: "File CLAUDE.md" });
+  await expect(widget).toContainText("MD · 32 B");
+  const download = widget.getByRole("link", { name: "Download CLAUDE.md" });
   await expect(download).toHaveAttribute("href", /\/v1\/workspaces\/work-one\/raw\?path=CLAUDE.md&snapshot=snap-one&download=1$/);
-  await expect(modal.getByRole("link", { name: "Open" })).toHaveAttribute("target", "_blank");
+  await expect(widget.getByRole("link", { name: "CLAUDE.md", exact: true })).toHaveAttribute("target", "_blank");
   const saved = page.waitForEvent("download");
   await download.click();
   expect((await saved).suggestedFilename()).toBe("CLAUDE.md");

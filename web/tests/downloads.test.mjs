@@ -1,11 +1,17 @@
 /**
  * Where Mission Control opens and saves files: a reply's attachments and the
- * artifacts panel's files, and how their sizes read.
+ * artifacts panel's files, how their sizes and types read, and where a reply
+ * places its files.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Markdown from "react-markdown";
+
+import { FILE_TAG, fileKind, fileTypeLabel, linkedFile, placeFiles } from "../app/lib/files.ts";
 import { chatFileUrl, formatFileSize, workspaceFileUrl } from "../app/lib/runtime-client.ts";
 
 test("a reply's file opens from its id, and saves with download", () => {
@@ -29,4 +35,52 @@ test("file sizes read in bytes, KB or MB", () => {
   assert.equal(formatFileSize(512), "512 B");
   assert.equal(formatFileSize(1536), "1.5 KB");
   assert.equal(formatFileSize(5 * 1024 * 1024), "5.0 MB");
+});
+
+test("each file gets a generic icon for its kind, and its extension as its type", () => {
+  assert.equal(fileKind("ios-plan.pdf"), "document");
+  assert.equal(fileKind("chart.PNG"), "image");
+  assert.equal(fileKind("logs.tar.gz"), "archive");
+  assert.equal(fileKind("out/results.csv"), "code");
+  assert.equal(fileKind("Makefile"), "other");
+  assert.equal(fileKind(".env"), "other");
+  assert.equal(fileTypeLabel("ios-plan.pdf"), "PDF");
+  assert.equal(fileTypeLabel("Makefile"), "File");
+});
+
+const plan = { id: "f-plan", name: "ios plan.pdf", size: 598 };
+const data = { id: "f-data", name: "results.csv", size: 2048 };
+const logs = { id: "f-logs", name: "logs.zip", size: 10 };
+
+test("a file: link names an attached file by its name, encoded or not", () => {
+  assert.equal(linkedFile("file:ios%20plan.pdf", [plan, data]), plan);
+  assert.equal(linkedFile("file:ios plan.pdf", [plan, data]), plan);
+  assert.equal(linkedFile("file:results.csv", [plan, data]), data);
+  assert.equal(linkedFile("file:missing.pdf", [plan, data]), null);
+  assert.equal(linkedFile("https://example.com/results.csv", [plan, data]), null);
+});
+
+/** A reply as Mission Control renders it, with each banner as `[BANNER name]`. */
+function render(text, files) {
+  return renderToStaticMarkup(createElement(Markdown, {
+    rehypePlugins: [placeFiles(files)],
+    components: { [FILE_TAG]: ({ node }) => `[BANNER ${files.find((f) => f.id === node.properties.dataFileId).name}]` },
+  }, text));
+}
+
+test("a placed file renders where the reply links it, and the rest follow the text", () => {
+  const html = render(
+    "Here is [the plan](<file:ios plan.pdf>) for review.\n\nThe numbers are in [the data](file:results.csv).\n\nThat's all.",
+    [plan, data, logs],
+  );
+  assert.equal(
+    html,
+    "<p>Here is [BANNER ios plan.pdf] for review.</p>\n<p>The numbers are in [BANNER results.csv].</p>\n<p>That&#x27;s all.</p>[BANNER logs.zip]",
+  );
+});
+
+test("a file: link naming no attached file is its text, not a banner or a link", () => {
+  const html = render("See [the old plan](file:old.pdf) and `[code](file:ios%20plan.pdf)`.", [plan]);
+  assert.equal(html, "<p>See the old plan and <code>[code](file:ios%20plan.pdf)</code>.</p>[BANNER ios plan.pdf]");
+  assert.equal(render("No files, [but a link](file:plan.pdf).", []), "<p>No files, but a link.</p>");
 });
