@@ -2046,8 +2046,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: 420px;
-  padding: 8px 10px;
+  max-width: 560px;
+  padding: 8px 12px;
   border: 1px solid var(--line-2);
   border-radius: 8px;
 }
@@ -2068,7 +2068,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 .message-file-actions {
   display: flex;
-  gap: 10px;
+  gap: 12px;
+}
+
+.message-file-actions a {
+  color: var(--link);
 }
 
 .composer-attachments {
