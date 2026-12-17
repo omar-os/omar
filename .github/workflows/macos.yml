@@ -1,0 +1,61 @@
+name: macOS
+
+# Optional macOS arm64 legs of ci.yml's install-script and build. Hosted arm64
+# runners are sometimes never acquired and GitHub cancels the job; a cancelled
+# job makes its run's conclusion `failure` even with continue-on-error (seen in
+# CI run 48656698202). In their own workflow, that can't turn the CI run red.
+# Not required for merge.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  install-script:
+    name: Install Script
+    uses: ./.github/workflows/install.yml
+    with:
+      script: head
+      os: '["macos-latest"]'
+
+  # Keep steps in sync with ci.yml's build.
+  build:
+    name: Build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: omar-${{ matrix.os }}
+          path: |
+            target/release/omar
