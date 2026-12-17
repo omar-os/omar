@@ -45,7 +45,12 @@ impl ServerRouter {
             .api
             .call(reqwest::Method::GET, &format!("/channels/{channel}"), None)
             .await?;
-        let Some(parent) = approved_parent(&self.config, channel, &metadata) else {
+        let Some(parent) = approved_parent(
+            &self.config,
+            channel,
+            &metadata,
+            &member_roles(&event["member"]),
+        ) else {
             return Ok(None);
         };
         let mut normalized = event.clone();
@@ -62,7 +67,9 @@ impl ServerRouter {
         .to_owned();
         // Routing runs at the request's turn, not event receipt. Never cache role
         // grants: an operator may revoke a role while this request is queued.
-        let roles = if self.config.allow_all_members || self.config.allowed_roles.is_empty() {
+        let roles = if self.config.allowed_roles.is_empty()
+            || (self.config.allow_all_members && self.config.channels.contains(&parent))
+        {
             Vec::new()
         } else {
             let member = self
@@ -77,6 +84,7 @@ impl ServerRouter {
             if member["user"]["id"] != sender
                 || member["user"]["bot"] == true
                 || !self.config.allows_member(&self.users, &sender, &roles)
+                || !self.config.allows_channel(&parent, &roles)
             {
                 return Ok(None);
             }
@@ -161,7 +169,12 @@ fn member_roles(member: &Value) -> Vec<String> {
         .collect()
 }
 
-fn approved_parent(config: &DiscordServer, channel: &str, metadata: &Value) -> Option<String> {
+fn approved_parent(
+    config: &DiscordServer,
+    channel: &str,
+    metadata: &Value,
+    roles: &[String],
+) -> Option<String> {
     if metadata["id"] != channel || metadata["guild_id"] != config.guild_id {
         return None;
     }
@@ -171,9 +184,7 @@ fn approved_parent(config: &DiscordServer, channel: &str, metadata: &Value) -> O
         _ => return None,
     };
     config
-        .channels
-        .iter()
-        .any(|c| c == parent)
+        .allows_channel(parent, roles)
         .then(|| parent.to_owned())
 }
 
@@ -192,7 +203,12 @@ mod tests {
     fn channel_metadata_must_match_server_and_approved_parent() {
         let c = config();
         assert_eq!(
-            approved_parent(&c, "456", &json!({"id":"456","guild_id":"111","type":0})),
+            approved_parent(
+                &c,
+                "456",
+                &json!({"id":"456","guild_id":"111","type":0}),
+                &[]
+            ),
             Some("456".into())
         );
         for kind in [11, 12] {
@@ -200,7 +216,8 @@ mod tests {
                 approved_parent(
                     &c,
                     "789",
-                    &json!({"id":"789","guild_id":"111","type":kind,"parent_id":"456"})
+                    &json!({"id":"789","guild_id":"111","type":kind,"parent_id":"456"}),
+                    &[]
                 ),
                 Some("456".into())
             );
@@ -212,7 +229,7 @@ mod tests {
             json!({"id":"789","guild_id":"111","type":4,"parent_id":"456"}),
             json!({"id":"456","guild_id":"111","type":11,"parent_id":"456"}),
         ] {
-            assert!(approved_parent(&c, "789", &metadata).is_none());
+            assert!(approved_parent(&c, "789", &metadata, &[]).is_none());
         }
     }
     #[test]

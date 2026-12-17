@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
@@ -36,7 +37,14 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 /// The diagram server binds early in `run_topology`, so this only covers
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `ea start` waits for the assistant it launched to take messages.
+const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// Where the composer uploads an image. Browsers never expose a picked file's
+/// real path, so the runtime saves a copy the local assistant can open.
+const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
+/// A screenshot fits; a video renamed `.png` does not.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
@@ -263,6 +271,9 @@ pub enum RunStatus {
     Pausing,
     Paused,
     Failed,
+    /// Ended by an operator's hard stop, mid-tag if need be: the tag in
+    /// flight was abandoned and its writes dropped.
+    HardStopped,
 }
 
 impl RunStatus {
@@ -301,6 +312,11 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, type = "boolean")]
     pub runtime: bool,
+    /// The assistant asked the operator something and waits on the answer.
+    /// Optional, like `runtime`, so older saved chats still load.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub question: bool,
     pub design: Option<ProposedDesign>,
     /// Diagram components the operator had selected when they sent this.
     /// "this one" is unresolvable in text; a selection says which.
@@ -337,6 +353,8 @@ struct AgentReply {
     text: String,
     #[serde(default)]
     progress: bool,
+    #[serde(default)]
+    question: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -398,6 +416,10 @@ struct Workspaces {
     presence: Mutex<Presence>,
     launch_ea: AtomicBool,
     shutdown: Arc<AtomicBool>,
+    /// Who may use this daemon once root has a password: see `crate::login`.
+    login: Arc<crate::login::Login>,
+    /// Runs a backend API key's test prompt; tests swap in a fake.
+    key_check: Mutex<crate::grants::KeyChecker>,
 }
 
 /// Session configuration is independent of any EA's live context.
@@ -433,11 +455,84 @@ struct Context_ {
     agent_token: Mutex<String>,
     /// Serialize sends, replies and backend changes within this EA.
     chat_operation: Mutex<()>,
+    /// Serialize what reaches the assistant's process: relaunches, stops and
+    /// deliveries. Taken after `chat_operation` when both are held, never
+    /// before. A send publishes and takes its ticket under `chat_operation`,
+    /// then releases that lock before waiting its turn, so deliveries keep
+    /// publish order while a slow start blocks neither the next publish nor
+    /// the assistant's replies.
+    assistant: Turns,
     /// The command the assistant runs, and where to reach this server when it
     /// is relaunched on a different backend.
     command: Arc<Mutex<String>>,
     address: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    /// What runs read `env` grants and backend keys from.
+    vault: Arc<crate::vault::Holder>,
+}
+
+/// A lock granted in the order it was asked for, like a ticket lock: a
+/// holder of another lock can take its place here, release that lock, and
+/// only then wait.
+#[derive(Default)]
+struct Turns {
+    /// Tickets issued, and the ticket being served.
+    state: Mutex<(u64, u64)>,
+    served: Condvar,
+}
+
+/// A place in the queue of `Turns`.
+struct Ticket<'a> {
+    turns: &'a Turns,
+    number: u64,
+}
+
+/// Holding the lock; dropping it serves the next ticket.
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn ticket(&self) -> Ticket<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        state.0 += 1;
+        Ticket {
+            turns: self,
+            number: state.0 - 1,
+        }
+    }
+
+    fn wait(&self) -> Turn<'_> {
+        self.ticket().wait()
+    }
+
+    fn take(&self, number: u64) -> Turn<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        while state.1 != number {
+            state = self.served.wait(state).expect("turns poisoned");
+        }
+        Turn(self)
+    }
+}
+
+impl<'a> Ticket<'a> {
+    fn wait(self) -> Turn<'a> {
+        let (turns, number) = (self.turns, self.number);
+        std::mem::forget(self);
+        turns.take(number)
+    }
+}
+
+/// An unused ticket still takes its turn, or every later one would wait forever.
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        drop(self.turns.take(self.number));
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("turns poisoned").1 += 1;
+        self.0.served.notify_all();
+    }
 }
 
 impl Context_ {
@@ -470,6 +565,7 @@ impl Context_ {
             text,
             progress,
             runtime: false,
+            question: false,
             design,
             selection,
         })
@@ -482,6 +578,7 @@ impl Context_ {
             text,
             progress: false,
             runtime: true,
+            question: false,
             design: None,
             selection: Vec::new(),
         })
@@ -530,6 +627,8 @@ pub struct Serve {
     #[cfg(test)]
     context: Arc<Context_>,
     workspaces: Arc<Workspaces>,
+    /// Locked until `omar unlock`; see `crate::vault::Holder`.
+    vault: Arc<crate::vault::Holder>,
 }
 
 impl Serve {
@@ -674,21 +773,28 @@ impl Serve {
         );
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         let context = self.workspaces.get(&id)?;
-        let _operation = context.chat_operation.lock().unwrap();
         let name = crate::ea::ea_manager_session(ea, &context.session_prefix);
         let client = TmuxClient::new("");
-        if !client.has_session(&name)? {
-            // The EA's `assistant-command` file is its explicit override
-            // (`ea create --agent` writes it); a start honours its current content.
-            let command = {
-                let mut current = context.command.lock().unwrap();
-                let chosen = assistant_command(&context.omar_dir, ea, &current);
-                *current = chosen.clone();
-                chosen
-            };
-            relaunch_ea(&context, &command)?;
+        {
+            let _operation = context.chat_operation.lock().unwrap();
+            let _assistant = context.assistant.wait();
+            if !client.has_session(&name)? {
+                // The EA's `assistant-command` file is its explicit override
+                // (`ea create --agent` writes it); a start honours its current content.
+                let command = {
+                    let mut current = context.command.lock().unwrap();
+                    let chosen = assistant_command(&context.omar_dir, ea, &current);
+                    *current = chosen.clone();
+                    chosen
+                };
+                relaunch_ea(&context, &command)?;
+            }
+            context.chat.lock().unwrap().needs_relaunch = false;
         }
-        context.chat.lock().unwrap().needs_relaunch = false;
+        // `ea start` returns once the assistant's delivery socket, if it has
+        // one, accepts connections, so a caller can reach it at once. Waited
+        // for outside the chat's locks: sends and replies go on.
+        client.wait_backend_ready(&name, MANAGER_START_READY_TIMEOUT)?;
         Ok(json!({"session": name, "ea_id":ea}))
     }
 
@@ -718,6 +824,13 @@ impl Serve {
         );
         let (context, id) = &matches[0];
         let (status, value) = stop_run(context, id);
+        anyhow::ensure!(status < 400, "{}", value["error"]);
+        Ok(value)
+    }
+
+    pub(crate) fn session_hard_stop(&self, ea: EaId, selector: &str) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let (status, value) = hard_stop_run(&context, &id);
         anyhow::ensure!(status < 400, "{}", value["error"]);
         Ok(value)
     }
@@ -928,6 +1041,9 @@ impl Serve {
             .values()
             .max_by_key(|run| (run.status.holds_team(), run.started_at))
             .map(|run| run.run_id.clone());
+        let vault = Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+            &vault_home(omar_dir),
+        )));
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
@@ -952,6 +1068,7 @@ impl Serve {
             })),
             agent_token: Mutex::new(agent_token.clone()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 omar_dir,
                 workspace_ea,
@@ -959,6 +1076,7 @@ impl Serve {
             ))),
             address,
             shutdown: shutdown.clone(),
+            vault: vault.clone(),
         });
         let workspaces = Arc::new(Workspaces {
             history,
@@ -977,8 +1095,11 @@ impl Serve {
             presence: Mutex::new(Presence::default()),
             launch_ea: AtomicBool::new(false),
             shutdown,
+            login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
+            key_check: Mutex::new(crate::backend::connection::check_key),
         });
         let shared_workspaces = workspaces.clone();
+        let vault = workspaces.login.vault().clone();
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
@@ -990,7 +1111,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::Full);
+                            let _ = handle_client(stream, workspaces, Access::Full, false);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1014,6 +1135,7 @@ impl Serve {
             #[cfg(test)]
             context: shared,
             workspaces: shared_workspaces,
+            vault,
         };
         // Before this returns, so that everything downstream of "the server
         // started" can rely on the context being there. It names this server,
@@ -1028,6 +1150,10 @@ impl Serve {
         self.address
     }
 
+    pub(crate) fn vault(&self) -> &crate::vault::Holder {
+        &self.vault
+    }
+
     /// Serve Mission Control read-only on a second address. It may be public:
     /// it answers reads only, so nothing on it needs a credential. It stops
     /// with this server.
@@ -1035,6 +1161,26 @@ impl Serve {
         let listener = TcpListener::bind(address)
             .with_context(|| format!("failed to bind the view port at {address}"))?;
         let address = listener.local_addr()?;
+        self.accept(listener, Access::View, false)?;
+        Ok(address)
+    }
+
+    /// Serve Mission Control over HTTPS on `listen`, which may be any
+    /// address. TLS ends in this process; each connection is handed on,
+    /// decrypted, to a loopback listener of its own, whose requests are taken
+    /// as HTTPS ones (same-origin means `https://<Host>`). From then on every
+    /// request needs a sign-in or the local token, even if the vault goes.
+    /// Stops with this server.
+    pub fn serve_https(&self, listen: SocketAddr, tls: crate::tls::Source) -> Result<SocketAddr> {
+        self.workspaces.login.set_public();
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, true)?;
+        crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// Answer `listener`'s connections, each on a thread, until this stops.
+    fn accept(&self, listener: TcpListener, access: Access, https: bool) -> Result<()> {
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         let workspaces = self.workspaces.clone();
@@ -1044,7 +1190,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::View);
+                            let _ = handle_client(stream, workspaces, access, https);
                         });
                     }
                     Err(error)
@@ -1059,7 +1205,7 @@ impl Serve {
                 }
             }
         });
-        Ok(address)
+        Ok(())
     }
 
     /// Record this server in the EA's MCP context.
@@ -1113,6 +1259,7 @@ impl Serve {
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        let _assistant = context.assistant.wait();
         let ea_id = self.ea_id;
         let name = crate::ea::load_registry(omar_dir)
             .into_iter()
@@ -1454,7 +1601,23 @@ fn workspace_request(
     }
 }
 
-fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Access) -> Result<()> {
+/// Where the vault lives: `~/.omar`, shared by every session. Unit tests keep
+/// theirs in the test's own directory, so a developer's vault never turns on
+/// the login for them.
+fn vault_home(omar_dir: &Path) -> PathBuf {
+    if cfg!(test) {
+        omar_dir.to_path_buf()
+    } else {
+        crate::sessions::home_root()
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    workspaces: Arc<Workspaces>,
+    access: Access,
+    https: bool,
+) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1470,6 +1633,11 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     let mut origin = None;
     let mut origin_header = None;
     let mut websocket_key = None;
+    // Credentials: the login cookie, or the local token. Taken from the
+    // original line, as they are case-sensitive.
+    let mut cookie = None;
+    let mut bearer = None;
+    let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
@@ -1495,10 +1663,39 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .split_once(':')
                 .map(|(_, value)| value.trim().to_string());
         }
+        if lower.starts_with("cookie:") {
+            cookie = line.split_once(':').and_then(|(_, value)| {
+                value.split(';').find_map(|pair| {
+                    let (key, value) = pair.trim().split_once('=')?;
+                    (key == cookie_name).then(|| Zeroizing::new(value.to_string()))
+                })
+            });
+        }
+        if lower.starts_with("authorization: bearer ") {
+            bearer = Some(Zeroizing::new(
+                line["authorization: bearer ".len()..].trim().to_string(),
+            ));
+        }
+    }
+    // Over HTTPS the page's own origin is the one it was served from; the
+    // certificate already ties that name to this server.
+    if https {
+        origin = origin_header.clone().filter(|value| {
+            host.as_ref()
+                .is_some_and(|host| *value == format!("https://{host}"))
+        });
     }
     let origin = origin.as_deref();
+    // A browser always sends Origin on a POST: it must be this page's (or,
+    // on loopback, another loopback page's, as for CORS).
+    let same_origin = origin_header.is_none() || origin.is_some();
 
-    if content_length > MAX_BODY_BYTES {
+    let limit = if path.ends_with(ATTACHMENT_ROUTE) {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > limit {
         return write_json(
             &mut stream,
             413,
@@ -1508,6 +1705,80 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    if access == Access::Full {
+        if let Some(route) = path.strip_prefix("/auth/") {
+            // May hold the password: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            return auth(
+                &mut stream,
+                &workspaces.login,
+                &method,
+                route,
+                &body,
+                cookie.as_deref().map(String::as_str),
+                &cookie_name,
+                same_origin,
+            );
+        }
+        let login = &workspaces.login;
+        let route = path.split('?').next().unwrap_or("");
+        // Open to all: the page itself (which shows the login screen), the
+        // health check, CORS preflight, and the assistant's own endpoints,
+        // which check its token in the body.
+        let open = method == "OPTIONS"
+            || route == "/health"
+            || (method == "GET"
+                && !route.starts_with("/v1/")
+                && !route.starts_with("/chats/")
+                && crate::web_assets::lookup(route).is_some())
+            || matches!(
+                route,
+                "/v1/agent/reply" | "/v1/agent/proposals" | "/v1/agent/properties"
+            );
+        if !open
+            && login.required()
+            && !bearer.as_deref().is_some_and(|token| login.is_local(token))
+            && !cookie.as_deref().is_some_and(|token| login.resolve(token))
+        {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+        // The vault is the session's, not a chat's: a chat-scoped page
+        // (`/chats/<id>/v1/secrets`) reaches the same one.
+        let unscoped = route
+            .strip_prefix("/chats/")
+            .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
+            .unwrap_or(route);
+        if let Some(rest) = unscoped
+            .strip_prefix("/v1/secrets")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            if method == "POST" && !same_origin {
+                return write_json(&mut stream, 403, &json!({"error": "origin rejected"}), None);
+            }
+            // Holds values and passwords: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            let check = *workspaces.key_check.lock().unwrap();
+            return match crate::vault::web::handle(
+                login,
+                &method,
+                rest,
+                &body,
+                || saved_workflows(&workspaces),
+                check,
+            ) {
+                crate::vault::web::Reply::Json(status, value) => {
+                    write_json(&mut stream, status, &value, origin)
+                }
+                crate::vault::web::Reply::SignedIn(value, token) => write_json_with(
+                    &mut stream,
+                    200,
+                    &value,
+                    origin,
+                    &login_cookie(&cookie_name, &token),
+                ),
+            };
+        }
+    }
     let scoped_id = if let Some(rest) = path.strip_prefix("/chats/") {
         let Some((id, route)) = rest.split_once('/') else {
             return write_json(&mut stream, 404, &json!({"error": "not found"}), origin);
@@ -1594,21 +1865,20 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     };
 
-    // History mutations apply the same origin
-    // checks as workspace editing before accepting a simple cross-site POST.
+    // History mutations and uploads apply the same origin checks as
+    // workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == ATTACHMENT_ROUTE
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
             format!("localhost:{}", context.address.port()),
         ];
-        if !host.as_ref().is_some_and(|h| local_hosts.contains(h))
-            || (origin_header.is_some() && origin.is_none())
-        {
+        if !(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
     }
@@ -1628,8 +1898,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             format!("localhost:{}", context.address.port()),
         ];
         if access == Access::Full
-            && (!host.as_ref().is_some_and(|h| local_hosts.contains(h))
-                || (origin_header.is_some() && origin.is_none()))
+            && (!(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin)
         {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
@@ -1741,7 +2010,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -1768,7 +2037,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -1796,7 +2065,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
         );
@@ -1833,10 +2102,9 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         if workspaces.launch_ea.load(Ordering::Relaxed) {
             let context = context.clone();
             thread::spawn(move || {
-                let _operation = context
-                    .chat_operation
-                    .lock()
-                    .expect("chat operation poisoned");
+                // Not the operation lock: a send published meanwhile is shown
+                // at once and delivered once this start is done.
+                let _assistant = context.assistant.wait();
                 let Ok(_admission) = context.admit() else {
                     return;
                 };
@@ -1875,6 +2143,25 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                     &json!({"error": "no live diagram"}),
                     origin,
                 ),
+            };
+        }
+    }
+
+    // An image attached earlier, shown in the transcript. Answered here
+    // because it is bytes, not JSON.
+    if method == "GET" {
+        if let Some(name) = path
+            .split_once('?')
+            .map_or(path.as_str(), |(route, _)| route)
+            .strip_prefix(ATTACHMENT_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return match attachment_file(&context, name) {
+                Some((file, content_type)) => match fs::read(file) {
+                    Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
+                    Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+                },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
             };
         }
     }
@@ -1930,6 +2217,7 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
+        ("POST", ATTACHMENT_ROUTE) => save_attachment(&context, &read_body(content_length)?),
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
@@ -1984,6 +2272,10 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .trim_start_matches("/v1/chats/")
                 .trim_end_matches("/activate");
             select_chat(&workspaces, Some(id))
+        }
+        ("GET", "/v1/upgrade") => (200, upgrade_info(&crate::sessions::home_root())),
+        ("POST", "/v1/upgrade") => {
+            start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections()),
@@ -2061,6 +2353,34 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 (413, json!({"error": "program too large"}))
             } else {
                 check_program(&read_body(content_length)?)
+            }
+        }
+        ("GET", "/v1/traces") => (200, json!({"runs": trace_runs(&context)})),
+        ("GET", route) if route.starts_with("/v1/runs/") && route.contains("/trace/") => {
+            let (id, cursor) = route
+                .trim_start_matches("/v1/runs/")
+                .split_once("/trace/")
+                .unwrap();
+            if Uuid::parse_str(id).is_err() {
+                (404, json!({"error": "Unknown run"}))
+            } else {
+                let status = context
+                    .runs
+                    .lock()
+                    .expect("serve runs poisoned")
+                    .get(id)
+                    .map(|record| record.status)
+                    .or_else(|| {
+                        fs::read(run_record_path(&context, id))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+                            .map(|record| record.status)
+                    });
+                crate::trace::read(
+                    &trace_path(&context, id),
+                    cursor,
+                    status == Some(RunStatus::Failed),
+                )
             }
         }
         ("GET", "/v1/runs") => {
@@ -2165,6 +2485,18 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 }
             }
         }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/hard-stop") => {
+            let id = rest
+                .trim_start_matches("/v1/runs/")
+                .trim_end_matches("/hard-stop")
+                .to_string();
+            if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "body too large"}))
+            } else {
+                let _ = read_body(content_length)?;
+                hard_stop_run(&context, &id)
+            }
+        }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/stop") => {
             let id = rest
                 .trim_start_matches("/v1/runs/")
@@ -2216,7 +2548,7 @@ fn attach_terminal(
     mut stream: TcpStream,
     session: &str,
     websocket_key: Option<&str>,
-    origin: Option<&str>,
+    same_origin: bool,
     query: &str,
     access: Access,
 ) -> Result<()> {
@@ -2225,10 +2557,8 @@ fn attach_terminal(
     // type into it, loopback binding notwithstanding. A missing Origin is not a
     // browser, which cannot suppress it. A view terminal takes no input and
     // shows what the view port already shows anyone, so any origin may watch.
-    if let Some(origin) = origin.filter(|_| access == Access::Full) {
-        if crate::diagram::allowed_origin(Some(origin)).is_none() {
-            return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
-        }
+    if access == Access::Full && !same_origin {
+        return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
     }
     let Some(key) = websocket_key else {
         return write_json(
@@ -2286,12 +2616,181 @@ fn attach_terminal(
 /// read, plus reads that hand out more than the view shows: host files and
 /// editors under `/v1/workspaces`, operator memory, and a run's web-agent
 /// panel credentials.
+/// The login cookie's name, with the daemon's port appended: cookies are
+/// per host, not per port, so each session on this machine needs its own.
+const COOKIE: &str = "omar_login";
+
+/// `/auth/*`, for the login screen: whether this browser is signed in (or
+/// needs to be), sign-in and sign-out. See `crate::login`.
+#[allow(clippy::too_many_arguments)]
+fn auth(
+    stream: &mut TcpStream,
+    login: &crate::login::Login,
+    method: &str,
+    route: &str,
+    body: &[u8],
+    cookie: Option<&str>,
+    cookie_name: &str,
+    same_origin: bool,
+) -> Result<()> {
+    use crate::login::{SignIn, USER};
+    if method == "POST" && !same_origin {
+        return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
+    }
+    match (method, route) {
+        ("GET", "me") if !login.required() => {
+            write_json(stream, 200, &json!({"user": null, "password": false}), None)
+        }
+        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => {
+            write_json(stream, 200, &json!({"user": USER, "password": true}), None)
+        }
+        ("GET", "me") => write_json(stream, 401, &json!({"error": "sign in"}), None),
+        ("POST", "login") => {
+            /// Borrowed from the wiped body where JSON needs no unescaping.
+            #[derive(Default, Deserialize)]
+            struct Form<'a> {
+                #[serde(borrow, default)]
+                user: std::borrow::Cow<'a, str>,
+                #[serde(borrow, default)]
+                password: std::borrow::Cow<'a, str>,
+            }
+            let Form { user, password } = serde_json::from_slice(body).unwrap_or_default();
+            let password = Zeroizing::new(password.into_owned());
+            match login.sign_in(&user, &password) {
+                Ok(SignIn::Token(token)) => write_json_with(
+                    stream,
+                    200,
+                    &json!({"user": USER}),
+                    None,
+                    &login_cookie(cookie_name, &token),
+                ),
+                Ok(SignIn::WrongPassword) => write_json(
+                    stream,
+                    401,
+                    &json!({"error": "wrong username or password"}),
+                    None,
+                ),
+                Ok(SignIn::LockedOut(wait)) => write_json(
+                    stream,
+                    429,
+                    &json!({"error": format!("too many attempts; try again in {}s", wait.as_secs().max(1))}),
+                    None,
+                ),
+                Err(error) => {
+                    write_json(stream, 500, &json!({"error": format!("{error:#}")}), None)
+                }
+            }
+        }
+        ("POST", "logout") => {
+            if let Some(token) = cookie {
+                login.end(token)?;
+            }
+            let cookie = format!(
+                "Set-Cookie: {cookie_name}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0\r\n"
+            );
+            write_json_with(stream, 200, &json!({"ok": true}), None, &cookie)
+        }
+        _ => write_json(stream, 404, &json!({"error": "not found"}), None),
+    }
+}
+
+/// The header lines that keep a sign-in in this browser.
+fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
+        crate::login::LOGIN_SECONDS
+    ))
+}
+
+/// Every saved workflow's program, for the Secrets page: each chat's own
+/// workflow and those it approved, in chats that are not removed.
+fn saved_workflows(workspaces: &Workspaces) -> Vec<crate::vault::web::Workflow> {
+    let history = workspaces.history.lock().expect("history poisoned");
+    let mut workflows = Vec::new();
+    for chat in &history.conversations {
+        if history.is_removed(&chat.id) || history.is_deleted(&chat.id) {
+            continue;
+        }
+        let workflow = |name: &str, program: &str| crate::vault::web::Workflow {
+            name: name.to_string(),
+            chat: chat.id.clone(),
+            chat_title: chat.title.clone(),
+            program: program.to_string(),
+        };
+        if let Some(draft) = &chat.workspace.draft {
+            let name = chat.workspace.name.as_deref().unwrap_or(&chat.title);
+            workflows.push(workflow(name, &draft.design.program));
+        }
+        for (team, request) in &chat.approved_workflows {
+            if let Some(program) = request.get("program").and_then(Value::as_str) {
+                workflows.push(workflow(team, program));
+            }
+        }
+    }
+    workflows
+}
+
+/// The session runtime this server is, which an upgrade restarts. A bare
+/// `omar serve` is not restarted by one, so it cannot follow one through.
+fn upgrade_session() -> Result<crate::sessions::Session> {
+    anyhow::ensure!(
+        crate::sessions::is_managed(),
+        "only a session runtime can be upgraded from Mission Control; run omar upgrade in a terminal"
+    );
+    crate::sessions::resolve(&std::env::var("OMAR_SESSION_ID")?)
+}
+
+/// `GET /v1/upgrade`: the build this server runs, why it cannot be upgraded
+/// from here if it cannot, and the last upgrade, which may still be running.
+fn upgrade_info(home: &Path) -> Value {
+    let session = upgrade_session();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": session
+            .as_ref()
+            .ok()
+            .map(|session| session.build_id.chars().take(12).collect::<String>()),
+        "refusal": match &session {
+            Ok(session) => crate::upgrade::detached_refusal(&session.source_executable),
+            Err(error) => Some(format!("{error:#}")),
+        },
+        "status": crate::upgrade::status(home),
+    })
+}
+
+/// `POST /v1/upgrade {"target": "latest" | "dev" | "0.4.6"}`: start
+/// `omar upgrade` with the omar this session was started from.
+fn start_upgrade(home: &Path, body: &[u8]) -> (u16, Value) {
+    match upgrade_session() {
+        Ok(session) => start_upgrade_with(home, &session.source_executable, body),
+        Err(error) => (409, json!({"error": format!("{error:#}")})),
+    }
+}
+
+fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Value) {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let target = body["target"].as_str().unwrap_or("latest").trim();
+    match crate::upgrade::start_detached(home, executable, target) {
+        Ok(status) => (202, json!(status)),
+        Err(crate::upgrade::Refused::Busy(status)) => (
+            409,
+            json!({"error": "an upgrade is already in progress", "status": status}),
+        ),
+        Err(crate::upgrade::Refused::Invalid(error)) => (400, json!({"error": error})),
+    }
+}
+
 fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
-    (method != "GET" || panel || workspaces || route == "/v1/workflows" || route == "/v1/memory")
-        .then_some("read-only view")
+    (method != "GET"
+        || panel
+        || workspaces
+        || route == "/v1/workflows"
+        || route == "/v1/memory"
+        || route.starts_with("/v1/secrets"))
+    .then_some("read-only view")
 }
 
 /// Forward one read to a run's diagram server, which binds loopback only, and
@@ -2519,6 +3018,7 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
     match relaunch_ea(context, &command) {
@@ -2609,6 +3109,7 @@ fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &s
         None,
         None,
         &[(SIGN_IN_ACTION_VAR.to_string(), action.to_string())],
+        &Default::default(),
     )
 }
 
@@ -2774,6 +3275,7 @@ impl Workspaces {
                 .chat_operation
                 .lock()
                 .expect("chat operation poisoned");
+            let _assistant = context.assistant.wait();
             if !context.chat.lock().expect("chat poisoned").owned {
                 continue;
             }
@@ -2863,6 +3365,7 @@ impl Workspaces {
             })),
             agent_token: Mutex::new(Uuid::new_v4().to_string()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 &self.settings.omar_dir,
                 ea_id,
@@ -2870,6 +3373,7 @@ impl Workspaces {
             ))),
             address: self.settings.address,
             shutdown: self.shutdown.clone(),
+            vault: self.login.vault().clone(),
         });
         contexts.insert(id.to_string(), context.clone());
         Ok(context)
@@ -2997,6 +3501,8 @@ fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool)
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        // A send still delivering is not yet `busy`; wait for it.
+        let _assistant = context.assistant.wait();
         if context.chat.lock().expect("chat poisoned").busy {
             return (
                 409,
@@ -3202,7 +3708,7 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
 }
 
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
@@ -3245,7 +3751,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch) = {
+    let resume = {
         let chat = context.chat.lock().expect("serve chat poisoned");
         if request
             .conversation_id
@@ -3257,9 +3763,8 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
         }
-        if chat.busy {
-            return (409, json!({"error": "The assistant is still replying."}));
-        }
+        // A message sent mid-turn is delivered anyway: every backend's
+        // delivery channel queues it behind the running turn.
         let resume = if chat.needs_context {
             match context
                 .history
@@ -3274,7 +3779,36 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         } else {
             String::new()
         };
-        (resume, chat.needs_relaunch)
+        resume
+    };
+    // Shown to the operator before the assistant is started or reached:
+    // only delivery waits for it.
+    let message = match context.publish_with_selection(
+        ChatRole::Operator,
+        request.text.clone(),
+        false,
+        None,
+        request.selection.clone(),
+    ) {
+        Ok(message) => message,
+        Err(error) => return (500, json!({"error": format!("{error:#}")})),
+    };
+    // Taken before the operation lock is released, so an earlier send is
+    // delivered first, and archiving, approval and backend changes, which
+    // take both locks, wait for this delivery as they waited for the send.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
+    // Read now, not at publish: an earlier send or the chat's opening may
+    // have relaunched the assistant or given it the context meanwhile.
+    let (relaunch, resume, was_busy) = {
+        let chat = context.chat.lock().expect("serve chat poisoned");
+        let resume = if chat.needs_context {
+            resume
+        } else {
+            String::new()
+        };
+        (chat.needs_relaunch, resume, chat.busy)
     };
     if relaunch {
         let command = context
@@ -3294,16 +3828,6 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             .expect("serve chat poisoned")
             .needs_relaunch = false;
     }
-    let message = match context.publish_with_selection(
-        ChatRole::Operator,
-        request.text.clone(),
-        false,
-        None,
-        request.selection.clone(),
-    ) {
-        Ok(message) => message,
-        Err(error) => return (500, json!({"error": format!("{error:#}")})),
-    };
     context.chat.lock().expect("serve chat poisoned").busy = true;
     match deliver_to_ea(
         context,
@@ -3319,10 +3843,74 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             (202, json!(message))
         }
         Err(error) => {
-            context.chat.lock().expect("serve chat poisoned").busy = false;
+            // A failed queued message leaves the turn it queued behind running.
+            context.chat.lock().expect("serve chat poisoned").busy = was_busy;
             (502, json!({"error": format!("{error:#}")}))
         }
     }
+}
+
+/// An image's extension, judged by its leading bytes rather than a header the
+/// sender chose. Only formats the assistant backends read are accepted.
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save an image the operator attached into this chat's state directory and
+/// answer with its absolute path, which the composer appends to the message.
+/// The name is random, so an upload never overwrites anything.
+fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
+    let Some(extension) = image_extension(body) else {
+        return (
+            415,
+            json!({"error": "only PNG, JPEG, GIF or WebP images can be attached"}),
+        );
+    };
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
+    match fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&path, body))
+        .and_then(|()| std::path::absolute(&path))
+    {
+        Ok(path) => (201, json!({ "path": path })),
+        Err(error) => (
+            500,
+            json!({"error": format!("could not save image: {error}")}),
+        ),
+    }
+}
+
+/// Where a saved attachment lives, and its type, for a name exactly as
+/// `save_attachment` makes them: `<uuid>.<extension>`. Any other name,
+/// a path or `..` included, names nothing, so only that directory is served.
+fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (stem, extension) = name.split_once('.')?;
+    let content_type = match extension {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let uuid = Uuid::parse_str(stem).ok()?;
+    (uuid.hyphenated().to_string() == stem).then(|| {
+        (
+            crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+                .join("attachments")
+                .join(name),
+            content_type,
+        )
+    })
 }
 
 /// Mark the message so the EA knows where it came from and how to answer.
@@ -3455,7 +4043,18 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.token != *context.agent_token.lock().expect("agent token poisoned") {
         return (403, json!({"error": "forbidden"}));
     }
-    match context.publish(ChatRole::Assistant, reply.text, reply.progress, None) {
+    // A question ends the turn: it is never a note in passing.
+    let question = reply.question && !reply.progress;
+    match context.publish_message(ChatMessage {
+        sequence: 0,
+        role: ChatRole::Assistant,
+        text: reply.text,
+        progress: reply.progress,
+        runtime: false,
+        question,
+        design: None,
+        selection: Vec::new(),
+    }) {
         Ok(_) => {
             if !reply.progress {
                 recovery::kick(context);
@@ -3659,7 +4258,7 @@ fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()>
         "id: {}\nevent: {}\ndata: {}\n",
         message.sequence,
         kind,
-        serde_json::to_string(message)?
+        crate::redact::text(&serde_json::to_string(message)?)
     )?;
     Ok(())
 }
@@ -3683,6 +4282,8 @@ fn approve_chat_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    // A send still delivering is not yet `busy`; wait for it.
+    let _assistant = context.assistant.wait();
     if context.chat.lock().expect("chat poisoned").busy {
         return (
             409,
@@ -3818,6 +4419,9 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         if let Some(active) = find_active_run(&runs, &state.team) {
             return (409, team_held_error(active));
         }
+        if let Err(error) = clear_stale_hard_stop(context, &state.team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
     }
     let backends: Vec<&str> = state.agents.values().map(|a| a.backend.as_str()).collect();
     let notes;
@@ -3831,6 +4435,13 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Ok(template) => template,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // What the program reads from the vault, read now: a locked vault or a
+    // missing entry refuses the run before anything starts.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = secrets.resolve(&context.vault, &state, request.sandbox_template.is_some())
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
 
     // Only a submitted design is published to messaging: catalog runs and
     // unapproved drafts must not create or replace builder entries.
@@ -3901,6 +4512,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         program_path,
         inputs,
         &request,
+        secrets,
         ready_sender,
     );
 
@@ -4247,6 +4859,7 @@ fn panel_answer(context: &Arc<Context_>, run_id: &str, body: &[u8]) -> (u16, Val
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_run_thread(
     context: &Arc<Context_>,
     run_id: &str,
@@ -4254,6 +4867,7 @@ fn spawn_run_thread(
     program_path: std::path::PathBuf,
     inputs: Vec<String>,
     request: &StartRunRequest,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
@@ -4307,10 +4921,12 @@ fn spawn_run_thread(
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy,
                 keep_workspaces,
                 program_path: Some(&program_path),
+                secrets,
             },
         );
         finish_run(&context, &run_id, outcome);
@@ -4361,17 +4977,30 @@ fn team_held_error(active: &RunRecord) -> Value {
     json!({ "error": error, "run_id": active.run_id })
 }
 
+/// Remove a hard stop left from an earlier run of `team`, before a new run
+/// (or a resume) of it is published. Called under the runs lock, with the
+/// team free: `hard_stop_run` writes under that lock and only for a run
+/// still holding the team, so whatever is on disk now belongs to no run that
+/// is still going, and a request for the new run can only come after it.
+/// The runner itself never clears one at start: one it finds was asked of it
+/// while it was starting.
+fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
+    crate::deploy::clear_hard_stop(&crate::deploy::dir_for(
+        &context.omar_dir,
+        context.ea_id,
+        team,
+    ))
+}
+
 /// Ask a run to stop at its next tag boundary.
 ///
 /// The same request `omar stop` makes: a control file the running loop reads
 /// between tags, so no invocation is cut mid-contract and teardown persists
 /// state, logs and outputs before the sessions go.
 ///
-/// Graceful only. `omar kill` exists for a runner that has stopped answering,
-/// and that case cannot arise here -- the runner is this daemon, so a request
-/// that reaches this function is served by the very process being asked to
-/// stop. A force path from the UI would be a harder action sitting one click
-/// from deploy, and it has nothing to fix that this does not.
+/// Graceful only. A run whose tag will never close -- an agent out of credits
+/// or hung mid-invocation -- never reaches that boundary; `hard_stop_run` is
+/// for that, and the UI puts it behind a confirmation.
 ///
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
@@ -4415,6 +5044,44 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             record.activity_at = activity_now();
             persist_run(context, record);
             (202, json!(record))
+        }
+        Some(record) => (200, json!(record)),
+        None => (404, json!({"error": "unknown run"})),
+    }
+}
+
+/// End a run now, without waiting for the tag in flight: `omar stop --hard`.
+///
+/// For a run a graceful stop cannot reach, because the tag in flight will
+/// never close. It escalates a pending stop or pause. The runner abandons
+/// every waiting invocation, kills running bodies and the agents' sessions
+/// (their panes kept as logs), drops the cut tag's port and state writes so
+/// the run ends as of its last completed tag, and records it `hard_stopped`.
+/// Files agents already wrote in their workspaces are not rolled back; they
+/// are kept or removed with the workspace as for any other ending.
+///
+/// 202 with the record marked stopping until the runner answers; a paused run
+/// has nothing in flight, so it is given up as `stop_run` gives it up.
+fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
+    // The request names no run, only the team's directory, so it is written
+    // under the runs lock while this run still holds the team: it cannot end
+    // and a later run of the team cannot be admitted in between, and a stale
+    // one is cleared at that admission (`clear_stale_hard_stop`).
+    let mut runs = context.runs.lock().expect("serve runs poisoned");
+    match runs.get_mut(id) {
+        Some(record) if record.status.is_active() => {
+            let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+            if let Err(error) = crate::deploy::request_hard_stop(&dir) {
+                return (500, json!({"error": format!("{error:#}")}));
+            }
+            record.status = RunStatus::Stopping;
+            record.activity_at = activity_now();
+            persist_run(context, record);
+            (202, json!(record))
+        }
+        Some(record) if record.status == RunStatus::Paused => {
+            drop(runs);
+            stop_run(context, id)
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
@@ -4771,6 +5438,24 @@ fn mutate_run(context: &Arc<Context_>, id: &str, body: &[u8]) -> (u16, Value) {
         Ok(bytecode) => bytecode,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // A grant the vault cannot answer would leave the run paused: refused
+    // before it pauses. The values are read when it resumes.
+    if !request.dry_run {
+        let sandboxed = crate::deploy::DeploymentRecord::load(&crate::deploy::dir_for(
+            &context.omar_dir,
+            context.ea_id,
+            &team,
+        ))
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.sandbox_template.is_some());
+        if let Err(error) = topology::verify(&bytecode)
+            .and_then(|state| crate::grants::check(&context.vault, &state, sandboxed))
+        {
+            let _ = fs::remove_dir_all(&staged);
+            return (409, json!({"error": format!("{error:#}")}));
+        }
+    }
     // The program the run would continue with: a paused run's resume point
     // holds its source, a running one is executing what was last staged.
     // The compiler plans the change from it.
@@ -5003,6 +5688,14 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             json!({"error": format!("the run's program is no longer staged in {}", run_dir.display())}),
         );
     };
+    // Read again: a paused run let go of its values. Refused here, the run
+    // stays paused, to resume once the vault is unlocked.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
+        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -5011,6 +5704,10 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         let Some(record) = runs.get_mut(id) else {
             return (404, json!({"error": "unknown run"}));
         };
+        // See `clear_stale_hard_stop`.
+        if let Err(error) = clear_stale_hard_stop(context, &team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
         record.status = RunStatus::Starting;
         record.activity_at = activity_now();
         record.diagram_address = None;
@@ -5020,7 +5717,7 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, ready_sender);
+    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -5053,6 +5750,42 @@ fn staged_program(run_dir: &Path) -> Option<std::path::PathBuf> {
         .ok()?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .find(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "omar"))
+}
+
+fn trace_dir(context: &Context_) -> std::path::PathBuf {
+    crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("traces")
+}
+
+fn trace_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
+    trace_dir(context).join(format!("{run_id}.jsonl"))
+}
+
+/// Recovery restores only the latest controllable run per team. Older recordings
+/// are still inspectable without putting those runs back into the control plane.
+fn trace_runs(context: &Context_) -> Vec<RunRecord> {
+    let mut runs = context.runs.lock().expect("serve runs poisoned").clone();
+    if let Ok(files) = fs::read_dir(trace_dir(context)) {
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "jsonl")
+                || Uuid::parse_str(id).is_err()
+                || runs.contains_key(id)
+            {
+                continue;
+            }
+            if let Some(mut record) = fs::read(run_record_path(context, id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+            {
+                record.diagram_address = None;
+                runs.insert(id.to_owned(), record);
+            }
+        }
+    }
+    runs.into_values().collect()
 }
 
 /// A run's record on disk, beside its staged program. Written whenever the
@@ -5160,7 +5893,6 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
             let deployment = crate::deploy::DeploymentRecord::load(&dir).ok().flatten();
             let state = deployment.as_ref().map(|d| d.state);
             let parked = state == Some(crate::deploy::DeploymentState::Paused);
-            let unfinished = state.is_some_and(|state| !state.is_terminal());
             match record.status {
                 RunStatus::Failed | RunStatus::Completed => {
                     // Finished runs can still owe their assistant a result handoff.
@@ -5171,7 +5903,9 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
                     record.status = RunStatus::Paused;
                     record.finished_at = Some(now_unix());
                 }
-                status if status.is_active() && unfinished => {
+                // Unfinished, or ended (hard stopped, say) just before the
+                // daemon could record it: the deployment says how.
+                status if status.is_active() => {
                     let mut deployment = deployment?;
                     if deployment.started_at < record.started_at {
                         // The deployment predates this run: it never got as
@@ -5291,7 +6025,15 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
+                    topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
+                // A hard stop accepted after the runner settled on pausing:
+                // the run is given up, as one asked of a paused run is.
+                let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                    record.status = RunStatus::Stopped;
+                    let _ = crate::deploy::clear_hard_stop(&dir);
+                }
                 record.outputs = outcome.outputs;
                 record.state = outcome.state;
                 if let (topology::RunEnd::Paused, Some(diagram)) = (outcome.end, &outcome.diagram) {
@@ -5332,6 +6074,7 @@ fn spawn_resume_thread(
     run_id: &str,
     team: &str,
     program_path: std::path::PathBuf,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
@@ -5373,10 +6116,12 @@ fn spawn_resume_thread(
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: Some(&program_path),
+                secrets,
             },
             &team,
         );
@@ -5393,7 +6138,21 @@ fn recovered_status(
     match record.state {
         DeploymentState::Paused => (RunStatus::Paused, None),
         DeploymentState::Failed => (RunStatus::Failed, record.error.clone()),
-        DeploymentState::Cancelled => (RunStatus::Stopped, None),
+        DeploymentState::Cancelled => {
+            let hard = record
+                .history
+                .last()
+                .and_then(|event| event.detail.as_deref())
+                .is_some_and(|detail| detail.starts_with(topology::HARD_STOPPED));
+            (
+                if hard {
+                    RunStatus::HardStopped
+                } else {
+                    RunStatus::Stopped
+                },
+                None,
+            )
+        }
         DeploymentState::Terminated => {
             let stopped = record
                 .history
@@ -5470,31 +6229,65 @@ fn write_json(
     body: &Value,
     origin: Option<&str>,
 ) -> Result<()> {
+    write_json_with(stream, status, body, origin, "")
+}
+
+/// `write_json` with extra header lines, each ending in CRLF.
+fn write_json_with(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &Value,
+    origin: Option<&str>,
+    extra: &str,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     };
+    // Everything Mission Control is answered with shows a run's vault
+    // values as `[secret NAME]`.
     let payload = if status == 204 {
         Vec::new()
     } else {
-        serde_json::to_vec(body)?
+        crate::redact::bytes(&serde_json::to_vec(body)?).into_owned()
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{extra}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
         payload.len(),
         crate::diagram::cors_origin_header(origin)
     )?;
     stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// An attachment's bytes. `nosniff` keeps the browser to the type named, and
+/// a name is never reused, so the image can be cached for good.
+fn write_image(
+    stream: &mut TcpStream,
+    content_type: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(bytes)?;
     stream.flush()?;
     Ok(())
 }
@@ -5670,6 +6463,7 @@ mod tests {
                     role: ChatRole::Operator,
                     text: "change the workflow".into(),
                     runtime: false,
+                    question: false,
                     progress: false,
                     design: None,
                     selection: vec![],
@@ -5723,6 +6517,7 @@ mod tests {
             role: ChatRole::Assistant,
             text: "draft".into(),
             runtime: false,
+            question: false,
             progress: false,
             design: None,
             selection: vec![],
@@ -5991,6 +6786,8 @@ mod tests {
                     backend: "codex".to_string(),
                     instance: String::new(),
                     lifetime: None,
+                    model: None,
+                    env: Vec::new(),
                 },
             )]),
             ports: BTreeMap::from([
@@ -6057,6 +6854,27 @@ mod tests {
             0,
         )
         .expect("server starts")
+    }
+
+    #[test]
+    fn trace_history_keeps_recorded_runs_outside_the_control_plane() {
+        let server = test_server();
+        let context = &server.context;
+        let mut archived = record("Example", RunStatus::Completed);
+        archived.run_id = Uuid::new_v4().to_string();
+        persist_run(context, &archived);
+        fs::create_dir_all(trace_dir(context)).unwrap();
+        fs::write(trace_path(context, &archived.run_id), b"").unwrap();
+        let other = record("Other", RunStatus::Running);
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(other.run_id.clone(), other);
+        let history = trace_runs(context);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|r| r.run_id == archived.run_id));
+        assert!(!context.runs.lock().unwrap().contains_key(&archived.run_id));
     }
 
     #[test]
@@ -6527,6 +7345,116 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_message_is_published_before_the_assistant_finishes_relaunching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("sendfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        // Exits at once; no real assistant is started.
+        *context.command.lock().unwrap() = "true".into();
+        context.chat.lock().unwrap().needs_relaunch = true;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // The relaunch reads the agent token, so holding it keeps the
+        // relaunch from finishing: a slow assistant start.
+        let starting = context.agent_token.lock().unwrap();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Hello"}"#)
+        });
+        let broadcast = received.recv_timeout(Duration::from_secs(10));
+        let saved = context
+            .history
+            .lock()
+            .unwrap()
+            .conversation(&context.conversation_id)
+            .messages
+            .iter()
+            .any(|message| message.role == ChatRole::Operator && message.text == "Hello");
+        drop(starting);
+        let (status, _) = send.join().unwrap();
+        let _ = TmuxClient::new("").kill_session(&session);
+        let broadcast = broadcast.expect("message broadcast while the assistant was starting");
+        assert_eq!(broadcast.role, ChatRole::Operator);
+        assert_eq!(broadcast.text, "Hello");
+        assert!(saved, "message saved while the assistant was starting");
+        // `true` is no assistant: the failed delivery is still reported.
+        assert_eq!(status, 502);
+    }
+
+    #[test]
+    fn turns_are_served_in_ticket_order_and_an_unused_ticket_does_not_stall_them() {
+        let turns = Arc::new(Turns::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = turns.wait();
+        let first = turns.ticket();
+        let unused = turns.ticket();
+        let second = turns.ticket();
+        let waiters: Vec<_> = [(second, "second"), (first, "first")]
+            .into_iter()
+            .map(|(ticket, name)| {
+                // Tickets borrow `turns`; move a number across the thread instead.
+                let number = ticket.number;
+                std::mem::forget(ticket);
+                let (turns, order) = (turns.clone(), order.clone());
+                thread::spawn(move || {
+                    let _turn = turns.take(number);
+                    order.lock().unwrap().push(name);
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        assert!(order.lock().unwrap().is_empty(), "nothing runs while held");
+        drop(held);
+        drop(unused);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    #[test]
+    fn publishing_and_replies_do_not_wait_for_the_assistant_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        // No session of this name exists, so delivery fails without reaching
+        // any assistant.
+        config.dashboard.session_prefix = format!("replyfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        context.chat.lock().unwrap().needs_relaunch = false;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // An assistant still starting, as the chat's opening relaunch holds it.
+        let starting = context.assistant.wait();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"First"}"#)
+        });
+        let first = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first.text, "First");
+        // The next send is shown too, queued behind the first's delivery.
+        let next = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Second"}"#)
+        });
+        let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(second.text, "Second");
+        let reply = json!({"token": server.agent_token, "text": "Answer", "progress": true});
+        assert_eq!(
+            agent_reply(&context, reply.to_string().as_bytes()).0,
+            202,
+            "a reply is published while the assistant is starting"
+        );
+        assert_eq!(received.try_recv().unwrap().text, "Answer");
+        drop(starting);
+        send.join().unwrap();
+        next.join().unwrap();
+    }
+
+    #[test]
     fn removing_chat_preserves_history_blocks_active_work_and_can_be_undone() {
         let server = test_server();
         let id = server.context.conversation_id.clone();
@@ -6685,6 +7613,7 @@ mod tests {
                 text: "Keep this across harnesses".into(),
                 progress: false,
                 runtime: false,
+                question: false,
                 design: None,
                 selection: vec![],
             })
@@ -6805,6 +7734,79 @@ mod tests {
         // A second chat on the same EA does not offer the runs twice.
         assert!(request(resumed.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
         assert_eq!(resumed.session_runs(None).len(), 2);
+    }
+
+    /// A hard stop accepted while the runner settled on pausing is not lost
+    /// to the pause: the run is given up, as one asked of a paused run is.
+    #[test]
+    fn a_hard_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut running = record("Racer", RunStatus::Running);
+        running.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(running.run_id.clone(), running);
+        assert_eq!(hard_stop_run(context, "racer").0, 202);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        assert!(crate::deploy::hard_stop_requested(&dir));
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+        // A stale request is gone before the team's next run is published.
+        crate::deploy::request_hard_stop(&dir).unwrap();
+        clear_stale_hard_stop(context, "Racer").unwrap();
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// The daemon died after the runner recorded a hard stop and before the
+    /// run record said so: the deployment settles it on restart, rather than
+    /// the run vanishing.
+    #[test]
+    fn a_hard_stop_the_daemon_never_recorded_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let mut cut = record("Cut", RunStatus::Stopping);
+        cut.run_id = "cut".to_string();
+        persist_run(&server.context, &cut);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cut", BTreeMap::new());
+        deployment
+            .advance(crate::deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        deployment
+            .advance(crate::deploy::DeploymentState::Running, None)
+            .unwrap();
+        deployment
+            .advance(
+                crate::deploy::DeploymentState::Cancelled,
+                Some(&format!("{} at tag (0, 0)", topology::HARD_STOPPED)),
+            )
+            .unwrap();
+        let cut_dir = crate::deploy::dir_for(dir.path(), 0, "Cut");
+        fs::create_dir_all(&cut_dir).unwrap();
+        deployment.save(&cut_dir).unwrap();
+        drop(server);
+        let resumed = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let response = request(resumed.address(), "GET", "/v1/runs/cut", None);
+        assert!(
+            response.contains(" 200 ") && response.contains("\"status\":\"hard_stopped\""),
+            "{response}"
+        );
     }
 
     /// The file viewer sees one run's workspaces, not every workspace the
@@ -7949,6 +8951,46 @@ while True:
     }
 
     #[test]
+    fn a_question_marks_the_chat_as_needing_input_until_the_operator_replies() {
+        let server = test_server();
+        let awaiting = |server: &Serve| {
+            request(server.address(), "GET", "/v1/chats", None).contains("\"awaiting_input\":true")
+        };
+        assert!(!awaiting(&server));
+        let body = json!({
+            "token": server.agent_token,
+            "text": "Which reviewer model?",
+            "question": true,
+        })
+        .to_string();
+        let posted = request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(posted.starts_with("HTTP/1.1 202 Accepted"), "{posted}");
+        assert!(request(server.address(), "GET", "/v1/chat", None).contains("\"question\":true"));
+        assert!(awaiting(&server));
+        assert!(!server.context.chat.lock().unwrap().busy);
+
+        // The operator's message clears it, even before the assistant answers.
+        request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"the default one"}"#),
+        );
+        assert!(!awaiting(&server));
+
+        // A progress note is never a question: it does not end the turn.
+        let body = json!({
+            "token": server.agent_token,
+            "text": "looking",
+            "progress": true,
+            "question": true,
+        })
+        .to_string();
+        request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(!awaiting(&server));
+    }
+
+    #[test]
     fn chat_rejects_an_empty_message() {
         let server = test_server();
         let response = request(
@@ -7960,6 +9002,161 @@ while True:
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
+        );
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_delivered_not_refused() {
+        let server = test_server();
+        server.context.chat.lock().unwrap().busy = true;
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"and also this"}"#),
+        );
+        // No assistant runs in the test server, so delivery itself fails; the
+        // point is that a busy chat no longer turns the message away.
+        assert!(!response.contains(" 409 "), "{response}");
+        assert!(response.contains("not running"), "{response}");
+        let history = server.context.history.lock().unwrap();
+        assert!(history
+            .active()
+            .messages
+            .iter()
+            .any(|message| message.text == "and also this"));
+        // The turn the message queued behind is still running.
+        assert!(server.context.chat.lock().unwrap().busy);
+    }
+
+    fn upload(address: SocketAddr, headers: &str, body: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("request");
+        stream.write_all(body).expect("body");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_saved_where_the_assistant_can_read_it() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "Content-Type: image/png\r\n", png);
+        assert!(response.contains(" 201 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.extension().unwrap(), "png");
+        assert!(path.starts_with(
+            std::path::absolute(
+                crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                    .join("attachments")
+            )
+            .unwrap()
+        ));
+        assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    fn get_bytes(address: SocketAddr, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_served_back_for_the_transcript() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "", png);
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+        let split = served.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&served[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(&served[split + 4..], png);
+        // Scoped to its chat, as Mission Control asks for it.
+        let scoped = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/attachments/{name}",
+                server.context.conversation_id
+            ),
+        );
+        assert!(scoped.ends_with(png));
+    }
+
+    #[test]
+    fn only_saved_attachments_are_served() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(state.join("attachments")).unwrap();
+        fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let id = Uuid::new_v4();
+        // A saved-looking name in another format, or no file at all.
+        fs::write(state.join("attachments").join(format!("{id}.txt")), b"text").unwrap();
+        for name in [
+            "../secret.png".to_string(),
+            "..%2Fsecret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "/etc/passwd".to_string(),
+            format!("{id}.txt"),
+            format!("{id}.png"),
+            format!("{}.png", id.simple()),
+            format!("{{{id}}}.png"),
+            format!("{id}.png/../../secret.png"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+    }
+
+    #[test]
+    fn attachments_must_be_images_small_and_same_site() {
+        let server = test_server();
+        // Judged by content, not by the type the sender claimed.
+        let text = upload(
+            server.address(),
+            "Content-Type: image/png\r\n",
+            b"#!/bin/sh",
+        );
+        assert!(text.contains(" 415 "), "{text}");
+        let png = b"\x89PNG\r\n\x1a\n";
+        let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
+        assert!(cross_site.contains(" 403 "), "{cross_site}");
+        let mut stream = TcpStream::connect(server.address()).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address(),
+            MAX_ATTACHMENT_BYTES + 1
+        )
+        .expect("request");
+        let mut too_large = String::new();
+        stream.read_to_string(&mut too_large).expect("response");
+        assert!(too_large.contains(" 413 "), "{too_large}");
+        assert!(
+            !crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                .join("attachments")
+                .exists()
         );
     }
 
@@ -8058,6 +9255,61 @@ while True:
     }
 
     #[test]
+    fn discarding_a_proposal_survives_a_reload_and_keeps_the_transcript() {
+        let server = test_server();
+        let design = ProposedDesign {
+            program: "main Proposed {}".into(),
+            files: Default::default(),
+            inputs: Default::default(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-grand-test.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        let sequence = server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .append_to(
+                &server.context.conversation_id,
+                ChatMessage {
+                    sequence: 0,
+                    role: ChatRole::Assistant,
+                    text: "Here is a design".into(),
+                    progress: false,
+                    runtime: false,
+                    question: false,
+                    design: Some(design),
+                    selection: Vec::new(),
+                },
+            )
+            .unwrap()
+            .sequence;
+        let body = |value: Value| value.to_string();
+        let post =
+            |value: Value| request(server.address(), "POST", "/v1/workflow", Some(&body(value)));
+        // A stale tab cannot discard a proposal it has not seen.
+        let stale = post(json!({"revision": 0, "discard_proposal": sequence + 1}));
+        assert!(stale.contains(" 409 "), "{stale}");
+        let response = post(json!({"revision": 0, "discard_proposal": sequence}));
+        assert!(response.contains(" 200 "), "{response}");
+
+        // What a reloaded studio reads back.
+        let saved = request(server.address(), "GET", "/v1/workflow", None);
+        let saved: Value = serde_json::from_str(saved.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(saved["discarded_proposal"], json!(sequence));
+        assert_eq!(saved["draft"], Value::Null);
+        let chat = request(server.address(), "GET", "/v1/chat", None);
+        assert!(
+            chat.contains("main Proposed {}"),
+            "the transcript keeps the proposal"
+        );
+    }
+
+    #[test]
     fn the_view_port_answers_reads_and_refuses_writes() {
         let server = test_server();
         let view = server
@@ -8089,6 +9341,7 @@ while True:
             ("GET", "/v1/runs/r/panel"),
             ("POST", "/v1/workflow"),
             ("GET", "/v1/memory"),
+            ("POST", "/v1/upgrade"),
         ] {
             let response = request(view, method, path, Some("{}"));
             assert!(
@@ -8103,6 +9356,40 @@ while True:
         // A viewer can't conjure a chat (or the EA one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
+    }
+
+    #[test]
+    fn the_upgrade_api_reports_this_build() {
+        let server = test_server();
+        let response = request(server.address(), "GET", "/v1/upgrade", None);
+        assert_eq!(status(&response), 200, "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert!(body.get("status").is_some() && body.get("refusal").is_some());
+    }
+
+    #[test]
+    fn an_upgrade_starts_once_and_a_second_is_refused_while_it_runs() {
+        let home = std::env::temp_dir().join(format!("omar-serve-upgrade-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join("bin")).unwrap();
+        // Stands in for omar: runs long enough to be the upgrade in progress.
+        let omar = home.join("bin/omar");
+        fs::write(&omar, "#!/bin/sh\nsleep 3\n").unwrap();
+        fs::set_permissions(&omar, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (code, body) = start_upgrade_with(&home, &omar, br#"{"target":"next week"}"#);
+        assert_eq!(
+            (code, body["error"].as_str().unwrap()),
+            (400, "not a version: next week")
+        );
+        let (code, started) = start_upgrade_with(&home, &omar, br#"{"target":"dev"}"#);
+        assert_eq!(code, 202, "{started}");
+        assert_eq!(
+            (started["target"].as_str(), started["stage"].as_str()),
+            (Some("dev"), Some("resolving"))
+        );
+        let (code, refused) = start_upgrade_with(&home, &omar, b"{}");
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["status"]["id"], started["id"]);
     }
 
     #[test]
@@ -8439,6 +9726,459 @@ while True:
         stream.read_to_string(&mut response).expect("response");
         response
     }
+    /// One request with extra header lines (each ending in CRLF).
+    fn request_with(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    fn status(response: &str) -> u16 {
+        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn once_root_has_a_password_the_api_needs_a_sign_in_or_the_local_token() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let get = |headers: &str| status(&request_with(address, "GET", "/v1/chats", headers, ""));
+        // No password: as before, and the login screen says so.
+        assert_eq!(get(""), 200);
+        assert!(request(address, "GET", "/auth/me", None).contains(r#""password":false"#));
+
+        crate::vault::Vault::at(&home).create("pw").unwrap();
+        assert_eq!(get(""), 401);
+        assert_eq!(status(&request(address, "GET", "/auth/me", None)), 401);
+        assert_eq!(status(&request(address, "GET", "/health", None)), 200);
+        // The assistant's own endpoint checks its token, as before.
+        let reply = json!({"token": "forged", "text": "hi"}).to_string();
+        assert_eq!(
+            status(&request(address, "POST", "/v1/agent/reply", Some(&reply))),
+            403
+        );
+
+        // Local tools: the token in the session's directory.
+        let token = crate::login::local_token(&home).unwrap();
+        assert_eq!(
+            get(&format!("Authorization: Bearer {}\r\n", token.as_str())),
+            200
+        );
+        assert_eq!(get("Authorization: Bearer forged\r\n"), 401);
+
+        // Browsers: sign in, from this page only.
+        let login = |origin: &str, password: &str| {
+            request_with(
+                address,
+                "POST",
+                "/auth/login",
+                origin,
+                &json!({"user": "root", "password": password}).to_string(),
+            )
+        };
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(status(&login(evil, "pw")), 403);
+        let own = format!("Origin: http://{address}\r\n");
+        assert_eq!(status(&login(&own, "wrong")), 401);
+        let signed_in = login(&own, "pw");
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", address.port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        assert!(signed_in.contains("HttpOnly; Secure; SameSite=Strict; Max-Age=1209600"));
+        assert!(server.vault().is_unlocked(), "signing in unlocks the vault");
+        let with_cookie = format!("Cookie: other=1; {name}={cookie}\r\n");
+        assert_eq!(get(&with_cookie), 200);
+        assert!(
+            request_with(address, "GET", "/auth/me", &with_cookie, "").contains(r#""user":"root""#)
+        );
+        // Another port's cookie (another session on this host) is not this one's.
+        assert_eq!(get(&format!("Cookie: omar_login_1={cookie}\r\n")), 401);
+        // Signing out ends it.
+        let out = request_with(
+            address,
+            "POST",
+            "/auth/logout",
+            &format!("{with_cookie}{own}"),
+            "",
+        );
+        assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
+        assert_eq!(get(&with_cookie), 401);
+    }
+
+    #[test]
+    fn the_secrets_api_takes_values_in_and_never_gives_them_back() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let own = format!("Origin: http://{address}\r\n");
+        let values = [
+            "sk_test_FAKE_first_value_1234",
+            "sk_test_FAKE_rotated_value_9876",
+            "sk-ant-FAKE-backend-key-5555",
+        ];
+        let mut responses = Vec::new();
+        let mut call = |method: &str, path: &str, headers: &str, body: Value| {
+            let body = if method == "GET" {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let response = request_with(address, method, path, headers, &body);
+            responses.push(response.clone());
+            let json = response
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+                .unwrap_or(Value::Null);
+            (status(&response), json, response)
+        };
+
+        // No password: the page offers to set one; nothing can be stored yet.
+        let (code, list, _) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(list["password"], false);
+        assert_eq!(list["secrets"], json!([]));
+        let add = |name: &str, value: &str, replace: bool| json!({"name": name, "value": value, "replace": replace});
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 409);
+        let evil = "Origin: https://evil.example\r\n";
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            evil,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 403);
+        assert!(!server.vault().has_password());
+
+        // Setting it names the user, unlocks, and signs this browser in.
+        let (code, set, raw) = call(
+            "POST",
+            "/v1/secrets/password",
+            &own,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 200, "{raw}");
+        assert!(set["message"].as_str().unwrap().contains("username root"));
+        assert!(server.vault().is_unlocked());
+        let name = format!("omar_login_{}", address.port());
+        let cookie = raw
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let signed_in = format!("Cookie: {name}={cookie}\r\n{own}");
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            &signed_in,
+            json!({"password": "x"}),
+        );
+        assert_eq!(code, 409, "only the first password is set here");
+
+        // From now on the API needs the sign-in.
+        let (code, ..) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 401);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 401);
+
+        // Add, and the list shows only the last four.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], false),
+        );
+        assert_eq!(code, 409, "adding never overwrites");
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["unlocked"], true);
+        let secret = &list["secrets"][0];
+        assert_eq!(secret["name"], "stripe/api_key");
+        assert_eq!(secret["last4"], "1234");
+        assert!(secret["changed"].as_u64().is_some());
+        assert_eq!(secret["managedBy"], Value::Null);
+        assert_eq!(secret["workflows"], json!([]));
+
+        // A saved workflow that reads it is named.
+        {
+            let mut history = server.workspaces.history.lock().unwrap();
+            let id = history.active_id.clone();
+            history
+                .approve_workflow(
+                    &id,
+                    "Payments",
+                    json!({"program": "team Payments[coder : Claude] {\n  env STRIPE_KEY(coder) = vault(\"stripe/api_key\")\n}"}),
+                )
+                .unwrap();
+        }
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["workflows"][0]["name"], "Payments");
+
+        // Rotate replaces the value; it needs one to replace.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], true),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("missing/key", values[1], true),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["last4"], "9876");
+        assert_eq!(
+            server.vault().read(&["stripe/api_key"]).unwrap()[0]
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(values[1].as_bytes())
+        );
+
+        // OMAR's own entries are not this page's to change; a backend's key
+        // goes through its own route, to the name the runtime reads.
+        for name in ["backends/claude", "slack/bot_token", "omar/login/root"] {
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets",
+                &signed_in,
+                add(name, values[2], false),
+            );
+            assert_eq!(code, 400, "{name}");
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets/remove",
+                &signed_in,
+                json!({"name": name}),
+            );
+            assert_eq!(code, 400, "{name}");
+        }
+        // The test prompt, faked: only the key ending 5555 works.
+        fn fake_check(_: &dyn crate::backend::Backend, key: &str) -> crate::backend::KeyCheck {
+            if key.ends_with("5555") {
+                crate::backend::KeyCheck::Works
+            } else {
+                crate::backend::KeyCheck::Failed("Invalid API key · Fix external API key".into())
+            }
+        }
+        *server.workspaces.key_check.lock().unwrap() = fake_check;
+        let backend = |backend: &str| json!({"backend": backend, "value": values[2]});
+        let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("pi"));
+        assert_eq!(code, 400, "pi has no single key");
+        // A typo fails its test prompt and is not kept.
+        let (code, typo, _) = call(
+            "POST",
+            "/v1/secrets/backend",
+            &signed_in,
+            json!({"backend": "claude", "value": "sk-ant-FAKE-backend-key-555"}),
+        );
+        assert_eq!(code, 422);
+        assert!(
+            typo["error"].as_str().unwrap().contains("Invalid API key"),
+            "{typo}"
+        );
+        assert!(!server
+            .vault()
+            .names()
+            .unwrap()
+            .contains(&"backends/claude".to_string()));
+        let (code, saved, _) = call("POST", "/v1/secrets/backend", &signed_in, backend("claude"));
+        assert_eq!(code, 200);
+        assert_eq!(saved, json!({"saved": "backends/claude"}));
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        let stored = list["secrets"].as_array().unwrap();
+        let claude = stored
+            .iter()
+            .find(|s| s["name"] == "backends/claude")
+            .unwrap();
+        assert_eq!(claude["managedBy"], "backends");
+        assert_eq!(claude["last4"], "5555");
+        assert!(list["backends"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"backend": "claude", "var": "ANTHROPIC_API_KEY"})));
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/backend/remove",
+            &signed_in,
+            json!({"backend": "claude"}),
+        );
+        assert_eq!(code, 200);
+
+        // Delete.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"], json!([]));
+
+        // `omar passwd` signs the browser out and locks this daemon; a local
+        // tool sees the lock, not a crash.
+        call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("kept/key", values[0], false),
+        );
+        crate::vault::Vault::at(&home)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let (code, ..) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(code, 401);
+        let token = crate::login::local_token(&home).unwrap();
+        let local = format!("Authorization: Bearer {}\r\n", token.as_str());
+        let (code, list, _) = call("GET", "/v1/secrets", &local, Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(
+            (list["password"].clone(), list["unlocked"].clone()),
+            (json!(true), json!(false))
+        );
+        let (code, locked, _) = call(
+            "POST",
+            "/v1/secrets",
+            &local,
+            add("other/key", values[0], false),
+        );
+        assert_eq!((code, locked["locked"].clone()), (423, json!(true)));
+
+        // A chat-scoped page reaches the same vault.
+        let (code, list, _) = call("GET", "/chats/any/v1/secrets", &local, Value::Null);
+        assert_eq!((code, list["password"].clone()), (200, json!(true)));
+
+        // The read-only view never has them.
+        assert!(view_refusal("GET", "/v1/secrets").is_some());
+
+        for response in &responses {
+            for value in values {
+                assert!(!response.contains(value), "a value came back: {response}");
+            }
+        }
+    }
+
+    #[test]
+    fn over_https_the_page_is_its_own_origin_and_sign_in_is_always_required() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["omar.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+        let https = server
+            .serve_https(
+                "127.0.0.1:0".parse().unwrap(),
+                crate::tls::Source::SelfSigned {
+                    host: "omar.test".into(),
+                    dir: dir.path().into(),
+                },
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let send = |method: &str, path: &str, headers: &str, body: &str| {
+            let connection =
+                rustls::ClientConnection::new(config.clone(), "omar.test".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, TcpStream::connect(https).unwrap());
+            write!(
+                tls,
+                "{method} {path} HTTP/1.1\r\nHost: omar.test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            let _ = tls.read_to_string(&mut response);
+            status(&response)
+        };
+        // No password yet, but served beyond loopback: nothing without one.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": "root", "password": "pw"}).to_string();
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://evil.example\r\n",
+                &body
+            ),
+            403
+        );
+        assert_eq!(
+            send("POST", "/auth/login", "Origin: http://omar.test\r\n", &body),
+            403
+        );
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://omar.test\r\n",
+                &body
+            ),
+            200
+        );
+    }
+
     #[test]
     fn recent_activity_includes_run_and_resume_times_without_polling_changes() {
         let server = test_server();

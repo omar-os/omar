@@ -1,5 +1,5 @@
 /**
- * `omar serve --ui`: the daemon handing out Mission Control itself.
+ * `omar up --ui`: the daemon handing out Mission Control itself.
  *
  * The point of serving it from the daemon's own port is that the page is
  * same-origin with the API, so the address is read from the page rather than
@@ -40,7 +40,7 @@ after(() => rmSync(testHome, { recursive: true, force: true }));
  */
 function bundled() {
   if (!existsSync(OMAR_BIN)) return false;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,
@@ -72,13 +72,13 @@ function get(path) {
   });
 }
 
-describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
+describe("omar up --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
   let daemon;
 
   before(async () => {
     // `--no-ea` keeps this from launching an assistant in tmux: the bundle is
     // what is under test, not the agent.
-    daemon = spawn(OMAR_BIN, ["serve", "--port", String(PORT), "--no-ea"], {
+    daemon = spawn(OMAR_BIN, ["up", "--fg", "--port", String(PORT), "--no-ea"], {
       stdio: "ignore",
       env: testEnv,
     });
@@ -165,7 +165,7 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
 /** Guards the other half: a build without the feature must say so. */
 test("a runtime without the bundle refuses --ui and explains itself", { skip: AVAILABLE }, () => {
   if (!existsSync(OMAR_BIN)) return;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,

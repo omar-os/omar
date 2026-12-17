@@ -436,6 +436,36 @@ pub fn clear_stop(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn hard_stop_path(dir: &Path) -> PathBuf {
+    dir.join("hard-stop.json")
+}
+
+/// Ask the runner to end the run now, mid-tag if need be: in-flight
+/// invocations are abandoned and the agents killed. A file of its own rather
+/// than a `ControlOp`, so it is never refused behind, nor replaced by, a
+/// pending stop, pause or capture, and nothing that consumes those clears
+/// it. Idempotent.
+pub fn request_hard_stop(dir: &Path) -> Result<()> {
+    write_json_atomic(
+        &hard_stop_path(dir),
+        &serde_json::json!({ "requested_at": now_unix() }),
+    )
+}
+
+pub fn hard_stop_requested(dir: &Path) -> bool {
+    hard_stop_path(dir).exists()
+}
+
+/// Remove a hard stop, so a finished one cannot cut the next run.
+pub fn clear_hard_stop(dir: &Path) -> Result<()> {
+    let path = hard_stop_path(dir);
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn policy_path(dir: &Path) -> PathBuf {
     dir.join("checkpoint-policy.json")
 }
@@ -639,6 +669,16 @@ mod tests {
         assert!(stop_requested(dir.path()));
         clear_stop(dir.path()).unwrap();
         assert_eq!(pending_request(dir.path()), None);
+        // A hard stop sits beside whatever request is pending, and only its
+        // own clear removes it: consuming a request must not cancel it.
+        request(dir.path(), ControlOp::Pause).unwrap();
+        request_hard_stop(dir.path()).unwrap();
+        request_hard_stop(dir.path()).unwrap();
+        assert_eq!(pending_request(dir.path()), Some(ControlOp::Pause));
+        clear_stop(dir.path()).unwrap();
+        assert!(hard_stop_requested(dir.path()));
+        clear_hard_stop(dir.path()).unwrap();
+        assert!(!hard_stop_requested(dir.path()));
         assert!(read_policy(dir.path()).unwrap().is_none());
         write_policy(
             dir.path(),

@@ -322,6 +322,27 @@ test("close rejects pending requests and removes abort listeners", async () => {
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
+test("a tool call outlives the control-plane timeout, since omar_complete waits on a check", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const client = new OmarMcpClient({ spawnProcess: () => new FakeChild(), timeoutMs: 10 });
+  await client.start();
+  let outcome = "pending";
+  client.child.stdin.write = (payload) => {
+    client.child.stdin.writes.push(JSON.parse(payload));
+  };
+  const call = client.callTool("omar_complete").then(
+    () => (outcome = "done"),
+    (error) => (outcome = error.message),
+  );
+  t.mock.timers.tick(60_000);
+  await Promise.resolve();
+  assert.equal(outcome, "pending");
+  client.child.reply(client.child.stdin.writes.at(-1).id, { content: [{ type: "text", text: "ok" }] });
+  await call;
+  assert.equal(outcome, "done");
+  await client.close();
+});
+
 test("request timeout removes abort listeners", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const client = new OmarMcpClient({ spawnProcess: () => new FakeChild(), timeoutMs: 10 });

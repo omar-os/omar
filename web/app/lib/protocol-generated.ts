@@ -5,7 +5,7 @@
 // generator exists to make impossible.
 
 /** Every status `omar serve` can report a run in. */
-export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed"] as const;
+export const RUN_STATUSES = ["starting", "running", "stopping", "completed", "stopped", "pausing", "paused", "failed", "hard_stopped"] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** How a mutation asked of a run went. `pending` waits for the run to pause. */
@@ -13,7 +13,7 @@ export const MUTATION_STATUSES = ["pending", "applied", "failed"] as const;
 export type MutationStatus = (typeof MUTATION_STATUSES)[number];
 
 /** Where a drawing stands. `ready` is compiled but never run, which is what a proposal's preview is. */
-export const DIAGRAM_STATUSES = ["ready", "running", "completed", "failed", "paused"] as const;
+export const DIAGRAM_STATUSES = ["ready", "running", "completed", "failed", "paused", "hard_stopped"] as const;
 export type DiagramStatus = (typeof DIAGRAM_STATUSES)[number];
 
 /** Where one reaction stands. */
@@ -33,7 +33,7 @@ export const LIFETIME_UNITS = ["task", "tag"] as const;
 export type LifetimeUnit = (typeof LIFETIME_UNITS)[number];
 
 /** What happened, as the event stream names it. */
-export const DIAGRAM_EVENT_KINDS = ["run_started", "tag_advanced", "reaction_started", "reaction_completed", "run_completed", "run_failed", "run_paused", "run_checkpointed", "clock_started", "agent_attempt", "sandbox_started"] as const;
+export const DIAGRAM_EVENT_KINDS = ["run_started", "tag_advanced", "reaction_started", "reaction_completed", "run_completed", "run_failed", "run_paused", "run_hard_stopped", "run_checkpointed", "clock_started", "check_completed", "agent_attempt", "sandbox_started", "queue_changed"] as const;
 export type DiagramEventKind = (typeof DIAGRAM_EVENT_KINDS)[number];
 
 /** Who spoke. */
@@ -63,6 +63,8 @@ sandbox?: string, };
 
 export type Lifetime = { unit: LifetimeUnit, count: number, };
 
+export type EnvVar = { name: string, vault?: string | null, value?: string | null, };
+
 export type DiagramAgent = { id: string, name: string, backend: string,
 /**
  * The container it is drawn inside.
@@ -73,6 +75,16 @@ instance: string,
  * the whole run.
  */
 lifetime: Lifetime | null,
+/**
+ * The model it was told to run, when the program named one.
+ */
+model: string | null,
+/**
+ * What its team's `env` lines grant it, by name: a literal's value, or
+ * the vault entry's name, never a vault value. Its own backend's
+ * sign-in it gets without a line, and no other backend's.
+ */
+env: Array<EnvVar>,
 /**
  * A `per` agent's conversation windows, oldest first, each as of its
  * latest change: `invocations` (each with its `reaction`), `attempt_id`,
@@ -89,6 +101,12 @@ export type DiagramTimer = { id: string, name: string, offset: number,
  */
 period: number, last_tag: DiagramTag | null, instance: string, };
 
+export type DiagramCheck = { passed: boolean,
+/**
+ * `None` when the check was killed at the deadline.
+ */
+exit_code: number | null, };
+
 export type DiagramReaction = { id: string, name: string,
 /**
  * Human-readable task copy; absent in workflows created before task metadata.
@@ -104,7 +122,11 @@ within: number | null,
  * The task's prompt, for a one-line summary on its card. `None` for a
  * code reaction.
  */
-prompt?: string, };
+prompt?: string,
+/**
+ * The latest completion check run, for a task that has one.
+ */
+check?: DiagramCheck, };
 
 export type DiagramEdge = { id: string, kind: EdgeKind, source: string, target: string,
 /**
@@ -194,7 +216,12 @@ progress: boolean,
  * Runtime guidance does not finish or interrupt an assistant turn.
  * An optional field keeps saved chats readable by older runtimes.
  */
-runtime?: boolean, design: ProposedDesign | null,
+runtime?: boolean,
+/**
+ * The assistant asked the operator something and waits on the answer.
+ * Optional, like `runtime`, so older saved chats still load.
+ */
+question?: boolean, design: ProposedDesign | null,
 /**
  * Diagram components the operator had selected when they sent this.
  * "this one" is unresolvable in text; a selection says which.
@@ -207,11 +234,20 @@ export type WorkflowDraft = { design: ProposedDesign, filename: string,
  */
 proposal_sequence: number, };
 
-export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null, };
+export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null,
+/**
+ * Sequence of the last proposal the operator discarded; 0 when none. The
+ * transcript keeps the message, so a reload must not show it again.
+ */
+discarded_proposal: number, };
 
 export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
 
-export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean, run: RunRecord | null, };
+export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
+/**
+ * The assistant's last word was a question the operator has not answered.
+ */
+awaiting_input: boolean, run: RunRecord | null, };
 
 export type MutationRecord = { status: MutationStatus,
 /**

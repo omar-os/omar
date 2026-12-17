@@ -8,6 +8,11 @@
 //! installed where this omar is, and the new build restarts each session at
 //! the same URL with its EA chats, resuming the workflows that were running.
 //! Sessions the operator had stopped, and workflows they had paused, stay so.
+//!
+//! Each upgrade reports its stage to `~/.omar/upgrade.json`. Mission Control
+//! starts one with `start_detached` and reads that file to show progress: the
+//! file outlives the session the upgrade restarts, so the restarted server
+//! reports how it ended.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +21,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +32,227 @@ const RELEASES: &str = "https://github.com/omar-os/omar/releases";
 const SOURCE: &str = "https://github.com/omar-os/omar.git";
 /// The installer this build shipped with: it knows every tarball layout.
 const INSTALLER: &str = include_str!("../install.sh");
+
+/// How far an upgrade got. A release goes resolving, downloading, verifying;
+/// `dev` goes building, verifying; then both pause, install and restart.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Resolving,
+    Downloading,
+    Building,
+    Verifying,
+    Pausing,
+    Installing,
+    Restarting,
+    Done,
+    Failed,
+}
+
+/// One upgrade, as `upgrade.json` holds it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Status {
+    pub id: String,
+    /// What was asked for: `latest`, `dev` or a version.
+    pub target: String,
+    pub stage: Stage,
+    /// The `omar upgrade` process.
+    pub pid: u32,
+    /// The version that started it.
+    pub from: String,
+    /// The build being installed, once it runs: "v0.4.6 (omar 0.4.6)".
+    #[serde(default)]
+    pub to: Option<String>,
+    /// How it ended, when it did.
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Status {
+    fn finished(&self) -> bool {
+        matches!(self.stage, Stage::Done | Stage::Failed)
+    }
+}
+
+fn status_path(home: &Path) -> PathBuf {
+    home.join("upgrade.json")
+}
+
+/// The last upgrade under `home`, if any. One whose process is gone before
+/// it said how it ended reads as failed.
+pub fn status(home: &Path) -> Option<Status> {
+    let mut status: Status = serde_json::from_slice(&fs::read(status_path(home)).ok()?).ok()?;
+    if !status.finished() && !alive(status.pid) {
+        status.stage = Stage::Failed;
+        status.error = Some(format!(
+            "omar upgrade stopped without finishing; its output is in {}",
+            home.join("upgrade.log").display()
+        ));
+    }
+    Some(status)
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+}
+
+fn write_status(home: &Path, status: &Status) {
+    let path = status_path(home);
+    let next = path.with_extension("json.next");
+    if let Ok(bytes) = serde_json::to_vec(status) {
+        if fs::write(&next, bytes).is_ok() {
+            let _ = fs::rename(&next, &path);
+        }
+    }
+}
+
+/// Reports each stage to `upgrade.json`; the terminal stays the CLI's.
+struct Progress {
+    home: PathBuf,
+    status: Status,
+}
+
+impl Progress {
+    fn set(&mut self, stage: Stage) {
+        self.status.stage = stage;
+        write_status(&self.home, &self.status);
+    }
+}
+
+/// Where an upgrade from `executable` installs: its directory, unless
+/// Homebrew owns it.
+fn install_dir(executable: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !executable
+            .components()
+            .any(|part| part.as_os_str() == "Cellar"),
+        "omar was installed with Homebrew; brew upgrade omar installs the latest release"
+    );
+    Ok(executable
+        .parent()
+        .context("omar has no install directory")?
+        .to_path_buf())
+}
+
+/// `latest`, `dev` or a version, as a release tag (`latest` stays as is).
+fn target_tag(target: &str) -> Result<String> {
+    let tag = match target {
+        "latest" | "dev" => target.to_string(),
+        version => format!("v{}", version.trim_start_matches('v')),
+    };
+    anyhow::ensure!(
+        (matches!(target, "latest" | "dev")
+            || tag.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
+        "not a version: {target}"
+    );
+    Ok(tag)
+}
+
+/// Why Mission Control cannot upgrade the omar at `executable`, if it
+/// cannot. With no terminal, nothing can answer sudo, so the install
+/// directory must be writable.
+pub fn detached_refusal(executable: &Path) -> Option<String> {
+    let dir = match install_dir(executable) {
+        Ok(dir) => dir,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    (!writable(&dir)).then(|| {
+        format!(
+            "{} is not writable, so installing needs sudo; run omar upgrade in a terminal outside OMAR",
+            dir.display()
+        )
+    })
+}
+
+/// Why `start_detached` refused.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    /// Another upgrade is still running.
+    Busy(Box<Status>),
+    /// It could not start.
+    Invalid(String),
+}
+
+/// Start `omar upgrade` with the omar at `executable`, for Mission Control.
+/// It runs outside the session runtime that asks, in a process session of
+/// its own and not its child, since it stops and restarts that runtime.
+/// One at a time.
+pub fn start_detached(home: &Path, executable: &Path, target: &str) -> Result<Status, Refused> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let tag = target_tag(target).map_err(|error| Refused::Invalid(format!("{error:#}")))?;
+    let _starting = STARTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(running) = status(home).filter(|status| !status.finished()) {
+        return Err(Refused::Busy(Box::new(running)));
+    }
+    if let Some(refusal) = detached_refusal(executable) {
+        return Err(Refused::Invalid(refusal));
+    }
+    let invalid =
+        |error: std::io::Error| Refused::Invalid(format!("cannot start omar upgrade: {error}"));
+    let log = fs::File::create(home.join("upgrade.log")).map_err(invalid)?;
+    // Through a shell that backgrounds it and exits: the session's teardown
+    // stops its daemon's process tree, and this must outlive it.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "\"$@\" >&2 & echo $!", "sh"])
+        .arg(executable)
+        .arg("upgrade");
+    if tag != "latest" {
+        command.arg("--").arg(&tag);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(log);
+    // Out of the session: it is not managed, and not in its tmux server.
+    for (key, _) in std::env::vars_os() {
+        if sessions::runtime_environment_key(&key) {
+            command.env_remove(key);
+        }
+    }
+    command.env("OMAR_HOME", home);
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    command.env("OMAR_UPGRADE_ID", &id);
+    let started = command
+        .spawn()
+        .and_then(|shell| shell.wait_with_output())
+        .map_err(invalid)?;
+    let pid = String::from_utf8_lossy(&started.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| Refused::Invalid("cannot start omar upgrade".into()))?;
+    let started = Status {
+        id,
+        target: target.to_string(),
+        stage: Stage::Resolving,
+        pid,
+        from: env!("CARGO_PKG_VERSION").into(),
+        to: None,
+        message: None,
+        error: None,
+    };
+    write_status(home, &started);
+    Ok(started)
+}
 
 /// A session that was running, and the runs in it that were running too.
 struct Paused {
@@ -54,35 +281,64 @@ pub async fn run(version: Option<&str>, timeout: u64) -> Result<()> {
         "omar upgrade restarts every session, including the one this terminal is in; \
          run it from a terminal outside OMAR"
     );
+    let home = sessions::home_root();
+    let own = std::process::id();
+    // Mission Control's `start_detached` records this process as running.
+    if let Some(other) = status(&home).filter(|status| !status.finished() && status.pid != own) {
+        bail!("another omar upgrade (pid {}) is in progress", other.pid);
+    }
+    let mut progress = Progress {
+        status: Status {
+            id: std::env::var("OMAR_UPGRADE_ID")
+                .unwrap_or_else(|_| uuid::Uuid::new_v4().simple().to_string()),
+            target: version.unwrap_or("latest").to_string(),
+            stage: Stage::Resolving,
+            pid: own,
+            from: env!("CARGO_PKG_VERSION").into(),
+            to: None,
+            message: None,
+            error: None,
+        },
+        home,
+    };
+    progress.set(Stage::Resolving);
+    let result = resolve_and_upgrade(version, timeout, &mut progress).await;
+    match &result {
+        Ok(()) => progress.set(Stage::Done),
+        Err(error) => {
+            progress.status.error = Some(format!("{error:#}"));
+            progress.set(Stage::Failed);
+        }
+    }
+    result
+}
+
+async fn resolve_and_upgrade(
+    version: Option<&str>,
+    timeout: u64,
+    progress: &mut Progress,
+) -> Result<()> {
     let executable = fs::canonicalize(std::env::current_exe()?)?;
-    anyhow::ensure!(
-        !executable
-            .components()
-            .any(|part| part.as_os_str() == "Cellar"),
-        "omar was installed with Homebrew; brew upgrade omar installs the latest release"
-    );
-    let install_dir = executable
-        .parent()
-        .context("omar has no install directory")?
-        .to_path_buf();
+    let install_dir = install_dir(&executable)?;
     let base = std::env::var("OMAR_RELEASES_URL").unwrap_or_else(|_| RELEASES.into());
     let base = base.trim_end_matches('/');
     let tag = match version {
-        None => latest(base).await?,
-        Some("dev") => "dev".into(),
-        Some(version) => format!("v{}", version.trim_start_matches('v')),
+        None | Some("latest") => latest(base).await?,
+        Some(version) => target_tag(version)?,
     };
-    anyhow::ensure!(
-        tag.len() <= 64
-            && tag
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
-        "not a version: {tag}"
-    );
     let staging = crate::paths::private_temp_dir()?
         .join(format!("upgrade-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir(&staging)?;
-    let result = upgrade(base, &tag, &staging, &executable, &install_dir, timeout).await;
+    let result = upgrade(
+        base,
+        &tag,
+        &staging,
+        &executable,
+        &install_dir,
+        timeout,
+        progress,
+    )
+    .await;
     let _ = fs::remove_dir_all(&staging);
     result
 }
@@ -94,6 +350,7 @@ async fn upgrade(
     executable: &Path,
     install_dir: &Path,
     timeout: u64,
+    progress: &mut Progress,
 ) -> Result<()> {
     // 1. The new build, verified, before anything stops.
     let (binary, install, tag) = if tag == "dev" {
@@ -104,6 +361,7 @@ async fn upgrade(
             "omar upgrade dev installs with make install, and {} is not writable",
             install_dir.display()
         );
+        progress.set(Stage::Building);
         let (tree, commit) = build_main()?;
         (
             tree.join("target/release/omar"),
@@ -113,11 +371,12 @@ async fn upgrade(
     } else {
         (
             staging.join("omar/omar"),
-            Install::Tarball(download(base, tag, staging).await?),
+            Install::Tarball(download(base, tag, staging, progress).await?),
             tag.to_string(),
         )
     };
     let tag = tag.as_str();
+    progress.set(Stage::Verifying);
     let ran = Command::new(&binary)
         .arg("--version")
         .output()
@@ -128,6 +387,7 @@ async fn upgrade(
         String::from_utf8_lossy(&ran.stderr).trim()
     );
     let version = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    progress.status.to = Some(format!("{tag} ({version})"));
     match install {
         Install::Tarball(_) => println!("Downloaded {tag} ({version}); checksum verified"),
         Install::Make(_) => println!("Built {tag} ({version})"),
@@ -143,12 +403,15 @@ async fn upgrade(
             .iter()
             .all(|s| s.state != "ready" || s.build_id == build)
     {
-        println!("omar and its sessions already run {tag} ({version}); nothing to do");
+        let already = format!("omar and its sessions already run {tag} ({version}); nothing to do");
+        println!("{already}");
+        progress.status.message = Some(already);
         return Ok(());
     }
 
     // 2. Pause every running session, once each one's running workflows are
     // known: a session that cannot list them stops nothing.
+    progress.set(Stage::Pausing);
     let left: Vec<String> = all
         .iter()
         .filter(|s| s.state != "ready")
@@ -232,6 +495,7 @@ async fn upgrade(
     let paused = stopped;
 
     // 3. Install where this omar is.
+    progress.set(Stage::Installing);
     let installed = match &install {
         Install::Tarball(tarball) => {
             if !writable(install_dir) {
@@ -275,6 +539,7 @@ async fn upgrade(
     println!("Installed {tag} in {}", install_dir.display());
 
     // 4. The new build restarts what was running.
+    progress.set(Stage::Restarting);
     let failed = restart(executable, &paused);
     if !left.is_empty() {
         println!(
@@ -286,6 +551,7 @@ async fn upgrade(
         println!("Mission Control reconnects at the same URLs; omar attach -s NAME --tui reopens the terminal dashboard");
     }
     anyhow::ensure!(failed.is_empty(), "{tag} is installed{}", not_back(&failed));
+    progress.status.message = Some(format!("Installed {tag} ({version})"));
     Ok(())
 }
 
@@ -389,6 +655,7 @@ fn build_main() -> Result<(PathBuf, String)> {
 /// The latest release's tag, from where /releases/latest redirects. This
 /// needs no API call, so no rate limit.
 async fn latest(base: &str) -> Result<String> {
+    crate::tls::provider();
     let response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -409,7 +676,13 @@ async fn latest(base: &str) -> Result<String> {
 
 /// Download this platform's tarball for `tag`, check it against the
 /// release's checksums, and unpack it into `staging/omar`.
-async fn download(base: &str, tag: &str, staging: &Path) -> Result<PathBuf> {
+async fn download(
+    base: &str,
+    tag: &str,
+    staging: &Path,
+    progress: &mut Progress,
+) -> Result<PathBuf> {
+    progress.set(Stage::Downloading);
     let os = match std::env::consts::OS {
         "linux" => "linux",
         "macos" => "darwin",
@@ -421,6 +694,7 @@ async fn download(base: &str, tag: &str, staging: &Path) -> Result<PathBuf> {
         other => bail!("no omar release for {other}"),
     };
     let name = format!("omar-{os}-{arch}.tar.gz");
+    crate::tls::provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()?;
@@ -443,6 +717,7 @@ async fn download(base: &str, tag: &str, staging: &Path) -> Result<PathBuf> {
     };
     let sums = String::from_utf8(fetch("checksums.txt".into()).await?.to_vec())?;
     let bytes = fetch(name.clone()).await?;
+    progress.set(Stage::Verifying);
     // Lines are `<sha256>  <dir>/<tarball>`.
     let expected = sums
         .lines()
@@ -568,4 +843,144 @@ fn inside_session_tmux() -> Result<bool> {
     Ok(sessions::discover()?
         .iter()
         .any(|session| session.tmux_server == name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!("omar-upgrade-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn running(pid: u32, stage: Stage) -> Status {
+        Status {
+            id: "u1".into(),
+            target: "latest".into(),
+            stage,
+            pid,
+            from: "0.4.5".into(),
+            to: None,
+            message: None,
+            error: None,
+        }
+    }
+
+    /// A stand-in omar that records how it was started, then exits
+    /// without reporting, as a build too old to report would.
+    fn fake_omar(home: &Path) -> PathBuf {
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let omar = bin.join("omar");
+        fs::write(
+            &omar,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {dir}/args\necho \"$OMAR_UPGRADE_ID $OMAR_HOME\" > {dir}/env\n",
+                dir = home.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&omar, fs::Permissions::from_mode(0o755)).unwrap();
+        omar
+    }
+
+    fn wait_for(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn targets_become_release_tags_and_anything_else_is_refused() {
+        assert_eq!(target_tag("latest").unwrap(), "latest");
+        assert_eq!(target_tag("dev").unwrap(), "dev");
+        assert_eq!(target_tag("0.4.6").unwrap(), "v0.4.6");
+        assert_eq!(target_tag("v0.5.0-rc.1").unwrap(), "v0.5.0-rc.1");
+        assert!(target_tag("0.4.6; rm -rf /").is_err());
+        assert!(target_tag("../../etc").is_err());
+        assert!(target_tag("vnext").is_err());
+    }
+
+    #[test]
+    fn an_upgrade_whose_process_is_gone_reads_as_failed() {
+        let home = temp_home();
+        assert_eq!(status(&home), None);
+        write_status(&home, &running(std::process::id(), Stage::Downloading));
+        assert_eq!(status(&home).unwrap().stage, Stage::Downloading);
+        // No process has this pid.
+        write_status(&home, &running(u32::MAX - 1, Stage::Installing));
+        let gone = status(&home).unwrap();
+        assert_eq!(gone.stage, Stage::Failed);
+        assert!(gone.error.unwrap().contains("upgrade.log"));
+        // A finished one stays as it ended.
+        write_status(&home, &running(u32::MAX - 1, Stage::Done));
+        assert_eq!(status(&home).unwrap().stage, Stage::Done);
+    }
+
+    #[test]
+    fn a_second_upgrade_is_refused_while_one_runs() {
+        let home = temp_home();
+        let omar = fake_omar(&home);
+        let busy = running(std::process::id(), Stage::Pausing);
+        write_status(&home, &busy);
+        assert_eq!(
+            start_detached(&home, &omar, "latest"),
+            Err(Refused::Busy(Box::new(busy)))
+        );
+        assert!(!home.join("args").exists(), "nothing was started");
+    }
+
+    #[test]
+    fn refused_targets_and_homebrew_installs_start_nothing() {
+        let home = temp_home();
+        let omar = fake_omar(&home);
+        assert!(matches!(
+            start_detached(&home, &omar, "--timeout"),
+            Err(Refused::Invalid(error)) if error.contains("not a version")
+        ));
+        let cellar = home.join("Cellar/omar/0.4.5/bin");
+        fs::create_dir_all(&cellar).unwrap();
+        assert!(matches!(
+            start_detached(&home, &cellar.join("omar"), "latest"),
+            Err(Refused::Invalid(error)) if error.contains("Homebrew")
+        ));
+        assert_eq!(status(&home), None);
+    }
+
+    #[test]
+    fn mission_control_starts_omar_upgrade_detached_and_records_it() {
+        let home = temp_home();
+        let omar = fake_omar(&home);
+        let started = start_detached(&home, &omar, "0.4.6").unwrap();
+        assert_eq!(started.stage, Stage::Resolving);
+        assert_eq!(started.target, "0.4.6");
+        wait_for(&home.join("env"));
+        let args = fs::read_to_string(home.join("args")).unwrap();
+        assert_eq!(args.trim(), "upgrade -- v0.4.6");
+        let env = fs::read_to_string(home.join("env")).unwrap();
+        assert_eq!(env.trim(), format!("{} {}", started.id, home.display()));
+        // The stand-in exits without reporting: once gone, it reads failed,
+        // and a new upgrade may start.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status(&home).unwrap().stage != Stage::Failed {
+            assert!(Instant::now() < deadline, "never read as failed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(home.join("env")).unwrap();
+        let latest = start_detached(&home, &omar, "latest").unwrap();
+        assert_ne!(latest.id, started.id);
+        wait_for(&home.join("env"));
+        assert_eq!(
+            fs::read_to_string(home.join("args")).unwrap().trim(),
+            "upgrade"
+        );
+    }
 }

@@ -3,6 +3,7 @@ mod backend;
 mod backend_probe;
 mod backend_runner;
 mod chat_history;
+mod check;
 mod checkpoint;
 mod computer;
 mod config;
@@ -11,7 +12,9 @@ mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
+mod grants;
 mod knowledge;
+mod login;
 mod manager;
 mod mcp;
 mod memory;
@@ -30,19 +33,24 @@ mod properties;
 #[cfg(test)]
 mod protocol;
 mod reaction;
+mod redact;
 mod sandbox;
 mod scheduler;
 mod serve;
 mod sessions;
+mod setup;
 mod stub_agent;
 mod supervision;
 mod terminal;
 #[cfg(test)]
 mod test_tmux;
+mod tls;
 mod tmux;
 mod topology;
+mod trace;
 mod ui;
 mod upgrade;
+mod vault;
 mod web_assets;
 mod workspace;
 
@@ -105,8 +113,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Target a runtime session by id or name; for up and serve, the name of
-    /// the session to start, or of a stopped one to restart
+    /// Target a runtime session by id or name; for up, the name of the
+    /// session to start, or of a stopped one to restart
     #[arg(short = 's', long, global = true)]
     session: Option<String>,
 
@@ -141,6 +149,18 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
+    /// Set root's password. The first time, this makes the encrypted vault
+    /// (~/.omar/vault) it unlocks; after that it changes the password
+    Passwd,
+    /// Unlock the vault in a running session (`-s NAME`). Every session
+    /// starts locked, after any restart, so this asks each time
+    Unlock,
+    /// Keep secrets in the encrypted vault, through a running, unlocked
+    /// session (`-s NAME`). Values are never shown again, only their last 4
+    Secret {
+        #[command(subcommand)]
+        action: vault::cli::SecretAction,
+    },
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
@@ -255,6 +275,12 @@ enum Commands {
     Stop {
         /// Deployment (team) name
         deployment: String,
+        /// End it now, without waiting for the current tag: in-flight
+        /// invocations are abandoned, agents killed, and that tag's port and
+        /// state writes dropped. Also escalates a pending stop or pause. For
+        /// a run stuck mid-tag, e.g. agents out of credits
+        #[arg(long)]
+        hard: bool,
     },
 
     /// Show a deployment's lifecycle state
@@ -418,23 +444,26 @@ enum Commands {
         context_file: PathBuf,
     },
 
-    /// Accept OMAR programs over HTTP and supervise their runs
+    /// Removed: `omar up --fg`, with `--url URL` for an address. Its old
+    /// flags still parse, so the error can name the equivalent.
+    #[command(hide = true)]
     Serve {
-        /// Deprecated: use -s NAME
         #[arg(long, hide = true)]
         name: Option<String>,
-        /// Port for the admission API, on 127.0.0.1
-        #[arg(long)]
+        #[arg(long, hide = true)]
         port: Option<u16>,
-
-        /// Serve the API without starting an executive assistant. The agent
-        /// context is still written, so a test harness can stand in for one.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_ea: bool,
-
-        /// Insist on the bundled Mission Control, served from this same address
-        #[arg(long)]
+        #[arg(long, hide = true)]
         ui: bool,
+        #[arg(long, hide = true)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long, hide = true)]
+        domain: Option<String>,
+        #[arg(long, hide = true)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        tls_key: Option<PathBuf>,
     },
 }
 
@@ -652,7 +681,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Rollback { .. }
             | Commands::SessionDaemon { .. }
             | Commands::SessionExec { .. }
-            | Commands::Serve { .. },
+            | Commands::Serve { .. }
+            | Commands::Passwd
+            | Commands::Unlock
+            | Commands::Secret { .. },
         ) => unreachable!(),
         Some(Commands::Spawn {
             name,
@@ -729,7 +761,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
-        Some(Commands::Stop { deployment }) => {
+        Some(Commands::Stop { deployment, .. }) => {
             let target = resolve_cli_ea(&omar_dir, cli.ea.as_deref())?;
             stop_deployment(&omar_dir, target.id, &deployment)
         }
@@ -913,7 +945,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     ("Backends", &["connect", "disconnect", "backends"]),
     (
         "Sessions",
-        &["up", "ls", "info", "attach", "logs", "down", "rm", "serve"],
+        &["up", "ls", "info", "attach", "logs", "down", "rm"],
     ),
     (
         "Topologies",
@@ -2174,31 +2206,6 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
 
                     // Handle settings popup
                     if app.show_settings {
-                        // Text-edit mode: capture characters and structural keys.
-                        // The buffer is only committed to config on Enter, so
-                        // Esc safely discards in-flight edits.
-                        if let Some(buf) = app.settings_edit_buffer.as_mut() {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    app.settings_edit_buffer = None;
-                                }
-                                KeyCode::Enter => {
-                                    let value = buf.clone();
-                                    let idx = app.settings_selected;
-                                    app.settings_edit_buffer = None;
-                                    app.config.set_text_setting(idx, &value);
-                                }
-                                KeyCode::Backspace => {
-                                    buf.pop();
-                                }
-                                // Block control chars; allow normal text.
-                                KeyCode::Char(c) if !c.is_control() => {
-                                    buf.push(c);
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('S') => {
                                 app.show_settings = false;
@@ -2213,27 +2220,12 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             }
                             KeyCode::Enter => {
                                 let idx = app.settings_selected;
-                                let is_text = app
-                                    .config
-                                    .settings_item(idx)
-                                    .map(|item| item.is_text())
-                                    .unwrap_or(false);
-                                if is_text {
-                                    let current = match app.config.settings_item(idx) {
-                                        Some(config::SettingItem::Text { value, .. }) => {
-                                            value.to_string()
-                                        }
-                                        _ => String::new(),
-                                    };
-                                    app.settings_edit_buffer = Some(current);
-                                } else {
-                                    app.config.toggle_setting(idx);
-                                    // If event queue was just hidden, move sidebar off Events panel
-                                    if !app.config.dashboard.show_event_queue
-                                        && app.sidebar_panel == app::SidebarPanel::Events
-                                    {
-                                        app.sidebar_panel = app::SidebarPanel::Projects;
-                                    }
+                                app.config.toggle_setting(idx);
+                                // If event queue was just hidden, move sidebar off Events panel
+                                if !app.config.dashboard.show_event_queue
+                                    && app.sidebar_panel == app::SidebarPanel::Events
+                                {
+                                    app.sidebar_panel = app::SidebarPanel::Projects;
                                 }
                             }
                             _ => {}
@@ -2531,7 +2523,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                     let mut app = shared_app.lock().await;
                     app.ticker_offset = app.ticker_offset.wrapping_add(1);
                 }
-                AppEvent::Resize(_, _) => {
+                AppEvent::Resize => {
                     // Terminal will handle resize automatically
                 }
             }
@@ -2594,6 +2586,29 @@ fn workflow_guard_denial(input: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_help_shows_each_kind_of_url() {
+        let help = Cli::command()
+            .find_subcommand_mut("up")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for line in [
+            "https://omar.example.com        listen 0.0.0.0:443, Let's Encrypt certificate, renewed automatically",
+            "https://omar.example.com:8443   listen 0.0.0.0:8443, Let's Encrypt; it validates on port 443 only,",
+            "https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)",
+            "http://localhost:8080           listen 127.0.0.1:8080, plain HTTP",
+        ] {
+            assert!(help.contains(line), "{line}\n{help}");
+        }
+        // `serve` is gone from help, and so are the certificate flags.
+        let cli = Cli::command();
+        assert!(cli.find_subcommand("serve").unwrap().is_hide_set());
+        for flag in ["--domain", "--tls-cert", "--listen"] {
+            assert!(!help.contains(flag), "{flag}");
+        }
+    }
 
     #[test]
     fn a_sandbox_sign_in_is_a_note_on_the_backends_status() {

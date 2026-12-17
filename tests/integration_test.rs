@@ -98,6 +98,11 @@ fn runtime_logs(home: &Path) -> String {
 }
 
 fn session_for(home: &Path) -> Value {
+    session_with_env(home, &[])
+}
+
+/// `session_for`, with `env` added to the `omar up` that starts the session.
+fn session_with_env(home: &Path, env: &[(&str, &str)]) -> Value {
     if let Some(record) = SESSION.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -121,6 +126,7 @@ fn session_for(home: &Path) -> Value {
     let output = command
         .args(["up", "--no-ea", "--json"])
         .env("HOME", home)
+        .envs(env.iter().copied())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run omar up");
@@ -916,6 +922,52 @@ fn test_omar_spawn_and_kill() {
         !result.status.success(),
         "Session should not exist after kill"
     );
+}
+
+/// `omar up` run by a Codex agent inherits Codex's tool environment, which
+/// sets NO_COLOR=1. Agents draw into tmux and Mission Control, not that
+/// terminal: a daemon passing it on made a Codex EA render monochrome.
+#[test]
+fn test_daemon_launched_agents_do_not_inherit_launcher_no_color() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let home = test_home();
+    // Written before the session exists: `up` takes it as the template.
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).expect("template dir");
+    fs::write(
+        template.join("config.toml"),
+        r#"
+[agent]
+default_command = "sh -c 'echo color=${NO_COLOR-unset}; exec sleep 600'"
+"#,
+    )
+    .expect("write test config.toml");
+    session_with_env(home.path(), &[("NO_COLOR", "1")]);
+
+    // The daemon, not this CLI, launches the EA.
+    let output = omar_command(home.path())
+        .args(["ea", "start", "0"])
+        .output()
+        .expect("Failed to run omar ea start");
+    assert!(
+        output.status.success(),
+        "ea start failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut pane = String::new();
+    for _ in 0..50 {
+        pane = tmux(&["capture-pane", "-p", "-t", "omar-agent-ea-0"]).unwrap_or_default();
+        if pane.contains("color=") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(pane.contains("color=unset"), "EA pane: {pane}");
 }
 
 #[test]

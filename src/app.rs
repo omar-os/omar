@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -99,10 +97,6 @@ pub struct App {
     pub show_debug_console: bool,
     pub show_settings: bool,
     pub settings_selected: usize,
-    /// `Some(buffer)` while the user is typing into a text-typed setting
-    /// row. `None` otherwise. The buffer holds the live edit; it is only
-    /// committed to `config` on Enter.
-    pub settings_edit_buffer: Option<String>,
     pub config: Config,
     /// Session name of the agent shown in the bottom panel (the EA's manager session)
     pub focus_parent: String,
@@ -145,6 +139,7 @@ impl App {
             eprintln!("warn: ensure default EA: {}", e);
             ea::load_registry(&omar_dir)
         });
+        let registered_eas = ea::hide_archived(&omar_dir, registered_eas);
         let active_ea = ea::resolve_active_ea(&omar_dir, &registered_eas);
 
         // EA-scoped prefix and manager session
@@ -203,7 +198,6 @@ impl App {
             show_debug_console: false,
             show_settings: false,
             settings_selected: 0,
-            settings_edit_buffer: None,
             config: config.clone(),
             focus_parent: manager_session,
             focus_stack: Vec::new(),
@@ -263,7 +257,7 @@ impl App {
     /// Refresh the list of agents (scoped to active EA)
     pub fn refresh(&mut self) -> Result<()> {
         self.apply_dashboard_launch_handoff()?;
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
         // Pick up out-of-band EA switches (e.g. via the MCP `switch_ea` tool)
         // that mutated `~/.omar/active_ea` while the dashboard was running.
@@ -273,6 +267,12 @@ impl App {
             if persisted != self.active_ea && self.registered_eas.iter().any(|e| e.id == persisted)
             {
                 return self.switch_ea(persisted);
+            }
+        }
+        // Archived in Mission Control: leave it rather than relaunch its manager.
+        if !self.registered_eas.iter().any(|e| e.id == self.active_ea) {
+            if let Some(next) = self.registered_eas.iter().map(|e| e.id).min() {
+                return self.switch_ea(next);
             }
         }
 
@@ -535,7 +535,7 @@ impl App {
         }
 
         // Reload registry on cache miss so we have the latest EA names
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
         // Get EA name for prompt
         let ea_name = self
@@ -619,6 +619,7 @@ impl App {
     }
 
     /// Get default command
+    #[cfg(test)]
     pub fn default_command(&self) -> &str {
         &self.default_command
     }
@@ -1097,50 +1098,10 @@ impl App {
         self.client.capture_pane(&self.focus_parent, lines)
     }
 
-    /// Get agent pane output by session name
-    pub fn get_agent_output(&self, session: &str, lines: i32) -> Result<String> {
-        self.client.capture_pane(session, lines)
-    }
-
     /// Add a project and update memory (EA-scoped)
     pub fn add_project(&mut self, name: &str) {
         let state_dir = self.state_dir();
         let _ = projects::add_project_in(&state_dir, name);
-        self.projects = projects::load_projects_from(&state_dir);
-        let manager_session = self.manager_session_name();
-        let events = self.scheduler.list_by_ea(self.active_ea);
-        memory::write_memory_to(
-            &state_dir,
-            &self.agents,
-            self.manager.as_ref(),
-            &manager_session,
-            &self.client,
-            &events,
-        );
-    }
-
-    /// Complete (remove) a project by id and update memory (EA-scoped)
-    pub fn complete_project(&mut self, id: usize) {
-        let state_dir = self.state_dir();
-        let active_sessions: Vec<String> = memory::load_agent_projects_from(&state_dir)
-            .into_iter()
-            .filter_map(|(session_name, project_id)| {
-                if project_id == id && self.client.has_session(&session_name).unwrap_or(false) {
-                    Some(session_name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !active_sessions.is_empty() {
-            self.set_status(format!(
-                "Project {} still has active agents: {}",
-                id,
-                active_sessions.join(", ")
-            ));
-            return;
-        }
-        let _ = projects::remove_project_in(&state_dir, id);
         self.projects = projects::load_projects_from(&state_dir);
         let manager_session = self.manager_session_name();
         let events = self.scheduler.list_by_ea(self.active_ea);
@@ -1177,14 +1138,13 @@ impl App {
         self.show_events = false;
         self.show_debug_console = false;
         self.show_settings = false;
-        self.settings_edit_buffer = None;
         self.sidebar_popup = None;
         self.pending_confirm = None;
         Ok(())
     }
 
     fn activate_ea_local(&mut self, ea_id: EaId) -> Result<()> {
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if !self.registered_eas.iter().any(|e| e.id == ea_id) {
             anyhow::bail!("EA {} not registered", ea_id);
         }
@@ -1205,7 +1165,7 @@ impl App {
 
     /// Cycle to the next registered EA
     pub fn cycle_next_ea(&mut self) {
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if self.registered_eas.len() <= 1 {
             return;
         }
@@ -1226,7 +1186,7 @@ impl App {
 
     /// Cycle to the previous registered EA
     pub fn cycle_previous_ea(&mut self) {
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if self.registered_eas.len() <= 1 {
             return;
         }
@@ -1268,7 +1228,7 @@ impl App {
         };
         match created {
             Ok(ea_id) => {
-                self.registered_eas = ea::load_registry(&self.omar_dir);
+                self.registered_eas = ea::load_visible_registry(&self.omar_dir);
                 self.set_status(format!("Created EA {}: {}", ea_id, name));
                 Ok(ea_id)
             }
@@ -1290,7 +1250,7 @@ impl App {
                 std::time::Duration::from_secs(90),
             );
             self.pending_confirm = None;
-            self.registered_eas = ea::load_registry(&self.omar_dir);
+            self.registered_eas = ea::load_visible_registry(&self.omar_dir);
             if !self.registered_eas.iter().any(|ea| ea.id == self.active_ea) {
                 let survivor = self
                     .registered_eas
@@ -1372,7 +1332,7 @@ impl App {
 
         // Unregister EA
         ea::unregister_ea(&self.omar_dir, ea_id)?;
-        self.registered_eas = ea::load_registry(&self.omar_dir);
+        self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
         // Switch to lowest remaining EA if we just deleted the active EA
         if self.active_ea == ea_id {
@@ -2164,6 +2124,32 @@ mod tests {
         let _ = std::process::Command::new("tmux")
             .args(["-L", &tmux_server, "kill-session", "-t", &manager_session])
             .status();
+    }
+
+    #[test]
+    fn archived_chat_hides_its_ea_until_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let omar_dir = dir.path().join(".omar");
+        ea::ensure_default_ea(&omar_dir).unwrap();
+        let research = ea::register_ea(&omar_dir, "research", None).unwrap();
+        std::fs::write(omar_dir.join("active_ea"), research.to_string()).unwrap();
+        let mut history = crate::chat_history::History::load(omar_dir.join("chats.json")).unwrap();
+        let chat = history.chat_for_ea(research).unwrap();
+        history.set_removed(&chat, true).unwrap();
+
+        let scheduler = Arc::new(Scheduler::with_store(scheduler::events_store_path(
+            &omar_dir,
+        )));
+        let config =
+            test_config_with_prefix(format!("omar-test-archived-{}-", uuid::Uuid::new_v4()));
+        let app = App::new_with_omar_dir(&config, TickerBuffer::new(), scheduler, omar_dir.clone());
+        assert_eq!(app.active_ea, 0, "archived EA is not resumed");
+        let ids = |eas: Vec<EaInfo>| eas.iter().map(|ea| ea.id).collect::<Vec<_>>();
+        assert_eq!(ids(app.registered_eas.clone()), vec![0]);
+        assert_eq!(ids(ea::load_registry(&omar_dir)), vec![0, research]);
+
+        history.set_removed(&chat, false).unwrap();
+        assert_eq!(ids(ea::load_visible_registry(&omar_dir)), vec![0, research]);
     }
 
     #[test]

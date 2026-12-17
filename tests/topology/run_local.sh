@@ -437,8 +437,8 @@ run_case Timer Timer
 run_case Cadence Cadence
 # Two deadlines at one tag on Claude Code: one generous and met, one of 1ms
 # that cannot be.
-# The 1ms contract is optional, so its expiry completes the tag rather than
-# failing the run, and `report` shows <absent> where that write would have been.
+# The 1ms handler writes nothing, which its optional contract allows, so its
+# expiry completes the tag rather than failing the run, and `report` shows <absent> where that write would have been.
 # `main` names the program, so the completion marker is WithinTest.
 run_case DeadlineProbe WithinTest
 run_case SameAgentSerial SameAgentSerial \

@@ -14,7 +14,7 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::manager::McpLaunchContext;
-pub use connection::Connection;
+pub use connection::{Connection, KeyCheck};
 
 pub(crate) mod antigravity;
 pub(crate) mod claude;
@@ -32,6 +32,11 @@ pub(crate) mod stub;
 /// How long to wait on a socket that has accepted the connection but is not
 /// reading. A timeout reports failure; it never enables terminal-input delivery.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a backend's MCP client waits on one omar tool call, seconds (a
+/// day: never the binding bound). `omar_complete` runs the task's check, so
+/// only the task's within(...) or the run timeout may cut it short.
+pub(crate) const MCP_TOOL_TIMEOUT_SEC: u32 = 86400;
 
 /// How a window's conversation is shown to be new.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +251,11 @@ pub struct TopologyInvocation<'a> {
     /// The program's `within`. A backend that runs past it answers
     /// `DeadlineExpired`, and the program's handler or contract decides.
     pub deadline: Option<Duration>,
+    /// The agent's `model`, when its program named one.
+    pub model: Option<&'a str>,
+    /// Set by an operator's hard stop: the request is abandoned, and what
+    /// the backend started for it is killed.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// A topology-only backend's answer when the invocation's `within` passed:
@@ -315,6 +325,12 @@ pub trait Backend: Send + Sync {
     /// which proves a sign-in works (`connection::check_sign_in`).
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         None
+    }
+    /// The variable `connection::check_key` puts an API key in for the
+    /// test prompt: the first of `credential_vars`, unless the headless run
+    /// reads its key elsewhere.
+    fn key_check_var(&self) -> Option<&'static str> {
+        self.credential_vars().first().copied()
     }
 
     fn kind(&self) -> Kind;
@@ -429,6 +445,13 @@ pub trait Backend: Send + Sync {
     /// omarc's copy of this, `lang/Omar/Backends.lean`, is generated from it.
     fn fresh_conversation(&self) -> bool {
         false
+    }
+
+    /// The words that make this backend's worker run `model`, appended to its
+    /// command; `None` if it cannot be told one. omarc's copy of which
+    /// backends can, `lang/Omar/Backends.lean`, is generated from this.
+    fn model_flag(&self, _model: &str) -> Option<String> {
+        None
     }
 
     /// A new attempt's `native_session`: the id its launch is told to open,
@@ -582,6 +605,14 @@ pub const ASSISTANT: [Kind; 6] = [
 pub fn fresh_conversation_backends() -> Vec<&'static str> {
     ALL.iter()
         .filter(|backend| backend.fresh_conversation())
+        .map(|backend| backend.kind().name())
+        .collect()
+}
+
+/// The backends an agent may give a model, as an error lists them.
+pub fn model_backends() -> Vec<&'static str> {
+    ALL.iter()
+        .filter(|backend| backend.model_flag("m").is_some())
         .map(|backend| backend.kind().name())
         .collect()
 }
@@ -770,6 +801,15 @@ mod tests {
                 format!("  #[{}]", aliases.join(", "))
             })
             .collect();
+        let models: Vec<String> = ALL
+            .iter()
+            .filter(|backend| backend.model_flag("m").is_some())
+            .map(|backend| {
+                let aliases: Vec<String> =
+                    backend.aliases().iter().map(|a| format!("{a:?}")).collect();
+                format!("  #[{}]", aliases.join(", "))
+            })
+            .collect();
         format!(
             "-- Generated from src/backend/mod.rs; do not edit. Regenerate with\n\
              --     UPDATE_BACKENDS=1 cargo test --bin omar the_lean_backends_are_current\n\
@@ -780,8 +820,13 @@ mod tests {
              its name first: those whose `fresh_conversation` is true. -/\n\
              def freshConversation : Array (Array String) := #[\n{}\n]\n\
              \n\
+             /-- The backends an agent may give a model, likewise: those whose\n    \
+             `model_flag` is some. -/\n\
+             def modelSelectable : Array (Array String) := #[\n{}\n]\n\
+             \n\
              end Omar.Backends\n",
-            rows.join(",\n")
+            rows.join(",\n"),
+            models.join(",\n")
         )
     }
 

@@ -472,7 +472,8 @@ SPELLED = {'claude': 'Claude', 'pi': 'Pi', 'opencode': 'OpenCode', 'codex': 'Cod
 def supported():
     """The backends omarc names as able to start a fresh conversation."""
     table = (REPO / 'lang/Omar/Backends.lean').read_text()
-    return ', '.join(re.findall(r'#\["([^"]+)"', table))
+    fresh = table.split('def freshConversation', 1)[1].split('\n]', 1)[0]
+    return ', '.join(re.findall(r'#\["([^"]+)"', fresh))
 
 
 def run(root, coder='Claude per task', env=None, program_text=PROGRAM,
@@ -498,8 +499,12 @@ def run(root, coder='Claude per task', env=None, program_text=PROGRAM,
     # Nothing of an enclosing OMAR session or tmux client may leak in.
     inherited = {k: v for k, v in os.environ.items()
                  if not k.startswith('OMAR_') and k not in ('TMUX', 'TMUX_PANE')}
+    # The toolchain stays where it was: a deadline handler is Rust the run builds.
+    toolchain = {name: os.environ.get(name, str(Path.home() / folder))
+                 for name, folder in (('CARGO_HOME', '.cargo'), ('RUSTUP_HOME', '.rustup'))}
     environment = dict(inherited, HOME=str(home), OMAR_TMUX_SERVER=server,
-                       TMUX_TMPDIR=str(root / 'tmux'), OMARC_BIN=str(OMARC), **(env or {}))
+                       TMUX_TMPDIR=str(root / 'tmux'), OMARC_BIN=str(OMARC),
+                       **toolchain, **(env or {}))
     # A session of its own, so the run's records outlive the run: one that
     # `omar run` makes for itself is removed with it.
     session = ['-s', 'scope-test']
@@ -858,7 +863,7 @@ HANG = '''team Pipe[coder : {coder}] {{
     action mid : string
     action kmid : string
 
-    task coder(start) -> {first} "Hang." within(2s)
+    task coder(start) -> {first} "Hang." within(2s) {{= {handler} =}}
     task coder(start) -> kmid "Keeper one $(start)"
 }}
 
@@ -874,7 +879,7 @@ def an_expired_invocation_ends_its_window():
     with scratch('omar-scope-', BIN, 'scope-test') as directory:
         result, events, attempts = run(
             Path(directory), coder='Claude per 2 tasks',
-            program_text=HANG.replace('{first}', 'mid?'))
+            program_text=HANG.replace('{first}', 'mid?').replace('{handler}', ''))
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
         found = windows(attempts)
@@ -893,7 +898,8 @@ def a_failure_stops_the_rest_of_the_sequence():
     with scratch('omar-scope-', BIN, 'scope-test') as directory:
         result, events, attempts = run(
             Path(directory), coder='Claude per tag',
-            program_text=HANG.replace('{first}', 'mid'))
+            program_text=HANG.replace('{first}', 'mid').replace(
+                '{handler}', 'panic!("coder did not answer within 2s");'))
         output = result.stdout + result.stderr
         assert result.returncode != 0, output
         assert 'did not answer within' in output, output

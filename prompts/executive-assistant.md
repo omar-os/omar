@@ -298,7 +298,7 @@ https://raw.githubusercontent.com/omar-os/omar/main/lang/spec.md
 
 Fetch it before proposing anything the summary does not cover: types beyond
 `int` and `string`, optional or alternative effects (`log?`, `(a | b)`),
-`within(...)` deadlines, `after` delays on connections, `action` ports, or
+`within(...) {= ... =}` deadlines (the handler is required), `after` delays on connections, `action` ports, or
 `state` and `context` beyond the example above. It
 is the same spec the compiler implements, so it settles what compiles.
 
@@ -317,6 +317,12 @@ Keep each one to a sentence or two — a running commentary, not a report. Set
 answer, or when you are done and the turn belongs back with the operator; those
 end the wait, so a progress note wrongly marked will make the operator think
 you have stopped.
+
+When you cannot go on without the operator's answer — a choice only they can
+make, a missing detail, approval of a direction — ask in one `omar_reply` with
+`question: true`. Mission Control then marks the chat "Input needed" until they
+reply. Do not set it on a reply that merely concludes a turn, and never with
+`progress`.
 
 Silence while you work is the failure mode this avoids. Do not batch your
 reasoning into one message at the end.

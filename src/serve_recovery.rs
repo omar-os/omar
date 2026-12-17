@@ -68,6 +68,9 @@ fn queue_finished(context: &Arc<Context_>, record: &RunRecord) {
         RunStatus::Stopped => format!(
             "**{} was stopped.** Review saved outputs before deciding whether to run again.", record.team
         ),
+        RunStatus::HardStopped => format!(
+            "**{} was hard stopped.** The tag in flight was abandoned and its writes dropped; outputs and state are as of the last completed tag.", record.team
+        ),
         _ => return,
     };
     if !notice_once(
@@ -177,10 +180,15 @@ fn drain_with(
     context: &Arc<Context_>,
     deliver: impl FnOnce(&Arc<Context_>, &str, &[String]) -> Result<()>,
 ) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    // Relaunches and delivers, and a send still delivering is not yet `busy`:
+    // queued behind earlier sends, without holding up the next publish.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
     if context.shutdown.load(Ordering::SeqCst) {
         return;
     }

@@ -3,6 +3,9 @@ import { createInterface } from "node:readline";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 const DEFAULT_TIMEOUT_MS = 20_000;
+// omar_complete waits on the task's check, bounded by within(...) not here: a
+// day, as Codex's tool_timeout_sec, so this never cuts in first.
+const DEFAULT_TOOL_TIMEOUT_MS = 86_400_000;
 const DEFAULT_CLOSE_GRACE_MS = 1_000;
 
 /**
@@ -78,6 +81,7 @@ export class OmarMcpClient {
     env = {},
     cwd,
     timeoutMs = Number(process.env.OMAR_MCP_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS,
+    toolTimeoutMs = Number(process.env.OMAR_MCP_TOOL_TIMEOUT_MS) || DEFAULT_TOOL_TIMEOUT_MS,
     closeGraceMs = DEFAULT_CLOSE_GRACE_MS,
     spawnProcess = nodeSpawn,
   } = {}) {
@@ -95,6 +99,7 @@ export class OmarMcpClient {
     this.env = env;
     this.cwd = cwd;
     this.timeoutMs = timeoutMs;
+    this.toolTimeoutMs = toolTimeoutMs;
     this.closeGraceMs = closeGraceMs;
     this.spawnProcess = spawnProcess;
     this.child = undefined;
@@ -167,6 +172,7 @@ export class OmarMcpClient {
       "tools/call",
       { name, arguments: argumentsValue },
       signal,
+      this.toolTimeoutMs,
     );
     return piResultFromMcp(result, name);
   }
@@ -196,7 +202,7 @@ export class OmarMcpClient {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   }
 
-  request(method, params, signal) {
+  request(method, params, signal, timeoutMs = this.timeoutMs) {
     if (!this.child?.stdin) return Promise.reject(new Error("OMAR MCP client is not started"));
 
     const id = this.nextId++;
@@ -215,7 +221,7 @@ export class OmarMcpClient {
         const pending = this.pending.get(id);
         this.pending.delete(id);
         pending?.reject(new Error(`OMAR MCP request ${method} timed out`));
-      }, this.timeoutMs);
+      }, timeoutMs);
       signal?.addEventListener("abort", abort, { once: true });
       this.pending.set(id, {
         resolve: (value) => {

@@ -4,6 +4,6 @@ mod delivery_tests;
 mod health;
 mod session;
 
-pub use client::{flatten_agent_name, tmux_command, DeliveryOptions, TmuxClient};
+pub use client::{flatten_agent_name, tmux_command, DeliveryOptions, Granted, TmuxClient};
 pub use health::{HealthChecker, HealthState};
 pub use session::Session;

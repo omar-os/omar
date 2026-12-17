@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 type Entry = { id: string; key: string; value: {
   revision: number; status: "candidate" | "confirmed" | "forgotten";
@@ -9,7 +9,8 @@ type Entry = { id: string; key: string; value: {
 type Page = { records: Entry[]; review_required: boolean; next_offset: number | null };
 type Projects = { projects: Record<string, string>; linked_project: string | null };
 
-export function MemoryManager({ url }: { url: string }) {
+/** The assistant's memory, opened from the Settings menu (`open`); `onClose` when it closes. */
+export function MemoryManager({ url, open, onClose }: { url: string; open: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [key, setKey] = useState("");
   const [page, setPage] = useState<Page>();
@@ -49,10 +50,13 @@ export function MemoryManager({ url }: { url: string }) {
       : { action:"save", ...values });
   }
 
+  useEffect(() => {
+    if (open && !dialog.current?.open) dialog.current?.showModal();
+  }, [open]);
+
   return <>
-    <button type="button" onClick={() => dialog.current?.showModal()}>Memory</button>
     <dialog className="memory-manager" ref={dialog} aria-label="Assistant memory" onCancel={e => { if (busy) e.preventDefault(); }}
-      onClose={() => { setKey(""); setPage(undefined); setEdit(undefined); setProjects(undefined); setError(""); setOffset(0); }}>
+      onClose={() => { setKey(""); setPage(undefined); setEdit(undefined); setProjects(undefined); setError(""); setOffset(0); onClose(); }}>
       <header><h2>Assistant memory</h2><button type="button" disabled={busy} onClick={() => dialog.current?.close()}>Close</button></header>
       <fieldset disabled={busy}>
         {!page ? <form onSubmit={e => { e.preventDefault(); void refresh(); }}>

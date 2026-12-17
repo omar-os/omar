@@ -158,6 +158,8 @@ pub struct Attachment {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     output: mpsc::Receiver<Vec<u8>>,
+    /// Shows a run's vault values as `[secret NAME]`, even split across reads.
+    redact: Mutex<crate::redact::Stream>,
     /// Registry key includes the tmux socket and immutable window ID.
     viewer_key: String,
     pub size: WindowSize,
@@ -309,6 +311,7 @@ impl Attachment {
             master: pty.master,
             writer,
             output,
+            redact: Mutex::default(),
             viewer_key,
             size,
         })
@@ -320,9 +323,27 @@ impl Attachment {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    /// Bytes the agent has drawn since the last call, if any.
+    /// Bytes the agent has drawn since the last call, if any. What could be
+    /// the start of a vault value is held back until the next bytes show
+    /// whether it is one, or until a read finds nothing new.
     pub fn read(&self, timeout: std::time::Duration) -> Option<Vec<u8>> {
-        self.output.recv_timeout(timeout).ok()
+        let deadline = std::time::Instant::now() + timeout;
+        let mut redact = self.redact.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.output.recv_timeout(left) {
+                Ok(bytes) => {
+                    let shown = redact.push(&bytes);
+                    if !shown.is_empty() {
+                        return Some(shown);
+                    }
+                }
+                Err(_) => {
+                    let held = redact.flush();
+                    return (!held.is_empty()).then_some(held);
+                }
+            }
+        }
     }
 
     /// Reflow the session to the viewer's shape.

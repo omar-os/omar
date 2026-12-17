@@ -112,6 +112,15 @@ trust_level="trusted"
         return subprocess.run(['tmux', '-L', server, *args], env=env, capture_output=True, text=True, check=check).stdout
     def pane(name):
         return tmux('capture-pane', '-p', '-t', name)
+    def draft_kept(name, draft):
+        # Codex redraws its composer after a delivered turn; one capture can
+        # land mid-redraw, so wait for the draft. A submitted draft would also
+        # show in the transcript, so check the provider never received it.
+        try:
+            until(lambda: draft in pane(name), 'draft kept in '+name, seconds=5)
+        except AssertionError:
+            raise AssertionError(pane(name))
+        assert draft not in json.dumps(requests), requests
     def omar(*args, **kwargs):
         return subprocess.run([OMAR, '-s', session['name'], *args], cwd=work, env=env, capture_output=True, text=True, **kwargs)
     try:
@@ -170,7 +179,7 @@ trust_level="trusted"
         first_rpc.call('turn/start', {'threadId': first_thread, 'input': [], 'toolOutput': {'name': 'omar_event', 'namespace': 'omar', 'output': 'EVENT_SENTINEL'}})
         until(lambda: requests, 'local provider request')
         until(lambda: 'PROBE_ACK' in pane(first_session), 'event response')
-        assert 'UNSENT_DRAFT' in pane(first_session), pane(first_session)
+        draft_kept(first_session, 'UNSENT_DRAFT')
         assert 'EVENT_SENTINEL' in json.dumps(requests), requests
         assert clients[1].call('thread/loaded/list', {})['data'] != [first_thread]
         print('PASS: event wakes the right agent without submitting its draft', flush=True)
@@ -220,7 +229,7 @@ trust_level="trusted"
         until(lambda: 'SERVE_UNSENT_DRAFT' in pane(served), 'served draft')
         assert omar('--ea', 'ServeTrial', 'ea', 'event', 'schedule', '--receiver', 'ea', '--payload', 'LIVE_SCHEDULER_SENTINEL', '--in-seconds', '0', timeout=30).returncode == 0
         until(lambda: 'LIVE_SCHEDULER_SENTINEL' in json.dumps(requests), 'real scheduler event')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         assert tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_id}') == second_pane
         print('PASS: a named EA joins the session and the real scheduler delivers through its socket without consuming the draft', flush=True)
         # Exercise Mission Control through the same shared delivery path used by
@@ -232,7 +241,7 @@ trust_level="trusted"
         with urllib.request.urlopen(request, timeout=30) as response:
             assert response.status == 202
         until(lambda: 'MISSION_CONTROL_SENTINEL' in json.dumps(requests), 'Mission Control delivery')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         mcp_messages = [
             {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
                 'protocolVersion': '2024-11-05', 'capabilities': {},
@@ -249,7 +258,7 @@ trust_level="trusted"
         reply = next(r for r in replies if r.get('id') == 2)
         assert 'error' not in reply and not reply.get('result', {}).get('isError'), reply
         until(lambda: 'MCP_FOLLOWUP_SENTINEL' in json.dumps(requests), 'MCP follow-up delivery')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         history = codex_home/'history.jsonl'
         history_text = history.read_text() if history.exists() else ''
         for sentinel in ['EVENT_SENTINEL', 'LIVE_SCHEDULER_SENTINEL', 'MISSION_CONTROL_SENTINEL', 'MCP_FOLLOWUP_SENTINEL']:

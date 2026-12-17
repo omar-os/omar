@@ -53,7 +53,7 @@ team PortManager[panel : Web]
 
         Set `setpoint` to how many minutes should pass before you want to be
         asked again. It takes effect from the next tick, not this one.
-    " within(10min)
+    " within(10min) {= panic!("the panel set no setpoint within 10min"); =}
 }
 
 main WebPanel {

@@ -13,8 +13,8 @@ deliveries of it). With a 2s retry period and no `within`:
   worker attempt.
 
 The run completes with every answer: without `within` a step has no
-deadline. A step's `within` still ends a run whose agent never answers, with
-the error it always gave, and a restart that would not fit before it is not
+deadline. A step's `within` still ends a run whose agent never answers, through
+its handler, and a restart that would not fit before it is not
 begun. There is no run-wide step timeout: `--timeout-seconds` is refused.
 
 The real compiler, runtime and stub backend; no model.
@@ -58,7 +58,9 @@ NEVER = '''
 team Silent[agent : Stub] {
     input q : int
     output a : int
-    task agent(q) -> a "stub-ignore: 1000 answer $(q)" within(4s)
+    task agent(q) -> a "stub-ignore: 1000 answer $(q)" within(4s) {=
+        panic!("the agent did not answer within 4s");
+    =}
 }
 main Hung {
     silent = Silent()

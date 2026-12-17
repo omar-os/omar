@@ -17,6 +17,10 @@ inductive Token where
   /-- A `{= ... =}` body, captured as raw source. Rust is lexed by rustc, not
       here, so nothing inside is interpreted. -/
   | code : String -> Token
+  /-- A `{=bash ... =}` block: a shell script, kept verbatim but for the
+      indentation its lines share. Only a task's `check` and a team's `setup`
+      take one. -/
+  | shell : String -> Token
   | annotation : Option String -> Option String -> Token
   | sym : String -> Token
   deriving Repr, BEq
@@ -144,6 +148,13 @@ private partial def readCode (acc : List Char) :
       | none => readCode ('r' :: acc) rest
   | c :: rest => readCode (c :: acc) rest
 
+/-- A shell block, read verbatim up to the first `=}`: shell has no Rust
+    strings or comments, and `//` in a URL starts none. -/
+private partial def readShell (acc : List Char) : List Char -> Except String (String × List Char)
+  | [] => throw "unterminated code block"
+  | '=' :: '}' :: rest => pure (String.ofList acc.reverse, rest)
+  | c :: rest => readShell (c :: acc) rest
+
 private partial def readLineComment (acc : List Char) :
     List Char -> Except String (String × List Char)
   | [] => throw "unterminated code block"
@@ -237,9 +248,22 @@ private partial def lexChars : List Char -> Except String (List Token)
       lexChars (← skipBlockComment 1 rest)
   | '-' :: '>' :: rest => do
       pure (Token.sym "->" :: (← lexChars rest))
+  -- `bash` or `rust` may follow `{=` with no space, then a space or line
+  -- break, as a Markdown fence names its language. Anything else after `{=` is
+  -- Rust code (`{=let x = 1; =}`), so it stays untagged. A misspelled tag on a
+  -- check is Rust and fails there, since a check needs bash.
   | '{' :: '=' :: rest => do
-      let (raw, tail) ← readCode [] rest
-      pure (Token.code raw :: (← lexChars tail))
+      let (name, afterName) := takeWhile isWordRest rest
+      let tagged := ["bash", "rust"].contains (String.ofList name) &&
+        match afterName with
+        | next :: _ => next.isWhitespace
+        | [] => false
+      if tagged && String.ofList name == "bash" then
+        let (raw, tail) ← readShell [] afterName
+        pure (Token.shell (dedent raw).trimAsciiEnd.toString :: (← lexChars tail))
+      else
+        let (raw, tail) ← readCode [] (if tagged then afterName else rest)
+        pure (Token.code raw :: (← lexChars tail))
   | '"' :: '"' :: '"' :: rest => do
       let (value, tail) ← readBlockText [] rest
       pure (Token.text (dedent value) :: (← lexChars tail))
@@ -291,10 +315,32 @@ structure Lifetime where
   count : Nat
   deriving Repr, BEq
 
+/-- Where an `env` variable's value comes from: a vault entry, read when the
+    run starts and never written into bytecode, or a literal the source
+    carries. -/
+inductive EnvSource where
+  | vault : String -> EnvSource
+  | literal : String -> EnvSource
+  deriving Repr, BEq
+
+/-- One variable OMAR sets in an agent's environment when it starts the
+    agent's process. -/
+structure EnvVar where
+  name : String
+  source : EnvSource
+  deriving Repr, BEq
+
 structure Agent where
   name : String
   backend : String
   lifetime : Option Lifetime := none
+  /-- `Claude(model = "...")`: the model its worker runs, else the CLI's own
+      default. -/
+  model : Option String := none
+  /-- What `env NAME(agent) = …` lines of its own team grant it, in
+      declaration order. Nothing else is granted: not by a nested team, not
+      by a sibling. -/
+  env : Array EnvVar := #[]
   /-- The instance it belongs to. Every program instantiates, so this is never
       empty by the time elaboration is done. -/
   instance_ : String := ""
@@ -361,6 +407,10 @@ structure Reaction where
       Lingua Franca deadline handler is. Without one, expiry is read off the
       contract. -/
   handler : Option String := none
+  /-- A shell command a task's completion must pass: `omar_complete` runs it and
+      accepts the completion only on exit 0. `none` accepts as soon as the
+      contract holds. Tasks only; a code reaction has no completion to refuse. -/
+  check : Option String := none
   instance_ : String := ""
   deriving Repr
 
@@ -433,6 +483,9 @@ structure TeamDecl where
       inside another nests the template rather than sharing it: `b.a.out` is
       not `c.a.out`. -/
   instances : Array Instance := #[]
+  /-- `setup {=bash ... =}`: a bash script run in each instance's workspace
+      before any of its agents launch. At most one per team, never empty. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `a.out -> b.in after 1`. Ends are qualified by instance, so unlike a
@@ -460,6 +513,10 @@ structure InstanceDecl where
   team : String
   /-- The instance that declared it, or empty for one `main` declared. -/
   parent : String := ""
+  /-- The team's `setup` script, run once in this instance's workspace before
+      any of its agents launch. Carried on the instance, so a changed script
+      replaces the instance like a changed team does. -/
+  setup : Option String := none
   deriving Repr
 
 /-- `type Decision from "./schemas/decision.json"`, as the bytecode carries it:
@@ -550,6 +607,32 @@ private def parseScalarType (what : String) (aliases : Array (String × String))
       state and parameters take built-in types, and a schema type is for ports"
   pure (type, rest)
 
+/-- A model name a worker's command line can carry unquoted: no space, quote,
+    or control character, and not mistakable for a flag. -/
+private def validModel (model : String) : Bool :=
+  !model.isEmpty && !model.startsWith "-" &&
+    model.toList.all fun c => c.isAlphanum || "._:/@+-[]".contains c
+
+/-- `Claude(model = "claude-haiku-5-5")`: what follows an agent's backend.
+    Anything but `model` is refused rather than ignored, since a misspelled
+    option would silently keep the model it meant to change. -/
+private def parseAgentOptions (agent : String) :
+    List Token -> Except String (Option String × List Token)
+  | Token.sym "(" :: Token.word "model" :: Token.sym "=" :: Token.text value :: Token.sym ")" :: rest =>
+      if !validModel value then
+        throw s!"agent '{agent}' has invalid model '{value}'; use letters, digits and . _ : / @ + - [ ] \
+          only, not starting with -"
+      else pure (some value, rest)
+  | Token.sym "(" :: Token.word "model" :: Token.sym "=" :: Token.text _ :: _ =>
+      throw s!"agent '{agent}' options must be written (model = \"name\")"
+  | Token.sym "(" :: Token.word "model" :: Token.sym "=" :: _ =>
+      throw s!"agent '{agent}' model must be a quoted name, as in (model = \"name\")"
+  | Token.sym "(" :: Token.word key :: Token.sym "=" :: _ =>
+      throw s!"agent '{agent}' has unknown option '{key}'; the only option is model"
+  | Token.sym "(" :: _ =>
+      throw s!"agent '{agent}' options must be written (model = \"name\")"
+  | rest => pure (none, rest)
+
 /-- `Codex per tag`, `Codex per 5 tasks`: what follows an agent's backend.
     `per task` and `per tag` mean one of the unit; singular and plural are
     interchangeable after any count. Anything else after `per` is refused
@@ -586,6 +669,7 @@ private partial def parseAgents (tokens : List Token) : Except String (Array Age
       let (name, tokens) ← word tokens
       let (_, tokens) ← expectSym ":" tokens
       let (backend, tokens) ← word tokens
+      let (model, tokens) ← parseAgentOptions name tokens
       let (lifetime, tokens) ← parseLifetime name tokens
       -- Refused here, before any bytecode exists, in the runtime's words: a
       -- backend that cannot promise a fresh conversation, or one omarc does
@@ -599,7 +683,11 @@ private partial def parseAgents (tokens : List Token) : Except String (Array Age
           throw s!"agent '{name}' resets its conversation ({spelled}), but backend \
             '{backend}' cannot start a fresh conversation; supported: \
             {", ".intercalate (Backends.freshConversation.map (·[0]!)).toList}"
-      let agent := { name, backend, lifetime : Agent }
+      -- Likewise a model: a backend that cannot be told one would ignore it.
+      if model.isSome && !Backends.modelSelectable.any (·.contains backend.toLower) then
+        throw s!"agent '{name}' sets a model, but backend '{backend}' cannot take one; \
+          supported: {", ".intercalate (Backends.modelSelectable.map (·[0]!)).toList}"
+      let agent := { name, backend, lifetime, model : Agent }
       match tokens with
       | Token.sym "," :: rest =>
           let (agents, tail) ← parseAgents rest
@@ -633,6 +721,7 @@ private def tokenSource : Token -> String
   | .sym value => value
   | .text _ => "<prompt>"
   | .code _ => "<code>"
+  | .shell _ => "<code>"
 
 private def productionTargets (tokens : List Token) : Array String :=
   -- Keep only words which occur at the start of an atom. Literals always
@@ -668,13 +757,14 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | [] => throw "expected prompt string or code block after production contract"
   | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
   | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+  | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` or a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
-        `task a(x) -> y \"...\" within(30s)`, optionally with a handler `{= ... =}` after it"
+        `task a(x) -> y \"...\" within(30s) {= ... =}`"
   | token :: rest => takeContract (token :: acc) rest
 
-/-- `within(30s)`, and the deadline handler that may follow it, after a
-    task's prompt or a reaction's body. -/
+/-- `within(30s) {= ... =}` after a task's prompt or a reaction's body. The
+    handler is required: it, not the contract, says what expiry means. -/
 private def deadlineClause : Parser (Option Nat × Option String)
   | Token.word "within" :: tail => do
       let (_, tail) ← expectSym "(" tail
@@ -682,8 +772,36 @@ private def deadlineClause : Parser (Option Nat × Option String)
       let (_, tail) ← expectSym ")" tail
       match tail with
       | Token.code handler :: rest => pure ((some value, some handler), rest)
-      | _ => pure ((some value, none), tail)
+      | Token.shell _ :: _ => throw "a deadline handler is Rust: only a task's `check` or a team's `setup` runs bash"
+      | _ => throw "`within(...)` needs a handler: write `within(2h) {= ... =}`"
+  -- A paused run's checkpointed source may predate the required handler;
+  -- `markBareWithin` marks its bare deadlines so the diff still reads them.
+  | Token.word "bare within" :: tail => do
+      let (_, tail) ← expectSym "(" tail
+      let (value, tail) ← duration tail
+      let (_, tail) ← expectSym ")" tail
+      pure ((some value, none), tail)
   | tokens => pure ((none, none), tokens)
+
+/-- A task's `check {=bash ... =}` and `within(...) {= ... =}`, in either
+    order, each at most once. `check -> x` is still a connection from a port of
+    that name, so only a block makes it a clause. -/
+private partial def taskClauses (check : Option String) (deadline : Option Nat × Option String) :
+    Parser (Option String × (Option Nat × Option String))
+  | Token.word "check" :: Token.shell script :: tail =>
+      if check.isSome then throw "the task declares more than one check; combine the scripts in one"
+      else if script.trimAscii.isEmpty then throw "the task's check is empty"
+      else taskClauses (some script) deadline tail
+  | Token.word "check" :: Token.code _ :: _ =>
+      throw "a check runs bash: write `check {=bash ... =}`"
+  | Token.word "check" :: Token.text _ :: _ =>
+      throw "a check is a bash block, not a string: write `check {=bash ... =}`"
+  | tokens@(Token.word "within" :: _) | tokens@(Token.word "bare within" :: _) =>
+      if deadline.1.isSome then throw "the task declares more than one `within(...)`"
+      else do
+        let (deadline, rest) ← deadlineClause tokens
+        taskClauses check deadline rest
+  | tokens => pure ((check, deadline), tokens)
 
 /-- `port`, or `instance.port` written as one dotted name. -/
 private def qualifiedTail (head : String) : Parser String
@@ -727,17 +845,75 @@ private def parseActionDelay : Parser (Option Nat)
       pure (some delay, rest)
   | tokens => pure (none, tokens)
 
-/-- `a, b)`: the names a `context` lists, through the closing parenthesis. -/
-private partial def parseNames (acc : Array String) : Parser (Array String)
+/-- `a, b)`: the names a `context` or an `env` lists, through the closing
+    parenthesis. `what` is how an error names the declaration. -/
+private partial def parseNames (what : String) (acc : Array String) : Parser (Array String)
   | Token.sym ")" :: rest =>
-      if acc.isEmpty then throw "a context lists no agents; name the agents that share it"
+      if acc.isEmpty then throw s!"{what} lists no agents; name the agents that get it"
       else pure (acc, rest)
   | tokens => do
       let (name, rest) ← word tokens
       match rest with
-      | Token.sym "," :: rest => parseNames (acc.push name) rest
-      | Token.sym ")" :: _ => parseNames (acc.push name) rest
-      | _ => throw s!"expected ',' or ')' after '{name}' in a context's agents"
+      | Token.sym "," :: rest => parseNames what (acc.push name) rest
+      | Token.sym ")" :: _ => parseNames what (acc.push name) rest
+      | _ => throw s!"expected ',' or ')' after '{name}' in {what}'s agents"
+
+/-- `env NAME(a, b) = …` before it is attached to the agents it lists. -/
+structure EnvGrant where
+  name : String
+  agents : Array String
+  source : EnvSource
+  deriving Repr
+
+/-- An environment variable name, as POSIX shells take one. -/
+def validEnvName (name : String) : Bool :=
+  match name.toList with
+  | first :: rest => (first.isAlpha || first == '_') && rest.all (fun c => c.isAlphanum || c == '_')
+  | [] => false
+
+/-- Names a grant may not set, because they steer the agent's process rather
+    than hand it data. Mirrored by `topology::ENV_DENIED` in the runtime.
+    Exact names: where binaries and libraries are found (`PATH`), who and
+    where the process is, which is where CLIs keep their logins (`HOME`,
+    `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`), the pane's terminal (`TERM`),
+    the instance's temp directory OMAR sets (`TMPDIR`), code a shell runs or
+    behaviour it changes at start (`IFS`, `ENV`, `BASH_ENV`, `CDPATH`,
+    `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4`), code every Node CLI
+    loads, Claude's and Codex's included (`NODE_OPTIONS`, `NODE_PATH`), and
+    the operator's SSH agent (`SSH_AUTH_SOCK`). -/
+def envDeniedNames : Array String := #[
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "TMPDIR",
+  "IFS", "ENV", "BASH_ENV", "CDPATH", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4",
+  "NODE_OPTIONS", "NODE_PATH", "SSH_AUTH_SOCK"]
+
+/-- Prefixes likewise: the dynamic loaders (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`
+    and the rest), OMAR's own variables (`OMAR_WORKTREE`, its attempt marker),
+    tmux's (`TMUX`, `TMUX_PANE`), exported shell functions (`BASH_FUNC_`), and
+    where CLIs find their config and login files (`XDG_`). -/
+def envDeniedPrefixes : Array String := #["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"]
+
+def envDenied (name : String) : Bool :=
+  envDeniedNames.contains name || envDeniedPrefixes.any fun p => name.startsWith p
+
+/-- A vault entry's name as the vault takes it (`vault::check_name`): path-like
+    segments of letters, digits, `.`, `_` and `-`, at most 128 bytes. -/
+def validVaultId (id : String) : Bool :=
+  !id.isEmpty && id.utf8ByteSize ≤ 128 && (id.splitOn "/").all fun segment =>
+    !segment.isEmpty && segment != "." && segment != ".." &&
+      segment.all fun c => (c.isAlphanum && c.toNat < 128) || c == '.' || c == '_' || c == '-'
+
+/-- Vault entries that are OMAR's, never a program's to hand out: its own
+    records (`omar/`, the browser logins), the messaging tokens (`slack/`),
+    and backend API keys (`backends/`), which each agent gets only for its
+    own backend, implicitly. -/
+def vaultReserved : Array String := #["omar/", "slack/", "backends/"]
+
+/-- Prefixes of well-known credentials. A literal starting with one is most
+    likely a secret written into the source, where anyone who reads the
+    program sees it. -/
+def credentialPrefixes : Array String := #[
+  "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "ghp_", "gho_", "ghs_", "github_pat_",
+  "xoxb-", "xoxp-", "xoxa-", "AKIA"]
 
 private partial def parseDeclarations
     (aliases : Array (String × String))
@@ -747,34 +923,35 @@ private partial def parseDeclarations
     (connections : Array Connection)
     (reactions : Array Reaction)
     (instances : Array Instance)
-    (states : Array StateVar) (tokens : List Token) :
+    (states : Array StateVar)
+    (setup : Option String) (envs : Array EnvGrant) (tokens : List Token) :
       Except String
         (Array Port × Array Timer × Array Connection × Array Reaction × Array Instance ×
-          Array StateVar × List Token) := do
+          Array StateVar × Option String × Array EnvGrant × List Token) := do
   let (title, description, tokens) := match tokens with
     | Token.annotation title description :: rest => (title, description, rest)
     | _ => (none, none, tokens)
   match tokens with
   | Token.sym "}" :: rest =>
-      pure (ports, timers, connections, reactions, instances, states, rest)
+      pure (ports, timers, connections, reactions, instances, states, setup, envs, rest)
   -- `a = A();` ends with an optional semicolon; it separates declarations and
   -- means nothing else.
   | Token.sym ";" :: rest =>
-      parseDeclarations aliases reactionIndex ports timers connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states setup envs rest
   | Token.word "input" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .input, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup envs rest
   | Token.word "output" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym ":" rest
       let ((type, spelled), rest) ← parseType aliases rest
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .output, type, declared := declaredName type spelled })
-        timers connections reactions instances states rest
+        timers connections reactions instances states setup envs rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
@@ -783,9 +960,9 @@ private partial def parseDeclarations
           let ((type, spelled), tail) ← parseType aliases tail
           parseDeclarations aliases reactionIndex
             (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled })
-            timers connections reactions instances states tail
+            timers connections reactions instances states setup envs tail
       | _ =>
-          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states rest
+          parseDeclarations aliases reactionIndex (ports.push { name, kind := .action, type := "signal", delay }) timers connections reactions instances states setup envs rest
   | Token.word "timer" :: rest => do
       let (name, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -793,7 +970,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "," rest
       let (period, rest) ← delayValue rest
       let (_, rest) ← expectSym ")" rest
-      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states rest
+      parseDeclarations aliases reactionIndex ports (timers.push { name, offset, period }) connections reactions instances states setup envs rest
   -- `state round : int = 0`: a value a code body keeps between invocations.
   | Token.word "state" :: rest => do
       let (name, rest) ← word rest
@@ -802,24 +979,51 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "=" rest
       let (initial, rest) ← literal rest
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
-        (states.push { name, type, initial }) rest
+        (states.push { name, type, initial }) setup envs rest
+  -- `setup {=bash ... =}`: run once in each instance's workspace before its
+  -- agents launch. One per team, and a script that says nothing is a mistake.
+  | Token.word "setup" :: Token.shell script :: rest => do
+      if setup.isSome then throw "team declares more than one setup; combine the scripts in one"
+      if script.trimAscii.isEmpty then throw "setup script is empty"
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states
+        (some script) envs rest
+  | Token.word "setup" :: Token.code _ :: _ =>
+      throw "a setup runs bash: write `setup {=bash ... =}`"
+  | Token.word "setup" :: Token.text _ :: _ =>
+      throw "a setup is a bash block, not a string: write `setup {=bash ... =}`"
   -- `context notes(planner, coder) "…"`: state the listed agents' tasks are
   -- handed before they run and asked to update after. Matched with the name
   -- and `(` after it, so a port named `context` still connects.
   | Token.word "context" :: Token.word name :: Token.sym "(" :: rest => do
-      let (agents, rest) ← parseNames #[] rest
+      let (agents, rest) ← parseNames "a context" #[] rest
       let (directive, rest) := match rest with
         | Token.text text :: tail => (some text, tail)
         | _ => (none, rest)
       parseDeclarations aliases reactionIndex ports timers connections reactions instances
         (states.push { name, type := "string", initial := .str "", sharedBy := agents, directive })
-        rest
+        setup envs rest
+  -- `env STRIPE_KEY(coder) = vault("stripe/api_key")` or `= "literal"`: a
+  -- variable OMAR sets in the listed agents' environment when it starts them.
+  -- Matched with the name and `(` after it, so a port named `env` still
+  -- connects.
+  | Token.word "env" :: Token.word name :: Token.sym "(" :: rest => do
+      let (agents, rest) ← parseNames s!"env '{name}'" #[] rest
+      let (_, rest) ← expectSym "=" rest
+      let (source, rest) ← match rest with
+        | Token.word "vault" :: Token.sym "(" :: Token.text id :: Token.sym ")" :: tail =>
+            pure (EnvSource.vault id, tail)
+        | Token.word "vault" :: _ =>
+            throw s!"env '{name}': write vault(\"name\"), the vault entry's name as a string"
+        | Token.text value :: tail => pure (EnvSource.literal value, tail)
+        | _ => throw s!"env '{name}' is a string or vault(\"name\")"
+      parseDeclarations aliases reactionIndex ports timers connections reactions instances states
+        setup (envs.push { name, agents, source }) rest
   | Token.word name :: Token.sym "=" :: rest => do
       let (team, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
       let (args, rest) ← parseArgs #[] rest
       parseDeclarations aliases reactionIndex ports timers connections reactions
-        (instances.push { name, team, args }) states rest
+        (instances.push { name, team, args }) states setup envs rest
   | Token.word "task" :: rest => do
       let (agent, rest) ← word rest
       let (_, rest) ← expectSym "(" rest
@@ -829,17 +1033,16 @@ private partial def parseDeclarations
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
-      -- `within(30s)` follows the prompt, as a Lingua Franca deadline follows
-      -- its reaction body, so a handler can follow it in turn. Without one,
-      -- expiry is read off the contract.
-      let ((within, handler), rest) ← deadlineClause rest
+      -- `check` and `within(30s) {= ... =}` follow the prompt in either
+      -- order; the deadline bounds the check wherever it is written.
+      let ((check, (within, handler)), rest) ← taskClauses none (none, none) rest
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
         id := s!"reaction.{reactionIndex}"
-        agent, triggers, effects, contract, prompt, within, handler, title, description
+        agent, triggers, effects, contract, prompt, within, handler, check, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup envs rest
   -- `task` asks an agent, `reaction` just runs, so a reaction names none.
   | Token.word "reaction" :: rest => do
       let (_, rest) ← expectSym "(" rest
@@ -849,9 +1052,12 @@ private partial def parseDeclarations
       let (body, rest) ← match rest with
         | Token.code body :: tail => pure (body, tail)
         | _ => throw "expected code block after production contract"
-      -- `within(30s)` bounds a body the way it bounds an agent: an expired
-      -- body is killed unwritten, and its handler, or the contract, decides.
+      -- `within(30s) {= ... =}` bounds a body the way it bounds an agent: an
+      -- expired body is killed unwritten, and its handler decides.
       let ((within, handler), rest) ← deadlineClause rest
+      -- A body completes by returning; there is no `omar_complete` to check.
+      if let Token.word "check" :: Token.shell _ :: _ := rest then
+        throw "a check applies to a task, not a code reaction: a body completes by returning"
       let effects := productionTargets contractTokens
       let contract := String.intercalate " " (contractTokens.map tokenSource)
       let reaction := {
@@ -859,7 +1065,7 @@ private partial def parseDeclarations
         agent := "", triggers, effects, contract, prompt := "", body := some body, within,
         handler, title, description
       }
-      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states rest
+      parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup envs rest
   | Token.word first :: rest => do
       -- An endpoint is either a port of this team or `instance.port` of one it
       -- instantiated. Both are one name once the instance path is prepended,
@@ -875,9 +1081,52 @@ private partial def parseDeclarations
             let (value, tail) ← delayValue tail
             pure (some value, tail)
         | _ => pure (none, rest)
-      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states rest
+      parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup envs rest
   | token :: _ => throw s!"unexpected token in team body: {reprStr token}"
   | [] => throw "unterminated team body"
+
+/-- Check a team's `env` lines and give each listed agent its variables. Only
+    this team's agents can be listed, so a grant never reaches a nested or a
+    sibling team. -/
+private def grantEnv (team : String) (agents : Array Agent) (envs : Array EnvGrant) :
+    Except String (Array Agent) := do
+  for grant in envs do
+    let what := s!"env '{grant.name}'"
+    if !validEnvName grant.name then
+      throw s!"{what} is not an environment variable name: use letters, digits and '_', \
+        not starting with a digit"
+    if envDenied grant.name then
+      throw s!"{what} would change how the agent's process runs, not hand it data; \
+        OMAR does not let a program set it (nor {", ".intercalate envDeniedNames.toList}, \
+        or names starting {", ".intercalate envDeniedPrefixes.toList})"
+    for agent in grant.agents do
+      match agents.find? (·.name == agent) with
+      | none => throw s!"{what} lists '{agent}', which is not an agent of team '{team}'"
+      -- Answered from Mission Control's panel: no process to set it in.
+      | some found =>
+          if found.backend.toLower == "web" then
+            throw s!"{what} lists '{agent}', a Web agent; it has no process to set it in"
+    if grant.agents.toList.eraseDups.length != grant.agents.size then
+      throw s!"{what} lists an agent twice"
+    match grant.source with
+    | .vault id =>
+        if !validVaultId id then
+          throw s!"{what}: vault(\"{id}\") is not a vault entry name: use letters, digits, \
+            '.', '_' and '-', in segments split by '/'"
+        if let some reserved := vaultReserved.find? fun p => id.startsWith p then
+          throw s!"{what}: vault(\"{id}\") is OMAR's own ({reserved}*), not a program's to grant"
+    | .literal value =>
+        if let some known := credentialPrefixes.find? fun p => value.trimAscii.toString.startsWith p then
+          dbg_trace s!"warning: {what} is a literal that looks like a credential ({known}…); \
+            anyone who reads the program sees it. Keep it in the vault instead: \
+            omar secret set NAME, then env {grant.name}(…) = vault(\"NAME\")"
+          pure ()
+  agents.mapM fun agent => do
+    let mine := envs.filter (·.agents.contains agent.name)
+    let names := mine.map (·.name)
+    if let some twice := names.find? (fun n => (names.filter (· == n)).size > 1) then
+      throw s!"env '{twice}' is granted to '{agent.name}' twice; an agent gets one value per name"
+    pure { agent with env := mine.map fun grant => { name := grant.name, source := grant.source } }
 
 private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := fun tokens => do
   let (_, tokens) ← expectWord "team" tokens
@@ -897,8 +1146,9 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
         pure (agents, rest)
     | _ => pure (#[], tokens)
   let (_, tokens) ← expectSym "{" tokens
-  let (ports, timers, connections, reactions, instances, states, tokens) ←
-    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] tokens
+  let (ports, timers, connections, reactions, instances, states, setup, envs, tokens) ←
+    parseDeclarations aliases 0 #[] #[] #[] #[] #[] #[] none #[] tokens
+  let agents ← grantEnv name agents envs
   -- `shutdown` is the runtime's, so a team cannot declare something by that
   -- name, and reacting to it is what declares it.
   for var in states do
@@ -921,7 +1171,7 @@ private def parseTeam (aliases : Array (String × String)) : Parser TeamDecl := 
   let timers := if reactions.any (·.triggers.contains "shutdown") then
       timers.push { name := "shutdown", offset := 0, period := 0, shutdown := true }
     else timers
-  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states }, tokens)
+  pure ({ name, params, agents, ports, timers, connections, reactions, instances, states, setup }, tokens)
 
 private partial def parseMainBody
     (instances : Array Instance)
@@ -1267,7 +1517,7 @@ private partial def elaborateInstance
   let own : Elaborated :=
     { agents, ports, timers, connections, reactions, states
       params := boundParams decl inst path
-      instances := #[{ name := path, team := inst.team, parent }] }
+      instances := #[{ name := path, team := inst.team, parent, setup := decl.setup }] }
   decl.instances.foldlM
     (fun acc nested => do
       pure (acc.append (← elaborateInstance teams (depth + 1) path nested)))
@@ -1345,11 +1595,13 @@ def instructionTexts (program : Program) : Array String :=
       | none => []
     instruction "define_type" fields
   let instances := program.instances.map fun inst =>
-    instruction "declare_instance" [
+    instruction "declare_instance" ([
       ("name", toJson inst.name),
       ("parent", toJson inst.parent),
       ("team", toJson inst.team)
-    ]
+    ] ++ match inst.setup with
+      | some setup => [("setup", toJson setup)]
+      | none => [])
   let agents := program.agents.map fun agent =>
     instruction "spawn_agent" ([
       ("instance", toJson agent.instance_),
@@ -1359,7 +1611,16 @@ def instructionTexts (program : Program) : Array String :=
       | some life => [("lifetime", Json.mkObj [
           ("unit", toJson (match life.unit with | .task => "task" | .tag => "tag")),
           ("count", toJson life.count)])]
-      | none => []))
+      | none => [])
+      ++ (match agent.model with
+        | some model => [("model", toJson model)]
+        | none => [])
+      -- The vault entry's name, never its value: bytecode is a cache of the
+      -- source, and the source holds no secret.
+      ++ (if agent.env.isEmpty then [] else [("env", Json.arr (agent.env.map fun var =>
+        Json.mkObj ([("name", toJson var.name)] ++ match var.source with
+          | .vault id => [("vault", toJson id)]
+          | .literal value => [("value", toJson value)])))]))
   let ports := program.ports.map fun port =>
     let fields := [
       ("instance", toJson port.instance_),
@@ -1418,8 +1679,10 @@ def instructionTexts (program : Program) : Array String :=
       | some body => [("body", toJson body)]
       | none => []) ++ (match reaction.within with
       | some within => [("within", toJson within)]
-      | none => []) ++ match reaction.handler with
+      | none => []) ++ (match reaction.handler with
       | some handler => [("deadline_handler", toJson handler)]
+      | none => []) ++ match reaction.check with
+      | some check => [("check", toJson check)]
       | none => []
     instruction "install_reaction" fields
   let commit := instruction "commit_plan"
@@ -1431,9 +1694,12 @@ def instructionTexts (program : Program) : Array String :=
     with one is refused by a runtime that would otherwise drop the `lifetime`
     it does not know and keep the conversation the program said to throw
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
-    dropped one would fail or skip a tag the program said to handle. -/
+    dropped one would fail or skip a tag the program said to handle. Version 4
+    adds agents' `env`: a runtime that dropped it would start agents without
+    what the program grants them. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.reactions.any (·.handler.isSome) then 3
+  if program.agents.any (!·.env.isEmpty) then 4
+  else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
 private def renderBytecode (version : Nat) (team : String) (instructions : Array String) : String :=
@@ -1517,10 +1783,22 @@ where
     | token :: rest => contract (token :: acc) clause rest
     | [] => acc.reverse ++ clause
 
+/-- `within(...)` used to need no handler. A run paused before that keeps the
+    bare deadline in its checkpointed source, which a mutation must still
+    read: there, each one is marked with a word no source can spell. -/
+private partial def markBareWithin : List Token → List Token
+  | Token.word "within" :: Token.sym "(" :: d :: Token.sym ")" :: rest =>
+      let marked := match rest with
+        | Token.code _ :: _ => "within"
+        | _ => "bare within"
+      Token.word marked :: Token.sym "(" :: d :: Token.sym ")" :: markBareWithin rest
+  | token :: rest => token :: markBareWithin rest
+  | [] => []
+
 def elaborateSourceWithSchemas (programName source : String)
     (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
   let tokens ← lex source
-  let tokens := if legacyWithin then moveLegacyWithin tokens else tokens
+  let tokens := if legacyWithin then markBareWithin (moveLegacyWithin tokens) else tokens
   let (imports, tokens) ← parseSchemaImports #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
@@ -1644,7 +1922,7 @@ def compileDiffSourcesWithSchemas
     (newName newSource : String) (newSchemas : Array (String × String)) :
     Except String String := do
   -- The old program is a paused run's checkpointed source, possibly from
-  -- before `within` moved after the prompt.
+  -- before `within` moved after the prompt or needed a handler.
   let old ← (elaborateSourceWithSchemas oldName oldSource oldSchemas (legacyWithin := true)).mapError (s!"old program: {·}")
   compileDiff old (← elaborateSourceWithSchemas newName newSource newSchemas)
 

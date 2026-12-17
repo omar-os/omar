@@ -22,15 +22,16 @@ team        = "team", identifier, [ "(", [ params ], ")" ],
 params      = param, { ",", param } ;
 param       = identifier, ":", type ;
 agents      = agent, { ",", agent } ;
-agent       = identifier, ":", backend, [ "per", lifetime ] ;
+agent       = identifier, ":", backend, [ "(", option, ")" ], [ "per", lifetime ] ;
 backend     = identifier ;
+option      = "model", "=", string ;
 lifetime    = "task" | "tag" | natural, ( "task" | "tasks" | "tag" | "tags" ) ;
 
 main        = "main", [ identifier ], "{", { instance | wiring }, "}" ;
 wiring      = qualified, "->", qualified, [ "after", delay ] ;
 
-declaration = input | output | action | timer | state | context | instance
-            | connection | task | reaction | ";" ;
+declaration = input | output | action | timer | state | context | env
+            | instance | connection | task | reaction | setup | ";" ;
 input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
 action      = "action", identifier, [ "(", "delay", "=", delay, ")" ],
@@ -39,6 +40,8 @@ timer       = "timer", identifier, "(", delay, ",", delay, ")" ;
 state       = "state", identifier, ":", type, "=", literal ;
 context     = "context", identifier, "(", identifier, { ",", identifier }, ")",
               [ string ] ;
+env         = "env", identifier, "(", identifier, { ",", identifier }, ")",
+              "=", ( string | "vault", "(", string, ")" ) ;
 instance    = identifier, "=", identifier, "(", [ args ], ")" ;
 args        = literal, { ",", literal } ;
 literal     = natural | string | boolean ;
@@ -47,12 +50,16 @@ connection  = endpoint, "->", endpoint, [ "after", delay ] ;
 endpoint    = identifier | qualified ;
 qualified   = identifier, ".", identifier ;
 
+setup       = "setup", bash-block ;
 task        = "task", identifier, "(", [ triggers ], ")",
-              "->", effects, string, [ deadline ] ;
+              "->", effects, string, [ task-clauses ] ;
 reaction    = "reaction", "(", [ triggers ], ")", "->", effects,
               code-body, [ deadline ] ;
-code-body   = "{=", rust, "=}" ;
-deadline    = "within", "(", duration, ")", [ code-body ] ;
+code-body   = "{=", [ "rust" ], rust, "=}" ;
+bash-block  = "{=bash", bash, "=}" ;
+task-clauses = check, [ deadline ] | deadline, [ check ] ;
+deadline    = "within", "(", duration, ")", code-body ;
+check       = "check", bash-block ;
 delay       = duration | "0" ;
 duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
@@ -78,6 +85,15 @@ with the code around it, and means the text without that indentation: a line
 break straight after the opening quotes and a blank last line before the
 closing ones are dropped, and so is the leading whitespace every non-blank
 line shares. It goes wherever a string does, a prompt included.
+
+A code block is `{= … =}`. `rust` or `bash` may follow `{=` with no space, then
+a space or line break, as a Markdown fence names its language. `rust` is the
+default; those two are the only names, and anything else after `{=` is Rust
+code (`{=let x = 1; … =}`). Reaction bodies and deadline handlers are Rust; a
+`check` and a `setup` are bash, so a misspelled tag on one is rejected there.
+A bash block is read verbatim up to the first `=}`, so a script cannot contain
+one (write `${x:-}`, not `${x:=}`). It loses the indentation its lines share,
+as a `"""` string does, and its trailing whitespace.
 
 ### 2.1 Teams, agents and main
 
@@ -254,9 +270,25 @@ recorded fails the window: the next run's check reads it from there.
 Mission Control draws an agent that resets its conversation with a dashed
 card and its lifetime, and shows a step the windows that served it.
 
-Anything else after `per` is refused: `Claude per`, `Claude per week`,
-`Claude per 5`, `Claude per 0 tasks`, `Claude(scope = invocation)` and
-`Web per tag` do not compile.
+An agent's model is the model its worker runs, in place of the CLI's own
+default: `coder : Claude(model = "claude-haiku-5-5") per tag`. It goes
+before `per`, applies to every worker launch, including those of each new
+window, and without `model` the launch is what it always was. The name is passed to the backend in
+its own flag, as written: `--model` for Claude, Cursor, Agy and Pi (Pi also
+takes `provider/model`), `-m` for Codex, `--model provider/model` for
+OpenCode (also written as its config `model`, which prompts OMAR posts over
+HTTP follow), and the request's `model` for Jev. The name must be non-empty,
+use only letters, digits and `. _ : / @ + - [ ]`, and not start with `-`. `Web`
+and `Stub` have no model to name: the compiler refuses them, and an unknown
+backend, before it writes any bytecode or mutation plan, naming the backends
+that can. The runtime refuses it again. Mission Control adds the model to the
+agent's label.
+
+Anything else after the backend or `per` is refused: `Claude per`,
+`Claude per week`, `Claude per 5`, `Claude per 0 tasks`, `Claude()`,
+`Claude(scope = invocation)`, `Claude(model = sonnet)` (not a string),
+`Claude(model = "a b")`, `Claude per tag(model = "x")`, `Web per tag` and
+`Web(model = "x")` do not compile.
 
 An argument is an int or a string literal, and nothing else — there are no
 expressions. `main` may be named or bare; the name identifies the run, and a
@@ -351,6 +383,18 @@ invocation, its interpolation expands to `<absent>`.
   crate and the bytecode are written to `src-gen/<program>/` beside the
   program — next to `src/` when the program is in one — and an unchanged
   program is not rebuilt.
+- `setup {=bash … =}` is a bash script run in each instance's workspace before
+  any agent of the run launches, so what it writes (an agent's hooks, skills,
+  config) is there when the agent starts. It runs once per instance per run,
+  with `bash -euo pipefail -c`, so a failing line fails it, in the instance's
+  worktree, in the environment a worker gets
+  (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`), with no time limit, and its
+  descendants are killed when it ends. Exit 0 continues; anything else fails
+  the run before any agent launches, with the script's output tail. Its output and exit are kept in the run directory's `setup/`. A team
+  has at most one, and it is not empty; put every step in the one script. A
+  resumed run does not rerun it, since its files are restored; an instance a
+  mutation adds or replaces does run it. For a Codex agent in such an instance
+  OMAR also trusts the workspace and its hooks, so `.codex/hooks.json` loads.
 - `shutdown` is a trigger every team has without declaring it, and no team
   may declare a name of its own by it. It fires once, at the run's last tag,
   carrying that tag's timestamp. A body calls `request_stop()` to end the run:
@@ -409,6 +453,63 @@ invocation, its interpolation expands to `<absent>`.
   `$(notes)` and set it, and a body reads `self.notes`. Changing its
   declaration in a mutation (§5.1) declares it again, empty.
 
+- `env STRIPE_KEY(coder) = vault("stripe/api_key")` sets the environment
+  variable `STRIPE_KEY` of the listed agents to the vault entry
+  `stripe/api_key` (`omar secret set stripe/api_key` stores it);
+  `env MODE(coder, reviewer) = "test"` sets `MODE` to a literal. OMAR sets
+  them when it starts the agent's process, as environment variables only:
+  never on a command line, never in a file.
+
+  ```omar
+  team Payments[coder : Claude, reviewer : Codex] {
+      input request : string
+      action change : string
+      output verdict : string
+      env STRIPE_KEY(coder) = vault("stripe/api_key")
+      env STRIPE_MODE(coder, reviewer) = "test"
+      task coder(request) -> change "Implement $(request) against Stripe's test mode."
+      task reviewer(change) -> verdict "Review $(change)."
+  }
+
+  main { pay = Payments() }
+  ```
+
+  An agent gets only what its own team's `env` lines list it for: by default
+  nothing, and a nested or sibling team's grants never reach it. The listed
+  names must be agents of the team, each once and none a `Web` agent (it has
+  no process), and one agent gets a name once. The name is an environment variable name (letters, digits, `_`, not
+  starting with a digit), and not one that steers the process rather than
+  hands it data: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`,
+  `TERM`, `TMPDIR`, `IFS`, `ENV`, `BASH_ENV`, `CDPATH`, `PROMPT_COMMAND`,
+  `SHELLOPTS`, `BASHOPTS`, `PS4`, `NODE_OPTIONS`, `NODE_PATH`, `SSH_AUTH_SOCK`,
+  or a name starting `LD_`, `DYLD_`, `OMAR_`, `TMUX`, `BASH_FUNC_` or `XDG_`.
+  A vault name is one the vault takes, and not OMAR's own: `omar/…`,
+  `slack/…` and `backends/…` are never granted. A literal that starts like a
+  well-known credential (`sk_live_`, `sk-ant-`, `ghp_`, `github_pat_`,
+  `xoxb-`, `AKIA`, …) compiles with a warning to keep it in the vault: a
+  literal is part of the source, which anyone who reads the program sees.
+
+  Bytecode carries the vault entry's name, never its value. A run whose
+  program reads the vault needs it unlocked: signing in to Mission Control
+  unlocks it, and `omar run` from a terminal asks for the password if it is
+  locked (without a terminal it refuses: run `omar unlock` first). A missing
+  entry, or no password set at all, refuses the run before any agent starts,
+  naming each entry and `omar secret set NAME`. A value read from the vault
+  is shown as `[secret NAME]` in terminal captures, the run's logs and trace,
+  and everything Mission Control shows; a literal is not.
+
+  Each agent also gets its own backend's sign-in, with no `env` line: the
+  backend's API key when the vault holds one (`backends/<backend>`, set as
+  the backend's usual variable, e.g. `ANTHROPIC_API_KEY` for Claude), else
+  the CLI's own login as before. On the host OMAR removes the other backends'
+  key variables from an agent's environment unless a grant names one. In a
+  sandbox the backend's key goes through sbx's proxy as before, and the
+  agent's environment is the sandbox's own plus its grants.
+
+  On the host a grant controls only what OMAR injects into an agent. Agents
+  run as one Unix user, so one can still read another process's environment
+  or a CLI's login files; isolation holds only in the sandbox.
+
 ### 2.3 Effect contracts
 
 The expression after `->` declares the ports a reaction may set:
@@ -440,8 +541,9 @@ stalls is retried (reminded, then restarted) until it answers.
 
 See §2.5: a deadline is a duration like any other, and carries a unit.
 
-`within` follows the prompt or body, and a deadline handler may follow it, as
-in Lingua Franca:
+`within` follows the prompt or body, and a deadline handler always follows
+it, as in Lingua Franca, where the deadline is a reaction's last clause. On a
+task, `within` and `check` may come in either order:
 
 ```
 task reviewer(plan) -> verdict "Review $(plan)." within(10min) {=
@@ -464,16 +566,29 @@ handler decides what expiry means:
 A handler may write an enum port; its value is checked against the enum. It
 has no deadline of its own.
 
-Without a handler, what expiry does is read off the effect contract:
-
-- a contract that writing nothing already satisfies — `a?`, or no effects at
-  all — completes the tag with no writes. The ports it would have written are
-  absent, so whatever they feed does not fire.
-- a contract requiring an effect — `a`, `(a | b)` — has not been honoured.
-  There is no value to invent, so the run fails.
+The handler is required: `within(2h)` alone is a compile error. Expiry is a
+decision, and the program says what it is rather than leaving it to be read
+off the contract. A handler that writes nothing completes the tag only when
+the contract allows silence (`a?`, or no effects); otherwise the run fails.
 
 A body that expires is killed with nothing written, so its instance keeps the
 state it held before the invocation; its handler sees that state.
+
+A task may have `check {=bash … =}` after its prompt, before or after its
+`within`, each at most once: a bash script its completion must pass (§4.2),
+bounded by that deadline wherever it is written. A script
+must not be empty, and a code reaction has no completion to check, so it takes
+none. `check` stays an ordinary port name; only a block after it makes the
+clause.
+
+```
+task coder(job) -> impl "Implement the job."
+    check {=bash
+        npm ci
+        cargo test --quiet
+    =}
+    within(2h) {= panic!("coder took over 2h"); =}
+```
 
 ### 2.5 Durations
 
@@ -689,6 +804,34 @@ the invocation stays open, and the agent completes it once it has set or kept
 what it missed. A panel answering for a `web` agent completes through the same
 check.
 
+A task with a `check` has one more step. After the contract holds,
+`omar_complete` runs the script with `bash -euo pipefail -c`, so a failing line
+fails it, in the instance workspace the agent works in. A check runs with the
+worker's environment plus `OMAR_*` (`OMAR_WORKTREE`, `OMAR_TEMP`, `TMPDIR`,
+`OMAR_TASK_ID`, `OMAR_REACTION` and `OMAR_EFFECTS`, the path of a JSON file
+mapping each port written so far to its value; state is not a port). Stdin is
+empty. Exit 0 accepts the completion and releases the writes as above. Any
+other exit refuses it: `omar_complete` returns an error holding the script's
+stdout and stderr (the last 16 KiB), the invocation stays open, and the writes
+stay private and may be changed. The agent fixes the cause and calls
+`omar_complete` again, which runs the check again, in the same turn. While the
+check runs, `omar_set_port` is rejected, and the agent counts as having
+answered: it gets no reminder and is not restarted. The writes released are the
+ones the check judged.
+
+A check runs in the agent's workspace, not a copy: what it writes
+(`node_modules` from `npm ci`, build output) stays there whether it passes or
+refuses, is visible to later reactions, and is captured by workspace snapshots.
+
+The check is bounded by the task's deadline (§2.4), measured from where the
+task's own wait starts. One still running then is killed and refuses, saying
+the task expired, and the invocation expires like any other. The script's whole
+process group is killed however it ends. Each run's start, end, exit code,
+output and tag are recorded in the run's `checks.jsonl` and published on the
+diagram stream. The check refines when a completion is accepted and never what
+it releases to ports, so §8 is unchanged. An agent that answers without calling
+`omar_complete` (a direct backend) cannot have a check, and the VM rejects one.
+
 The topology runner owns invocation records in memory. Topology-scoped MCP
 processes send authenticated commands to the runner over a loopback connection.
 Each active invocation has a completion channel, so `omar_complete` wakes the
@@ -734,8 +877,8 @@ slow agent, and the runtime does not distinguish them:
   invocation carries;
 - it may write exactly its reaction's effects, because `omar_set_port` refuses
   anything else;
-- it is bound by `within` like any other reaction, and an expired deadline is
-  read off the contract as in §2.4.
+- it is bound by `within` like any other reaction, and an expired deadline
+  runs its handler as in §2.4.
 
 An operator's decision is therefore recorded dataflow rather than a side effect
 on the run: it flows through the same completion path as a model's, so a run
@@ -771,8 +914,8 @@ Executing a plan on a checkpoint:
 - an instance whose team, parent or arguments changed is replaced whole, with
   everything it contains: state from its initial values, a new empty
   workspace;
-- an agent whose backend or `per` lifetime changed is killed and spawned again,
-  so no conversation outlives the lifetime it was started under;
+- an agent whose backend, `per` lifetime or model changed is killed and spawned
+  again, so no conversation outlives the lifetime or model it was started under;
 - a removed port or timer drops its queued events (reported); a removed
   instance's workspace stays reachable from earlier checkpoints;
 - a new timer is armed from the last completed tag: `timer t(1s, …)` first
@@ -796,14 +939,14 @@ not accepted by the CLI.
 BEGIN_PLAN team
 
 DEFINE_TYPE name type [title] [description]
-DECLARE_INSTANCE name team parent
-SPAWN_AGENT name backend [lifetime]
+DECLARE_INSTANCE name team parent [setup]
+SPAWN_AGENT name backend [lifetime] [model] [env]
 DEFINE_PORT kind name type [delay]
 DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
 DECLARE_PARAM name type value
 CONNECT_PORTS source target [delay]
-INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
+INSTALL_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 
 COMMIT_PLAN
 ```
@@ -825,7 +968,7 @@ KILL_AGENT name
 REMOVE_INSTANCE name
 REMOVE_TYPE name
 
-UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler]
+UPDATE_REACTION id agent triggers effects contract prompt [body] [within] [deadline_handler] [check]
 ```
 
 Removals run in the reverse of declaration order. A changed declaration other
@@ -854,10 +997,14 @@ op, source, target, delay
 
 The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
-`{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation.
+`{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
+`model` when none is named. `env` lists what the agent's team grants it, in
+declaration order, each `{"name": N, "vault": ID}` or `{"name": N, "value": V}`,
+and is omitted when it has none.
 
-A program with a deadline handler is bytecode version 3, for the same reason
-as below: an older runtime would drop the handler and fail or skip a tag the
+A program with an `env` grant is bytecode version 4: an older runtime would
+start its agents without what the program grants them. Otherwise, a program
+with a deadline handler is bytecode version 3, for the same reason as below: an older runtime would drop the handler and fail or skip a tag the
 program said to handle. Otherwise, a program with an agent lifetime is
 bytecode version 2; every other program, and every plan that produces one,
 stays version 1, byte for byte. A version 1
@@ -869,13 +1016,19 @@ rejected for the same reason.
 Reaction fields are ordered:
 
 ```text
-op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler
+op, id, agent, triggers, effects, contract, prompt, body, within, deadline_handler, check
 ```
 
+`declare_instance` is `op, name, parent, team, setup`; `setup` is the team's
+bash script, dedented, and is omitted when it declares none.
 `body` is a code reaction's Rust and is omitted for a task; `agent` is empty
 for a code reaction. `within` is nanoseconds, and is omitted when the reaction
-declares no deadline. `deadline_handler` is the handler's Rust, omitted when
-there is none; a reaction with one also has a `within`.
+declares no deadline. `deadline_handler` is the handler's Rust; a reaction with one also has a
+`within`, and the compiler emits one with every `within`. Bytecode from before
+the handler was required may carry a `within` without one; the VM still runs
+it, reading expiry off the contract: one that writing nothing satisfies
+completes the tag with no writes, and one requiring an effect fails the run. `check` is the task's
+bash script, dedented, omitted when it has none.
 
 The VM verifies the complete plan before performing effects. Unknown
 instructions, invalid references, invalid types, or inconsistent contracts are
@@ -894,7 +1047,8 @@ verifyBytecode : Bytecode -> Except VerifyError VerifiedBytecode
 ```
 
 MCP calls, event persistence, scheduling, and process observation belong to the
-Rust runtime.
+Rust runtime, and so does running a team's `setup`: it precedes the first tag
+and reads and writes no port, so it is not part of the model §8 reasons about.
 
 Important verification targets are:
 
@@ -908,8 +1062,12 @@ Important verification targets are:
 
 A property is a Lean theorem about every run of a program. `Omar/Reactor.lean`
 states, as axioms, what every run satisfies: §4's tags and delays, triggers,
-timers and `shutdown`, and effect contracts, which the runtime enforces before
-an invocation completes. Prompts, agents' answers and code bodies are opaque: a
+timers and `shutdown`, effect contracts, which the runtime enforces before
+an invocation completes, and `env` grants: `e.injected a n = some s` only if
+the program grants `n` to agent `a` with value `s`, so "OMAR injects
+`stripe/api_key` only into `pay.coder`" is a property
+(`tests/verification/payments-properties.json`). It speaks of what OMAR
+injects, not of what an agent on the host can read (§2.2). Prompts, agents' answers and code bodies are opaque: a
 reaction may write anything its contract allows. Axioms that something *must*
 happen hold only at tags a run completes; a failure or an operator's stop cuts
 the tag it happens at. `valid_exists` proves the axioms consistent.

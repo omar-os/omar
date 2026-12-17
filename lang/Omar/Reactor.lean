@@ -126,6 +126,21 @@ structure Agent where
   owner : String
   deriving DecidableEq, Repr
 
+/-- Where a granted variable's value comes from: a vault entry, by name, or
+    a literal the program carries. -/
+inductive Source where
+  | vault (id : String)
+  | literal (value : String)
+  deriving DecidableEq, Repr
+
+/-- `env NAME(agent) = …`: OMAR sets `NAME` in `agent`'s environment when it
+    starts the agent's process. -/
+structure Grant where
+  agent : String
+  name : String
+  source : Source
+  deriving DecidableEq, Repr
+
 /-- A program as the runtime runs it: every name qualified by its instance,
     reactions in declaration order. -/
 structure Topology where
@@ -136,6 +151,8 @@ structure Topology where
   timers : List Timer
   connections : List Connection
   reactions : List Reaction
+  /-- Every `env` grant, one per agent it lists. -/
+  grants : List Grant := []
   deriving Repr
 
 /-- A value as JSON text. What it is never matters to a proof except where a
@@ -223,6 +240,11 @@ structure Execution where
   wrote : Tag → String → String → Option Value
   /-- When it started, relative to the other invocations at `g`. -/
   order : Tag → String → Nat
+  /-- What OMAR set variable `n` to, by a program's grant, in the environment
+      it started agent `a`'s process with: `injected a n`. A backend's own
+      sign-in, which each agent gets for its own backend only, is not a
+      grant and is not counted here. -/
+  injected : String → String → Option Source
   ending : Ending
 
 namespace Execution
@@ -304,6 +326,12 @@ structure Valid : Prop where
   /-- At a tag, a reaction that must precede another starts first. -/
   ordered : ∀ g, ∀ a ∈ T.reactions, ∀ b ∈ T.reactions, T.precedes a b →
     e.invoked g a.id → e.invoked g b.id → e.order g a.id < e.order g b.id
+  /-- OMAR injects a variable into an agent only if the program grants it to
+      that agent, with that value. On the host this is all a grant controls:
+      agents run as one Unix user and can read each other's environments and
+      the CLIs' login files. Only the sandbox isolates them. -/
+  injected_granted : ∀ a n s, e.injected a n = some s →
+    ∃ g ∈ T.grants, g.agent = a ∧ g.name = n ∧ g.source = s
 
 /-- The axioms are consistent: every topology has a run, the one cut short at
     its first tag before anything happens. So a property is never proved by
@@ -311,7 +339,7 @@ structure Valid : Prop where
 theorem valid_exists : ∃ e, Valid T e := by
   refine ⟨{ present := fun _ _ => none, invoked := fun _ _ => False,
             completed := fun _ _ => False, wrote := fun _ _ _ => none,
-            order := fun _ _ => 0, ending := .cut Tag.zero }, ?_⟩
+            order := fun _ _ => 0, injected := fun _ _ => none, ending := .cut Tag.zero }, ?_⟩
   exact
     { invoked_cause := fun _ _ h => h.elim
       invoked_of_trigger := fun g _ _ _ _ hc _ => by
@@ -324,7 +352,8 @@ theorem valid_exists : ∃ e, Valid T e := by
       present_cause := fun _ _ _ h => by simp at h
       wrote_lands := fun _ _ _ h => by simp at h
       connection_carries := fun _ _ _ h _ => by simp at h
-      ordered := fun _ _ _ _ _ _ h => h.elim }
+      ordered := fun _ _ _ _ _ _ h => h.elim
+      injected_granted := fun _ _ _ h => by simp at h }
 
 end Semantics
 
@@ -357,6 +386,11 @@ theorem present_from (hv : Valid T e) {h p v} (hp : e.present h p = some v) :
 theorem invoked_from (hv : Valid T e) {g id} (hi : e.invoked g id) :
     ∃ r ∈ T.reactions, r.id = id ∧ ∃ t ∈ r.triggers, triggered T e g t :=
   (hv.invoked_cause g id hi).2
+
+/-- What OMAR injects into an agent, the program granted it. -/
+theorem injected_from (hv : Valid T e) {a n s} (h : e.injected a n = some s) :
+    ∃ g ∈ T.grants, g.agent = a ∧ g.name = n ∧ g.source = s :=
+  hv.injected_granted a n s h
 
 /-- A completed reaction's writes honour its contract. -/
 theorem completed_honours (hv : Valid T e) {g} {r : Reaction} (hr : r ∈ T.reactions)

@@ -13,6 +13,8 @@ import {
   type RunRecord,
   type RunRequest,
 } from "./protocol.ts";
+import { attachmentName } from "./composer.ts";
+import { whileVisible } from "./while-visible.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -224,6 +226,33 @@ export async function sendChat(
 }
 
 /**
+ * Save an image for the assistant to read. A browser never reveals a picked
+ * file's real path, so the runtime keeps a copy and answers with its path.
+ */
+export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
+    method: "POST",
+    // Some desktop drags give no type; the runtime reads the bytes anyway.
+    headers: { "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  const { path } = (await response.json()) as { path: string };
+  return path;
+}
+
+/**
+ * Where the runtime serves an image attached to a message, given the path the
+ * message carries; null for a path it did not save.
+ */
+export function attachmentUrl(serveUrl: string, path: string): string | null {
+  const name = attachmentName(path);
+  return name ? `${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments/${name}` : null;
+}
+
+/**
  * Subscribe to the operator/EA conversation. The stream replays history on
  * connect, so a reload does not lose the thread.
  */
@@ -234,29 +263,32 @@ export function subscribeToChat(
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
 ): () => void {
-  const stream = new EventSource(
-    `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
-  );
-  stream.addEventListener("conversation", (raw) => {
-    onConversation?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+  // Every tab holds this stream; a hidden one gives its connection back.
+  return whileVisible(() => {
+    const stream = new EventSource(
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
     );
-  });
-  stream.addEventListener("chat_state", (raw) => {
-    onState?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
-    );
-  });
-  stream.onopen = () => onConnectionChange(true);
-  stream.onerror = () => onConnectionChange(false);
-  for (const kind of ["message", "design_proposed"]) {
-    stream.addEventListener(kind, (raw) => {
-      onMessage(
-        assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+    stream.addEventListener("conversation", (raw) => {
+      onConversation?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
       );
     });
-  }
-  return () => stream.close();
+    stream.addEventListener("chat_state", (raw) => {
+      onState?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+      );
+    });
+    stream.onopen = () => onConnectionChange(true);
+    stream.onerror = () => onConnectionChange(false);
+    for (const kind of ["message", "design_proposed"]) {
+      stream.addEventListener(kind, (raw) => {
+        onMessage(
+          assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+        );
+      });
+    }
+    return () => stream.close();
+  }, () => onConnectionChange(false));
 }
 
 /** A view port serves the same pages but refuses every write. */
@@ -463,6 +495,31 @@ export async function stopRun(
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/runs/${encodeURIComponent(runId)}/stop`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal,
+    },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return assertRunRecord(await response.json());
+}
+
+/**
+ * End a run now, without waiting for the tag in flight: for a run whose
+ * agents are stuck mid-tag. Escalates a pending stop or pause. That tag's
+ * writes are dropped; the run ends `hard_stopped`. Answers with the record,
+ * `stopping` until the runner has torn it down.
+ */
+export async function hardStopRun(
+  serveUrl: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunRecord> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/runs/${encodeURIComponent(runId)}/hard-stop`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },

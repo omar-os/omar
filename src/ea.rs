@@ -92,6 +92,27 @@ pub fn load_registry(base_dir: &Path) -> Vec<EaInfo> {
     }
 }
 
+/// Registered EAs minus those whose Mission Control chat is archived. They stay
+/// registered so Restore brings them back. Falls back to the full registry
+/// rather than leave the dashboard without an EA.
+pub fn load_visible_registry(base_dir: &Path) -> Vec<EaInfo> {
+    hide_archived(base_dir, load_registry(base_dir))
+}
+
+pub fn hide_archived(base_dir: &Path, eas: Vec<EaInfo>) -> Vec<EaInfo> {
+    let archived = crate::chat_history::History::archived_ea_ids(base_dir);
+    let shown: Vec<EaInfo> = eas
+        .iter()
+        .filter(|ea| !archived.contains(&ea.id))
+        .cloned()
+        .collect();
+    if shown.is_empty() {
+        eas
+    } else {
+        shown
+    }
+}
+
 /// Load the last active EA id persisted on disk.
 pub fn load_active_ea(base_dir: &Path) -> Option<EaId> {
     let path = active_ea_path(base_dir);

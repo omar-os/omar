@@ -1,0 +1,217 @@
+"use client";
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  describeBuild,
+  fetchUpgrade,
+  startUpgrade,
+  upgradeFinished,
+  upgradeProgress,
+  upgradeTarget,
+  UpgradeError,
+  type UpgradeChoice,
+  type UpgradeInfo,
+} from "./lib/upgrade-client";
+
+/**
+ * The upgrade this page follows, by id. It outlives the reload onto the new
+ * build, which then says how the upgrade ended.
+ */
+const WATCH_KEY = "omar.upgrade";
+const POLL_MS = 1500;
+
+function remembered(): string | null {
+  try {
+    return sessionStorage.getItem(WATCH_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function remember(id: string | null) {
+  try {
+    if (id) sessionStorage.setItem(WATCH_KEY, id);
+    else sessionStorage.removeItem(WATCH_KEY);
+  } catch {
+    // Without storage the page still follows the upgrade; only the note after reload is lost.
+  }
+}
+
+/**
+ * Settings' Upgrade OMAR (`open`, then `onClose`): `omar upgrade` to the
+ * latest release, a version or main. It stays mounted while closed, so it
+ * follows an upgrade through the daemon's restart and reloads the page onto
+ * the new build.
+ */
+export function UpgradeDialog({ url, open, onClose }: { url: string; open: boolean; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [info, setInfo] = useState<UpgradeInfo>();
+  const [choice, setChoice] = useState<UpgradeChoice>("latest");
+  const [version, setVersion] = useState("");
+  const [watching, setWatching] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+
+  function show() {
+    if (!dialog.current?.open) dialog.current?.showModal();
+  }
+
+  // On load: an upgrade this page started before reloading either goes on,
+  // or ended, and the page says how.
+  useEffect(() => {
+    const id = remembered();
+    // Nothing to follow: the daemon is asked only once the dialog opens.
+    if (!id) return;
+    let cancelled = false;
+    void fetchUpgrade(url)
+      .then((current) => {
+        if (cancelled) return;
+        setInfo(current);
+        if (current.status?.id !== id) return;
+        if (!upgradeFinished(current.status)) {
+          setWatching(id);
+        } else {
+          remember(null);
+          if (current.status?.stage === "done") {
+            setNote(`${current.status.message ?? "Upgraded"}. Now running ${describeBuild(current)}.`);
+          } else {
+            setError(current.status?.error ?? "The upgrade failed.");
+          }
+        }
+        show();
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Still restarting: keep following it.
+        setOffline(true);
+        setWatching(id);
+        show();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  useEffect(() => {
+    if (!open) return;
+    show();
+    void fetchUpgrade(url).then(setInfo, (e) => setError(e instanceof Error ? e.message : "Cannot reach the runtime"));
+  }, [open, url]);
+
+  const running = info?.status && !upgradeFinished(info.status) ? info.status : null;
+
+  // Follow the upgrade until it ends: through the restart, the daemon does
+  // not answer at all.
+  useEffect(() => {
+    if (!watching && !(open && running)) return;
+    const timer = window.setInterval(() => {
+      fetchUpgrade(url).then(
+        (current) => {
+          setOffline(false);
+          setInfo(current);
+          if (!watching || current.status?.id !== watching || !upgradeFinished(current.status)) return;
+          if (current.status?.stage === "done") {
+            // The new build serves a new page; the note waits for it.
+            window.location.reload();
+            return;
+          }
+          remember(null);
+          setWatching(null);
+          setError(current.status?.error ?? "The upgrade failed.");
+          show();
+        },
+        (e) => {
+          // A restarted daemon may want a new sign-in: the reload asks.
+          if (e instanceof UpgradeError && e.status === 401) window.location.reload();
+          else setOffline(true);
+        },
+      );
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [watching, open, running, url]);
+
+  async function start(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = upgradeTarget(choice, version);
+    if (!target) return;
+    setStarting(true);
+    setError("");
+    setNote("");
+    try {
+      const status = await startUpgrade(url, target);
+      remember(status.id);
+      setWatching(status.id);
+      setInfo((was) => (was ? { ...was, status } : was));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the upgrade");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const followed = running ?? (watching && info?.status?.id === watching ? info.status : null);
+  const progress = followed ? upgradeProgress(followed, offline) : null;
+  const target = upgradeTarget(choice, version);
+
+  return (
+    <dialog
+      className="memory-manager upgrade-dialog"
+      ref={dialog}
+      aria-label="Upgrade OMAR"
+      onClose={() => {
+        setNote("");
+        if (!watching) setError("");
+        onClose();
+      }}
+    >
+      <header>
+        <h2>Upgrade OMAR</h2>
+        <button type="button" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </header>
+      <p>Running {info ? describeBuild(info) : "…"}</p>
+      {followed && progress ? (
+        <div className="upgrade-progress" role="status">
+          <progress max={1} value={progress.fraction} aria-label="Upgrade progress" />
+          <span>
+            {progress.label}…{followed.to ? ` ${followed.to}` : ""}
+          </span>
+          <small>
+            Running workflows pause and resume on the new build. This page reconnects and reloads by itself.
+          </small>
+        </div>
+      ) : (
+        <form onSubmit={(event) => void start(event)}>
+          <fieldset disabled={starting || !info || Boolean(info.refusal)}>
+            <label>
+              <input type="radio" name="upgrade-target" checked={choice === "latest"} onChange={() => setChoice("latest")} />{" "}
+              Latest release
+            </label>
+            <label>
+              <input type="radio" name="upgrade-target" checked={choice === "version"} onChange={() => setChoice("version")} />{" "}
+              A release:{" "}
+              <input
+                aria-label="Release version"
+                placeholder="0.4.6"
+                value={version}
+                onFocus={() => setChoice("version")}
+                onChange={(e) => setVersion(e.target.value)}
+              />
+            </label>
+            <label>
+              <input type="radio" name="upgrade-target" checked={choice === "dev"} onChange={() => setChoice("dev")} />{" "}
+              <span title="Builds main with make install: needs git, cargo, Node and elan">Development build (main, from source)</span>
+            </label>
+            <button disabled={!target}>{starting ? "Starting…" : "Upgrade"}</button>
+          </fieldset>
+          {info?.refusal ? <p>{info.refusal}</p> : null}
+        </form>
+      )}
+      {note ? <p role="status">{note}</p> : null}
+      {error ? <p role="alert">{error}</p> : null}
+    </dialog>
+  );
+}

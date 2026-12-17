@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AgentTerminal } from "./agent-terminal";
 import {
   checkSignIn,
@@ -11,6 +11,22 @@ import {
   type BackendStatus,
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
+import {
+  backendKeyNote,
+  fetchSecrets,
+  hint,
+  removeBackendKey,
+  saveBackendKey,
+  type Secrets,
+} from "./lib/secrets-client";
+import { SetPasswordForm } from "./secrets-page";
+
+/** Multi-provider CLIs: one key would not say which provider's it is. */
+const NO_VAULT_KEY: Record<string, string> = {
+  pi: "API keys: sign in inside pi (/login), which picks the provider; each has its own key.",
+  opencode:
+    "API keys: sign in with opencode's own login, which picks the provider; each has its own key.",
+};
 
 /** While a sign-in is open, how often its backend is asked whether it took. */
 const POLL_MS = 3000;
@@ -93,6 +109,132 @@ export function BackendsPage({
   );
   // Backends whose test prompt failed, and the CLI's reason.
   const [rejected, setRejected] = useState<Record<string, string>>({});
+  // The vault, for backends whose API key it can hold; null until read, or
+  // from a runtime without one.
+  const [vault, setVault] = useState<Secrets | null>(null);
+  // The backend whose API key form is open, what is typed, and what happened.
+  const [keyFor, setKeyFor] = useState<string | null>(null);
+  const [key, setKey] = useState("");
+  const [keyNote, setKeyNote] = useState("");
+  // While a typed key's test prompt runs.
+  const [testingKey, setTestingKey] = useState(false);
+
+  const refreshVault = useCallback(async () => {
+    try {
+      setVault(await fetchSecrets(serveUrl));
+    } catch {
+      setVault(null);
+    }
+  }, [serveUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchSecrets(serveUrl)
+      .then((next) => {
+        if (!cancelled) setVault(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [serveUrl]);
+
+  async function storeKey(event: FormEvent, backend: string) {
+    event.preventDefault();
+    setError("");
+    const label = backendLabel(backend);
+    setTestingKey(true);
+    setKeyNote(`Checking ${label} with a test prompt and this key…`);
+    try {
+      const saved = await saveBackendKey(serveUrl, backend, key);
+      setKey("");
+      setKeyFor(null);
+      setKeyNote(backendKeyNote(label, saved));
+    } catch (cause) {
+      // Not saved: the form stays open with the key, to fix a typo.
+      setKeyNote("");
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setTestingKey(false);
+    }
+    await refreshVault();
+  }
+
+  async function dropKey(backend: string) {
+    setError("");
+    try {
+      await removeBackendKey(serveUrl, backend);
+      setKeyNote(`Removed ${backendLabel(backend)}'s API key from the vault.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+    await refreshVault();
+  }
+
+  /** The API key line under a backend: stored, a form, or the reason there is none. */
+  function apiKey(backend: string) {
+    if (NO_VAULT_KEY[backend]) {
+      return <small className="backend-key">{NO_VAULT_KEY[backend]}</small>;
+    }
+    const slot = vault?.backends.find((entry) => entry.backend === backend);
+    if (!vault || !slot) return null;
+    const stored = vault.secrets.find((secret) => secret.name === `backends/${backend}`);
+    const label = backendLabel(backend);
+    if (keyFor === backend) {
+      if (!vault.password) {
+        return (
+          <span className="backend-key">
+            <SetPasswordForm
+              serveUrl={serveUrl}
+              onSet={(message) => {
+                setKeyNote(message);
+                void refreshVault();
+              }}
+            />
+          </span>
+        );
+      }
+      return (
+        <form className="backend-key" onSubmit={(event) => void storeKey(event, backend)}>
+          <input
+            type="password"
+            aria-label={`${label} API key`}
+            placeholder={slot.var}
+            autoComplete="off"
+            autoFocus
+            value={key}
+            onChange={(event) => setKey(event.target.value)}
+          />
+          <button type="submit" disabled={!key || testingKey}>
+            {testingKey ? "Testing…" : "Save"}
+          </button>
+          <button type="button" className="secondary-button" onClick={() => { setKeyFor(null); setKey(""); }}>
+            Cancel
+          </button>
+        </form>
+      );
+    }
+    return (
+      <small className="backend-key">
+        {stored ? (
+          <>
+            API key in the vault {hint(stored)}: workflow agents get it as {slot.var}, in place of the sign-in{" · "}
+            <button type="button" className="link-button" aria-label={`Replace ${label}'s API key`} onClick={() => setKeyFor(backend)}>
+              Replace
+            </button>
+            {" · "}
+            <button type="button" className="link-button" aria-label={`Remove ${label}'s API key`} onClick={() => void dropKey(backend)}>
+              Remove
+            </button>
+          </>
+        ) : (
+          <button type="button" className="link-button" aria-label={`Use an API key for ${label}`} onClick={() => setKeyFor(backend)}>
+            Use an API key instead
+          </button>
+        )}
+      </small>
+    );
+  }
 
   const refresh = useCallback(async () => {
     try {
@@ -227,6 +369,11 @@ export function BackendsPage({
             {error}
           </p>
         ) : null}
+        {keyNote ? (
+          <p className="secrets-notice" role="status">
+            {keyNote}
+          </p>
+        ) : null}
         <ul>
           {(statuses ?? []).map((status) => {
             const sandbox = describeSandbox(status);
@@ -255,6 +402,7 @@ export function BackendsPage({
                       ) : null}
                     </small>
                   ) : null}
+                  {apiKey(status.name)}
                 </span>
                 <span className="backend-actions">
                   {confirming === status.name ? (

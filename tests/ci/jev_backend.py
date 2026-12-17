@@ -71,12 +71,12 @@ class JevBackendTests(unittest.TestCase):
                 program = PROGRAM
                 prompt = '"Choose continue, stop, or defer."'
                 if mode in ("timeout", "blocked_input"):
-                    program = program.replace(prompt, prompt + ' within(750ms)')
+                    program = program.replace(prompt, prompt + ' within(750ms) {= panic!("the reviewer did not answer within 750ms"); =}')
                 if mode == "deadline_handler":
                     program = program.replace(prompt, prompt + ' within(750ms) {= eprintln!("Jev was late"); '
                                               'out = Some("defer".to_string()); evidence = Some("late".to_string()); =}')
                 if mode in ("slow_within", "connect_timeout"):
-                    program = program.replace(prompt, prompt + ' within(40s)')
+                    program = program.replace(prompt, prompt + ' within(40s) {= panic!("the reviewer did not answer within 40s"); =}')
                 (temp / "workflow.omar").write_text(program)
                 response = {"model":"jev-fixture-selected", "answers":{"decision":{"type":"choice",
                     "choice":"not_in_schema" if mode == "invalid" else "continue", "confidence":.97,
@@ -131,7 +131,7 @@ class JevBackendTests(unittest.TestCase):
                     with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
                 if kind == "deadline":
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("'review.reviewer' did not answer within 750ms", combined)
+                    self.assertIn("the reviewer did not answer within 750ms", combined)
                     self.assertNotIn("Jev deferred", combined)
                     self.assertNotIn("Output followup.note", result.stdout)
                     continue

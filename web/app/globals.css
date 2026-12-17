@@ -1814,13 +1814,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   overflow: visible;
 }
 
-/* A home-screen composer is a prompt, not a document editor: full width and
-   five lines tall invites an essay. Claude.ai holds its opening box to roughly
-   500px wide; keep that width with room for two lines at the chat font size.
-   Only the opening screen is affected — inside a conversation the box still
-   spans the thread. */
+/* A home-screen composer is a prompt, not a document editor: five lines tall
+   invites an essay, so it opens two lines tall. It keeps the width of the
+   conversation's composer, so sending the first message does not resize it. */
 .builder-panel.opening .prompt-box {
-  width: min(100% - 32px, 500px);
+  width: min(100% - 32px, 720px);
   margin: 18px auto 0;
 }
 
@@ -1941,11 +1939,48 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   white-space: pre-wrap;
 }
 
-.composer-quote blockquote {
+.composer-quote > div {
   flex: 1;
   min-width: 0;
+}
+
+.composer-quote blockquote {
   max-height: 6em;
   overflow: auto;
+}
+
+.composer-quote p {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 0.9375rem;
+  white-space: pre-wrap;
+}
+
+/* The comment on a quote, typed where the quote is in the thread. */
+.quote-comment {
+  position: fixed;
+  z-index: 40;
+  transform: translate(-50%, calc(-100% - 8px));
+  width: min(320px, calc(100vw - 32px));
+  padding: 6px;
+  border: 1px solid rgba(140, 99, 242, 0.75);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+.quote-comment input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9375rem;
+}
+
+::highlight(quote-pending) {
+  background-color: var(--purple-soft);
 }
 
 .composer-quote button {
@@ -1962,6 +1997,121 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 .message-quote {
   margin: 4px 0 2px;
+}
+
+/* Sent while the assistant was still replying: waits behind that turn. */
+.message-queued {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--purple-soft);
+  color: var(--text-3);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+/* Files dragged over the conversation land here. */
+.prompt-box.dropping {
+  outline: 2px dashed rgba(140, 99, 242, 0.9);
+  outline-offset: 4px;
+  background: var(--purple-soft);
+}
+
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.message-images img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 10px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.composer-attachments li {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.composer-attachments li.uploading img {
+  opacity: 0.4;
+}
+
+.composer-attachments img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.composer-attachments button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 0.75rem;
+  line-height: 18px;
+}
+
+.attach-button {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.attach-button:hover:not([aria-disabled="true"]),
+.attach-button:focus-within {
+  border-color: var(--purple);
+  background: var(--purple-soft);
+  color: var(--accent-text);
+}
+
+.attach-button[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Hidden but focusable, so the picker is reachable from the keyboard. */
+.attach-button input {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  /* Mobile browsers may size a file input past 1px; positioned, it would
+     then sit over the send button and take its taps. The label opens it. */
+  pointer-events: none;
 }
 
 /* The team panel is a backdrop. Left hit-testable it swallows clicks aimed at
@@ -2845,6 +2995,121 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 1rem;
 }
 
+/* The vault's named secrets, on the Backends page's frame. */
+.secrets-panel {
+  width: min(640px, 100%);
+}
+
+.secrets-host-notice {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 0.9rem;
+}
+
+.secrets-notice {
+  margin-bottom: 12px;
+  color: var(--text);
+}
+
+.secrets-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.secrets-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.secrets-form input,
+.secret-inline input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.secrets-form > button {
+  align-self: flex-start;
+  border-color: transparent;
+  background: var(--purple);
+  color: white;
+}
+
+.secrets-add {
+  flex-direction: row;
+}
+
+.secrets-add input {
+  flex: 1;
+  min-width: 0;
+}
+
+.secrets-heading {
+  margin: 14px 0 4px;
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.secret-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.secret-name {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.secret-hint {
+  font-family: var(--font-mono, monospace);
+}
+
+.secret-inline {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.secret-confirm {
+  margin-top: 4px;
+  color: #e0777f;
+  font-size: 0.9rem;
+}
+
+.backends-panel li button.danger-button {
+  background: #b4424c;
+}
+
+.backend-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.backend-key input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
 /* Saved conversations share the runtime's scope, including across reloads. */
 .history-button {
   display: inline-flex;
@@ -2979,7 +3244,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border: 0;
 }
 .builder-panel { position: relative; }
-.composer-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.composer-tools { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; min-width: 0; }
 .prompt-box > div { gap: 8px; align-items: flex-end; }
 .composer-actions { flex-shrink: 0; }
 .chat-mobile-controls { position: absolute; top: 12px; left: 12px; z-index: 5; }
@@ -3168,6 +3433,12 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .memory-manager label > :is(input:not([type=checkbox]),textarea,select) { display: block; width: 100%; }
 .memory-manager :is(input,textarea,select,button) { padding: .35rem .55rem; border: 1px solid currentColor; border-radius: .3rem; }
 .memory-manager button { width: fit-content; margin-right: .25rem; }
+.upgrade-dialog label { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.upgrade-dialog label > input:not([type=radio]) { display: inline-block; width: 8rem; }
+.upgrade-dialog label > input[type=radio] { display: inline-block; width: auto; margin: 0; }
+.upgrade-progress { display: grid; gap: .45rem; margin-block: .75rem; }
+.upgrade-progress progress { width: 100%; height: .6rem; accent-color: var(--accent-text, Highlight); }
+.upgrade-progress small { opacity: .75; }
 
 .workflow-save { font-size: .75rem; color: var(--muted); padding: 6px 12px; overflow-wrap: anywhere; }
 .workflow-save button { margin-left: 8px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
@@ -3371,4 +3642,72 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   margin-left: 4px;
   color: var(--text-3);
   font-size: 0.6875rem;
+}
+
+/* The login screen, once root has a password (`omar passwd`). */
+.gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--ink);
+  color: var(--text-2);
+}
+
+.gate-card {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 24px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.gate-card h1 {
+  font-size: 1.35rem;
+  color: var(--text);
+}
+
+.gate-form {
+  display: grid;
+  gap: 12px;
+}
+
+.gate-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-2);
+}
+
+.gate-form input {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.gate-form button[type="submit"] {
+  height: 34px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--purple);
+  color: white;
+  font: inherit;
+}
+
+.gate-form button:disabled {
+  opacity: 0.5;
+}
+
+.gate-note {
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.gate-error {
+  color: var(--danger);
 }

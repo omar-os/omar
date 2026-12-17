@@ -36,6 +36,12 @@ const PROPERTY_VERDICTS = JSON.parse(
 /** Marker a test can put in a program to exercise the compile-failure path. */
 const INVALID_MARKER = "!!invalid!!";
 
+/**
+ * Marker a test can put in a message to fail its delivery. As serve does, the
+ * message is still recorded, and the chat is no busier than before it.
+ */
+const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+
 /** What the stand-in EA proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
   new URL("./fixtures/review-flow.omar", import.meta.url),
@@ -58,6 +64,10 @@ export async function startFakeServe({
   webFailure = /** @type {string | null} */ (null),
   /** Also serve a view-only port over the same state, as `omar serve` can. */
   viewPort = /** @type {number | null} */ (null),
+  /** Extra reaction events a second, as a busy real run streams them. */
+  eventFlood = 0,
+  /** Hold each relayed diagram snapshot this long, as a flooded serve does. */
+  diagramDelayMs = 0,
 } = {}) {
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
@@ -66,6 +76,8 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** Images attached to messages, by the name the runtime serves them under. */
+  const attachments = new Map();
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -86,7 +98,9 @@ export async function startFakeServe({
     if (request.method === "GET" && relay) {
       const entry = runs.get(decodeURIComponent(relay[1]));
       if (!entry) return json(response, 404, { error: "unknown run" });
-      return relay[2] === "/v1/diagram" ? json(response, 200, entry.snapshot) : subscribe(response, entry);
+      if (relay[2] === "/v1/events") return subscribe(response, entry);
+      if (diagramDelayMs) await new Promise((resolve) => setTimeout(resolve, diagramDelayMs));
+      return json(response, 200, entry.snapshot);
     }
     if (request.method === "POST" && url.pathname === "/v1/programs/check") {
       return readBody(request).then((body) => checkProgram(body, response));
@@ -239,6 +253,27 @@ export async function startFakeServe({
     if (
       request.method === "POST" &&
       url.pathname.startsWith("/v1/runs/") &&
+      url.pathname.endsWith("/hard-stop")
+    ) {
+      const id = url.pathname.slice("/v1/runs/".length, -"/hard-stop".length);
+      const entry = chat.runs.get(id);
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      if (!["starting", "running", "stopping", "pausing"].includes(entry.record.status)) {
+        return json(response, 200, entry.record);
+      }
+      // As on the daemon: answered `stopping`, then ended without waiting for
+      // the tag in flight.
+      entry.record.status = "stopping";
+      setTimeout(() => {
+        entry.record.status = "hard_stopped";
+        entry.record.finished_at = Math.floor(Date.now() / 1000);
+        publish(entry, "run_hard_stopped", { outputs: {} });
+      }, 100);
+      return json(response, 202, entry.record);
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname.startsWith("/v1/runs/") &&
       url.pathname.endsWith("/stop")
     ) {
       const id = url.pathname.slice("/v1/runs/".length, -"/stop".length);
@@ -352,6 +387,27 @@ export async function startFakeServe({
       if (request.method === "GET" && action === "") return json(response, 200, { workspace: owner.workspaces[0], snapshots: [] });
       if (action === "browse") return json(response, 200, { entries: [{ name: "notes.txt", kind: "file", size: 12 }], truncated: false });
       return json(response, 404, { error: "unsupported in the fake" });
+    }
+    // The trace explorer's reads: every reaction fires once, a tag apart.
+    if (request.method === "GET" && url.pathname === "/v1/traces") {
+      return json(response, 200, { runs: [...chat.runs.values()].map((entry) => entry.record) });
+    }
+    const trace = /^\/v1\/runs\/([^/]+)\/trace\/(\d+)$/.exec(url.pathname);
+    if (request.method === "GET" && trace) {
+      const entry = chat.runs.get(decodeURIComponent(trace[1]));
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      const rows = golden.reactions.flatMap((reaction, index) => {
+        const tag = { timestamp: index * 1_000_000_000, microstep: 0 };
+        const payload = { reaction: `reaction::${reaction.name}`, invocation_id: String(index + 1) };
+        return ["reaction_started", "reaction_completed"].map((kind, step) => ({
+          segment: "s0", elapsed_us: index * 1000 + step,
+          event: { sequence: index * 2 + step, kind, tag, payload: step ? { ...payload, writes: {} } : { ...payload, title: reaction.title ?? reaction.name, backend: "Code", inputs: {} } },
+        }));
+      });
+      return json(response, 200, { rows: Number(trace[2]) ? [] : rows, cursor: 1, more: false, truncated: false });
+    }
+    if (request.method === "GET" && /^\/v1\/runs\/[^/]+\/trace\/invocations\//.test(url.pathname)) {
+      return json(response, 404, { error: "no evidence recorded" });
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/runs/") && url.pathname.endsWith("/snapshot")) {
       // The picture a paused run left behind, as serve keeps it.
@@ -481,13 +537,15 @@ export async function startFakeServe({
       if (request.method === "GET") return json(response, 200, chat.workspace);
       if (request.method === "POST") {
         const update = JSON.parse(await readBody(request));
-        const edits = update.draft != null || update.clear_draft === true;
+        const edits = update.draft != null || update.clear_draft === true || update.discard_proposal != null;
         if (edits && update.revision !== chat.workspace.revision) return json(response, 409, { error: "This workflow changed in another tab. Reload before saving; your local edits have been kept." });
         const sequence = chat.messages.filter(message => message.design).at(-1)?.sequence ?? 0;
         if (update.draft && update.draft.proposal_sequence !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before saving your edits." });
+        if (update.discard_proposal != null && update.discard_proposal !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before discarding." });
         if (update.name != null) chat.workspace.name = update.name.trim();
         if (update.draft != null) chat.workspace.draft = update.draft;
         if (update.clear_draft) chat.workspace.draft = null;
+        if (update.discard_proposal != null) { chat.workspace.draft = null; chat.workspace.discarded_proposal = update.discard_proposal; }
         if (edits) chat.workspace.revision++;
         chat.updated_at = Date.now();
         return json(response, 200, chat.workspace);
@@ -533,6 +591,27 @@ export async function startFakeServe({
     }
     if (request.method === "POST" && url.pathname === "/v1/chat") {
       return readBody(request).then((body) => converse(body, response, chat));
+    }
+    // The real daemon saves the image under the chat's state directory and
+    // answers with that path; the fake only needs to answer the same way.
+    if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      // Judged by content, as the runtime does; the fixtures attach PNGs.
+      if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
+        return json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" });
+      }
+      const name = `${randomUUID()}.png`;
+      attachments.set(name, bytes);
+      return json(response, 201, { path: `/omar/state/attachments/${name}` });
+    }
+    const attached = /^\/v1\/chat\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && attached) {
+      const bytes = attachments.get(attached[1]);
+      if (!bytes) return json(response, 404, { error: "not found" });
+      response.writeHead(200, { "content-type": "image/png", "content-length": bytes.length, "x-content-type-options": "nosniff" });
+      return response.end(bytes);
     }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);
@@ -676,12 +755,18 @@ export async function startFakeServe({
   let activeChat = newChat();
   const chats = new Map([[activeChat.id, activeChat]]);
   function chatSummary(value = activeChat) {
-    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, run: value.run ?? null };
+    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
   }
   function historyListing() { return { active_id: activeChat.id, conversations: [...chats.values()].filter(chat => !chat.removed).map(chatSummary).sort((a, b) => b.updated_at - a.updated_at), removed_ids: [...chats.values()].filter(chat => chat.removed).map(chat => chat.id) }; }
   const agentToken = randomUUID();
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false) {
+  // As the daemon derives it: the last word that ends a turn is an unanswered question.
+  function awaitingInput(chat) {
+    const last = chat.messages.findLast((message) => !message.progress && !message.runtime);
+    return last?.role === "assistant" && last.question === true;
+  }
+
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -689,6 +774,7 @@ export async function startFakeServe({
       text,
       progress,
       ...(runtime ? { runtime: true } : {}),
+      ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
     };
@@ -748,8 +834,13 @@ export async function startFakeServe({
       });
     }
     if (request.conversation_id && request.conversation_id !== chat.id) return json(response, 409, { error: "The active chat changed." });
-    const publish = (role, text, design, progress = false) => publishChat(role, text, design, progress, [], chat);
+    const publish = (role, text, design, progress = false, question = false) => publishChat(role, text, design, progress, [], chat, false, question);
+    const wasBusy = chat.busy;
     const operator = publishChat("operator", request.text, null, false, selection, chat);
+    if (request.text.includes(UNDELIVERABLE_MARKER)) {
+      chat.busy = wasBusy;
+      return json(response, 502, { error: "the assistant is not running" });
+    }
     json(response, 202, operator);
 
     const asked = chat.messages.some(
@@ -778,6 +869,9 @@ export async function startFakeServe({
         publish(
           "assistant",
           "Which agent should own the final write, the planner or the reviewer?",
+          null,
+          false,
+          true,
         );
         return;
       }
@@ -1076,6 +1170,20 @@ export async function startFakeServe({
   /** Walk the captured topology the way a real run would. */
   async function driveRun(entry) {
     const wait = () => new Promise((resolve) => setTimeout(resolve, stepMs));
+    if (eventFlood) {
+      // Noise on the first reaction, ten batches a second, from the first
+      // subscriber until the run ends: however slowly the walk itself goes.
+      const [noisy] = entry.snapshot.reactions;
+      let started = false;
+      entry.flood = setInterval(() => {
+        if (["completed", "stopped", "failed"].includes(entry.record.status)) return clearInterval(entry.flood);
+        if (entry.record.status !== "running") return;
+        for (let i = 0; i < eventFlood / 10; i += 1) {
+          started = !started;
+          publish(entry, started ? "reaction_started" : "reaction_completed", { reaction: noisy.id }, entry.snapshot.current_tag ?? null);
+        }
+      }, 100);
+    }
     await wait();
     publish(entry, "run_started", {});
     // A sandboxed run's teams each come up in a sandbox named the way the
@@ -1087,7 +1195,6 @@ export async function startFakeServe({
       }
     }
     startClock(entry);
-
     // A pause lands at a tag boundary: nothing in flight, a checkpoint
     // announced, and the walk parked until a resume sets the run going.
     const boundary = async () => {
@@ -1182,6 +1289,7 @@ export async function startFakeServe({
       for (const client of terminals.clients) client.terminate();
       terminals.close();
       for (const entry of runs.values()) {
+        clearInterval(entry.flood);
         for (const subscriber of entry.subscribers) subscriber.end();
         entry.diagramServer.closeAllConnections();
         await new Promise((resolve) => entry.diagramServer.close(resolve));

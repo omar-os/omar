@@ -28,7 +28,7 @@ pub struct Config {
 pub struct DiscordServer {
     pub guild_id: String,
     pub channels: Vec<String>,
-    /// Required in restricted mode when nonempty; otherwise allowedUsers applies.
+    /// Grants access across text channels; required in restricted mode when nonempty.
     #[serde(default)]
     pub allowed_roles: Vec<String>,
     /// Admit human server members in approved channels; never grants DM access.
@@ -36,6 +36,11 @@ pub struct DiscordServer {
     pub allow_all_members: bool,
 }
 impl DiscordServer {
+    pub fn allows_channel(&self, parent: &str, roles: &[String]) -> bool {
+        self.channels.iter().any(|channel| channel == parent)
+            || self.allowed_roles.iter().any(|role| roles.contains(role))
+    }
+
     pub fn allows_member(&self, users: &[String], sender: &str, roles: &[String]) -> bool {
         if self.allow_all_members {
             true

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{connection, Connection, Login};
-use super::{delivery_failed, NotReady, PaneSetup, Target, WRITE_TIMEOUT};
+use super::{delivery_failed, NotReady, PaneSetup, Target, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use super::{detect, detect_token, Backend, Kind, Launch};
 use crate::manager::{
     actor_file, backend_native_disallowed_tools_csv, materialize_mcp_context_file, mcp_ea_dir,
@@ -34,7 +34,7 @@ impl Backend for Claude {
             return None;
         };
         let keys = (|| -> Option<&'static [&'static str]> {
-            if !screen.contains("Enter to confirm") {
+            if !screen.to_ascii_lowercase().contains("enter to confirm") {
                 return None;
             }
             let lines: Vec<_> = screen.lines().map(str::trim).collect();
@@ -151,6 +151,13 @@ impl Backend for Claude {
     /// with it off.
     fn fresh_conversation(&self) -> bool {
         true
+    }
+    /// `--model`, which takes a full name or an alias.
+    fn model_flag(&self, model: &str) -> Option<String> {
+        Some(format!(
+            "--model {}",
+            crate::manager::shell_single_quote(model)
+        ))
     }
     fn launch_command(&self, launch: &Launch<'_>) -> String {
         let base_command = with_coordination_hooks(launch.base_command, launch.context);
@@ -426,6 +433,9 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 "type": "stdio",
                 "command": server_exe,
                 "args": ["mcp-server", "--context-file", context_file],
+                // Per-server tool-call timeout in ms; overrides
+                // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
+                "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
             }
         }
     });
@@ -696,8 +706,16 @@ mod tests {
             // Prose naming the option is not the option.
             ("Pick Yes, I trust this folder to go on\n❯ No, exit", vec![]),
         ] {
-            let screen = format!("Accessing workspace:\n/tmp/team/worktree\n{options}\nEnter to confirm · Esc to cancel");
-            assert_eq!(super::Claude.startup_gate(&screen).unwrap().keys, expected);
+            for hint in ["Enter to confirm", "enter to confirm", "ENTER TO CONFIRM"] {
+                let screen = format!(
+                    "Accessing workspace:\n/tmp/team/worktree\n{options}\n{hint} · Esc to cancel"
+                );
+                assert_eq!(
+                    super::Claude.startup_gate(&screen).unwrap().keys,
+                    expected,
+                    "{hint}"
+                );
+            }
         }
         let partial = super::Claude
             .startup_gate("Accessing workspace:\nClaude Code\n❯")
@@ -721,13 +739,15 @@ mod tests {
             ("  No, exit\n❯ Yes, I accept", vec!["Enter"]),
             ("  No, exit\n  Yes, I accept", vec![]),
         ] {
-            let screen = format!(
-                "WARNING: Claude Code running in Bypass Permissions mode\n{options}\nEnter to confirm · Esc to cancel"
-            );
-            let gate = super::Claude.startup_gate(&screen).unwrap();
-            assert_eq!(gate.id, "bypass-permissions");
-            assert_eq!(gate.keys, expected);
-            assert_eq!(gate.confirms, expected == ["Enter"]);
+            for hint in ["Enter to confirm", "enter to confirm", "ENTER TO CONFIRM"] {
+                let screen = format!(
+                    "WARNING: Claude Code running in Bypass Permissions mode\n{options}\n{hint} · Esc to cancel"
+                );
+                let gate = super::Claude.startup_gate(&screen).unwrap();
+                assert_eq!(gate.id, "bypass-permissions");
+                assert_eq!(gate.keys, expected, "{hint}");
+                assert_eq!(gate.confirms, expected == ["Enter"]);
+            }
         }
         // Its own words on screen are not a dialog without the confirm hint.
         let partial = super::Claude
@@ -741,6 +761,18 @@ mod tests {
     use crate::manager::TopologyMcpContext;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
+
+    /// omar_complete waits on a task's check; Claude's per-server timeout
+    /// (ms) must outlast it, whatever MCP_TOOL_TIMEOUT the operator set.
+    #[test]
+    fn the_omar_server_outwaits_a_long_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::manager::tests::test_mcp_context(dir.path());
+        let path = materialize_claude_mcp_config(&context).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["omar"]["timeout"], 86_400_000);
+    }
 
     #[test]
     fn only_the_ea_runs_workflows_and_routes_agents_to_a_held_omar_server() {

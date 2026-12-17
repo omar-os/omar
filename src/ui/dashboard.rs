@@ -1639,7 +1639,6 @@ fn render_settings_popup(frame: &mut Frame, app: &App) {
             continue;
         };
         let selected = i == app.settings_selected;
-        let editing = selected && app.settings_edit_buffer.is_some();
         let prefix = if selected { "▸ " } else { "  " };
         let prefix_span = Span::styled(
             prefix,
@@ -1670,42 +1669,11 @@ fn render_settings_popup(frame: &mut Frame, app: &App) {
                     Span::styled(format!(" {}", label), label_style),
                 ]));
             }
-            config::SettingItem::Text { label, value } => {
-                let display: String = if editing {
-                    let buf = app.settings_edit_buffer.as_deref().unwrap_or("");
-                    format!("[{}_]", buf)
-                } else if value.is_empty() {
-                    "[unset]".to_string()
-                } else {
-                    format!("[{}]", value)
-                };
-                let value_color = if editing {
-                    Color::Yellow
-                } else if value.is_empty() {
-                    COLOR_INACTIVE
-                } else {
-                    Color::Green
-                };
-                lines.push(Line::from(vec![
-                    prefix_span,
-                    Span::styled(
-                        display,
-                        Style::default()
-                            .fg(value_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {}", label), label_style),
-                ]));
-            }
         }
     }
 
     lines.push(Line::from(""));
-    let hint = if app.settings_edit_buffer.is_some() {
-        "Type to edit  Enter:Save  Esc:Cancel"
-    } else {
-        "↑↓:Select  Enter:Toggle/Edit  Esc:Close"
-    };
+    let hint = "↑↓:Select  Enter:Toggle/Edit  Esc:Close";
     lines.push(Line::from(Span::styled(
         hint,
         Style::default().fg(COLOR_INACTIVE),

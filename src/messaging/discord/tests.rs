@@ -1185,7 +1185,10 @@ async fn server_events_take_turns_in_dispatch_order_even_when_routing_is_slower(
 #[tokio::test]
 async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    for kind in [0, 2, 3] {
+    for (kind, parent, all_members) in [("456", false), ("000", false), ("000", true)]
+        .into_iter()
+        .flat_map(|(parent, all_members)| [0, 2, 3].map(|kind| (kind, parent, all_members)))
+    {
         for (status, member, allowed) in [
             ("200 OK", json!({"user":{"id":"123"},"roles":["777"]}), true),
             // The event still has the role, but it was removed before its turn.
@@ -1205,7 +1208,7 @@ async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons(
                     (
                         "/channels/789",
                         "200 OK",
-                        json!({"id":"789","guild_id":"111","parent_id":"456","type":11}),
+                        json!({"id":"789","guild_id":"111","parent_id":parent,"type":11}),
                     ),
                     ("/guilds/111/members/123", status, member),
                 ] {
@@ -1229,6 +1232,7 @@ async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons(
             // Even an ID-approved DM user must retain the required server role.
             assert!(router.users.contains(&"123".into()));
             router.config.allowed_roles = vec!["777".into()];
+            router.config.allow_all_members = all_members;
             let mut e = match kind {
                 0 => event("<@999> hello"),
                 2 => slash_event("list"),
@@ -1242,7 +1246,9 @@ async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons(
             let result = router.route(&e, kind != 0).await;
             if allowed {
                 let m = result.unwrap().unwrap();
-                assert_eq!(m.server_context.unwrap().roles, vec!["777"]);
+                let context = m.server_context.unwrap();
+                assert_eq!(context.roles, vec!["777"]);
+                assert_eq!(context.parent_id, parent);
             } else if status == "200 OK" {
                 assert!(result.unwrap().is_none());
             } else {
@@ -1254,7 +1260,7 @@ async fn role_membership_is_checked_at_execution_for_mentions_slash_and_buttons(
 }
 
 #[tokio::test]
-async fn a_role_does_not_bypass_channel_permissions_or_require_an_extra_lookup_for_id_grants() {
+async fn missing_role_hint_cannot_bypass_channels_and_id_grants_need_no_lookup() {
     let (api, http) = fixture_http(
         "200 OK",
         json!({"id":"789","guild_id":"111","parent_id":"000","type":11}),
@@ -1262,11 +1268,12 @@ async fn a_role_does_not_bypass_channel_permissions_or_require_an_extra_lookup_f
     .await;
     let mut router = server_router(api);
     router.users.clear();
+    router.config.allow_all_members = true;
     router.config.allowed_roles = vec!["777".into()];
     let mut e = event("<@999> hello");
     e["guild_id"] = json!("111");
     e["channel_id"] = json!("789");
-    e["member"] = json!({"roles":["777"]});
+    e["member"] = json!({"roles":[]});
     assert!(router.route(&e, false).await.unwrap().is_none());
     http.await.unwrap();
     // Existing ID grants still work when no roles are supplied (legacy setup).

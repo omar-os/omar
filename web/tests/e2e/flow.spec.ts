@@ -33,6 +33,10 @@ async function draftUntilProposed(page: import("@playwright/test").Page) {
   await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
+  // Phone width: the proposal opens in its own pane.
+  await expect(page.locator('[aria-label="Deploy design"]')).toBeAttached();
+  const panes = page.getByRole("navigation", { name: "Panes" });
+  if (await panes.isVisible()) await panes.getByRole("button", { name: /^Workflow/ }).click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
 }
 
@@ -373,23 +377,51 @@ test("a delayed connection is solid, with its delay in a break in the line", asy
   expect(connections).toBe(4);
 });
 
-test("Enter sends, modified Enter writes a new line", async ({ page }) => {
+test("Enter writes a new line, Shift+Enter sends", async ({ page }) => {
   await useFakeServe(page);
   const composer = page.getByLabel("Describe a workflow");
+  await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Shift+Enter to send, Enter for a new line");
+  await expect(composer).toHaveAttribute("title", "Enter for a new line, Shift+Enter to send");
 
   await composer.fill("first line");
-  await composer.press("Shift+Enter");
+  await composer.press("Enter");
   await composer.pressSequentially("second line");
-  // Still composing: a modified Enter must not send.
+  // Still composing: plain Enter must not send.
   await expect(composer).toHaveValue("first line\nsecond line");
   await expect(page.locator(".messages")).not.toContainText("first line");
 
-  await composer.press("Enter");
+  await composer.press("Shift+Enter");
   await expect(composer).toHaveValue("");
   await expect(page.locator(".messages")).toContainText("first line second line");
   // The sent message keeps its line break rather than collapsing it.
   const sent = page.locator(".message.operator p").last();
   expect(await sent.evaluate((el) => (el as HTMLElement).innerText)).toBe("first line\nsecond line");
+
+  // Ctrl+Enter sends too.
+  await composer.fill("third");
+  await composer.press("Control+Enter");
+  await expect(composer).toHaveValue("");
+  await expect(page.locator(".message.operator p").last()).toHaveText("third");
+});
+
+test("a question from the assistant shows Input needed until the operator answers", async ({ page }) => {
+  await useFakeServe(page);
+  const history = page.getByRole("complementary", { name: "Chat history" });
+  const status = history.locator('[aria-current="true"] .workflow-status');
+  await expect(status).toHaveText("Draft");
+
+  await page.getByLabel("Describe a workflow").fill("Review the release plan");
+  await page.keyboard.press("Shift+Enter");
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(status).toHaveText("Input needed");
+  await expect(status).toHaveClass(/status-input-needed/);
+  // Persisted with the conversation: a reload still shows it.
+  await page.reload();
+  await expect(status).toHaveText("Input needed");
+
+  await page.getByLabel("Describe a workflow").fill("The planner");
+  await page.keyboard.press("Shift+Enter");
+  await expect(status).not.toHaveText("Input needed");
 });
 
 test("waiting holds one verb per turn and changes between turns", async ({
@@ -403,7 +435,7 @@ test("waiting holds one verb per turn and changes between turns", async ({
   const verb = waiting.locator(".waiting-verb");
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
   await expect(waiting).toBeVisible();
   // Seconds under a minute; larger units only appear when they apply.
   await expect(waiting.locator(".waiting-elapsed")).toHaveText(/^\d{1,2}s$/);
@@ -418,7 +450,7 @@ test("waiting holds one verb per turn and changes between turns", async ({
 
   // A new turn is a new wait, and reads as one.
   await page.getByLabel("Describe a workflow").fill("The planner");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
   await expect(waiting).toBeVisible();
   await expect(verb).not.toHaveText(first);
 });
@@ -491,27 +523,60 @@ test("highlighted message text can be quoted into the next message", async ({ pa
   await page.evaluate(() => window.getSelection()!.removeAllRanges());
   await expect(button).toBeHidden();
 
+  const comment = page.getByLabel("Comment on the quote");
+  const quote = page.locator(".composer-quote");
+  // The comment is typed at the passage, not in the composer.
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  const at = (await button.boundingBox())!;
   await button.click();
   await expect(button).toBeHidden();
-  const quote = page.locator(".composer-quote");
-  await expect(quote).toContainText("Which agent should own");
+  await expect(comment).toBeFocused();
+  const box = (await comment.boundingBox())!;
+  expect(Math.abs(box.x + box.width / 2 - (at.x + at.width / 2))).toBeLessThan(40);
+  // Escape drops it without quoting anything.
+  await comment.fill("never mind");
+  await comment.press("Escape");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(0);
+
+  // Enter adds the quote and its comment to the composer, not to the thread.
+  const operators = await page.locator(".message.operator").count();
+  await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(1);
+  await expect(quote.locator("blockquote")).toHaveText("Which agent should own");
+  await expect(quote.locator("p")).toHaveText("Not the reviewer");
+  await expect(page.locator(".message.operator")).toHaveCount(operators);
   await expect(page.getByLabel("Describe a workflow")).toBeFocused();
 
   // Removable before sending.
   await page.getByRole("button", { name: "Remove quote" }).click();
-  await expect(quote).toBeHidden();
+  await expect(quote).toHaveCount(0);
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
   await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+
+  // A second item joins the first rather than replacing it; it may have no comment.
+  await highlight(".message.assistant:not(.progress) .message-body", "the planner or the reviewer");
+  await button.click();
+  await comment.press("Enter");
+  await expect(quote).toHaveCount(2);
+  await expect(quote.nth(1).locator("blockquote")).toHaveText("the planner or the reviewer");
 
   const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("The planner"));
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
-  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\nThe planner");
-  await expect(quote).toBeHidden();
+  expect((await sent).postDataJSON().text).toBe(
+    "> Which agent should own\n\nNot the reviewer\n\n> the planner or the reviewer\n\nThe planner",
+  );
+  await expect(quote).toHaveCount(0);
   const operator = page.locator(".message.operator").last();
-  await expect(operator.locator(".message-quote")).toHaveText("Which agent should own");
-  await expect(operator.locator("p")).toHaveText("The planner");
+  await expect(operator.locator(".message-quote")).toHaveText(["Which agent should own", "the planner or the reviewer"]);
+  await expect(operator.locator(".message-body")).toHaveText(["Not the reviewer", "The planner"]);
 });
 
 test("discarding a design leaves the gate without running anything", async ({
@@ -836,15 +901,14 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   expect(Math.abs(middle - viewport.height / 2)).toBeLessThan(viewport.height / 4);
   await expect(page.locator(".builder-panel")).toHaveClass(/opening/);
 
-  // A compact box, like the one a chat client opens with — a full-width slab
-  // five lines deep asks for an essay. Measured against claude.ai at the same
-  // window size, with room for the larger chat text.
-  expect(opening.width).toBe(500);
+  // A short box — five lines deep asks for an essay — as wide as the
+  // conversation's, so sending the first message does not resize it.
+  expect(opening.width).toBe(720);
   expect(opening.height).toBeLessThan(130);
   await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
 
   await composer.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
 
   // Once there is a conversation it belongs at the bottom, under the thread.
   await expect(page.locator(".messages")).toContainText("Review the release plan");
@@ -853,9 +917,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
   const threaded = (await composer.boundingBox())!;
   expect(threaded.y).toBeGreaterThan(opening.y + 100);
-  // The compact size belongs to the opening screen only; in a thread the box
-  // spans the column, so a reply can be written at length.
-  expect(threaded.width).toBeGreaterThan(opening.width);
+  expect(threaded.width).toBe(opening.width);
 
   // And the thread stays a centred column rather than stretching across the
   // window, which is unreadable at this width.
@@ -908,7 +970,7 @@ test("a run's controls wait while the runtime is offline", async ({ page }) => {
   await actions.getByRole("button", { name: "Pause" }).click();
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(resume).toBeEnabled();
 
   const down = (route: import("@playwright/test").Route) => route.abort("connectionrefused");
@@ -942,14 +1004,14 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   // button has to say it was heard.
   await expect(actions.getByRole("button", { name: "Pausing…" })).toBeDisabled();
   // A stop still outranks it, in case the capture never lands.
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
 
   // Parked: the picture stays, labelled paused, and what is left to offer is
   // to continue, or to give the run up (a paused run holds its team).
   await expect(page.locator(".run-stats")).toContainText("paused", { timeout: 5000 });
   const resume = actions.getByRole("button", { name: "Resume" });
   await expect(resume).toBeVisible();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Pause" })).toHaveCount(0);
 
   // A reload finds the parked run as it was: its diagram server is gone,
@@ -984,7 +1046,7 @@ test("a run can be paused and resumed from the panel that shows it", async ({ pa
   await resume.click();
   // Back to a live run, with its controls beside the open timeline.
   await expect(actions.getByRole("button", { name: "Pause" })).toBeEnabled();
-  await expect(actions.getByRole("button", { name: "Stop" })).toBeEnabled();
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
   await expect(actions.getByRole("button", { name: "Resume" })).toHaveCount(0);
 });
 
@@ -1160,6 +1222,31 @@ test("the file viewer shows the current run's instances only", async ({ page }) 
   await expect(viewer.getByRole("navigation", { name: "Workspace files" })).toContainText("notes.txt");
 });
 
+test("a run stuck mid-tag can be hard stopped, after a confirmation", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  await deploy(page);
+  const actions = page.getByRole("group", { name: "Run controls" });
+  const hard = actions.getByRole("button", { name: "Hard stop" });
+  await expect(hard).toBeEnabled();
+
+  // Destructive, so it asks; declining leaves the run alone.
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await hard.click();
+  await expect(page.locator(".run-stats")).toContainText("running");
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain("writes are dropped");
+    void dialog.accept();
+  });
+  await hard.click();
+  // An ending the operator asked for, not a failure.
+  await expect(page.locator(".run-stats")).toContainText("hard_stopped", { timeout: 5000 });
+  await expect(page.locator(".connection")).toContainText("finished", { timeout: 5000 });
+  await expect(page.locator(".connection-error")).toHaveCount(0);
+  await expect(hard).toHaveCount(0);
+});
+
 test("a run can be stopped from the panel that shows it", async ({ page }) => {
   // Until now the only way to end a run started from the UI was to leave the
   // UI and type `omar stop` in a terminal.
@@ -1170,12 +1257,12 @@ test("a run can be stopped from the panel that shows it", async ({ page }) => {
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("PROPOSED TOPOLOGY");
   // Stop belongs to the run's timeline, where a stop lands on a tag.
   const actions = page.getByRole("group", { name: "Run controls" });
-  await expect(actions.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  await expect(actions.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
 
   await deploy(page);
   await expect(page.locator(".diagram-heading .eyebrow")).toHaveText("WORKFLOW TOPOLOGY");
 
-  const stop = actions.getByRole("button", { name: "Stop" });
+  const stop = actions.getByRole("button", { name: "Stop", exact: true });
   await expect(stop).toBeEnabled();
   await stop.click();
 
@@ -1214,6 +1301,25 @@ test("discarding puts the topology away too", async ({ page }) => {
   await expect(page.locator(".diagram-panel")).toBeVisible();
 });
 
+test("a discarded design stays discarded after a reload", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  const saved = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/v1/workflow"));
+  await page.getByRole("button", { name: "Discard" }).click();
+  expect((await saved).ok()).toBe(true);
+
+  await page.reload();
+  // The transcript is kept; the proposal in it is not offered again.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(page.locator(".message.assistant").last()).toBeVisible();
+  await expect(page.getByRole("group", { name: "Deploy design" })).toBeHidden();
+  await expect(page.locator(".diagram-panel")).toHaveCount(0);
+
+  // A newer proposal still shows.
+  await draftUntilProposed(page);
+  await expect(page.locator(".diagram-panel")).toBeVisible();
+});
+
 test("a zoomed diagram stays put while the run updates it", async ({ page }) => {
   await useFakeServe(page);
   await draftUntilProposed(page);
@@ -1247,7 +1353,7 @@ test("commentary keeps the wait alive rather than ending it", async ({ page }) =
   await useFakeServe(page);
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
 
   // The assistant narrates while it works. That is the point of the feature —
   // ending the wait on it would put the operator back in the dark.
@@ -1278,6 +1384,8 @@ test("selecting components names them for the assistant", async ({ page }) => {
   // A design has to exist before there is anything to point at.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1331,6 +1439,8 @@ test("dragging the canvas pans it rather than selecting what is under it", async
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1360,6 +1470,8 @@ test("double clicking a running reaction opens its agent's terminal", async ({
   // Agents only exist once a run is going, so get there first.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1393,6 +1505,8 @@ test("a finished run leaves nothing running and still opens a terminal", async (
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1854,6 +1968,27 @@ test("settings open the Backends page", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Backends" })).toContainText("2 of 6 connected.");
 });
 
+test("the gear's Settings menu opens the assistant's Memory", async ({ page }) => {
+  await useFakeServe(page);
+  const settings = page.getByRole("button", { name: "Settings" });
+  // A gear, not the sun that stood for the theme alone.
+  await expect(settings.locator("svg.settings-gear")).toBeVisible();
+  // Memory is no longer a button of its own beside it.
+  await expect(page.locator(".conversation-actions").getByRole("button", { name: "Memory", exact: true })).toHaveCount(0);
+  await settings.click();
+  await expect(page.getByRole("menuitemradio", { name: "Dark" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  const memory = page.getByRole("dialog", { name: "Assistant memory" });
+  await expect(memory).toBeVisible();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeHidden();
+  // Closed, it opens again from the menu.
+  await memory.getByRole("button", { name: "Close" }).click();
+  await expect(memory).toBeHidden();
+  await settings.click();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  await expect(memory).toBeVisible();
+});
+
 test("a runtime without backend status still switches", async ({ page }) => {
   await useFakeServe(page);
   await page.route("**/v1/agent/backends", (route) =>
@@ -1870,6 +2005,8 @@ test("a chevron names the backend behind its agent", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1895,6 +2032,8 @@ test("a design from a runtime without instances still renders", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1913,6 +2052,8 @@ test("a message with a selection still reads as a paragraph", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1941,6 +2082,8 @@ test("Fit eases the view back rather than cutting to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -2295,6 +2438,17 @@ test("the assistant terminal remains available before and after a topology opens
   const backendBounds = (await page.locator(".backend-trigger").boundingBox())!;
   const submitBounds = (await page.getByLabel("Draft workflow").boundingBox())!;
   expect(backendBounds.height).toBe(submitBounds.height);
+  // Outline icons in the text color, on one row; the names stay as labels.
+  const attachBounds = (await page.locator(".attach-button").boundingBox())!;
+  expect(attachBounds.height).toBe(submitBounds.height);
+  await expect(page.locator(".attach-button")).toHaveCSS("border-top-style", "solid");
+  for (const bounds of [inspectBounds, filesBounds, attachBounds, submitBounds]) {
+    expect(Math.abs(bounds.y + bounds.height / 2 - (backendBounds.y + backendBounds.height / 2))).toBeLessThanOrEqual(1);
+  }
+  for (const button of [inspect, files, page.locator(".backend-trigger")]) {
+    await expect(button.locator("svg")).toHaveCount(1);
+    await expect(button).not.toContainText(/[A-Za-z]/);
+  }
   await page.screenshot({ path: "/tmp/omar-chat-layout-desktop.png" });
   await inspect.click();
   const terminal = page.getByRole("dialog", { name: "Terminal for the assistant" });
@@ -2337,6 +2491,8 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.locator(".omar-team")).toHaveCount(1);
@@ -2443,7 +2599,7 @@ test("a drag resizes the view every frame and the session once", async ({
   });
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
   await page.getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("dialog")).toContainText("attached");
@@ -2490,7 +2646,7 @@ test("the terminal fits the panel and reflows to it", async ({ page }) => {
   })) as FakeServe;
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
   await page.getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 
@@ -3138,7 +3294,10 @@ test("workflow names save on Enter or blur, cancel on Escape, and survive reload
   await name.fill("Launch review");
   await name.press("Enter");
   await expect(history.locator(".workflow-title")).toHaveText("Launch review");
-  await expect(page.locator(".conversation-crumb")).toContainText("Launch review");
+  // The top bar shows the title alone, with no "Workflow builder /" prefix.
+  await expect(page.locator(".conversation-crumb")).toHaveText("Launch review");
+  // The sidebar heading is just "Workflows": no WORKSPACE label, no count.
+  await expect(history.locator(".sidebar-heading")).toHaveText("Workflows");
   await history.locator(".workflow-title").dblclick();
   await name.fill("Cancelled title");
   await name.press("Escape");
@@ -3179,6 +3338,13 @@ test("step configuration validates real source edits and never starts a run", as
   page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/v1/runs")) admissions++; });
   await page.locator(".omar-reaction").first().press("Enter");
   const inspector = page.getByRole("complementary", { name: "Step details" });
+  const editPrompt = inspector.getByRole("button", { name: "Edit prompt", exact: true });
+  await editPrompt.click();
+  await expect(inspector.getByLabel("Step prompt")).toBeFocused();
+  await inspector.getByLabel("Step prompt").fill("Discard this edit");
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(editPrompt).toBeFocused();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue(/Draft a concrete plan/);
   let releaseValidation: (() => void) | undefined;
   await page.route("**/v1/programs/check", async (route) => {
@@ -3186,13 +3352,19 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await inspector.getByLabel("Step execution agent").selectOption("ClaudeCode");
-  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
   await inspector.getByRole("button", { name: "Apply configuration" }).click();
   await expect(page.getByRole("button", { name: "Deploy", exact: true })).toBeDisabled();
   releaseValidation?.();
   await expect(inspector.getByRole("button", { name: "Apply configuration", exact: true })).toBeDisabled();
+  await editPrompt.click();
+  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editPrompt).toBeVisible();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue('Read $(request), then produce a "reviewed" plan.');
-  await inspector.getByRole("button", { name: "Edit prompt & backend in source" }).click();
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await inspector.getByRole("button", { name: "Open source", exact: true }).click();
   const program = page.getByRole("textbox", { name: "OMAR program", exact: true });
   await expect(program).toContainText(/planner\s+: ClaudeCode/);
   await expect(program).toContainText(/\\"reviewed\\"/);
@@ -3203,8 +3375,9 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await page.locator(".omar-reaction").first().press("Enter");
+  await editPrompt.click();
   await inspector.getByLabel("Step prompt").fill("Rejected edit");
-  await inspector.getByRole("button", { name: "Apply configuration" }).click();
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
   await expect(inspector.getByRole("alert")).toContainText("not declared");
   await inspector.getByRole("button", { name: "Add connection", exact: true }).click();
   await inspector.getByLabel("Input connection").selectOption("critique");
@@ -3410,6 +3583,8 @@ for (const width of [1280, 390]) {
     await useFakeServe(page);
     await draftUntilProposed(page);
     await expect(page.locator(".messages")).toContainText("It is in your queue for approval.");
+    // The workflow list opens from the chat pane's header.
+    if (width < 761) await page.getByRole("navigation", {name:"Panes"}).getByRole("button", {name:"Chat"}).click();
     if (width < 901) await page.getByRole("button", {name:"Open chat history", exact:true}).click();
     const history = page.locator("#chat-history");
     const archive = history.getByRole("button", {name:"Archive",exact:true});

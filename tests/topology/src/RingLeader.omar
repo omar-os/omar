@@ -21,7 +21,7 @@ team RingLeader {
         } else {
             done = Some(true);
         }
-    =} within(5s)
+    =} within(5s) {= panic!("a round took longer than 5s"); =}
 }
 
 main {

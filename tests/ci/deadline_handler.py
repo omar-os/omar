@@ -10,7 +10,7 @@ handler, Lingua Franca style (`within(3s) {= ... =}`), runs in its place:
 - one panics: the run fails with the handler's message.
 
 `within` before the prompt, where it used to go, is refused with where it
-goes now.
+goes now, and a `within` without a handler is refused.
 
 The real compiler, runtime and stub backend; no model.
 """
@@ -56,6 +56,16 @@ main Old {
     late = Late()
 }
 '''
+BARE = '''
+team Late[agent : Stub] {
+    input q : int
+    output a : string
+    task agent(q) -> a "answer $(q)" within(3s)
+}
+main Bare {
+    late = Late()
+}
+'''
 
 
 def main():
@@ -71,7 +81,7 @@ def main():
                    RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
-        for name, text in (("fallback", FALLBACK), ("stop", STOP), ("fail", FAIL), ("old", OLD)):
+        for name, text in (("fallback", FALLBACK), ("stop", STOP), ("fail", FAIL), ("old", OLD), ("bare", BARE)):
             (source / f"{name}.omar").write_text(text)
         runtime = json.loads(subprocess.run([str(BIN), "up", "--no-ea", "-s", "deadline", "--json"], cwd=source,
                                             env=env, text=True, capture_output=True, timeout=90, check=True).stdout)
@@ -106,8 +116,12 @@ def main():
             done, _ = run("old")
             assert done.returncode != 0, "`within` before the prompt was accepted"
             assert "follows the prompt" in done.stdout + done.stderr
+
+            done, _ = run("bare")
+            assert done.returncode != 0, "`within` without a handler was accepted"
+            assert "`within(...)` needs a handler" in done.stdout + done.stderr
             print("PASS: a deadline handler writes a fallback, stops the run, or fails it; "
-                  "`within` before the prompt is refused with where it goes")
+                  "`within` before the prompt is refused with where it goes; a bare `within` is refused")
         except Exception:
             if log.exists():
                 print("---- runtime.log ----\n" + log.read_text()[-8000:])

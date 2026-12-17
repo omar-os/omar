@@ -134,8 +134,48 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         assert reborn["socket"] == doomed["socket"]
         cli("rm", "-s", "doomed")
         sessions.remove(reborn)
-        # Foreground serve honours --json for its startup record.
-        foreground = subprocess.Popen([str(BIN), "--json", "serve", "-s", "fg", "--no-ea"], cwd=root, env=env,
+        # `omar serve` is gone; its error names the `omar up` that does the same.
+        error = cli("serve", "-s", "old", "--port", "7340", "--no-ea", ok=False)
+        assert "omar serve was removed. Use: omar up -s old --fg --no-ea --port 7340" in error, error
+        error = cli("serve", "--listen", "0.0.0.0:443", "--domain", "omar.example.com", ok=False)
+        assert "omar up --fg --url https://omar.example.com" in error, error
+        assert not re.search(r"^  serve ", cli("--help"), re.M)
+        # --url: what is rejected, before anything starts.
+        for url, reason in [("http://10.0.0.5:8080", "plain HTTP"), ("https://omar.example.com/app", "only scheme"),
+                            ("ftp://omar.example.com", "https://"), ("https://0.0.0.0", "browsers use")]:
+            assert reason in cli("up", "-s", "badurl", "--no-ea", "--url", url, ok=False), url
+        assert "omar passwd" in cli("up", "-s", "badurl", "--no-ea", "--url", "https://203.0.113.7:18443", ok=False)
+        assert "badurl" not in {s["name"] for s in json.loads(cli("ls", "--json"))}
+        # --url is kept across a restart, and a new one replaces it.
+        def free_port():
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0)); return probe.getsockname()[1]
+        tls_port, plain_port = free_port(), free_port()
+        secure = json.loads(cli("up", "-s", "url", "--no-ea", "--json", "--url", f"https://127.0.0.1:{tls_port}"))
+        sessions.append(secure)
+        assert secure["https_url"] == f"https://127.0.0.1:{tls_port}", secure
+        import ssl, urllib.request
+        insecure = ssl.create_default_context(); insecure.check_hostname = False; insecure.verify_mode = ssl.CERT_NONE
+        assert urllib.request.urlopen(f"https://127.0.0.1:{tls_port}/health", context=insecure, timeout=10).status == 200
+        cli("down", "-s", "url")
+        assert info("url")["session"]["https_url"] == secure["https_url"]
+        assert json.loads(cli("up", "-s", "url", "--json"))["https_url"] == secure["https_url"]
+        cli("down", "-s", "url")
+        plain = json.loads(cli("up", "-s", "url", "--json", "--url", f"http://localhost:{plain_port}"))
+        assert plain["url"] == f"http://127.0.0.1:{plain_port}" and "https_url" not in plain, plain
+        cli("down", "-s", "url")
+        # A session saved by `omar serve --listen` still restarts, its HTTPS now a URL.
+        launch_file = Path(secure["directory"]) / "launch.json"
+        saved = json.loads(launch_file.read_text())
+        saved.pop("url", None); saved["https"] = {"listen": f"127.0.0.1:{tls_port}"}
+        launch_file.write_text(json.dumps(saved))
+        migrated = json.loads(cli("up", "-s", "url", "--json"))
+        assert migrated["https_url"] == secure["https_url"], migrated
+        assert json.loads(launch_file.read_text())["url"] == secure["https_url"]
+        cli("rm", "-s", "url")
+        sessions.remove(secure)
+        # Foreground up honours --json for its startup record.
+        foreground = subprocess.Popen([str(BIN), "--json", "up", "-s", "fg", "--fg", "--no-ea"], cwd=root, env=env,
                                       text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         lines = []
         for line in foreground.stdout:

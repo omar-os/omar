@@ -1,23 +1,29 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
-import { QuoteSelection, withQuote } from "./quote-selection";
-import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer } from "./chat-history";
+import { QuoteSelection } from "./quote-selection";
+import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
+import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
+import { TraceExplorer } from "./trace-explorer";
+import { firingComponents } from "./lib/run-trace";
 import { Timeline } from "./timeline";
 import { BackendMenu } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
+import { SecretsPage } from "./secrets-page";
 import { MemoryManager } from "./memory-manager";
-import { SettingsMenu } from "./settings-menu";
+import { UpgradeDialog } from "./upgrade-dialog";
+import { SettingsMenu, type Account } from "./settings-menu";
 import { DiagramCanvas } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
 import { PortPanel } from "./port-panel";
 import { WorkflowDraftStore } from "./lib/workflow-state";
+import { coalesce } from "./lib/coalesce";
 import { PropertiesPanel } from "./properties";
 import { Resizer } from "./resizer";
 import { useWorkflowNames } from "./lib/workflow-names";
@@ -47,6 +53,7 @@ import type { TimelineStep } from "./lib/runtime-client";
 import {
   answerPanel,
   ASSISTANT,
+  attachmentUrl,
   checkServeHealth,
   diagramUrlFor,
   fetchDiagram,
@@ -58,6 +65,7 @@ import {
   fetchCheckpoints,
   fetchRunTimeline,
   mutateRun,
+  uploadAttachment,
   fetchRunProgram,
   pauseRun,
   resumeRun,
@@ -66,6 +74,7 @@ import {
   type CheckpointSummary,
   startRun,
   stopRun,
+  hardStopRun,
   subscribeToDiagram,
   fetchConversations,
   fetchBackendStatus,
@@ -95,6 +104,11 @@ type Daemon =
   | { state: "offline"; reason: string };
 
 const HEALTH_POLL_MS = 5000;
+/** How often a live run's snapshot and panel are refetched, at most. */
+const SNAPSHOT_REFRESH_MS = 1000;
+/** Events that change what the run is, not only what it shows: applied and
+    refetched at once rather than with the next frame or refresh. */
+const CONTROL_EVENTS = new Set<DiagramEvent["kind"]>(["run_started", "run_completed", "run_failed", "run_paused", "run_hard_stopped", "run_checkpointed"]);
 /**
  * Column bounds. A panel dragged below its minimum collapses to nothing rather
  * than lingering unusably narrow; its divider becomes the control to bring it
@@ -112,21 +126,32 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-type StudioProps = { serveUrl?: string; designAgent?: DesignAgent };
+/** An image attached to the next message, previewed from the browser's copy. */
+type Attachment = { key: string; name: string; preview: string; path: string | null };
 
-export function Studio({ serveUrl = "", designAgent }: StudioProps) {
+/** `account`: signed in on the login screen. */
+type StudioProps = { serveUrl?: string; designAgent?: DesignAgent; account?: Account };
+
+export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
   const [selected, setSelected] = useState<string | null>(null);
   const [restoredUrl, setRestoredUrl] = useState<string | null>(null);
   // Known before the workspace renders, so a view port never flashes controls.
   const [readOnly, setReadOnly] = useState(false);
   const select = useCallback((conversation: ConversationSummary) => {
     setSelected(conversation.id);
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("view") === "traces" && url.searchParams.get("chat") !== conversation.id) {
+      if (url.searchParams.has("chat")) url.searchParams.delete("run");
+      url.searchParams.set("chat", conversation.id);
+      window.history.replaceState(window.history.state, "", url);
+    }
     try { sessionStorage.setItem(`omar-chat:${serveUrl}`, conversation.id); localStorage.setItem(`omar-chat:${serveUrl}`, conversation.id); } catch { /* Server also remembers selection. */ }
   }, [serveUrl]);
   useEffect(() => {
     if (!serveUrl) return;
     let saved: string | null = null;
     try { saved = sessionStorage.getItem(`omar-chat:${serveUrl}`) || localStorage.getItem(`omar-chat:${serveUrl}`); } catch { /* Use server selection. */ }
+    saved = new URLSearchParams(window.location.search).get("chat") ?? saved;
     const abort = new AbortController();
     const health = checkServeHealth(serveUrl, abort.signal).then((health) => {
       if (!abort.signal.aborted && health.ok) setReadOnly(health.access === "view");
@@ -149,10 +174,10 @@ export function Studio({ serveUrl = "", designAgent }: StudioProps) {
   const scopedUrl = selected ? `${serveUrl.replace(/\/$/, "")}/chats/${encodeURIComponent(selected)}` : serveUrl;
   return <StudioWorkspace serveUrl={scopedUrl} historyUrl={serveUrl}
     designAgent={designAgent} selectedId={selected} onSelect={select}
-    readOnly={readOnly} onReadOnly={setReadOnly} />;
+    readOnly={readOnly} onReadOnly={setReadOnly} account={account} />;
 }
 
-function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, onReadOnly }: StudioProps & {
+function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, onReadOnly, account }: StudioProps & {
   historyUrl: string;
   selectedId: string | null;
   onSelect: (conversation: ConversationSummary) => void;
@@ -164,6 +189,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const draftStore = useMemo(() => new WorkflowDraftStore(serveUrl, readOnly), [serveUrl, readOnly]);
   const saveStatus = useSyncExternalStore(draftStore.subscribe, draftStore.snapshot, () => "Saved");
   const proposalSequenceRef = useRef(0);
+  // The transcript keeps a discarded proposal; replaying it must not bring it back.
+  const discardedProposalRef = useRef(0);
   // Requests from a previous selection must not update the retained workspace.
   const scopeRef = useRef(0);
   useEffect(() => {
@@ -202,6 +229,23 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [truncated, setTruncated] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const [workspaceView, setWorkspaceView] = useState<"traces" | "split" | "topology" | null>(() => {
+    const view = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("view");
+    return view === "traces" || view === "split" ? view : null;
+  });
+  const traceMode = workspaceView === "traces";
+  /** Topology and trace side by side, the trace's picked event lit on the diagram. */
+  const splitMode = workspaceView === "split";
+  function changeView(view: "traces" | "split" | "topology") {
+    setWorkspaceView(view);
+    const url = new URL(window.location.href);
+    if (view !== "topology") {
+      url.searchParams.set("view", view);
+      if (selectedId) url.searchParams.set("chat", selectedId);
+    }
+    else { url.searchParams.delete("view"); url.searchParams.delete("run"); url.searchParams.delete("chat"); }
+    window.history.replaceState(window.history.state, "", url);
+  }
   /** Following the run rather than being scrubbed by hand. */
   const [following, setFollowing] = useState(true);
   /** Ports the operator has set on the live run. */
@@ -254,13 +298,25 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // Bumped whenever the run says a checkpoint landed, so the listing refetches.
   const [checkpointEpoch, setCheckpointEpoch] = useState(0);
   const [prompt, setPrompt] = useState("");
-  /** Message text the operator chose to "Chat about this", sent as a blockquote. */
-  const [quote, setQuote] = useState("");
+  /** Message text the operator chose to "Chat about this", each sent as a blockquote and its comment. */
+  const [quotes, setQuotes] = useState<QuoteItem[]>([]);
+  /** Images for the next message; `path` is set once the runtime has saved one. */
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  /** Files are being dragged over the conversation. */
+  const [dropping, setDropping] = useState(false);
+  /** Operator messages sent while an earlier one was unanswered. */
+  const [queued, setQueued] = useState<number[]>([]);
+  /** Whether the last operator message seen is still unanswered, and up to which sequence. */
+  const awaitingRef = useRef({ awaiting: false, sequence: 0 });
   /** Diagram components the operator has highlighted for the next message. */
   const [selection, setSelection] = useState<string[]>([]);
   /** The agent whose terminal is open, if any. */
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
   const [backendsOpen, setBackendsOpen] = useState(false);
+  const [secretsOpen, setSecretsOpen] = useState(false);
+  // The assistant's Memory manager, opened from the Settings menu.
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -270,8 +326,22 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const historyButtonRef = useRef<HTMLButtonElement>(null);
   const historyRailButtonRef = useRef<HTMLButtonElement>(null);
   const historyDrawer = useHistoryDrawer();
+  // Below desktop width the panes take turns instead of sharing columns: on a
+  // tablet the conversation stays beside whichever of topology or source is
+  // picked; on a phone one pane fills the screen. A tab bar switches them.
+  const compact = useMediaQuery("(max-width: 1100px)");
+  const phone = useMediaQuery("(max-width: 760px)");
+  const [pane, setPane] = useState<"chat" | "workflow" | "source">("chat");
+  // Errors (a refused deploy, say) are reported in the conversation, so a
+  // phone showing another pane brings it forward.
+  const [shownError, setShownError] = useState(error);
+  if (error !== shownError) {
+    setShownError(error);
+    if (error && phone) setPane("chat");
+  }
   useEffect(() => {
-    if (historyDrawer && !switchingChat && serveUrl !== historyUrl) historyButtonRef.current?.focus();
+    // Not from the composer: the operator may have started typing while the chat loaded.
+    if (historyDrawer && !switchingChat && serveUrl !== historyUrl && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();
   }, [historyDrawer, serveUrl, historyUrl, switchingChat]);
   const historyVisible = !isDemo && (historyDrawer ? drawerOpen : historyOpen);
   function closeHistory() {
@@ -289,6 +359,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   const conversationIdRef = useRef<string | null>(null);
   const [conversationId, setConversationId] = useState("");
+  /** The chat a message goes to is settled once it is selected: the composer
+      takes input and sends while that chat is still loading. A send is
+      addressed to the selected chat's own URL, so it can never reach the chat
+      still on screen, and its echo waits in that chat's replay. */
+  const composerReady = !selectingChat && (isDemo || selectedId !== null || conversationId !== "");
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
   /** The web agent whose port panel is open. A program may declare several,
@@ -356,6 +431,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     mark(snapshot.reactions, step.reactions);
     return lit;
   }, [steps, stepIndex, snapshot]);
+  /** The trace's picked event, beside the diagram: the reaction that fired and what triggered it. */
+  const [traceReaction, setTraceReaction] = useState<string | null>(null);
+  const traceHighlight = useMemo(() => {
+    if (!splitMode || !traceReaction || !snapshot) return undefined;
+    const lit = firingComponents(snapshot, traceReaction);
+    return lit.size ? lit : undefined;
+  }, [splitMode, traceReaction, snapshot]);
   const properties = useMemo(() => design?.properties ?? [], [design]);
   const property = propertyPick && propertyPick.design === design ? propertyPick.name : null;
   const setProperty = (name: string | null) =>
@@ -436,6 +518,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [events, setEvents] = useState<DiagramEvent[]>([]);
   const disconnectRef = useRef<null | (() => void)>(null);
+  /** The last picture of each chat's live or paused run, by chat. */
+  const snapshotCacheRef = useRef(new Map<string, { runId: string; snapshot: DiagramSnapshot }>());
+  useEffect(() => {
+    // Only once the workspace shows this chat, so a switch never files one
+    // chat's picture under another.
+    if (!snapshot || !run || hydratedUrl !== serveUrl || (isRunFinished(run.status) && run.status !== "paused")) return;
+    const cache = snapshotCacheRef.current;
+    cache.delete(serveUrl);
+    cache.set(serveUrl, { runId: run.run_id, snapshot });
+    if (cache.size > 16) cache.delete(cache.keys().next().value!);
+  }, [snapshot, run, serveUrl, hydratedUrl]);
   const threadRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => () => disconnectRef.current?.(), []);
@@ -471,12 +564,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (conversationIdRef.current === conversation.id) return;
     conversationIdRef.current = conversation.id;
     proposalSequenceRef.current = 0;
+    discardedProposalRef.current = 0;
     setConversationId(conversation.id);
     disconnectRef.current?.();
     disconnectRef.current = null;
     checkTokenRef.current += 1;
     runRef.current = null;
     setMessages([]);
+    setQueued([]);
+    awaitingRef.current = { awaiting: false, sequence: 0 };
     setRun(null);
     setAnswering(false);
     setChecking(false);
@@ -493,8 +589,6 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setFilesOpen(false);
     setConfirming(false);
     setPhase("idle");
-    setPrompt("");
-    setQuote("");
     setError("");
     setTerminalAgent(null);
     setPanelAgent(null);
@@ -505,19 +599,100 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     // Keep the operator's split widths when replacing one topology with another.
   }, []);
 
+  /** The composer belongs to the chat it is aimed at, which changes at the
+      click, before that chat has loaded: what is typed from then on is kept. */
+  function switchingChange(switching: boolean) {
+    setSelectingChat(switching);
+    if (!switching) return;
+    setPrompt("");
+    setQuotes([]);
+    clearAttachments();
+    // Components of the diagram still on screen mean nothing to the next chat.
+    setSelection([]);
+  }
+
   useEffect(() => {
     const thread = threadRef.current;
     if (thread) thread.scrollTop = thread.scrollHeight;
   }, [messages, phase]);
 
+  // Grow with the draft up to the stylesheet's max-height, then scroll; shrink
+  // back as it empties. Clearing the inline height first lets the CSS height
+  // be the floor.
+  useLayoutEffect(() => {
+    const box = composerRef.current;
+    if (!box) return;
+    box.style.height = "";
+    if (box.scrollHeight > box.clientHeight) box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
+  }, [prompt]);
+
+  function clearAttachments() {
+    setAttachments((current) => {
+      for (const attachment of current) URL.revokeObjectURL(attachment.preview);
+      return [];
+    });
+  }
+
+  function removeAttachment(key: string) {
+    setAttachments((current) => current.filter((attachment) => {
+      if (attachment.key === key) URL.revokeObjectURL(attachment.preview);
+      return attachment.key !== key;
+    }));
+  }
+
+  const canAttach = !readOnly && !isDemo && !switchingChat && daemon.state === "live";
+  // A file dropped anywhere else would make the browser leave Mission Control
+  // to show it.
+  useEffect(() => {
+    const keep = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    };
+    window.addEventListener("dragover", keep);
+    window.addEventListener("drop", keep);
+    return () => {
+      window.removeEventListener("dragover", keep);
+      window.removeEventListener("drop", keep);
+    };
+  }, []);
+
+  /** Saves each image on the runtime as soon as it is attached. */
+  function attach(files: Iterable<File>) {
+    const scope = scopeRef.current;
+    for (const file of files) {
+      const refusal = attachmentRefusal(file);
+      if (refusal) {
+        setError(refusal);
+        continue;
+      }
+      const key = crypto.randomUUID();
+      setAttachments((current) => [...current, { key, name: file.name || "Pasted image", preview: URL.createObjectURL(file), path: null }]);
+      // An upload from the previous workflow must not land in this one.
+      uploadAttachment(serveUrl, file).then(
+        (path) => {
+          if (scope === scopeRef.current) setAttachments((current) => current.map((attachment) => attachment.key === key ? { ...attachment, path } : attachment));
+        },
+        (cause) => {
+          if (scope !== scopeRef.current) return;
+          setError(describeError(cause));
+          removeAttachment(key);
+        },
+      );
+    }
+  }
+
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const request = prompt.trim();
-    if (readOnly || !request || (switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning") return;
+    const uploading = attachments.some((attachment) => !attachment.path);
+    if (readOnly || (!request && quotes.length === 0 && attachments.length === 0) || uploading || !composerReady || phase === "spawning") return;
     const selected = selection;
-    const quoted = withQuote(quote, request);
+    const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
+    // Sent mid-turn, the message queues behind the reply in progress, which
+    // a failed send must not appear to end.
+    const wasBusy = assistantBusy;
     setPrompt("");
-    setQuote("");
+    setQuotes([]);
+    clearAttachments();
     const scope = scopeRef.current;
     setError("");
     // The selection belonged to the message just sent. Keeping it would
@@ -530,6 +705,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
+      if (wasBusy) return;
+      // Undelivered, so nothing is running for the next message to queue behind.
+      awaitingRef.current.awaiting = false;
       setAssistantBusy(false);
       setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
     }
@@ -537,11 +715,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
-    async (runId: string) => {
+    async (runId: string, signal?: AbortSignal) => {
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
       try {
-        const next = await fetchPanel(serveUrl, runId);
+        const next = await fetchPanel(serveUrl, runId, signal);
         if (runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) setPending(next);
       } catch {
         // A panel that cannot be read is not a run that has failed. The next
@@ -582,16 +760,24 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const observe = useCallback(
     (record: RunRecord) => {
       const diagramUrl = diagramUrlFor(record, serveUrl);
+      setEvents([]);
       disconnectRef.current?.();
       let connected = true;
+      // Everything this observer fetches is abandoned with it: a backlog left
+      // running after a switch delays the chat the operator switched to.
+      const abort = new AbortController();
+      const { signal } = abort;
 
-      const refresh = async () => {
-        const next = await fetchDiagram(diagramUrl);
+      // Events are applied locally; the snapshot only catches up what they
+      // cannot carry, so once a second is plenty.
+      const refresh = coalesce(async () => {
+        const next = await fetchDiagram(diagramUrl, signal);
         if (connected && !isRunFinished(runRef.current?.status ?? record.status)) setSnapshot(next);
-      };
-      void refresh().catch(() => {
-        /* the SSE stream reports connection loss */
-      });
+      }, SNAPSHOT_REFRESH_MS);
+      refresh.request(true);
+      // What the run's web agents already wait on; events keep it current.
+      const panel = coalesce(() => loadPanel(record.run_id, signal), SNAPSHOT_REFRESH_MS);
+      if (!readOnly) panel.request(true);
 
       /**
        * The stream is authoritative for *that* the run ended; serve is
@@ -600,7 +786,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
        */
       const settle = async () => {
         for (let attempt = 0; attempt < 10; attempt += 1) {
-          const latest = await fetchRun(serveUrl, record.run_id).catch(() => null);
+          const latest = await fetchRun(serveUrl, record.run_id, signal).catch(() => null);
           if (!connected) return;
           if (latest && isRunFinished(latest.status)) {
             runRef.current = latest;
@@ -618,71 +804,104 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         }
       };
 
+      /** What a run's ending, pause or checkpoint changes beyond the picture. */
+      const control = (event: DiagramEvent) => {
+        if (event.kind === "run_completed") {
+          // Release ownership synchronously: the EA can propose again before
+          // the final run record is persisted or React commits this update.
+          runRef.current = { ...record, status: "completed" };
+          setRun(runRef.current);
+          setPhase("finished");
+          // The run's invocation service goes with it, so nothing is owed
+          // any more whatever the last fetch saw.
+          setPending([]);
+          void settle();
+        }
+        if (event.kind === "run_hard_stopped") {
+          // An ending the operator asked for, not a failure.
+          runRef.current = { ...record, status: "hard_stopped" };
+          setRun(runRef.current);
+          setPhase("finished");
+          setPending([]);
+          void settle();
+        }
+        if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
+          // A new mark for the timeline: refetch the listing it draws.
+          setCheckpointEpoch((n) => n + 1);
+        }
+        if (event.kind === "run_paused") {
+          // Checkpointed and parked at a tag boundary: the picture stays,
+          // labelled paused, and nothing is owed until `omar resume`.
+          setPhase("finished");
+          setPending([]);
+          void settle();
+        }
+        if (event.kind === "run_failed") {
+          runRef.current = { ...record, status: "failed" };
+          setRun(runRef.current);
+          setPhase("failed");
+          setPending([]);
+          setPanelAgent(null);
+          const message = (event.payload as { message?: unknown }).message;
+          setError(typeof message === "string" ? message : "The run failed.");
+          void settle();
+        }
+      };
+
+      // Hundreds of events a second, but one render a frame: buffered and
+      // applied together. The timer covers a hidden tab, where frames stop.
+      let queue: DiagramEvent[] = [];
+      let frame: number | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const flush = () => {
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        frame = timer = undefined;
+        const batch = queue;
+        queue = [];
+        if (!connected || batch.length === 0) return;
+        setEvents((current) => [...batch.slice(-8).reverse(), ...current].slice(0, 8));
+        // A live run walks the same list the projection drew. Matched on the
+        // tag rather than counted, so a run that reaches a tag the projection
+        // did not expect leaves the strip where it was rather than lying
+        // about where the run is.
+        const tag = batch.findLast((event) => event.kind === "tag_advanced" && event.tag)?.tag;
+        if (tag) {
+          setSteps((current) => {
+            const at = current.findIndex(
+              (step) =>
+                step.timestamp === tag.timestamp && step.microstep === tag.microstep,
+            );
+            if (at >= 0) setStepIndex(at);
+            return current;
+          });
+        }
+        // Apply first, then refetch. The diagram server shuts down with the
+        // run, so the fetch that follows the closing events often loses and
+        // the picture would otherwise keep a reaction painted as running.
+        setSnapshot((current) =>
+          current ? batch.reduce((next, event) => applyDiagramEvent(next, event), current) : current,
+        );
+        for (const event of batch) control(event);
+      };
+
       const unsubscribe = subscribeToDiagram(
         diagramUrl,
         (event) => {
           if (!connected) return;
-          setEvents((current) => [event, ...current].slice(0, 8));
-          // A live run walks the same list the projection drew. Matched on the
-          // tag rather than counted, so a run that reaches a tag the projection
-          // did not expect leaves the strip where it was rather than lying
-          // about where the run is.
-          if (event.kind === "tag_advanced" && event.tag) {
-            const tag = event.tag;
-            setSteps((current) => {
-              const at = current.findIndex(
-                (step) =>
-                  step.timestamp === tag.timestamp && step.microstep === tag.microstep,
-              );
-              if (at >= 0) setStepIndex(at);
-              return current;
-            });
+          queue.push(event);
+          if (CONTROL_EVENTS.has(event.kind)) flush();
+          else if (frame === undefined) {
+            frame = requestAnimationFrame(flush);
+            timer = setTimeout(flush, 250);
           }
-          // Apply first, then refetch. The diagram server shuts down with the
-          // run, so the fetch that follows the closing events often loses and
-          // the picture would otherwise keep a reaction painted as running.
-          setSnapshot((current) =>
-            current ? applyDiagramEvent(current, event) : current,
-          );
-          void refresh().catch(() => {});
+          refresh.request(CONTROL_EVENTS.has(event.kind));
           // A reaction starting is how a client learns a web agent is waiting:
           // the event carries an id, so the detail is fetched rather than
           // pushed. Completion is when to look again -- an answered invocation
-          // leaves the queue the same way.
-          if (event.kind === "reaction_started" || event.kind === "reaction_completed") {
-            void loadPanel(record.run_id);
-          }
-          if (event.kind === "run_completed") {
-            // Release ownership synchronously: the EA can propose again before
-            // the final run record is persisted or React commits this update.
-            runRef.current = { ...record, status: "completed" };
-            setRun(runRef.current);
-            setPhase("finished");
-            // The run's invocation service goes with it, so nothing is owed
-            // any more whatever the last fetch saw.
-            setPending([]);
-            void settle();
-          }
-          if (event.kind === "run_checkpointed" || event.kind === "run_paused") {
-            // A new mark for the timeline: refetch the listing it draws.
-            setCheckpointEpoch((n) => n + 1);
-          }
-          if (event.kind === "run_paused") {
-            // Checkpointed and parked at a tag boundary: the picture stays,
-            // labelled paused, and nothing is owed until `omar resume`.
-            setPhase("finished");
-            setPending([]);
-            void settle();
-          }
-          if (event.kind === "run_failed") {
-            runRef.current = { ...record, status: "failed" };
-            setRun(runRef.current);
-            setPhase("failed");
-            setPending([]);
-            setPanelAgent(null);
-            const message = (event.payload as { message?: unknown }).message;
-            setError(typeof message === "string" ? message : "The run failed.");
-            void settle();
+          // leaves the queue the same way. A view port is never shown it.
+          if (!readOnly && (event.kind === "reaction_started" || event.kind === "reaction_completed")) {
+            panel.request();
           }
         },
         // The per-run diagram server dies with the run, so a dropped stream is
@@ -691,10 +910,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       );
       disconnectRef.current = () => {
         connected = false;
+        abort.abort();
+        refresh.cancel();
+        panel.cancel();
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        clearTimeout(timer);
         unsubscribe();
       };
     },
-    [serveUrl, loadPanel],
+    [serveUrl, loadPanel, readOnly],
   );
 
   // A chat can be reopened during admission, before its diagram binds.
@@ -712,13 +936,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           if (latest.error) setError(latest.error);
         } else if (latest.diagram_address) {
           observe(latest);
-          void loadPanel(latest.run_id);
         }
       } catch { /* daemon health reports connectivity */ }
     };
     const timer = setInterval(() => void poll(), 500);
     return () => { abort.abort(); clearInterval(timer); };
-  }, [run, serveUrl, observe, loadPanel, switchingChat]);
+  }, [run, serveUrl, observe, switchingChat]);
 
   // The conversation is owned by the runtime, not this component: the stream
   // replays history on connect, so a reload rejoins rather than starting over.
@@ -731,7 +954,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     let replayedProposal = false;
     let restoring = false;
     let buffered: ChatMessage[] = [];
+    // What this subscription last restored, and the newest message applied:
+    // a reconnect to the same chat and run only needs what came after.
+    let shownId: string | undefined;
+    let shownRun: string | undefined;
+    let latest = 0;
     const applyMessage = (message: ChatMessage) => {
+      latest = Math.max(latest, message.sequence);
+      // Replays repeat what was already seen; only a new message moves the wait.
+      const awaiting = awaitingRef.current;
+      if (message.sequence > awaiting.sequence) {
+        awaiting.sequence = message.sequence;
+        if (message.role === "operator") {
+          if (awaiting.awaiting) setQueued((current) => [...current, message.sequence]);
+          awaiting.awaiting = true;
+        } else if (!message.progress && !message.runtime) {
+          // The turn they queued behind has ended; the assistant has them now.
+          awaiting.awaiting = false;
+          setQueued([]);
+        }
+      }
       if (message.role === "operator") {
         setAssistantBusy(true);
         setConversationTitle((title) => title === "What should the team do?" ? message.text.replace(/\s+/g, " ").slice(0, 80) : title);
@@ -753,8 +995,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         }
         return;
       }
-      if (replaying) replayedProposal = true;
       proposalSequenceRef.current = message.sequence;
+      if (message.sequence <= discardedProposalRef.current) return;
+      if (replaying) replayedProposal = true;
       // A fresh proposal remains in the transcript while this chat's
       // deployed topology continues to own the live diagram and controls.
       // A change to the live run, paused or not: shown as the plan that
@@ -815,27 +1058,53 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         const currentRevision = ++revision;
         const replay = buffered;
         buffered = [];
+        if (shownId === conversation.id && shownRun === conversation.run?.run_id) {
+          // The stream reconnected to the chat on screen: the tab came back
+          // into view, or the connection dropped. The replay repeats what is
+          // shown, so apply only what is new; the operator's edits, tab and
+          // phase stay as they are.
+          const seen = latest;
+          restoring = false;
+          for (const message of replay) if (message.sequence > seen) applyMessage(message);
+          restoreConversation(conversation);
+          setAssistantBusy(conversation.busy);
+          awaitingRef.current.awaiting = conversation.busy;
+          if (!conversation.busy) setQueued([]);
+          return;
+        }
         const restore = async () => {
           const restoringChat = conversationIdRef.current !== conversation.id;
-          let savedWorkflow: Awaited<ReturnType<typeof draftStore.load>> | null = null;
-          let saveLoadError = "";
-          if (restoringChat) {
-            try { savedWorkflow = await draftStore.load(); }
-            catch (cause) { saveLoadError = cause instanceof Error ? cause.message : String(cause); }
-          }
           const activeRun = conversation.run && !isRunFinished(conversation.run.status);
           // Parked, not over: a paused run keeps its controls and its timeline.
           const parkedRun = conversation.run?.status === "paused";
           // Keep the current chat on screen while its replacement is replayed
           // and its live snapshot is fetched. Commit them in one React batch.
           // A paused run's diagram server is gone; serve kept its last picture.
-          const liveSnapshot = activeRun && conversation.run?.diagram_address
-            ? await fetchDiagram(diagramUrlFor(conversation.run, serveUrl), abort.signal).catch(() => null)
-            : conversation.run?.status === "paused"
-              ? await fetchRunSnapshot(serveUrl, conversation.run.run_id, abort.signal).catch(() => null)
-              : null;
+          const runId = conversation.run?.run_id;
+          const liveRun = activeRun && conversation.run?.diagram_address ? conversation.run : null;
+          const fetchSnapshot = () => (liveRun
+            ? fetchDiagram(diagramUrlFor(liveRun, serveUrl), abort.signal)
+            : parkedRun && runId
+              ? fetchRunSnapshot(serveUrl, runId, abort.signal)
+              : Promise.resolve(null)).catch(() => null);
+          // Switching back draws the picture this run last showed at once,
+          // rather than waiting on serve; fresh data replaces it below.
+          const cachedEntry = snapshotCacheRef.current.get(serveUrl);
+          const cached = (liveRun || parkedRun) && cachedEntry && cachedEntry.runId === runId ? cachedEntry.snapshot : null;
+          const [saved, liveSnapshot] = await Promise.all([
+            restoringChat
+              ? draftStore.load().then(
+                (workflow) => ({ workflow, error: "" }),
+                (cause: unknown) => ({ workflow: null, error: cause instanceof Error ? cause.message : String(cause) }),
+              )
+              : { workflow: null, error: "" },
+            cached ?? fetchSnapshot(),
+          ]);
+          const savedWorkflow = saved.workflow;
+          const saveLoadError = saved.error;
           if (!connected || currentRevision !== revision || conversation.id !== subscribedId) return;
           restoreConversation(conversation);
+          if (savedWorkflow) discardedProposalRef.current = savedWorkflow.discarded_proposal ?? 0;
           runRef.current = conversation.run ?? null;
           setRun(conversation.run ?? null);
           replaying = true;
@@ -860,10 +1129,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setTab("events");
             if (!isRunFinished(record.status) && record.diagram_address) {
               observe(record);
-              void loadPanel(record.run_id);
             }
           }
+          // A live run's observer refetches its snapshot itself; a parked one has none.
+          if (cached && parkedRun) {
+            void fetchSnapshot().then((next) => {
+              if (next && connected && currentRevision === revision && runRef.current?.run_id === runId && runRef.current?.status === "paused") setSnapshot(next);
+            });
+          }
           setAssistantBusy(conversation.busy);
+          // Serve knows whether a turn runs; a replayed message whose delivery
+          // failed got no reply, yet is not one to queue behind.
+          awaitingRef.current.awaiting = conversation.busy;
+          if (!conversation.busy) setQueued([]);
           // A finished run must not override the proposal restored from the
           // transcript. Only a live topology owns the diagram and its controls.
           if (replayedProposal && !activeRun && !parkedRun) {
@@ -883,6 +1161,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           buffered = [];
           restoring = false;
           for (const message of liveMessages) applyMessage(message);
+          shownId = conversation.id;
+          shownRun = conversation.run?.run_id;
         };
         void restore();
       },
@@ -894,7 +1174,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       disconnectRef.current?.();
       disconnectRef.current = null;
     };
-  }, [agent, restoreConversation, observe, loadPanel, serveUrl, historyUrl, onSelect, draftStore]);
+  }, [agent, restoreConversation, observe, serveUrl, historyUrl, onSelect, draftStore]);
 
   async function confirmDesign(options: DeployOptions) {
     if (!design || !["review", "finished", "failed"].includes(phase)) return;
@@ -951,6 +1231,31 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setError("");
     try {
       const record = await stopRun(serveUrl, run.run_id);
+      if (scope === scopeRef.current) setRun(record);
+    } catch (cause) {
+      if (scope !== scopeRef.current) return;
+      setError(describeError(cause));
+    }
+  }
+
+  /**
+   * End the run now, for one a graceful stop cannot reach: an agent stuck
+   * mid-tag never closes the tag. Destructive — the tag in flight is
+   * abandoned and its writes dropped — so it asks first.
+   */
+  async function requestHardStop() {
+    if (!run) return;
+    if (
+      !window.confirm(
+        "Hard stop this run now? The current tag is abandoned: running agents are killed and that tag's writes are dropped. Outputs and state stay as of the last completed tag.",
+      )
+    ) {
+      return;
+    }
+    const scope = scopeRef.current;
+    setError("");
+    try {
+      const record = await hardStopRun(serveUrl, run.run_id);
       if (scope === scopeRef.current) setRun(record);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
@@ -1187,6 +1492,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     arrangedRef.current = isDemo;
     setPhase("idle");
     setError("");
+    // Tell serve too, or a reload replays the proposal from the transcript.
+    const sequence = proposalSequenceRef.current;
+    if (isDemo || readOnly || !sequence) return;
+    discardedProposalRef.current = sequence;
+    draftStore.discard(sequence).catch((cause: unknown) => setError(describeError(cause)));
   }
 
   // A tag is a time and a microstep, so the time reads as one: `30s:0`, not
@@ -1417,6 +1727,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {isStopping ? "Stopping…" : "Stop"}
           </button>
         ) : null}
+        {phase === "observing" && run ? (
+          <button
+            className="secondary-button"
+            onClick={() => void requestHardStop()}
+            type="button"
+            disabled={offline}
+            title={
+              offline
+                ? "Runtime offline"
+                : "Ends the run now without waiting for the current tag: agents are killed and that tag's writes dropped"
+            }
+          >
+            Hard stop
+          </button>
+        ) : null}
       </span>
     ) : null;
 
@@ -1450,15 +1775,22 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
   // Without a topology there is nothing to divide, so the conversation has the
   // window to itself.
-  const columns = snapshot
-    ? `${builderWidth}px auto minmax(0, 1fr) auto ${inspectorWidth}px`
+  const showWorkflow = Boolean(snapshot || workspaceView);
+  const conversationTrack = `min(${builderWidth}px, max(40%, calc(100% - ${MIN_DIAGRAM + (snapshot ? inspectorWidth : 0) + 24}px)))`;
+  const columns = showWorkflow
+    ? `${conversationTrack} auto minmax(0, 1fr)${snapshot ? ` auto ${inspectorWidth}px` : ""}`
     : "minmax(0, 1fr)";
+
+  // The chat tab exists only on a phone; on a tablet the chat is always shown.
+  const shownPane = !showWorkflow ? "chat" : pane === "source" && !snapshot ? "workflow" : pane === "chat" && !phone ? "workflow" : pane;
+  const paned = compact && showWorkflow;
 
   function editSource() {
     setFilesOpen(false);
     setInspected(null);
     setTab("source");
     setInspector(DEFAULT_INSPECTOR);
+    setPane("source");
   }
 
   const assistantTerminal = (
@@ -1468,8 +1800,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       onClick={() => setTerminalAgent(ASSISTANT)}
       disabled={daemon.state !== "live" || switchingChat || !conversationId}
       aria-haspopup="dialog"
+      aria-label="Inspect terminal"
+      title="Inspect terminal"
     >
-      Inspect terminal
+      <WorkflowIcon name="terminal" size={18} />
     </button>
   );
 
@@ -1478,6 +1812,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (builderWidth === 0) setBuilder(DEFAULT_BUILDER);
     requestAnimationFrame(() => composerRef.current?.focus());
   }
+
+  const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? setTraceReaction : undefined}/>;
 
   return (
     <main className="studio-shell">
@@ -1489,12 +1825,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       </div>
 
       <div className="studio-content">
-        {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><div><span className="eyebrow">WORKSPACE</span><h2>Workflows</h2></div><span className="workflow-count">1</span></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
+        {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>Workflows</h2></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
             activeId={selectedId ?? conversationId}
-            onSwitchingChange={setSelectingChat}
+            onSwitchingChange={switchingChange}
             readOnly={readOnly}
             offline={daemon.state === "offline"}
             mobile={historyDrawer}
@@ -1524,27 +1860,48 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       <section
         ref={workspaceRef}
         className="workspace"
-        inert={switchingChat}
+        inert={!composerReady}
         aria-busy={switchingChat}
-        style={{ gridTemplateColumns: columns }}
+        data-pane={paned ? shownPane : undefined}
+        style={paned ? undefined : { gridTemplateColumns: columns }}
       >
         <aside
           className={[
             "builder-panel",
-            snapshot && builderWidth === 0 ? "collapsed" : "",
+            showWorkflow && builderWidth === 0 && !paned ? "collapsed" : "",
             // Alone in the window, so the thread is read as a column rather
             // than stretched across it.
-            snapshot ? "" : "solo",
+            showWorkflow ? "" : "solo",
             !snapshot && messages.length === 0 ? "opening" : "",
           ]
             .filter(Boolean)
             .join(" ")}
+          // Images dragged in from the desktop attach wherever they land in
+          // the conversation, thread or composer. Only `types` is readable
+          // until the drop.
+          onDragEnter={(event) => {
+            if (canAttach && event.dataTransfer.types.includes("Files")) setDropping(true);
+          }}
+          onDragOver={(event) => {
+            if (!canAttach || !event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = "copy";
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false);
+          }}
+          onDrop={(event) => {
+            setDropping(false);
+            if (!canAttach || event.dataTransfer.files.length === 0) return;
+            event.preventDefault();
+            attach(event.dataTransfer.files);
+          }}
         >
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
-          <header className="conversation-header">
+          <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
-            <div className="conversation-crumb"><WorkflowIcon name="workflow" size={16} /><span>Workflow builder</span><i>/</i><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} />{snapshot ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -1557,7 +1914,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>Retry now</button>
             </div>
           ) : null}
-          <div className="messages" ref={threadRef}>
+          <div className="messages" ref={threadRef} inert={switchingChat}>
             {messages.length > 0 ? <div className="date-divider">Conversation</div> : null}
             {messages.length === 0 && snapshot ? (
               <p className="builder-status">
@@ -1567,12 +1924,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </p>
             ) : null}
             {messages.map((message) => (
-              <ChatMessageView key={message.sequence} message={message} />
+              <ChatMessageView
+                key={message.sequence}
+                message={message}
+                queued={queued.includes(message.sequence)}
+                imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
+              />
             ))}
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
-          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(text) => { setQuote(text); composerRef.current?.focus(); }} />}
+          {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
           {error ? (
             <div className="connection-error" role="alert">
@@ -1582,7 +1944,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           ) : null}
 
           {selection.length > 0 && !readOnly ? (
-            <div className="selection-bar">
+            <div className="selection-bar" inert={switchingChat}>
               <span className="selection-label">
                 [{selection.join(", ")}] selected
               </span>
@@ -1605,32 +1967,57 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </div>
             </div>
           ) : (
-          <form className="prompt-box" onSubmit={(event) => void submitPrompt(event)}>
-            {quote ? (
-              <div className="composer-quote">
-                <blockquote>{quote}</blockquote>
-                <button type="button" aria-label="Remove quote" onClick={() => setQuote("")}>×</button>
+          <form
+            className={`prompt-box${dropping ? " dropping" : ""}`}
+            onSubmit={(event) => void submitPrompt(event)}
+          >
+            {quotes.map(({ quote, comment }, index) => (
+              <div className="composer-quote" key={index}>
+                <div>
+                  <blockquote>{quote}</blockquote>
+                  {comment ? <p>{comment}</p> : null}
+                </div>
+                <button type="button" aria-label="Remove quote" onClick={() => setQuotes((current) => current.filter((_, at) => at !== index))}>×</button>
               </div>
+            ))}
+            {attachments.length > 0 ? (
+              <ul className="composer-attachments" aria-label="Attached images">
+                {attachments.map((attachment) => (
+                  <li key={attachment.key} className={attachment.path ? undefined : "uploading"} title={attachment.path ?? `Uploading ${attachment.name}…`}>
+                    {/* A local object URL: the image never leaves this browser except to the runtime. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={attachment.preview} alt={attachment.name} />
+                    <button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => removeAttachment(attachment.key)}>×</button>
+                  </li>
+                ))}
+              </ul>
             ) : null}
             <textarea
               ref={composerRef}
-              disabled={switchingChat || (!isDemo && !conversationId)}
+              disabled={!composerReady}
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
+              onPaste={(event) => {
+                if (!canAttach) return;
+                const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
+                if (images.length === 0) return;
+                event.preventDefault();
+                attach(images);
+              }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
-                // Shift/Ctrl/Cmd+Enter is a newline; plain Enter sends.
-                if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+                // Plain Enter is a newline; Shift/Ctrl/Cmd+Enter sends.
+                if (!(event.shiftKey || event.ctrlKey || event.metaKey)) return;
                 if (event.nativeEvent.isComposing) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
               placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
-              title="Enter to send, Shift+Enter for a new line"
+              title="Enter for a new line, Shift+Enter to send"
               aria-label="Describe a workflow"
             />
             <div>
-              <div className="composer-tools">
+              <div className="composer-tools" inert={switchingChat}>
                 {phase === "review" && !canRun ? (
                   // Why deploying is unavailable, which is about this composer's
                   // reach rather than about the workflow. The run's own state
@@ -1658,8 +2045,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     onClick={() => setFilesOpen(true)}
                     disabled={switchingChat || daemon.state !== "live"}
                     aria-haspopup="dialog"
+                    aria-label="Files & versions"
+                    title="Files & versions"
                   >
-                    Files & versions
+                    <WorkflowIcon name="folder" size={18} />
                   </button>
                 ) : null}
               </div>
@@ -1667,13 +2056,35 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   topology they act on. What is left here acts on the message
                   being written. */}
               <div className="composer-actions">
+                {!isDemo ? (
+                  <label className="attach-button" title="Attach images" aria-disabled={switchingChat || daemon.state !== "live"}>
+                    <input
+                      type="file"
+                      accept={IMAGE_TYPES.join(",")}
+                      multiple
+                      aria-label="Attach images"
+                      disabled={switchingChat || daemon.state !== "live"}
+                      onChange={(event) => {
+                        attach([...(event.target.files ?? [])]);
+                        event.target.value = "";
+                      }}
+                    />
+                    <WorkflowIcon name="image" size={18} />
+                  </label>
+                ) : null}
                 <button
                   className="send-button"
                   type="submit"
+                  // Focus leaves the composer only once the click has landed: on a
+                  // phone, blurring it mid-tap closes the keyboard and brings back
+                  // the pane tabs, moving the buttons under the finger first.
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => composerRef.current?.blur()}
                   aria-label="Draft workflow"
-                  // The draft stays in the box; only sending waits for the runtime.
-                  disabled={(switchingChat || (!isDemo && !conversationId)) || assistantBusy || phase === "spawning" || daemon.state === "offline"}
-                  title={daemon.state === "offline" ? "Runtime offline" : undefined}
+                  // The draft stays in the box; only sending waits for the
+                  // runtime. Sent while the assistant is replying, it queues.
+                  disabled={!composerReady || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
+                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Shift+Enter)" : "Shift+Enter to send, Enter for a new line"}
                 >
                   <WorkflowIcon name="send" size={19} />
                 </button>
@@ -1684,7 +2095,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           {readOnly ? null : <p className="composer-footnote">OMAR can make mistakes. Review changes before running.</p>}
         </aside>
 
-        {snapshot ? (
+        {showWorkflow ? (
           <Resizer
             label="the conversation"
             collapsed={builderWidth === 0}
@@ -1699,8 +2110,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
         ) : null}
 
-        {snapshot ? (
-        <section className="diagram-panel">
+        {showWorkflow ? (
+        <section className="diagram-panel" inert={switchingChat}>
+          <div className="trace-switch" role="group" aria-label="Workflow view">
+            <button type="button" aria-pressed={!traceMode && !splitMode} onClick={() => changeView("topology")}><WorkflowIcon name="workflow" size={15}/> Topology</button>
+            <button type="button" aria-pressed={traceMode} onClick={() => changeView("traces")}><WorkflowIcon name="layers" size={15}/> Trace</button>
+            <button type="button" aria-pressed={splitMode} onClick={() => changeView("split")}><WorkflowIcon name="columns" size={15}/> Side by side</button>
+          </div>
+          {traceMode ? traceExplorer : <div className={splitMode ? "workspace-split" : "workspace-single"}><div className="workspace-topology">{snapshot ? <>
           <div className="diagram-heading">
             <div>
               {/* The panel draws a proposal before a run and the run after it,
@@ -1761,7 +2178,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             onInspectComponent={(component) => setInspected((current) => current === component ? null : component)}
             // Agents outlive the run that spawned them, so a finished run can
             // still be opened; before a run there is nothing behind the node.
-            highlight={timelineOpen ? highlighted : undefined}
+            highlight={traceHighlight ?? (timelineOpen ? highlighted : undefined)}
             focus={shownTab === "properties" ? propertyFocus : undefined}
             onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
             // A web agent has no pane; double-clicking it opens the panel it is
@@ -1811,6 +2228,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {runControls}
             </div>
           )}
+          </> : <p className="trace-message">Propose a workflow to see its topology.</p>}</div>
+          {splitMode ? traceExplorer : null}</div>}
         </section>
         ) : null}
 
@@ -1830,7 +2249,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
 
         {snapshot ? (
-        <aside className={`inspector-panel${inspectorWidth === 0 ? " collapsed" : ""}`}>
+        <aside className={`inspector-panel${inspectorWidth === 0 && !paned ? " collapsed" : ""}`} inert={switchingChat}>
           <div className="tabs" role="tablist">
             <button
               role="tab"
@@ -1932,6 +2351,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           )}
         </aside>
         ) : null}
+        {paned ? (
+          <nav className="pane-tabs" aria-label="Panes">
+            {phone ? <button type="button" aria-pressed={shownPane === "chat"} onClick={() => setPane("chat")}><WorkflowIcon name="message" size={20} />Chat</button> : null}
+            <button type="button" aria-pressed={shownPane === "workflow"} onClick={() => setPane("workflow")}>
+              <WorkflowIcon name="workflow" size={20} />Workflow
+              {/* Deploy lives in this pane, so a waiting proposal is flagged from the others. */}
+              {canConfirm && snapshot?.status === "ready" && shownPane !== "workflow" ? <span className="pane-dot"><span className="visually-hidden">, ready to run</span></span> : null}
+            </button>
+            {snapshot ? <button type="button" aria-pressed={shownPane === "source"} onClick={() => setPane("source")}><WorkflowIcon name="code" size={20} />Source</button> : null}
+          </nav>
+        ) : null}
       </section>
       </div>
 
@@ -1980,6 +2410,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} /> : null}
       {backendsOpen && !readOnly ? (
         <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setBackendsOpen(false)} />
+      ) : null}
+      {secretsOpen && !readOnly ? (
+        <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />
       ) : null}
       {terminalAgent ? (
         <AgentTerminal

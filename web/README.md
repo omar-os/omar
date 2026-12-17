@@ -50,7 +50,7 @@ you can draft and inspect, but not run.
 told the daemon's address at launch through `OMAR_SERVE_URL`.
 
 `npm run build:spa` produces a static bundle entered from the browser, which
-`omar serve --ui` embeds and hands out from its own port. There the page is
+`omar up --ui` embeds and hands out from its own port. There the page is
 same-origin with the API, so it reads the address from the page it was served
 by and there is no mode to choose. `spa/main.tsx` is that entry; it renders the
 same `Studio` component.
@@ -73,7 +73,7 @@ make dev
 halves separately, if you want them in separate terminals:
 
 ```bash
-cargo run --bin omar -- serve --port 7340                 # from the repository root
+cargo run --bin omar -- up --fg --port 7340               # from the repository root
 OMAR_SERVE_URL=http://127.0.0.1:7340 npm run dev         # from web/
 ```
 
@@ -106,7 +106,7 @@ in different chats simultaneously.
 Reloading the browser reconnects to live work. The deploy confirmation opens a
 modal explaining that a running topology keeps the runtime and assistants alive
 after every Mission Control window closes. Reopening the same URL reconnects to
-the live run and saved chat. `omar serve --ui` also reuses an existing runtime.
+the live run and saved chat. `omar up --ui` also reuses an existing runtime.
 
 With no active topologies (including starting or stopping runs) and no connected
 Mission Control windows, a 10-second grace period precedes shutdown of the owned
@@ -114,7 +114,7 @@ EA processes, their child processes, and the runtime. Reconnecting during the
 grace period cancels shutdown. When a background run finishes, the grace period
 starts then. API-only daemons that have never had a chat stream stay running.
 
-After idle shutdown, launch `omar serve --ui` again to start the runtime and
+After idle shutdown, launch `omar up --ui` again to start the runtime and
 restore the highlighted chat. Its native backend session is resumed when an ID
 is available: Claude and Codex use native resume, Cursor loads its ACP session,
 Antigravity restores its conversation, and OpenCode reselects its saved session.
