@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         result = subprocess.run([str(BIN), *args], cwd=root, env=context or env,
                                 text=True, capture_output=True, timeout=90)
         if ok and result.returncode != 0 and "runtime.log" in result.stderr:
-            log = Path(result.stderr.split("see ", 1)[1].strip())
+            log = Path(re.search(r"(?:see|Full log:) (\S+runtime\.log)", result.stderr)[1])
             if log.exists(): print("runtime.log:", log.read_text()[-2000:])
         assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
         return result.stdout if ok else result.stderr
@@ -173,6 +173,20 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         assert migrated["https_url"] == secure["https_url"], migrated
         assert json.loads(launch_file.read_text())["url"] == secure["https_url"]
         cli("rm", "-s", "url")
+        # A busy HTTPS port: said in the terminal, and caught before the EA starts.
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0)); taken.listen()
+            busy = taken.getsockname()[1]
+            fake_bin = root / "busy-bin"; fake_bin.mkdir()
+            (fake_bin / "claude").write_text("#!/bin/sh\necho 'Claude Code ready'\nexec sleep 3600\n")
+            (fake_bin / "claude").chmod(0o700)
+            busy_env = dict(env, PATH=str(fake_bin) + os.pathsep + env["PATH"])
+            error = cli("-a", "claude", "up", "-s", "busy", "--url", f"https://127.0.0.1:{busy}", ok=False, context=busy_env)
+            assert f"cannot listen on 127.0.0.1:{busy}: port {busy} is already in use" in error, error
+            assert "Address already in use" in error and "CAP_NET_BIND_SERVICE" not in error, error
+            log = re.search(r"Full log: (\S+)", error)[1]
+            assert "Starting manager agent" not in Path(log).read_text(), Path(log).read_text()
+        cli("rm", "-s", "busy")
         sessions.remove(secure)
         # Foreground up honours --json for its startup record.
         foreground = subprocess.Popen([str(BIN), "--json", "up", "-s", "fg", "--fg", "--no-ea"], cwd=root, env=env,

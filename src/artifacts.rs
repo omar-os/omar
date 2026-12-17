@@ -143,7 +143,13 @@ pub fn browse(ws: &Workspace, root: &Path, selection: &Selection) -> Result<Valu
     Ok(json!({"entries": entries, "truncated": truncated}))
 }
 
-pub fn preview(ws: &Workspace, root: &Path, selection: &Selection) -> Result<Value> {
+/// A file's bytes, or its size when it is over `limit`.
+fn contents(
+    ws: &Workspace,
+    root: &Path,
+    selection: &Selection,
+    limit: u64,
+) -> Result<std::result::Result<Vec<u8>, u64>> {
     relative(&selection.path)?;
     anyhow::ensure!(!selection.path.is_empty(), "select a file");
     let bytes = if let Some(id) = &selection.snapshot {
@@ -171,8 +177,8 @@ pub fn preview(ws: &Workspace, root: &Path, selection: &Selection) -> Result<Val
             "select a regular snapshot file"
         );
         let size: u64 = fields[3].parse()?;
-        if size > PREVIEW_BYTES {
-            return Ok(json!({"kind":"large", "size":size}));
+        if size > limit {
+            return Ok(Err(size));
         }
         let result = ws
             .git(root)
@@ -191,16 +197,31 @@ pub fn preview(ws: &Workspace, root: &Path, selection: &Selection) -> Result<Val
         let file = open_child(&dir, path.file_name().context("select a file")?, false)?;
         let metadata = file.metadata()?;
         anyhow::ensure!(metadata.is_file(), "select a regular file");
-        if metadata.len() > PREVIEW_BYTES {
-            return Ok(json!({"kind":"large", "size":metadata.len()}));
+        if metadata.len() > limit {
+            return Ok(Err(metadata.len()));
         }
         let mut bytes = Vec::new();
-        file.take(PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(limit + 1).read_to_end(&mut bytes)?;
         bytes
     };
-    if bytes.len() as u64 > PREVIEW_BYTES {
-        bail!("file grew beyond preview limit; refresh");
+    if bytes.len() as u64 > limit {
+        bail!("file grew beyond the size limit; refresh");
     }
+    Ok(Ok(bytes))
+}
+
+/// A whole file for download, held to the same rules as a preview: a regular
+/// file inside the worktree or snapshot, no links, no `.git`.
+pub fn raw(ws: &Workspace, root: &Path, selection: &Selection, limit: u64) -> Result<Vec<u8>> {
+    contents(ws, root, selection, limit)?
+        .map_err(|size| anyhow::anyhow!("{size} bytes is over the {limit}-byte download limit"))
+}
+
+pub fn preview(ws: &Workspace, root: &Path, selection: &Selection) -> Result<Value> {
+    let bytes = match contents(ws, root, selection, PREVIEW_BYTES)? {
+        Ok(bytes) => bytes,
+        Err(size) => return Ok(json!({"kind":"large", "size":size})),
+    };
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {

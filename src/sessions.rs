@@ -1115,6 +1115,8 @@ fn spawn_daemon(
         .create(true)
         .append(true)
         .open(directory.join("logs/runtime.log"))?;
+    // The log is appended across starts: only this attempt's part is news.
+    let log_start = log.metadata()?.len();
     let mut command = Command::new(&session.executable);
     command
         .arg("session-daemon")
@@ -1146,9 +1148,11 @@ fn spawn_daemon(
         if let Some(status) = child.try_wait()? {
             session.state = "failed".into();
             publish(&session)?;
+            let path = directory.join("logs/runtime.log");
+            let error = startup_error(&path, log_start).unwrap_or_default();
             bail!(
-                "session startup failed ({status}); see {}",
-                directory.join("logs/runtime.log").display()
+                "session startup failed ({status}){error}\nFull log: {}",
+                path.display()
             );
         }
         if let Ok(value) = rpc(&session, json!({"op":"hello"}), Duration::from_millis(300)) {
@@ -1173,6 +1177,16 @@ fn spawn_daemon(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The last `Error:` the daemon printed past `start` in its log, with its
+/// causes, as ": <error>"; None if it printed none.
+fn startup_error(log: &Path, start: u64) -> Option<String> {
+    let text = fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(text.get(start as usize..)?);
+    let at = text.rfind("\nError: ").map(|at| at + 1);
+    let at = at.or_else(|| text.starts_with("Error: ").then_some(0))?;
+    Some(format!(": {}", text[at + "Error: ".len()..].trim_end()))
 }
 
 /// Replace a pinned executable in one rename. Returns the new build id.
@@ -1611,24 +1625,8 @@ async fn daemon(directory: &Path) -> Result<()> {
         directory,
         initial_ea,
     )?);
-    match server.attach_ea(&config, directory, initial_ea, false, !launch.no_ea)? {
-        crate::serve::AttachEa::Attached(_) if launch.no_ea => {}
-        crate::serve::AttachEa::Attached(session) => eprintln!("Executive assistant running in {session}"),
-        crate::serve::AttachEa::AlreadyRunningWithoutServe(session) => eprintln!(
-            "Executive assistant {session} is running without this runtime's context; restart it with manager start"
-        ),
-        crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
-            eprintln!("Executive assistant {session} launched without serve context: {reason}")
-        }
-    }
-    // A session owns exactly one scheduled-event delivery loop, even with no clients.
-    let scheduler_task = tokio::spawn(crate::scheduler::run_event_loop(
-        scheduler.clone(),
-        crate::scheduler::TickerBuffer::new(),
-        config.dashboard.session_prefix.clone(),
-    ));
-    let listener = UnixListener::bind(&session.socket)?;
-    listener.set_nonblocking(true)?;
+    // Every public port binds before the EA starts: a busy one fails here
+    // instead of launching an assistant only to tear it down.
     session.url = format!("http://{}", server.address());
     session.view_url = match launch.view_address {
         Some(address) => Some(format!("http://{}", server.start_viewer(address)?)),
@@ -1653,6 +1651,24 @@ async fn daemon(directory: &Path) -> Result<()> {
         }
         None => None,
     };
+    match server.attach_ea(&config, directory, initial_ea, false, !launch.no_ea)? {
+        crate::serve::AttachEa::Attached(_) if launch.no_ea => {}
+        crate::serve::AttachEa::Attached(session) => eprintln!("Executive assistant running in {session}"),
+        crate::serve::AttachEa::AlreadyRunningWithoutServe(session) => eprintln!(
+            "Executive assistant {session} is running without this runtime's context; restart it with manager start"
+        ),
+        crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
+            eprintln!("Executive assistant {session} launched without serve context: {reason}")
+        }
+    }
+    // A session owns exactly one scheduled-event delivery loop, even with no clients.
+    let scheduler_task = tokio::spawn(crate::scheduler::run_event_loop(
+        scheduler.clone(),
+        crate::scheduler::TickerBuffer::new(),
+        config.dashboard.session_prefix.clone(),
+    ));
+    let listener = UnixListener::bind(&session.socket)?;
+    listener.set_nonblocking(true)?;
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -2340,6 +2356,24 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_start_shows_this_attempts_last_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runtime.log");
+        let earlier = "Error: an older start\n";
+        fs::write(
+            &log,
+            format!("{earlier}Starting manager agent (EA 0)...\nError: cannot listen on 0.0.0.0:8080: port 8080 is already in use\n\nCaused by:\n    Address already in use (os error 98)\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            startup_error(&log, earlier.len() as u64).unwrap(),
+            ": cannot listen on 0.0.0.0:8080: port 8080 is already in use\n\nCaused by:\n    Address already in use (os error 98)"
+        );
+        let all = fs::metadata(&log).unwrap().len();
+        assert_eq!(startup_error(&log, all), None);
+    }
 
     #[test]
     fn a_url_gives_the_address_to_bind_and_the_certificate() {

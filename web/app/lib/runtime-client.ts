@@ -253,6 +253,33 @@ export function attachmentUrl(serveUrl: string, path: string): string | null {
 }
 
 /**
+ * Where the runtime serves a file the assistant attached to a reply: opened in
+ * the browser, or saved with `download`.
+ */
+export function chatFileUrl(serveUrl: string, id: string, download = false): string {
+  return `${normalizeRuntimeUrl(serveUrl)}/v1/chat/files/${encodeURIComponent(id)}${download ? "?download=1" : ""}`;
+}
+
+/**
+ * Where the runtime serves a whole artifact from a workspace, at `snapshot`
+ * or (empty) the current worktree: opened in the browser, or saved with
+ * `download`.
+ */
+export function workspaceFileUrl(serveUrl: string, workspace: string, path: string, snapshot: string, download = false): string {
+  const query = new URLSearchParams({ path });
+  if (snapshot) query.set("snapshot", snapshot);
+  if (download) query.set("download", "1");
+  return `${normalizeRuntimeUrl(serveUrl)}/v1/workspaces/${encodeURIComponent(workspace)}/raw?${query}`;
+}
+
+/** A file's size as people read it: bytes, KB or MB. */
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
  * Subscribe to the operator/EA conversation. The stream replays history on
  * connect, so a reload does not lose the thread.
  */
