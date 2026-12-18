@@ -3,7 +3,7 @@
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
-import { splitAttachments, splitQuotes } from "./lib/composer";
+import { isImageAttachment, splitAttachments, splitQuotes } from "./lib/composer";
 import { FILE_TAG, placeFiles } from "./lib/files";
 import { FileWidget } from "./file-widget";
 
@@ -18,7 +18,7 @@ import { FileWidget } from "./file-widget";
  * `queued`: the operator sent this while the assistant was still answering an
  * earlier message, so it waits behind that turn.
  *
- * `imageUrl`: where to show an attached image from, given the path the
+ * `imageUrl`: where to show an attachment from, given the path the
  * message carries for the assistant; null leaves the path as text.
  *
  * `fileUrl`: where to open, or with `download` save, a file the assistant
@@ -35,9 +35,9 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
   const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];
-  // Only the assistant attaches files.
+  // Reply files have separate metadata.
   const files = operator ? [] : message.files ?? [];
-  const images = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
+  const attachments = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
   return (
     <article
       className={`message ${message.role === "operator" ? "operator" : "assistant"}${message.progress ? " progress" : ""}`}
@@ -69,19 +69,19 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
               >{part.text}</Markdown>
             </div>
           ))}
-        {images.some((image) => image.url) ? (
+        {attachments.some((image) => image.url) ? (
           <div className="message-images">
-            {images.map(({ path, url }) => url ? (
-              // Opens full size in a new tab.
-              <a key={path} href={url} target="_blank" rel="noreferrer" title={path}>
+            {attachments.map(({ path, url }) => url ? (
+              // Images open full size. Other files download.
+              <a key={path} href={url} download={isImageAttachment(path) ? undefined : true} target="_blank" rel="noreferrer" title={path}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={url} alt="Attached image" loading="lazy" />
+                {isImageAttachment(path) ? <img src={url} alt="Attached image" loading="lazy" /> : <span>{path.split(/[\\/]/).pop()}</span>}
               </a>
             ) : null)}
           </div>
         ) : null}
-        {images.filter((image) => !image.url).map(({ path }) => (
-          <p key={path} className="message-selection">[Attached image: {path}]</p>
+        {attachments.filter((image) => !image.url).map(({ path }) => (
+          <p key={path} className="message-selection">[Attached file: {path}]</p>
         ))}
       </div>
     </article>

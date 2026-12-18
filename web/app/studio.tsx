@@ -3,7 +3,7 @@
 import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
-import { IMAGE_TYPES, attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
+import { attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -127,8 +127,8 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** An image attached to the next message, previewed from the browser's copy. */
-type Attachment = { key: string; name: string; preview: string; path: string | null };
+/** A file attached to the next message, previewed from the browser's copy. */
+type Attachment = { key: string; name: string; preview: string; isImage: boolean; path: string | null };
 
 /** `account`: signed in on the login screen. */
 type StudioProps = { serveUrl?: string; designAgent?: DesignAgent; account?: Account };
@@ -301,7 +301,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [prompt, setPrompt] = useState("");
   /** Message text the operator chose to "Chat about this", each sent as a blockquote and its comment. */
   const [quotes, setQuotes] = useState<QuoteItem[]>([]);
-  /** Images for the next message; `path` is set once the runtime has saved one. */
+  /** Files for the next message; `path` is set once the runtime has saved one. */
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   /** Files are being dragged over the conversation. */
   const [dropping, setDropping] = useState(false);
@@ -656,7 +656,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     };
   }, []);
 
-  /** Saves each image on the runtime as soon as it is attached. */
+  /** Saves each file on the runtime as soon as it is attached. */
   function attach(files: Iterable<File>) {
     const scope = scopeRef.current;
     for (const file of files) {
@@ -666,7 +666,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         continue;
       }
       const key = crypto.randomUUID();
-      setAttachments((current) => [...current, { key, name: file.name || "Pasted image", preview: URL.createObjectURL(file), path: null }]);
+      setAttachments((current) => [...current, { key, name: file.name || "Pasted file", preview: URL.createObjectURL(file), isImage: /^image\/(png|jpeg|gif|webp)$/.test(file.type), path: null }]);
       // An upload from the previous workflow must not land in this one.
       uploadAttachment(serveUrl, file).then(
         (path) => {
@@ -1877,7 +1877,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           ]
             .filter(Boolean)
             .join(" ")}
-          // Images dragged in from the desktop attach wherever they land in
+          // Files dragged in from the desktop attach wherever they land in
           // the conversation, thread or composer. Only `types` is readable
           // until the drop.
           onDragEnter={(event) => {
@@ -1983,12 +1983,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               </div>
             ))}
             {attachments.length > 0 ? (
-              <ul className="composer-attachments" aria-label="Attached images">
+              <ul className="composer-attachments" aria-label="Attached files">
                 {attachments.map((attachment) => (
                   <li key={attachment.key} className={attachment.path ? undefined : "uploading"} title={attachment.path ?? `Uploading ${attachment.name}…`}>
                     {/* A local object URL: the image never leaves this browser except to the runtime. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={attachment.preview} alt={attachment.name} />
+                    {attachment.isImage ? <img src={attachment.preview} alt={attachment.name} /> : <span>{attachment.name}</span>}
                     <button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => removeAttachment(attachment.key)}>×</button>
                   </li>
                 ))}
@@ -2001,10 +2001,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               onChange={(event) => setPrompt(event.target.value)}
               onPaste={(event) => {
                 if (!canAttach) return;
-                const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
-                if (images.length === 0) return;
+                const files = [...event.clipboardData.files];
+                if (files.length === 0) return;
                 event.preventDefault();
-                attach(images);
+                attach(files);
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
@@ -2059,12 +2059,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   being written. */}
               <div className="composer-actions">
                 {!isDemo ? (
-                  <label className="attach-button" title="Attach images" aria-disabled={switchingChat || daemon.state !== "live"}>
+                  <label className="attach-button" title="Attach files" aria-disabled={switchingChat || daemon.state !== "live"}>
                     <input
                       type="file"
-                      accept={IMAGE_TYPES.join(",")}
                       multiple
-                      aria-label="Attach images"
+                      aria-label="Attach files"
                       disabled={switchingChat || daemon.state !== "live"}
                       onChange={(event) => {
                         attach([...(event.target.files ?? [])]);

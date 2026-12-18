@@ -2127,7 +2127,25 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border-radius: 8px;
 }
 
-.composer-attachments li.uploading img {
+.composer-attachments li:has(span) {
+  width: auto;
+  max-width: 100%;
+  padding: 0 26px 0 10px;
+  display: flex;
+  align-items: center;
+}
+
+.composer-attachments li span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.message-images a {
+  overflow-wrap: anywhere;
+}
+
+.composer-attachments li.uploading {
   opacity: 0.4;
 }
 
