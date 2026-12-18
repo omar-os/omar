@@ -23,7 +23,7 @@ const MAX_SELECTION = 64;
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers": "content-type, x-attachment-extension",
 };
 
 /**
@@ -616,11 +616,9 @@ export async function startFakeServe({
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const bytes = Buffer.concat(chunks);
-      // Judged by content, as the runtime does; the fixtures attach PNGs.
-      if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
-        return json(response, 415, { error: "only PNG, JPEG, GIF or WebP images can be attached" });
-      }
-      const name = `${randomUUID()}.png`;
+      const png = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"));
+      const extension = request.headers["x-attachment-extension"] || "bin";
+      const name = randomUUID() + "." + (png ? "png" : extension);
       attachments.set(name, bytes);
       return json(response, 201, { path: `/omar/state/attachments/${name}` });
     }
@@ -628,7 +626,7 @@ export async function startFakeServe({
     if (request.method === "GET" && attached) {
       const bytes = attachments.get(attached[1]);
       if (!bytes) return json(response, 404, { error: "not found" });
-      response.writeHead(200, { "content-type": "image/png", "content-length": bytes.length, "x-content-type-options": "nosniff" });
+      response.writeHead(200, { "content-type": attached[1].endsWith(".png") ? "image/png" : "application/octet-stream", "content-length": bytes.length, "x-content-type-options": "nosniff" });
       return response.end(bytes);
     }
     const kept = /^\/v1\/chat\/files\/([^/]+)$/.exec(url.pathname);

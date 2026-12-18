@@ -226,14 +226,16 @@ export async function sendChat(
 }
 
 /**
- * Save an image for the assistant to read. A browser never reveals a picked
+ * Save a file for the assistant to read. A browser never reveals a picked
  * file's real path, so the runtime keeps a copy and answers with its path.
  */
-export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+export async function uploadAttachment(serveUrl: string, file: File): Promise<string> {
   const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
     method: "POST",
-    // Some desktop drags give no type; the runtime reads the bytes anyway.
-    headers: { "content-type": file.type || "application/octet-stream" },
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-attachment-extension": /\.([a-z0-9]{1,20})$/i.exec(file.name)?.[1].toLowerCase() ?? "bin",
+    },
     body: file,
   });
   if (!response.ok) {
@@ -244,7 +246,7 @@ export async function uploadAttachment(serveUrl: string, file: Blob): Promise<st
 }
 
 /**
- * Where the runtime serves an image attached to a message, given the path the
+ * Where the runtime serves a file attached to a message, given the path the
  * message carries; null for a path it did not save.
  */
 export function attachmentUrl(serveUrl: string, path: string): string | null {

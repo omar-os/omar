@@ -40,10 +40,10 @@ const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ea start` waits for the assistant it launched to take messages.
 const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 512 * 1024;
-/// Where the composer uploads an image. Browsers never expose a picked file's
+/// Where the composer uploads a file. Browsers never expose a picked file's
 /// real path, so the runtime saves a copy the local assistant can open.
 const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
-/// A screenshot fits; a video renamed `.png` does not.
+/// Per-file limit shared with the composer.
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Where a file the assistant attached to a reply is served from:
 /// `/v1/chat/files/<id>`. The runtime keeps its own copy, so the reply still
@@ -1681,6 +1681,7 @@ fn handle_client(
     let mut path = parts.next().unwrap_or("").to_string();
 
     let mut content_length = 0usize;
+    let mut attachment_extension = String::new();
     let mut host = None;
     let mut origin = None;
     let mut origin_header = None;
@@ -1696,6 +1697,9 @@ fn handle_client(
             break;
         }
         let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("x-attachment-extension:") {
+            attachment_extension = value.trim().to_owned();
+        }
         if let Some(value) = lower.strip_prefix("host:") {
             host = Some(value.trim().to_owned());
         }
@@ -2221,7 +2225,7 @@ fn handle_client(
         }
     }
 
-    // An image attached earlier, shown in the transcript. Answered here
+    // A file attached earlier, shown in the transcript. Answered here
     // because it is bytes, not JSON.
     if method == "GET" {
         if let Some(name) = path
@@ -2232,7 +2236,7 @@ fn handle_client(
         {
             return match attachment_file(&context, name) {
                 Some((file, content_type)) => match fs::read(file) {
-                    Ok(bytes) => write_image(&mut stream, content_type, &bytes, origin),
+                    Ok(bytes) => write_attachment(&mut stream, content_type, &bytes, origin),
                     Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
                 },
                 None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
@@ -2325,7 +2329,9 @@ fn handle_client(
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
-        ("POST", ATTACHMENT_ROUTE) => save_attachment(&context, &read_body(content_length)?),
+        ("POST", ATTACHMENT_ROUTE) => {
+            save_attachment(&context, &read_body(content_length)?, &attachment_extension)
+        }
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
@@ -3959,7 +3965,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 }
 
 /// An image's extension, judged by its leading bytes rather than a header the
-/// sender chose. Only formats the assistant backends read are accepted.
+/// sender chose. Only recognized images get inline previews.
 fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -3974,16 +3980,23 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Save an image the operator attached into this chat's state directory and
+/// Save a file the operator attached into this chat's state directory and
 /// answer with its absolute path, which the composer appends to the message.
 /// The name is random, so an upload never overwrites anything.
-fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let Some(extension) = image_extension(body) else {
-        return (
-            415,
-            json!({"error": "only PNG, JPEG, GIF or WebP images can be attached"}),
-        );
-    };
+fn save_attachment(
+    context: &Arc<Context_>,
+    body: &[u8],
+    requested_extension: &str,
+) -> (u16, Value) {
+    let extension = image_extension(body).unwrap_or_else(|| {
+        if valid_attachment_extension(requested_extension)
+            && !matches!(requested_extension, "png" | "jpg" | "gif" | "webp")
+        {
+            requested_extension
+        } else {
+            "bin"
+        }
+    });
     let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
     let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
     match fs::create_dir_all(&dir)
@@ -3993,9 +4006,17 @@ fn save_attachment(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Ok(path) => (201, json!({ "path": path })),
         Err(error) => (
             500,
-            json!({"error": format!("could not save image: {error}")}),
+            json!({"error": format!("could not save file: {error}")}),
         ),
     }
+}
+
+fn valid_attachment_extension(extension: &str) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 20
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// Where a saved attachment lives, and its type, for a name exactly as
@@ -4008,6 +4029,7 @@ fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static 
         "jpg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        _ if valid_attachment_extension(extension) => "application/octet-stream",
         _ => return None,
     };
     let uuid = Uuid::parse_str(stem).ok()?;
@@ -6535,7 +6557,7 @@ fn write_json_with(
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{extra}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{extra}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, x-attachment-extension\r\nVary: Origin\r\nConnection: close\r\n\r\n",
         payload.len(),
         crate::diagram::cors_origin_header(origin)
     )?;
@@ -6570,16 +6592,21 @@ fn write_file(
 }
 
 /// An attachment's bytes. `nosniff` keeps the browser to the type named, and
-/// a name is never reused, so the image can be cached for good.
-fn write_image(
+/// a name is never reused, so the file can be cached for good.
+fn write_attachment(
     stream: &mut TcpStream,
     content_type: &str,
     bytes: &[u8],
     origin: Option<&str>,
 ) -> Result<()> {
+    let disposition = if content_type == "application/octet-stream" {
+        "Content-Disposition: attachment\r\n"
+    } else {
+        ""
+    };
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{disposition}X-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
         bytes.len(),
         crate::diagram::cors_origin_header(origin)
     )?;
@@ -9408,13 +9435,17 @@ while True:
         fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
         let id = Uuid::new_v4();
         // A saved-looking name in another format, or no file at all.
-        fs::write(state.join("attachments").join(format!("{id}.txt")), b"text").unwrap();
+        fs::write(
+            state.join("attachments").join(format!("{id}.bad.ext")),
+            b"text",
+        )
+        .unwrap();
         for name in [
             "../secret.png".to_string(),
             "..%2Fsecret.png".to_string(),
             "%2e%2e/secret.png".to_string(),
             "/etc/passwd".to_string(),
-            format!("{id}.txt"),
+            format!("{id}.bad.ext"),
             format!("{id}.png"),
             format!("{}.png", id.simple()),
             format!("{{{id}}}.png"),
@@ -9429,15 +9460,38 @@ while True:
     }
 
     #[test]
-    fn attachments_must_be_images_small_and_same_site() {
+    fn attachments_round_trip_as_downloads() {
         let server = test_server();
-        // Judged by content, not by the type the sender claimed.
-        let text = upload(
-            server.address(),
-            "Content-Type: image/png\r\n",
-            b"#!/bin/sh",
-        );
-        assert!(text.contains(" 415 "), "{text}");
+        for (extension, expected) in [
+            ("pdf", "pdf"),
+            ("../bad", "bin"),
+            ("png", "bin"),
+            ("", "bin"),
+        ] {
+            let bytes = b"%PDF-1.4\n\x00\xff";
+            let response = upload(
+                server.address(),
+                &format!("X-Attachment-Extension: {extension}\r\n"),
+                bytes,
+            );
+            assert!(response.contains(" 201 "), "{response}");
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let path = PathBuf::from(body["path"].as_str().unwrap());
+            assert_eq!(path.extension().unwrap(), expected);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let (head, data) = split_response(&served);
+            assert!(head.contains("Content-Type: application/octet-stream"));
+            assert!(head.contains("Content-Disposition: attachment"));
+            assert_eq!(data, bytes);
+        }
+    }
+
+    #[test]
+    fn attachments_must_be_small_and_same_site() {
+        let server = test_server();
         let png = b"\x89PNG\r\n\x1a\n";
         let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
         assert!(cross_site.contains(" 403 "), "{cross_site}");

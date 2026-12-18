@@ -109,35 +109,35 @@ test("the opening composer is as wide as the one in a conversation", async ({ pa
   expect((await prompt.boundingBox())!.width).toBeCloseTo(opening, 0);
 });
 
-test("attached images are uploaded and their saved paths sent with the message", async ({ page }) => {
+test("mixed attachments are uploaded and their saved paths sent with the message", async ({ page }) => {
   await open(page);
   const png = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
     "base64",
   );
-  const picker = page.getByLabel("Attach images");
+  const picker = page.getByLabel("Attach files");
   await picker.setInputFiles([
     { name: "first.png", mimeType: "image/png", buffer: png },
     { name: "second.png", mimeType: "image/png", buffer: png },
   ]);
-  const chips = page.getByRole("list", { name: "Attached images" }).getByRole("listitem");
+  const chips = page.getByRole("list", { name: "Attached files" }).getByRole("listitem");
   await expect(chips).toHaveCount(2);
   await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(0);
   await page.getByRole("button", { name: "Remove second.png" }).click();
   await expect(chips).toHaveCount(1);
 
-  // Not an image: refused before it is uploaded.
-  await picker.setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hi") });
-  await expect(page.locator(".connection-error")).toContainText("notes.txt is not a PNG");
-  await expect(chips).toHaveCount(1);
+  const pdf = Buffer.from("%PDF-1.4\n%test");
+  await picker.setInputFiles({ name: "report.PDF", mimeType: "application/pdf", buffer: pdf });
+  await expect(chips.last()).toContainText("report.PDF");
+  await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(0);
 
   const sent = page.waitForRequest((request) => request.url().endsWith("/v1/chat") && request.method() === "POST");
   await page.getByLabel("Describe a workflow").fill("What is in this screenshot?");
   await page.getByLabel("Draft workflow").click();
   expect((await sent).postDataJSON().text).toMatch(
-    /^What is in this screenshot\?\n\n\[Attached image: \/omar\/state\/attachments\/[0-9a-f-]+\.png\]$/,
+    /^What is in this screenshot\?\n\n\[Attached image: \/omar\/state\/attachments\/[0-9a-f-]+\.png\]\n\[Attached file: \/omar\/state\/attachments\/[0-9a-f-]+\.pdf\]$/,
   );
-  await expect(page.getByRole("list", { name: "Attached images" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Attached files" })).toHaveCount(0);
 
   // The thread shows the image itself, not the path the assistant was given,
   // and still does once the history is replayed.
@@ -148,7 +148,10 @@ test("attached images are uploaded and their saved paths sent with the message",
     await expect(image).toHaveCount(1);
     await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
     await expect(sentMessage).not.toContainText("Attached image:");
-    await expect(sentMessage.locator(".message-images a")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
+    const link = sentMessage.locator(".message-images a[download]");
+    await expect(link).toHaveAttribute("href", /\.pdf$/);
+    expect(await (await page.request.get((await link.getAttribute("href"))!)).body()).toEqual(pdf);
+    await expect(sentMessage.locator(".message-images a:has(img)")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
   }
 });
 
@@ -212,7 +215,7 @@ test("a reply places its files in its text as download banners, and the Files di
 
 test("an image can be sent without any words", async ({ page }) => {
   await open(page);
-  await page.getByLabel("Attach images").setInputFiles({ name: "only.png", mimeType: "image/png", buffer: PNG });
+  await page.getByLabel("Attach files").setInputFiles({ name: "only.png", mimeType: "image/png", buffer: PNG });
   await expect(page.locator(".composer-attachments li")).toHaveCount(1);
   await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(0);
   const sent = page.waitForRequest((request) => request.url().endsWith("/v1/chat") && request.method() === "POST");
@@ -231,7 +234,7 @@ test("an upload that fails after switching workflows leaves the new one alone", 
   });
   await page.getByLabel("Describe a workflow").fill("First workspace");
   await page.getByLabel("Draft workflow").click();
-  await page.getByLabel("Attach images").setInputFiles({ name: "slow.png", mimeType: "image/png", buffer: PNG });
+  await page.getByLabel("Attach files").setInputFiles({ name: "slow.png", mimeType: "image/png", buffer: PNG });
   await expect(page.locator(".composer-attachments li.uploading")).toHaveCount(1);
   const history = page.getByRole("complementary", { name: "Chat history" });
   await history.getByRole("button", { name: "New workflow", exact: true }).click();
@@ -271,7 +274,7 @@ async function dropImages(page: import("@playwright/test").Page, selector: strin
 test("images dragged from the desktop onto the conversation are attached", async ({ page }) => {
   await open(page);
   const prompt = page.locator(".prompt-box");
-  const chips = () => page.getByRole("list", { name: "Attached images" }).getByRole("listitem");
+  const chips = () => page.getByRole("list", { name: "Attached files" }).getByRole("listitem");
   // Onto the opening composer's text box, which lights up while dragged over.
   expect(await dropImages(page, ".prompt-box textarea", ["desk.png"], () => expect(prompt).toHaveClass(/dropping/))).toEqual({ accepted: true, taken: true });
   await expect(prompt).not.toHaveClass(/dropping/);
