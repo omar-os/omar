@@ -236,9 +236,10 @@ export function BackendsPage({
     );
   }
 
+  // Fresh: it watches a sign-in land, which a cached answer would miss.
   const refresh = useCallback(async () => {
     try {
-      const list = await fetchBackendStatus(serveUrl);
+      const list = await fetchBackendStatus(serveUrl, true);
       setStatuses(list ?? []);
       setError(list ? "" : "This runtime predates backend status.");
       return list ?? [];

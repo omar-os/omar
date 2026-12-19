@@ -151,9 +151,13 @@ type Connection = {
 /** Each backend's status; `null` from a runtime that predates the endpoint. */
 export async function fetchBackendStatus(
   serveUrl: string,
+  /** Ask each CLI now rather than take the runtime's cached answer. */
+  fresh = false,
 ): Promise<BackendStatus[] | null> {
   const base = normalizeRuntimeUrl(serveUrl);
-  const response = await fetch(`${base}/v1/agent/backends`);
+  const response = await fetch(
+    `${base}/v1/agent/backends${fresh ? "?fresh=1" : ""}`,
+  );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
   const body = (await response.json()) as { backends?: unknown };
