@@ -1559,6 +1559,42 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         assert_eq!(std::fs::read(&log).unwrap(), b"\x1b[B\r\x1b[B\r");
     }
 
+    /// Claude Code v2.1.353 asks to trust a worktree's repository, with no
+    /// "Accessing workspace:" line; a workflow agent waited on it forever.
+    #[test]
+    fn the_repository_trust_dialog_is_accepted_before_ready() {
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("startup.py");
+        let log = dir.path().join("keys");
+        std::fs::write(
+            &script,
+            include_str!("../../tests/fixtures/delivery/startup_gate.py"),
+        )
+        .unwrap();
+        let session = format!("omar-test-startup-repo-{}", std::process::id());
+        let _guard = SessionGuard(session.clone());
+        let client = TmuxClient::new("");
+        let command = format!(
+            "python3 {} claude-repo {}",
+            crate::manager::shell_single_quote(&script.display().to_string()),
+            crate::manager::shell_single_quote(&log.display().to_string())
+        );
+        client
+            .new_session_with_backend(&session, &command, None, Some("claude"))
+            .unwrap();
+        assert!(client.wait_for_markers(
+            &session,
+            &["Claude Code", "❯"],
+            Duration::from_secs(10),
+            Duration::from_millis(50)
+        ));
+        assert_eq!(std::fs::read(&log).unwrap(), b"\x1b[B\r");
+    }
+
     #[test]
     fn a_resumed_claude_without_its_banner_finishes_starting_on_its_peer_socket() {
         if !tmux_available() {
