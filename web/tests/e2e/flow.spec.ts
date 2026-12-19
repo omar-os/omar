@@ -3703,3 +3703,22 @@ test("a design's safety properties show their Lean proofs and single out what th
   expect(workspace.properties[0].source).toContain("def topology : Omar.Reactor.Topology");
   await opened.close();
 });
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
+  test(`the confirmation fits a ${viewport.width}x${viewport.height} window without scrolling`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await useFakeServe(page);
+    await draftUntilProposed(page);
+    await page.getByRole("button", { name: "Deploy", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: /Deploy/ });
+    // Every section shows: the fake daemon has Docker Sandboxes installed.
+    await expect(dialog.getByRole("checkbox", { name: "Run each team in a Docker Sandbox" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Confirm deploy" })).toBeInViewport({ ratio: 1 });
+    const overflow = await dialog.evaluate((element) => element.scrollHeight - element.clientHeight);
+    expect(overflow).toBeLessThanOrEqual(0);
+    // Opening a custom period grows the dialog; Confirm stays on screen.
+    await dialog.getByRole("checkbox", { name: "Enable checkpoints" }).check();
+    await dialog.getByLabel("Checkpoint cadence").selectOption("custom");
+    await expect(dialog.getByRole("button", { name: "Confirm deploy" })).toBeInViewport({ ratio: 1 });
+  });
+}
