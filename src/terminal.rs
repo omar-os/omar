@@ -288,6 +288,15 @@ impl Attachment {
         let _ = tmux_command()
             .args(["set-option", "-t", target, "mouse", "on"])
             .output();
+        // Agents copy with OSC 52 (Claude Code's "c to copy" on its sign-in
+        // link). tmux's default, `external`, drops an application's OSC 52;
+        // `on` forwards it to clients, this browser among them. It is a server
+        // option, so an operator's explicit `off` is left alone.
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "external") {
+            let _ = tmux_command()
+                .args(["set-option", "-s", "set-clipboard", "on"])
+                .output();
+        }
 
         // The master must outlive the reader thread but is not itself Send in
         // every implementation, so the thread owns only the reader.
@@ -621,6 +630,42 @@ mod tests {
         assert!(
             seen.contains("38;2;17;83;149m"),
             "RGB was lost or reduced to indexed color: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn the_web_attachment_forwards_an_agents_osc_52_copy() {
+        if !tmux_available() {
+            return;
+        }
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "off") {
+            eprintln!("skipping: this tmux server has set-clipboard off");
+            return;
+        }
+        let session = "omar-terminal-osc52";
+        let _guard = test_session(session, None);
+        let attachment = Attachment::open_session(session).unwrap();
+        // Copy only once the client is attached, as a sign-in's "c" would be.
+        tmux_text(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &exact_target(session),
+            r"sleep 0.5; printf '\033]52;c;aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu\a'; sleep 30",
+        ])
+        .unwrap();
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !seen.contains("aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu")
+            && std::time::Instant::now() < deadline
+        {
+            if let Some(chunk) = attachment.read(std::time::Duration::from_millis(100)) {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        assert!(
+            seen.contains("]52;") && seen.contains("aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu"),
+            "tmux did not forward the copy to the viewer: {seen:?}"
         );
     }
 

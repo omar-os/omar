@@ -12,6 +12,9 @@
 
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
+
+/** What the assistant's terminal copies when "c" is pressed in it. */
+export const SIGN_IN_LINK = "https://omar.example.com/oauth/authorize?code=true&client_id=omar&state=abc123";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -738,6 +741,13 @@ export async function startFakeServe({
               return;
             }
           }
+        }
+        // "c" on the assistant's sign-in screen copies its link, as Claude
+        // Code does: an OSC 52 write, which tmux forwards to the viewer.
+        if (assistant && data.toString() === "c") {
+          const link = Buffer.from(SIGN_IN_LINK).toString("base64");
+          client.send(Buffer.from(`\x1b]52;c;${link}\x07`));
+          return;
         }
         client.send(Buffer.from(data));
       });
