@@ -26,8 +26,18 @@ impl Backend for Claude {
         // accepted it; OMAR launched with `--dangerously-skip-permissions`, so
         // it is OMAR's choice to accept. Until accepted, Claude Code registers
         // no peer socket.
-        let (id, yes) = if screen.contains("Accessing workspace:") {
-            ("workspace-trust", "Yes, I trust this folder")
+        //
+        // Known headlines: "Accessing workspace:" (through v2.1.352), then
+        // "Trust this folder?", "Trust this repository?" (a git worktree: it
+        // names the common dir) and "Trust this repository and your home
+        // folder?" (v2.1.353). The yes option starts "Yes, I trust this" in
+        // all of them. "Trust every worktree…" and "Add and trust this
+        // folder?" are other dialogs and are not matched.
+        let trust_headline = |line: &str| line.starts_with("Trust this ") && line.ends_with('?');
+        let (id, yes) = if screen.contains("Accessing workspace:")
+            || screen.lines().map(str::trim).any(trust_headline)
+        {
+            ("workspace-trust", "Yes, I trust this")
         } else if screen.contains("Bypass Permissions mode") {
             ("bypass-permissions", "Yes, I accept")
         } else {
@@ -44,6 +54,8 @@ impl Backend for Claude {
             // - "Yes, I trust this folder": the versions this gate was first
             //   written against (#270).
             // - "Yes, I trust this folder and its repository": v2.1.334.
+            // - "Yes, I trust this repository" and "Yes, I trust this
+            //   repository and my home folder": v2.1.353.
             let label = |line: &str| {
                 let line = line.trim_start_matches(['❯', '›', '>']).trim_start();
                 let unnumbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -728,6 +740,55 @@ mod tests {
         assert!(super::Claude
             .startup_gate("Claude Code\n❯ Describe workspace trust")
             .is_none());
+    }
+
+    /// The v2.1.353 dialogs, as captured from a real pane.
+    #[test]
+    fn startup_trust_gate_recognizes_v2_1_353_headlines() {
+        use super::Backend;
+        let dialog = |headline: &str, path: &str, yes: &str| {
+            format!(
+                " {headline}\n\n {path}\n\n Files here can run code without asking. Learn more\n\n \
+                 ❯ No, exit\n   {yes}\n\n enter to confirm · esc to cancel"
+            )
+        };
+        for (headline, path, yes) in [
+            (
+                "Trust this repository?",
+                "/s/workspace-history/u1/repository.git\n Opened from /s/workspaces/u1/worktree",
+                "Yes, I trust this repository",
+            ),
+            ("Trust this folder?", "/s/plain", "Yes, I trust this folder"),
+            (
+                "Trust this repository and your home folder?",
+                "/home/alice/.git",
+                "Yes, I trust this repository and my home folder",
+            ),
+        ] {
+            let screen = dialog(headline, path, yes);
+            let gate = super::Claude.startup_gate(&screen).expect(headline);
+            assert_eq!(gate.id, "workspace-trust");
+            assert_eq!(gate.keys, ["Down"], "{headline}");
+            let selected = screen
+                .replace("❯ No, exit", "  No, exit")
+                .replace(&format!("  {yes}"), &format!("❯ {yes}"));
+            assert_eq!(
+                super::Claude.startup_gate(&selected).unwrap().keys,
+                ["Enter"]
+            );
+        }
+        // Other trust dialogs are not this one, and are left to the operator.
+        for (headline, yes) in [
+            (
+                "Trust every worktree listed in this folder, now or later?",
+                "Yes, trust every listed worktree",
+            ),
+            ("Add and trust this folder?", "Yes, add it"),
+        ] {
+            assert!(super::Claude
+                .startup_gate(&dialog(headline, "/s", yes))
+                .is_none());
+        }
     }
 
     #[test]

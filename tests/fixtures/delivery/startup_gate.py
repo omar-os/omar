@@ -12,6 +12,11 @@ import tty
 bypass = sys.argv[1] == 'claude-bypass'
 if bypass:
     sys.argv[1] = 'claude'
+# `claude-repo` shows the v2.1.353 dialog for a git worktree, which names
+# the repository's common dir and has no "Accessing workspace:" line.
+repo = sys.argv[1] == 'claude-repo'
+if repo:
+    sys.argv[1] = 'claude'
 backend, log_path = sys.argv[1:]
 log = Path(log_path)
 tty.setraw(sys.stdin.fileno())
@@ -25,6 +30,13 @@ if backend == 'claude':
               "Claude Code'll be able to read, edit, and execute files here.\r\n"
               "❯ No, exit\r\n  Yes, I trust this folder\r\n"
               "Enter to confirm · Esc to cancel")
+    if repo:
+        dialog = (" Trust this repository?\r\n\r\n"
+                  " /tmp/team/workspace-history/u1/repository.git\r\n"
+                  " Opened from /tmp/team/workspaces/u1/worktree\r\n\r\n"
+                  " Files here can run code without asking. Learn more\r\n\r\n"
+                  " ❯ No, exit\r\n   Yes, I trust this repository\r\n\r\n"
+                  " enter to confirm · esc to cancel")
     expected = b'\x1b[B\r'
     ready = "Claude Code\r\n❯ "
 elif backend == 'codex':
@@ -58,7 +70,7 @@ if backend == 'claude':
         raise RuntimeError(f'Confirmed before selection repainted: {data!r}')
     time.sleep(0.2)
     dialog = dialog.replace('❯ No, exit', '  No, exit').replace(
-        '  Yes, I trust this folder', '❯ Yes, I trust this folder')
+        '  Yes, I trust this', '❯ Yes, I trust this')
     sys.stdout.write('\x1b[2J\x1b[H' + dialog)
     sys.stdout.flush()
 while len(data) < len(expected):
