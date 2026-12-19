@@ -5,6 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
+import { copyText, osc52Text } from "./lib/terminal-clipboard";
 
 /**
  * How long a width change waits for the drag to stop.
@@ -49,6 +50,8 @@ export function AgentTerminal({
   });
   const [error, setError] = useState("");
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
+  // What the agent last copied, and whether the browser let it through.
+  const [copied, setCopied] = useState<{ text: string; ok: boolean } | null>(null);
 
   useEffect(() => {
     const screen = screenRef.current;
@@ -65,6 +68,14 @@ export function AgentTerminal({
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(screen);
+    // An agent copies with OSC 52, which xterm.js ignores unless handled. The
+    // daemon's tmux forwards it, and with tmux's mouse on, a drag-select
+    // arrives this way too.
+    const clipboard = terminal.parser.registerOscHandler(52, (data) => {
+      const text = osc52Text(data);
+      if (text) void copyText(text).then((ok) => setCopied({ text, ok }));
+      return true;
+    });
 
     // Fit before any bytes arrive, and start the PTY at this same geometry.
     // Otherwise the first full redraw wraps in xterm's default 80x24 buffer.
@@ -163,6 +174,7 @@ export function AgentTerminal({
       cancelAnimationFrame(frame);
       if (settle) clearTimeout(settle);
       typing.dispose();
+      clipboard.dispose();
       // Closing the socket detaches. The last viewer can restore the window;
       // the agent's session carries on.
       socket.close();
@@ -217,6 +229,26 @@ export function AgentTerminal({
         <div className="terminal-frame" ref={frameRef}>
           <div className="terminal-screen" ref={screenRef} />
         </div>
+        {copied && (
+          <p className="terminal-note" role="status">
+            {copied.ok ? (
+              "Copied to your clipboard."
+            ) : (
+              <>
+                The browser blocked the copy.{" "}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(copied.text).then((ok) => setCopied({ ...copied, ok }))
+                  }
+                >
+                  Copy
+                </button>{" "}
+                <input readOnly value={copied.text} aria-label="Copied text" onFocus={(event) => event.target.select()} />
+              </>
+            )}
+          </p>
+        )}
         <p className="terminal-note">
           {note ? <>{note} </> : readOnly ? "" : "Escape goes to the agent. "}Close with Ctrl+Shift+Escape or the Close button.{" "}
           {note ? null : readOnly
