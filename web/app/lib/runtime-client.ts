@@ -964,3 +964,34 @@ export async function deleteConversation(serveUrl: string, id: string): Promise<
   });
   if (!response.ok) throw new Error(await readError(response));
 }
+
+/** An agent waiting on a prompt in its terminal that only the operator can answer. */
+export type BlockedAgent = {
+  /** `ASSISTANT`, or the agent's name as its tmux session spells it. */
+  agent: string;
+  /** The bottom of its screen: what the prompt asks. */
+  prompt: string;
+};
+
+/** Who waits on a prompt; `null` from a runtime that predates the endpoint. */
+export async function fetchBlockedAgents(serveUrl: string): Promise<BlockedAgent[] | null> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(`${base}/v1/agents/blocked`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { assistant?: unknown; agents?: unknown };
+  const agents = Array.isArray(body.agents)
+    ? body.agents.filter(
+        (item): item is BlockedAgent =>
+          typeof item?.agent === "string" && typeof item?.prompt === "string",
+      )
+    : [];
+  return typeof body.assistant === "string"
+    ? [{ agent: ASSISTANT, prompt: body.assistant }, ...agents]
+    : agents;
+}
+
+/** How an agent's name is spelled in its tmux session, as serve flattens it. */
+export function sessionAgentName(agent: string): string {
+  return agent.replaceAll(".", "_");
+}

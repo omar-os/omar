@@ -388,6 +388,20 @@ fn health_from_activity(activity: i64, idle_warning: i64) -> &'static str {
     }
 }
 
+/// An agent waiting on a prompt only a person can answer reports that, and
+/// the prompt's screen, in place of running or idle.
+fn agent_health(
+    client: &TmuxClient,
+    session: &str,
+    activity: i64,
+    idle_warning: i64,
+) -> (&'static str, Option<String>) {
+    match client.blocked_on_prompt(session) {
+        Some(excerpt) => ("blocked_on_prompt", Some(excerpt)),
+        None => (health_from_activity(activity, idle_warning), None),
+    }
+}
+
 fn lock_path_for_state_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(".mcp-state.lock")
 }
@@ -1263,9 +1277,16 @@ impl OmarMcpServer {
             .map(|s| {
                 let output =
                     clean_human_output(&client.capture_pane_plain(&s.name, 50).unwrap_or_default());
+                let (health, prompt) = agent_health(
+                    &client,
+                    &s.name,
+                    s.activity,
+                    self.context.health_idle_warning,
+                );
                 json!({
                     "id": self.display_name(&s.name),
-                    "health": health_from_activity(s.activity, self.context.health_idle_warning),
+                    "health": health,
+                    "prompt": prompt,
                     "last_output": last_output_line(&output),
                 })
             })
@@ -1286,9 +1307,16 @@ impl OmarMcpServer {
             .map_err(|_| anyhow!("Agent '{}' not found", args.name))?;
         let output_tail = clean_human_output(&output_tail);
         let activity = client.get_pane_activity(&session_name).unwrap_or_default();
+        let (health, prompt) = agent_health(
+            &client,
+            &session_name,
+            activity,
+            self.context.health_idle_warning,
+        );
         Ok(json!({
             "id": self.display_name(&session_name),
-            "health": health_from_activity(activity, self.context.health_idle_warning),
+            "health": health,
+            "prompt": prompt,
             "backend": client.session_backend(&session_name),
             "backend_version": client.session_backend_version(&session_name),
             "last_output": last_output_line(&output_tail),
@@ -1325,10 +1353,16 @@ impl OmarMcpServer {
             })
             .collect();
         let activity = client.get_pane_activity(&session_name).unwrap_or(0);
-        let health = health_from_activity(activity, self.context.health_idle_warning);
+        let (health, prompt) = agent_health(
+            &client,
+            &session_name,
+            activity,
+            self.context.health_idle_warning,
+        );
         Ok(json!({
             "id": short_name,
             "health": health,
+            "prompt": prompt,
             "task": task,
             "status": memory::load_agent_status_in(state_dir, &session_name),
             "children": children,
@@ -2488,8 +2522,15 @@ fn format_get_agent_text(value: &Value) -> String {
         _ => String::new(),
     };
 
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(|prompt| {
+            format!("\nWaiting on this prompt (the operator must answer it):\n{prompt}\n")
+        })
+        .unwrap_or_default();
     format!(
-        "Agent: {id}\nHealth: {health}\n{backend}Last output: {last_output}\n\nOutput tail:\n{output_tail}"
+        "Agent: {id}\nHealth: {health}\n{backend}Last output: {last_output}\n{prompt}\nOutput tail:\n{output_tail}"
     )
 }
 
@@ -2601,7 +2642,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_agents",
-            "List running agents in this MCP server's EA with health and last-output summary. Use for monitoring and straggler discovery. Read-only and safe to retry.",
+            "List running agents in this MCP server's EA with health (running, idle, or blocked_on_prompt: waiting on a terminal prompt only the operator can answer, shown in `prompt`) and last-output summary. Use for monitoring and straggler discovery. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
@@ -3122,6 +3163,37 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_blocked_on_a_prompt_reports_it_in_place_of_its_activity() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let client = TmuxClient::new("");
+        let session = format!("omar-test-mcp-prompt-{}", std::process::id());
+        client.new_session(&session, "sleep 30", None).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(agent_health(&client, &session, now, 60), ("running", None));
+        client
+            .set_blocked_on_prompt(&session, Some("Continue? (y/n)"))
+            .unwrap();
+        let (health, prompt) = agent_health(&client, &session, now, 60);
+        let _ = client.kill_session(&session);
+        assert_eq!(health, "blocked_on_prompt");
+        assert_eq!(prompt.as_deref(), Some("Continue? (y/n)"));
+        let text = format_get_agent_text(&json!({
+            "id": "worker", "health": health, "prompt": prompt, "last_output": "",
+            "output_tail": "",
+        }));
+        assert!(text.contains("Health: blocked_on_prompt"), "{text}");
+        assert!(
+            text.contains("the operator must answer it):\nContinue? (y/n)"),
+            "{text}"
+        );
+    }
     use std::io::Cursor;
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {

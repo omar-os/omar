@@ -89,6 +89,8 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
+  let blocked = { assistant: null, agents: [] };
   /** Images attached to messages, by the name the runtime serves them under. */
   const attachments = new Map();
   /** Files the assistant attached to replies, by id. */
@@ -453,6 +455,11 @@ export async function startFakeServe({
     // to mirror the real daemon's surface rather than to be used.
     // Which assistant is answering, and moving it to another one. The real
     // daemon relaunches the process; the fake only has to agree on the wire.
+    // Who waits on a prompt in their terminal, as the real daemon's prompt
+    // watch records it; a test sets it with `setBlocked`.
+    if (request.method === "GET" && url.pathname === "/v1/agents/blocked") {
+      return json(response, 200, blocked);
+    }
     if (request.method === "GET" && url.pathname === "/v1/agent") {
       return json(response, 200, {
         backend,
@@ -1358,6 +1365,10 @@ export async function startFakeServe({
       return viewKeystrokes;
     },
     agentToken,
+    /** Mark the assistant or agents as waiting on a terminal prompt. */
+    setBlocked(next) {
+      blocked = { assistant: null, agents: [], ...next };
+    },
     publishRuntime(text) {
       return publishChat("assistant", text, null, false, [], activeChat, true);
     },

@@ -1448,6 +1448,8 @@ export function DiagramCanvas({
   onInspectComponent,
   onOpenTerminal,
   onOpenPanel,
+  blocked,
+  agentKey = (agent) => agent,
   highlight,
   focus,
 }: {
@@ -1459,6 +1461,10 @@ export function DiagramCanvas({
   onOpenTerminal?: (agent: string) => void;
   /** A web agent has no pane, so its double-click opens its panel instead. */
   onOpenPanel?: (agent: string) => void;
+  /** Agents waiting on a terminal prompt, keyed by `agentKey`: what it asks. */
+  blocked?: ReadonlyMap<string, string>;
+  /** How `blocked` spells a reaction's agent. */
+  agentKey?: (agent: string) => string;
   /**
    * Ids the timeline is pointing at: what carries a value and what fires at
    * the tag being shown. Separate from selection, which is what the operator
@@ -2011,12 +2017,14 @@ export function DiagramCanvas({
             </g>
 
             <g className="omar-reactions">
-              {layout.reactions.map((reaction) => (
+              {layout.reactions.map((reaction) => {
+                const prompt = reaction.web ? undefined : blocked?.get(agentKey(reaction.agent));
+                return (
                 <g
                   key={reaction.id}
                   {...selectable(
                     reaction.id,
-                    `omar-reaction ${reaction.status}${reaction.web ? " web" : ""}${reaction.lifetime ? " resets" : ""}`,
+                    `omar-reaction ${reaction.status}${reaction.web ? " web" : ""}${reaction.lifetime ? " resets" : ""}${prompt === undefined ? "" : " blocked-on-prompt"}`,
                   )}
                   aria-label={`Inspect ${reaction.name}`}
                   data-component={componentName(reaction.id)}
@@ -2032,7 +2040,7 @@ export function DiagramCanvas({
                   }}
                   transform={`translate(${reaction.box.x},${reaction.box.y})`}
                 >
-                  <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}`}</title>
+                  <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}${prompt === undefined ? "" : `\nWaiting on a prompt (double-click to answer):\n${prompt}`}`}</title>
                   <rect className="omar-reaction-body" width={reaction.box.width} height={reaction.box.height} rx={9} />
                   <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - 9}`} />
                   {reaction.ports.map((port) => (
@@ -2122,8 +2130,17 @@ export function DiagramCanvas({
                       </text>
                     </g>
                   )}
+                  {/* Stopped on a prompt in its terminal: said on the card's
+                      edge, above anything the card already shows. */}
+                  {prompt === undefined ? null : (
+                    <g className="omar-prompt-badge" transform={`translate(${reaction.box.width - 104},-10)`}>
+                      <rect width={96} height={20} rx={10} />
+                      <text x={48} y={14} textAnchor="middle">Needs answer</text>
+                    </g>
+                  )}
                 </g>
-              ))}
+                );
+              })}
             </g>
 
             <g className="omar-ports">
