@@ -16,10 +16,16 @@ function MessageQuote({ text }: { text: string }) {
   const ref = useRef<HTMLQuoteElement>(null);
   const [long, setLong] = useState(false);
   const [open, setOpen] = useState(false);
+  // Whether the clamp hides anything, measured again whenever the thread's
+  // width changes, as when a side pane opens.
   useLayoutEffect(() => {
     const quote = ref.current;
-    // Measured once laid out: whether the clamp hides anything.
-    if (quote && !open) setLong(quote.scrollHeight > quote.clientHeight + 1);
+    if (!quote || open) return;
+    const measure = () => setLong(quote.scrollHeight > quote.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(quote);
+    return () => observer.disconnect();
   }, [text, open]);
   return (
     <>
