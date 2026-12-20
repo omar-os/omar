@@ -32,14 +32,17 @@ LEDGER = Path(__file__).with_name("backend_versions.json")
 NIGHTLY_LIMIT = 10
 STABLE = re.compile(r"^\d+(\.\d+)*$")
 
-# Each backend's contract suite: real CLI at the installed release, driven
-# through OMAR's own launch path where the suite has one, no credentials.
+# Each backend's contract suite: the real CLI at the installed release,
+# started only the way production starts it, by a real `omar up` / `omar run`
+# (tests/ci/same_mechanism.py checks), with no credentials: a loopback mock
+# model, or (opencode) no model call at all.
 SUITES = {
-    "claude": ["python3 tests/ci/claude_prompt_contract.py",
-               "python3 tests/ci/claude_workflow_contract.py"],
-    "codex": ["python3 tests/ci/codex_event_wake.py"],
-    "opencode": ["python3 tests/ci/opencode_wake_contract.py"],
-    "pi": ["bash tests/ci/pi_binary_tree.sh"],
+    "claude": ["python3 tests/ci/claude_invocation_scope.py"],
+    "codex": ["python3 tests/ci/codex_invocation_scope.py"],
+    # Until a mock-model opencode suite through `omar run` lands: real
+    # `omar up` + `omar spawn` of opencode workers, checked in their panes.
+    "opencode": ["bash tests/ci/opencode_binary_tree.sh"],
+    "pi": ["python3 tests/ci/pi_invocation_scope.py"],
 }
 
 
@@ -127,18 +130,24 @@ def plan(mode, ledger):
 
 
 def install(backend, version, ledger):
-    if backend == "pi":
-        return  # pi_binary_tree.sh installs PI_VERSION itself
     subprocess.run(["npm", "install", "-g", "--no-fund", "--no-audit",
                     f"{ledger[backend]['package']}@{version}"], check=True)
 
 
 def test(backend, version):
-    env = dict(os.environ, PI_VERSION=version, PI_E2E_LIVE="0")
+    # The release `install` put on the global npm prefix; suites that pin
+    # their own CLI take it from here instead.
+    bin_dir = subprocess.run(["npm", "prefix", "-g"], check=True, capture_output=True,
+                             text=True).stdout.strip() + "/bin"
+    env = dict(os.environ, PI_BINARY=f"{bin_dir}/pi", OMAR_OPENCODE_E2E="1",
+               PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     for command in SUITES[backend]:
         run = subprocess.run(command, shell=True, cwd=ROOT, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         sys.stdout.write(run.stdout)
+        if re.search(r"^SKIP:", run.stdout, re.M):
+            # Proved nothing either way: record nothing, so it reruns next night.
+            sys.exit(f"`{command}` skipped; {backend} {version} not recorded")
         if run.returncode != 0:
             tail = "\n".join(run.stdout.strip().splitlines()[-15:])
             return {"backend": backend, "version": version, "result": "incompatible",

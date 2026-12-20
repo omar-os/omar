@@ -3,7 +3,9 @@ name: Backend Versions
 # Each backend CLI release OMAR is tested with, recorded in
 # tests/ci/backend_versions.json (see tests/ci/backend_versions.py).
 # - Nightly: every release published since the newest recorded one, each on
-#   its own, through the backend's credential-free contract suite. Results
+#   its own, through the backend's credential-free suite, which starts the
+#   CLI only through a real `omar up` / `omar run`, as production does
+#   (tests/ci/same_mechanism.py fails CI otherwise). Results
 #   are recorded, max-tested raised to the newest compatible, an incompatible
 #   release gets an issue, and a bot opens a PR. Never merged automatically.
 # - Pull requests touching backends: each backend's declared min and newest
@@ -59,6 +61,12 @@ jobs:
         with:
           node-version: '22'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean and build the compiler
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lang
+          build: true
+          test: false
       - uses: actions/cache@v4
         with:
           path: |
@@ -73,7 +81,7 @@ jobs:
         run: cargo build --bin omar
       - name: Install ${{ matrix.backend }} ${{ matrix.version }}
         run: python3 tests/ci/backend_versions.py install "${{ matrix.backend }}" "${{ matrix.version }}"
-      - name: Contract suite
+      - name: Suite through omar up / omar run
         run: python3 tests/ci/backend_versions.py test "${{ matrix.backend }}" "${{ matrix.version }}" result.json
       - name: Keep the result
         if: always() && github.event_name != 'pull_request'
