@@ -1776,12 +1776,12 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             .payload
             .starts_with("Agent worker is blocked on a prompt"));
         assert!(told.payload.contains(&format!("tmux attach -t {worker}")));
-        // The EA reads the worker's notice: it is delivered, so gone.
+        // The OMAR agent reads the worker's notice: it is delivered, so gone.
         assert!(scheduler.cancel_if_ea(&told.id, 3).is_ok());
 
         client.send_keys(&worker, "Enter").unwrap();
         client.send_keys(&reviewer, "Enter").unwrap();
-        // The EA, told the worker waits, hears that it no longer does; the
+        // The OMAR agent, told the worker waits, hears that it no longer does; the
         // reviewer's notice, unread, is withdrawn.
         let events = notices(&mut watch, &|events| {
             events

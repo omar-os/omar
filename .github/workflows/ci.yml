@@ -390,7 +390,7 @@ jobs:
             lake exe omarc "$source" "${source%.omar}.json"
           done
 
-      - name: Compile the EA prompt's example programs
+      - name: Compile the OMAR agent prompt's example programs
         working-directory: lang
         run: |
           mkdir -p /tmp/omar-ea-examples
@@ -406,7 +406,7 @@ jobs:
               for block in re.findall(r"```\n(.*?)```", text, re.S)
               if re.search(r"^main\b", block, re.M)
           ]
-          assert len(programs) >= 3, "the EA prompt lost its example programs"
+          assert len(programs) >= 3, "the OMAR agent prompt lost its example programs"
           out = pathlib.Path("/tmp/omar-ea-examples")
           for index, program in enumerate(programs):
               (out / f"ea{index}.omar").write_text(program, encoding="utf-8")

@@ -587,7 +587,8 @@ struct DueDelivery {
 /// How often agent panes are read for a prompt nobody is answering.
 const PROMPT_SCAN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The EA and agent a session belongs to: `None` for the agent is the EA.
+/// The OMAR agent and agent a session belongs to: `None` for the agent is
+/// the OMAR agent.
 fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<String>)> {
     let rest = session.strip_prefix(base_prefix)?;
     if let Some(id) = rest.strip_prefix("ea-").and_then(|id| id.parse().ok()) {
@@ -597,7 +598,7 @@ fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<S
     Some((id.parse().ok()?, Some(agent.to_owned())))
 }
 
-/// What the EA is told about an agent waiting on a prompt.
+/// What the OMAR agent is told about an agent waiting on a prompt.
 fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
     format!(
         "Agent {agent} is blocked on a prompt in its terminal and cannot continue \
@@ -609,8 +610,8 @@ fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
 }
 
 /// Record and log each agent that started or stopped waiting on a prompt.
-/// The EA hears of an agent's; its own is shown in Mission Control, as a
-/// blocked EA cannot read a notice.
+/// The OMAR agent hears of an agent's; its own is shown in Mission Control,
+/// as a blocked OMAR agent cannot read a notice.
 pub(crate) fn report_prompts(
     scheduler: &Scheduler,
     watch: &mut crate::tmux::prompt::PromptWatch,
@@ -636,7 +637,7 @@ pub(crate) fn report_prompts(
             Change::Updated(_) => continue,
             Change::Cleared => format!("{session} moved past its prompt"),
         };
-        // Each watching process logs what it saw; one tells the EA.
+        // Each watching process logs what it saw; one tells the OMAR agent.
         eprintln!("{line}");
         ticker.push(line);
         let (Some(agent), true) = (agent, first) else {
@@ -647,9 +648,9 @@ pub(crate) fn report_prompts(
             queue.retain(|event| event.id != id);
             let payload = match &change {
                 Change::Blocked(excerpt) => blocked_notice(&agent, &session, excerpt),
-                // Moved on before the EA was told: it need not be.
+                // Moved on before the OMAR agent was told: it need not be.
                 Change::Cleared if queue.len() < queued => return,
-                // The EA was told it waits, so it is told it no longer does.
+                // The OMAR agent was told it waits, so it is told it no longer does.
                 _ => format!("Agent {agent} moved past its prompt and is running again."),
             };
             queue.push(ScheduledEvent {
