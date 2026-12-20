@@ -10,13 +10,6 @@
         "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
       },
       {
-        "version": "2.1.310",
-        "result": "compatible",
-        "date": "2026-12-20",
-        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
-        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
-      },
-      {
         "version": "2.1.353",
         "result": "compatible",
         "date": "2026-12-20",
@@ -60,6 +53,13 @@
         "date": "2026-12-20",
         "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
         "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "1.19.5",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "177348ed148f78ce1a073bf05f011961a4ead590",
+        "run": "https://github.com/omar-os/omar/actions/runs/50585871541/job/156088875493"
       }
     ]
   },

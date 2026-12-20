@@ -39,10 +39,10 @@ STABLE = re.compile(r"^\d+(\.\d+)*$")
 SUITES = {
     "claude": ["python3 tests/ci/claude_invocation_scope.py"],
     "codex": ["python3 tests/ci/codex_invocation_scope.py"],
-    # opencode: none yet. Its only test through `omar up`
-    # (opencode_binary_tree.sh) needs a live model and times out at startup on
-    # main; until an opencode suite through `omar run` lands, its new releases
-    # are not planned and its recorded ones stand.
+    # opencode: none yet. opencode_invocation_scope.py (through `omar run`,
+    # mock model) is CI's pinned-release test since #603; it becomes this suite
+    # once its declared min is checked against it. Until then opencode's new
+    # releases are not planned and its recorded ones stand.
     "pi": ["python3 tests/ci/pi_invocation_scope.py"],
 }
 
