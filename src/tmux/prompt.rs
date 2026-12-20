@@ -374,8 +374,7 @@ Restart now to finish? (y/n)
   ⏎ send   ⌃J newline   ⌃T transcript   ⌃C quit
 ";
 
-    /// Claude Code 2.1.353's trust dialog: worded so the workspace-trust gate
-    /// (which looks for "Accessing workspace:") does not recognize it.
+    /// Claude Code 2.1.353's trust dialog, captured from a real launch.
     const CLAUDE_TRUST_2_1_353: &str = "\
 ────────────────────────────────────────────────────────────────────
  Trust this folder?
@@ -460,8 +459,10 @@ Restart now to finish? (y/n)
         let trust = "Accessing workspace:\n/tmp/w\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel";
         assert!(!is_prompt(Some(claude), trust, true, 0));
         assert!(!is_prompt(Some(claude), "Claude Code\n❯ ", true, 0));
-        // A real launch that stops on a trust dialog the gate does not know.
-        assert!(is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, true, 0));
+        // The 2.1.353 trust dialog is answered at launch; left on screen
+        // afterwards, nobody answers it.
+        assert!(!is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, true, 0));
+        assert!(is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, false, 0));
         assert!(!is_prompt(Some(claude), CLAUDE_READY_2_1_353, true, 0));
         // After launch only a dialog counts.
         assert!(!is_prompt(Some(claude), "Press any key to begin", false, 0));
