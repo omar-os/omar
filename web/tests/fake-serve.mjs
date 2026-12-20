@@ -12,6 +12,15 @@
 
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
+
+/** What the assistant's terminal copies when "c" is pressed in it. */
+export const SIGN_IN_LINK = "https://omar.example.com/oauth/authorize?code=true&client_id=omar&state=abc123";
+
+/** What tmux copies when a drag in the assistant's terminal is released. */
+export const DRAGGED_TEXT = "text tmux selected with the mouse";
+
+/** A line wider than the terminal, so it wraps onto a second row. */
+export const WRAPPED_LINE = `wrapped-start-${"w".repeat(300)}-wrapped-end`;
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -62,6 +71,8 @@ export async function startFakeServe({
   /** The geometry a terminal announces, as the daemon reports the agent's. */
   terminal: terminalSize = { cols: 96, rows: 28 },
   terminalReflow = false,
+  /** The assistant's terminal behaves like tmux with mouse on. */
+  terminalMouse = false,
   /** Fail a parked Web step without making tests wait for a real deadline. */
   webFailure = /** @type {string | null} */ (null),
   /** Also serve a view-only port over the same state, as `omar serve` can. */
@@ -701,7 +712,12 @@ export async function startFakeServe({
       if (terminalReflow) client.send(Buffer.from("\x1b[?1049h"));
       draw();
       if (!terminalReflow) client.send(Buffer.from(`${agent} $ `));
+      // tmux with mouse on asks for button-event tracking in SGR encoding.
+      if (assistant && terminalMouse) {
+        client.send(Buffer.from(`\x1b[?1002h\x1b[?1006h\r\n${WRAPPED_LINE}\r\n`));
+      }
       let typed = "";
+      let dragging = false;
       client.on("message", (data, isBinary) => {
         // A view port discards keystrokes; a resize it honours.
         if (view && isBinary) {
@@ -737,6 +753,32 @@ export async function startFakeServe({
               client.close(1000, "ended");
               return;
             }
+          }
+        }
+        // "c" on the assistant's sign-in screen copies its link, as Claude
+        // Code does: an OSC 52 write, which tmux forwards to the viewer.
+        if (assistant && data.toString() === "c") {
+          const link = Buffer.from(SIGN_IN_LINK).toString("base64");
+          client.send(Buffer.from(`\x1b]52;c;${link}\x07`));
+          return;
+        }
+        if (assistant && terminalMouse) {
+          const keys = data.toString();
+          // Releasing a drag ends tmux's selection: copy-pipe-and-cancel
+          // sends it as OSC 52. A click without motion copies nothing.
+          if (keys.startsWith("\x1b[<")) {
+            if (/^\x1b\[<32;/.test(keys)) dragging = true;
+            if (/^\x1b\[<0;\d+;\d+m$/.test(keys) && dragging) {
+              const text = Buffer.from(DRAGGED_TEXT).toString("base64");
+              client.send(Buffer.from(`\x1b]52;;${text}\x07`));
+            }
+            if (keys.endsWith("m")) dragging = false;
+            return;
+          }
+          // Echoed as a terminal echoes it, so a test can see it arrive.
+          if (keys === "\x03") {
+            client.send(Buffer.from("^C"));
+            return;
           }
         }
         client.send(Buffer.from(data));

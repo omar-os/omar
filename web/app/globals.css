@@ -2784,6 +2784,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 0.84375rem;
 }
 
+/* Copy selection sits beside Close, both at the right. */
+.terminal-heading button + button {
+  margin-left: 0;
+}
+
 .terminal-heading button:hover {
   border-color: var(--purple);
   color: var(--accent-text);

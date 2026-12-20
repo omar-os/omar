@@ -5,6 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
+import { copyText, isCopyChord, isMac, osc52Text } from "./lib/terminal-clipboard";
 
 /**
  * How long a width change waits for the drag to stop.
@@ -49,6 +50,10 @@ export function AgentTerminal({
   });
   const [error, setError] = useState("");
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
+  // What the agent last copied, and whether the browser let it through.
+  const [copied, setCopied] = useState<{ text: string; ok: boolean } | null>(null);
+  // What the operator has selected in xterm.js itself, not through tmux.
+  const [selection, setSelection] = useState("");
 
   useEffect(() => {
     const screen = screenRef.current;
@@ -61,10 +66,34 @@ export function AgentTerminal({
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: 15,
       theme: { background: "#0b0b0e", foreground: "#d8d5e0" },
+      // tmux's mouse takes a plain drag. Shift-drag selects in xterm.js
+      // instead; on a Mac that needs Option, which is off by default.
+      macOptionClickForcesSelection: true,
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(screen);
+    // An agent copies with OSC 52, which xterm.js ignores unless handled. The
+    // daemon's tmux forwards it, and with tmux's mouse on, a drag-select
+    // arrives this way too.
+    const clipboard = terminal.parser.registerOscHandler(52, (data) => {
+      const text = osc52Text(data);
+      if (text) void copyText(text).then((ok) => setCopied({ text, ok }));
+      return true;
+    });
+    const selecting = terminal.onSelectionChange(() =>
+      setSelection(terminal.getSelection()),
+    );
+    // Cmd+C on a Mac, Ctrl+Shift+C elsewhere, copies xterm.js's selection.
+    // xterm.js sends neither to the agent, and Chrome would take
+    // Ctrl+Shift+C for its inspector. Ctrl+C still interrupts the agent.
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown" || !isCopyChord(event)) return true;
+      event.preventDefault();
+      const text = terminal.getSelection();
+      if (text) void copyText(text).then((ok) => setCopied({ text, ok }));
+      return false;
+    });
 
     // Fit before any bytes arrive, and start the PTY at this same geometry.
     // Otherwise the first full redraw wraps in xterm's default 80x24 buffer.
@@ -163,6 +192,8 @@ export function AgentTerminal({
       cancelAnimationFrame(frame);
       if (settle) clearTimeout(settle);
       typing.dispose();
+      clipboard.dispose();
+      selecting.dispose();
       // Closing the socket detaches. The last viewer can restore the window;
       // the agent's session carries on.
       socket.close();
@@ -204,6 +235,18 @@ export function AgentTerminal({
                 ? `${size.cols}×${size.rows} · attached`
                 : "attaching…"}
           </span>
+          {selection && (
+            <button
+              type="button"
+              // Keep the selection: a click must not move focus into xterm.
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() =>
+                void copyText(selection).then((ok) => setCopied({ text: selection, ok }))
+              }
+            >
+              Copy selection
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -217,8 +260,35 @@ export function AgentTerminal({
         <div className="terminal-frame" ref={frameRef}>
           <div className="terminal-screen" ref={screenRef} />
         </div>
+        {copied && (
+          <p className="terminal-note" role="status">
+            {copied.ok ? (
+              "Copied to your clipboard."
+            ) : (
+              <>
+                The browser blocked the copy.{" "}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(copied.text).then((ok) => setCopied({ ...copied, ok }))
+                  }
+                >
+                  Copy
+                </button>{" "}
+                <input readOnly value={copied.text} aria-label="Copied text" onFocus={(event) => event.target.select()} />
+              </>
+            )}
+          </p>
+        )}
         <p className="terminal-note">
-          {note ? <>{note} </> : readOnly ? "" : "Escape goes to the agent. "}Close with Ctrl+Shift+Escape or the Close button.{" "}
+          {note ? <>{note} </> : readOnly ? "" : "Escape goes to the agent. "}
+          {
+            // A plain drag is tmux's, which copies on release; a read-only
+            // client's mouse does nothing. The modifier selects in xterm.js.
+            `${readOnly ? "" : "A drag copies when released. "}${
+              isMac() ? "Option-drag, then ⌘C," : "Shift-drag, then Ctrl+Shift+C,"
+            } copies a selection in place. `
+          }Close with Ctrl+Shift+Escape or the Close button.{" "}
           {note ? null : readOnly
             ? "View only: typing here is not sent. Closing detaches."
             : agent === ASSISTANT
