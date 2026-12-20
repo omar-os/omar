@@ -141,6 +141,16 @@ impl Backend for Claude {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec!["-p", connection::CHECK_PROMPT])
     }
+    /// A status line (`⏺`) or a turn's result (`⎿`) ending in "Please run
+    /// /login", as every expired, revoked or missing sign-in does, e.g.
+    /// "⏺ Login reached its time limit · Please run /login".
+    fn signed_out_line(&self, line: &str) -> bool {
+        let line = line.trim();
+        (line.starts_with('⏺') || line.starts_with('⎿')) && line.ends_with("Please run /login")
+    }
+    fn reports_signed_out(&self) -> bool {
+        true
+    }
     /// Under the protocol runner, the conversation the runner opened; in a
     /// terminal UI, the one Claude Code registered for its process.
     fn conversation_id(&self, target: &Target<'_>) -> Option<String> {
@@ -751,6 +761,26 @@ mod tests {
             auth_status("error: unknown command 'auth'"),
             Connection::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn a_lost_sign_in_is_its_own_status_line_not_text_it_shows() {
+        use super::Backend;
+        let claude = super::Claude;
+        for line in [
+            "⏺ Login expired · Please run /login",
+            "⏺ Login reached its time limit · Please run /login",
+            "  ⎿  OAuth token has expired · Please run /login",
+        ] {
+            assert!(claude.signed_out_line(line), "{line}");
+        }
+        for line in [
+            "The log says Login expired · Please run /login",
+            "⏺ Users see \"Please run /login\" when the token expires.",
+            "❯ /login",
+        ] {
+            assert!(!claude.signed_out_line(line), "{line}");
+        }
     }
 
     #[test]

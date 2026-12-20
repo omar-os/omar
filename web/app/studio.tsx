@@ -751,6 +751,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  async function stopWaiting() {
+    const scope = scopeRef.current;
+    try {
+      // The runtime's notice, arriving on the stream, ends the wait.
+      await agent.stop?.();
+    } catch (cause) {
+      if (scope === scopeRef.current) setError(describeError(cause));
+    }
+  }
+
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
     async (runId: string, signal?: AbortSignal) => {
@@ -1006,7 +1016,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         if (message.role === "operator") {
           if (awaiting.awaiting) setQueued((current) => [...current, message.sequence]);
           awaiting.awaiting = true;
-        } else if (!message.progress && !message.runtime) {
+        } else if (message.ends_turn || !message.progress && !message.runtime) {
           // The turn they queued behind has ended; the assistant has them now.
           awaiting.awaiting = false;
           setQueued([]);
@@ -1022,13 +1032,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           : [...current, message],
       );
       if (message.role === "assistant" && !message.runtime) setAssistantBusy(message.progress);
+      // The runtime ended a turn the assistant cannot finish, e.g. signed out.
+      if (message.ends_turn) setAssistantBusy(false);
       if (!message.design) {
         // Only an assistant reply ends the wait — the operator's own message
         // echoes back off the same stream, and commentary while it works is
         // the opposite of finishing. And a reply must not withdraw a pending
         // proposal: assistants routinely comment straight after proposing
         // ("…is in your queue"), which was retracting the gate.
-        if (message.role === "assistant" && !message.progress && !message.runtime) {
+        if (message.ends_turn || message.role === "assistant" && !message.progress && !message.runtime) {
           setPhase((current) => (current === "drafting" ? "idle" : current));
         }
         return;
@@ -1970,7 +1982,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
-            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
+            {assistantBusy ? (
+              <div className="waiting-row">
+                <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} />
+                {/* A turn can stall where no reply will come; the operator is never stuck behind it. */}
+                {!readOnly && agent.stop ? (
+                  <>
+                    <button type="button" className="waiting-inspect" onClick={() => void stopWaiting()}>Stop waiting</button>
+                    {!isDemo && conversationId ? <button type="button" className="waiting-inspect" onClick={() => setTerminalAgent(ASSISTANT)}>Inspect terminal</button> : null}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
           <BlockedPrompts blocked={blocked} onAttach={readOnly ? undefined : setTerminalAgent} />

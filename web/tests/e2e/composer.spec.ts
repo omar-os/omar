@@ -540,3 +540,30 @@ test("a quote's comment wraps, grows, takes Shift+Enter as a newline and Enter t
   await page.getByLabel("Describe a workflow").press("Enter");
   expect((await sent).postDataJSON().text).toBe(`> ${passages[0]}\n\nfirst\nsecond\nthird\n\nOver to you`);
 });
+
+test("a signed-out assistant ends the wait with how to sign it back in", async ({ page }) => {
+  await open(page);
+  const box = page.getByLabel("Describe a workflow");
+  await box.fill("Review the release plan !!signed-out!!");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".messages .waiting")).toBeVisible();
+
+  await expect(page.locator(".messages")).toContainText("signed out of claude");
+  await expect(page.locator(".messages")).toContainText("omar connect claude");
+  await expect(page.locator(".messages .waiting")).toHaveCount(0);
+  // The next message is a new turn, not one queued behind a dead one.
+  await box.fill("Try again");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".message.operator").filter({ hasText: "Try again" }).locator(".message-queued")).toHaveCount(0);
+});
+
+test("the operator can stop waiting on a turn that never ends", async ({ page }) => {
+  await open(page);
+  await page.getByLabel("Describe a workflow").fill("Review the release plan !!stalled!!");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".messages .waiting")).toBeVisible();
+
+  await page.getByRole("button", { name: "Stop waiting" }).click();
+  await expect(page.locator(".messages")).toContainText("Stopped waiting for the assistant");
+  await expect(page.locator(".messages .waiting")).toHaveCount(0);
+});

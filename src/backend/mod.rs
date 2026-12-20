@@ -318,6 +318,16 @@ pub trait Backend: Send + Sync {
     fn logout(&self) -> Option<Login> {
         None
     }
+    /// Whether a pane line is the session's own report that its sign-in
+    /// stopped working, so a turn waits on a login only the operator can
+    /// redo. Never text the agent merely shows, such as a log it reads.
+    fn signed_out_line(&self, _line: &str) -> bool {
+        false
+    }
+    /// Whether this backend reports a lost sign-in on its pane at all.
+    fn reports_signed_out(&self) -> bool {
+        false
+    }
     /// Set when the CLI's login signs it out before the new sign-in is made.
     fn sign_in_home(&self) -> Option<SignInHome> {
         None

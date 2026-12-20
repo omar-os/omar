@@ -235,6 +235,14 @@ export async function sendChat(
   }
 }
 
+/** Stop waiting on the assistant's turn. Its terminal is left as it is. */
+export async function stopChat(serveUrl: string): Promise<void> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/stop`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
 /**
  * Save a file for the assistant to read. A browser never reveals a picked
  * file's real path, so the runtime keeps a copy and answers with its path.
