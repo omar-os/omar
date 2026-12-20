@@ -90,13 +90,22 @@ def answer(request):
     if SET not in names:
         return {'type': 'text', 'text': 'OK'}  # a side request (title, summary)
     text = shown(request)
-    last = request['messages'][-1]['content']
+    # Claude 2.1.312 and older end a request with a role "system" message
+    # (environment context) after the tool result; the model still answers
+    # the latest user turn.
+    last = [m for m in request['messages'] if m['role'] != 'system'][-1]['content']
     results = [b for b in last if isinstance(b, dict) and b.get('type') == 'tool_result'] \
         if isinstance(last, list) else []
     done = [b.get('tool_use_id', '') for b in results]
+    # Claude (2.1.312 and older, at least) may hand the next invocation in
+    # beside the accepted completion's result: a new task, not a turn left
+    # running.
+    handed = isinstance(last, list) and any(
+        isinstance(b, dict) and b.get('type') == 'text' and 'OMAR INVOCATION' in b.get('text', '')
+        for b in last)
     task = int(re.findall(r'task_id: (\d+)', text)[-1])
     n = len(requests)
-    if any(d.startswith('complete') for d in done):
+    if any(d.startswith('complete') for d in done) and not handed:
         if any(b.get('is_error') for b in results):
             # A refused completion comes back to the model, to fix and retry.
             completions['refused'] += 1
