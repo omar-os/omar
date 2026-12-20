@@ -128,6 +128,24 @@ impl Backend for Pi {
         anyhow::ensure!(reply["accepted"] == true, "Pi rejected delivery: {reply}");
         Ok(())
     }
+    /// The extension's `ctx.abort()`, which Pi's own Esc calls.
+    fn discover_and_interrupt(
+        &self,
+        target: &Target<'_>,
+        _screen: &str,
+    ) -> Result<super::Interrupt> {
+        let Some(socket) = target.stamp.and_then(|stamp| stamp.strip_prefix("pi:")) else {
+            return Ok(super::Interrupt::Unsupported);
+        };
+        let reply = request(socket, serde_json::json!({"abort": true}))
+            .with_context(|| format!("interrupt {} via Pi extension", target.name))?;
+        match reply["stopped"].as_bool() {
+            Some(true) => Ok(super::Interrupt::Stopped),
+            Some(false) => Ok(super::Interrupt::Idle),
+            // An extension from before interrupts reads `abort` as a message.
+            None => anyhow::bail!("Pi did not interrupt: {reply}"),
+        }
+    }
     /// The session file, which `--session` reopens; with none (a
     /// `--no-session` launch), the in-memory id it was opened with.
     /// Under the protocol runner, the one the runner read from Pi's state.

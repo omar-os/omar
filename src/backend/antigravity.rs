@@ -112,6 +112,14 @@ impl Backend for Antigravity {
     fn spool_wakes_idle(&self) -> bool {
         false
     }
+    /// Esc, while a working turn's footer offers "esc to cancel".
+    fn discover_and_interrupt(
+        &self,
+        _target: &super::Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(screen, "esc to cancel", "Escape"))
+    }
     fn hook_reply(&self, events: &[String]) -> Option<String> {
         Some(if events.is_empty() {
             "{}".to_string()

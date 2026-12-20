@@ -22,6 +22,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::backend::Interrupt;
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
 use crate::ea::EaId;
@@ -324,6 +325,11 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, type = "boolean")]
     pub ends_turn: bool,
+    /// The operator interrupted the turn (Esc). Shown as a red status line.
+    /// Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub interrupted: bool,
     /// The assistant asked the operator something and waits on the answer.
     /// Optional, like `runtime`, so older saved chats still load.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -597,6 +603,7 @@ impl Context_ {
             progress,
             runtime: false,
             ends_turn: false,
+            interrupted: false,
             question: false,
             design,
             selection,
@@ -619,6 +626,15 @@ impl Context_ {
     }
 
     fn publish_notice(&self, text: String, ends_turn: bool) -> Result<ChatMessage> {
+        self.publish_status(text, ends_turn, false)
+    }
+
+    fn publish_status(
+        &self,
+        text: String,
+        ends_turn: bool,
+        interrupted: bool,
+    ) -> Result<ChatMessage> {
         self.publish_message(ChatMessage {
             sequence: 0,
             role: ChatRole::Assistant,
@@ -626,6 +642,7 @@ impl Context_ {
             progress: false,
             runtime: true,
             ends_turn,
+            interrupted,
             question: false,
             design: None,
             selection: Vec::new(),
@@ -4528,26 +4545,67 @@ fn signed_out_notice(backend: &dyn crate::backend::Backend) -> String {
     format!(
         "**The assistant is signed out of {name}**, so it cannot answer. \
          Sign it in again: run `omar connect {name} --replace`, or open its \
-         terminal (Inspect terminal) and sign in there. Or choose another \
+         terminal (Inspect terminal, beside the message box) and sign in there. Or choose another \
          connected assistant from the backend menu. Then send your message again."
     )
 }
 
-/// The operator stops waiting on the assistant's turn. Nothing is typed into
-/// its terminal: whatever it is doing carries on, and a late reply still shows.
+/// The operator pressed Esc on a waiting turn: interrupt the assistant, as
+/// Esc does in Claude Code, so it stops working instead of replying later,
+/// and end the turn with an "Interrupted" line. Quiet when no turn waits.
 fn stop_waiting(context: &Arc<Context_>) -> (u16, Value) {
     let _operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
-    match context.end_turn(
-        "**Stopped waiting for the assistant.** If it is stuck, open its terminal \
-         (Inspect terminal) to see why. A late reply still appears here."
-            .into(),
-    ) {
+    if !context.chat.lock().expect("serve chat poisoned").busy {
+        return (200, json!({"busy": false}));
+    }
+    let text = match interrupt_assistant(context) {
+        Ok((_, Interrupt::Stopped | Interrupt::Keys(_) | Interrupt::Idle)) => "Interrupted".into(),
+        Ok((name, Interrupt::Unsupported)) => {
+            format!("Interrupted · {name} has no interrupt OMAR can send, so it may still reply")
+        }
+        Err(error) => {
+            eprintln!("Could not interrupt the assistant: {error:#}");
+            format!("Interrupted · could not stop the assistant ({error:#}), so it may still reply")
+        }
+    };
+    match context.publish_status(text, true, true) {
         Ok(_) => (200, json!({"busy": false})),
         Err(error) => (500, json!({"error": format!("{error:#}")})),
     }
+}
+
+/// Interrupt the assistant's running turn through its backend: a key its
+/// pane offers, or the backend's own channel. Says which backend it was.
+fn interrupt_assistant(context: &Context_) -> Result<(&'static str, Interrupt)> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    if !client.has_session(&session)? {
+        return Ok(("the assistant", Interrupt::Idle));
+    }
+    let command = context.command.lock().expect("command poisoned").clone();
+    let Some(backend) = client
+        .session_backend(&session)
+        .as_deref()
+        .and_then(crate::backend::by_name)
+        .or_else(|| crate::backend::detect(&command))
+    else {
+        return Ok(("the assistant", Interrupt::Unsupported));
+    };
+    let stamp = client.session_delivery(&session);
+    let target = crate::backend::Target {
+        name: &session,
+        pane_pid: client.get_pane_pid(&session)?,
+        stamp: stamp.as_deref(),
+    };
+    let screen = client.capture_viewport(&session).unwrap_or_default();
+    let interrupt = backend.interrupt(&target, &screen)?;
+    if let Interrupt::Keys(keys) = interrupt {
+        client.send_keys(&session, keys)?;
+    }
+    Ok((backend.kind().name(), interrupt))
 }
 
 fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> Result<()> {
@@ -4590,6 +4648,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         progress: reply.progress,
         runtime: false,
         ends_turn: false,
+        interrupted: false,
         question,
         design: None,
         selection: Vec::new(),
@@ -7034,6 +7093,7 @@ mod tests {
                     text: "change the workflow".into(),
                     runtime: false,
                     ends_turn: false,
+                    interrupted: false,
                     question: false,
                     progress: false,
                     design: None,
@@ -7090,6 +7150,7 @@ mod tests {
             text: "draft".into(),
             runtime: false,
             ends_turn: false,
+            interrupted: false,
             question: false,
             progress: false,
             design: None,
@@ -8188,6 +8249,7 @@ mod tests {
                 progress: false,
                 runtime: false,
                 ends_turn: false,
+                interrupted: false,
                 question: false,
                 design: None,
                 selection: vec![],
@@ -9704,29 +9766,64 @@ while True:
     }
 
     #[test]
-    fn stop_ends_a_waiting_turn_and_is_quiet_when_none_waits() {
-        let server = test_server();
-        let stop = |server: &Serve| request(server.address(), "POST", "/v1/chat/stop", Some("{}"));
-        let notices = |server: &Serve| {
-            server
-                .context
+    fn stop_interrupts_the_assistant_and_ends_the_turn_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("interrupt-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        // A pane stands in for Claude Code mid-turn: its footer offers Esc,
+        // and `cat -v` shows the key that arrives as `^[`.
+        *context.command.lock().unwrap() = "claude".into();
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        client
+            .new_session(
+                &session,
+                "printf 'working\\n  esc to interrupt\\n'; exec cat -v",
+                None,
+            )
+            .unwrap();
+        let shows = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if client
+                    .capture_viewport(&session)
+                    .unwrap_or_default()
+                    .contains(text)
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(shows("esc to interrupt"));
+        let stop = || request(server.address(), "POST", "/v1/chat/stop", Some("{}"));
+        let interrupted = || {
+            context
                 .history
                 .lock()
                 .unwrap()
                 .active()
                 .messages
                 .iter()
-                .filter(|message| message.ends_turn)
-                .count()
+                .filter(|message| message.interrupted && message.ends_turn)
+                .map(|message| message.text.clone())
+                .collect::<Vec<_>>()
         };
-        server.context.chat.lock().unwrap().busy = true;
-        let stopped = stop(&server);
+
+        context.chat.lock().unwrap().busy = true;
+        let stopped = stop();
+        let escaped = shows("^[");
+        let _ = client.kill_session(&session);
         assert!(stopped.starts_with("HTTP/1.1 200 OK"), "{stopped}");
-        assert!(!server.context.chat.lock().unwrap().busy);
-        assert_eq!(notices(&server), 1);
-        // Nothing waits: nothing more is said.
-        assert!(stop(&server).starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(notices(&server), 1);
+        assert!(escaped, "Esc reached the assistant's pane");
+        assert!(!context.chat.lock().unwrap().busy);
+        assert_eq!(interrupted(), vec!["Interrupted".to_string()]);
+        // Nothing waits: nothing more is sent or said.
+        assert!(stop().starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(interrupted().len(), 1);
     }
 
     #[test]
@@ -10298,6 +10395,7 @@ while True:
                     progress: false,
                     runtime: false,
                     ends_turn: false,
+                    interrupted: false,
                     question: false,
                     design: Some(design),
                     selection: Vec::new(),

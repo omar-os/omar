@@ -143,6 +143,15 @@ impl Backend for Cursor {
     fn spool_wakes_idle(&self) -> bool {
         false
     }
+    /// Ctrl+C, the stop key a working turn's footer offers ("ctrl+c to stop").
+    /// Esc only skips a wait there. Idle, Ctrl+C arms exit, so it is never sent then.
+    fn discover_and_interrupt(
+        &self,
+        _target: &super::Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(screen, "ctrl+c to stop", "C-c"))
+    }
     fn hook_reply(&self, events: &[String]) -> Option<String> {
         Some(if events.is_empty() {
             "{}".to_string()

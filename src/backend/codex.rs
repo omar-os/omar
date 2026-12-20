@@ -781,6 +781,20 @@ pub(crate) fn deliver_via_app_server(socket: &Path, text: &str) -> Result<()> {
     session.deliver_event(&thread, text)
 }
 
+/// Stop the running turn of the one thread the pane has loaded, as Esc
+/// does in the TUI attached to the same app-server.
+pub(crate) fn interrupt_via_app_server(socket: &Path) -> Result<super::Interrupt> {
+    let mut session = CodexSession::open(socket)?;
+    let thread = session.only_thread()?;
+    match session.running_turn(&thread)? {
+        Some(turn) => {
+            session.interrupt(&thread, &turn)?;
+            Ok(super::Interrupt::Stopped)
+        }
+        None => Ok(super::Interrupt::Idle),
+    }
+}
+
 pub(crate) fn codex_launch_socket(command: &str) -> Option<PathBuf> {
     if let Some((_, assignment)) = command.split_once("export OMAR_CODEX_SOCKET=") {
         let path = managed::unquote_single(assignment)?;
@@ -934,6 +948,33 @@ impl CodexSession {
                     "output": text,
                 },
             }),
+        )?;
+        Ok(())
+    }
+}
+
+impl CodexSession {
+    /// The thread's latest turn, while it is still running.
+    fn running_turn(&mut self, thread: &str) -> Result<Option<String>> {
+        let listed = self.call(
+            "thread/turns/list",
+            serde_json::json!({ "threadId": thread, "limit": 1, "sortDirection": "desc" }),
+        )?;
+        let latest = listed
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|turns| turns.first());
+        Ok(latest
+            .filter(|turn| turn["status"] == "inProgress")
+            .and_then(|turn| turn["id"].as_str())
+            .map(str::to_string))
+    }
+
+    /// Protocol: `turn/interrupt`; the turn then completes as `interrupted`.
+    fn interrupt(&mut self, thread: &str, turn: &str) -> Result<()> {
+        self.call(
+            "turn/interrupt",
+            serde_json::json!({ "threadId": thread, "turnId": turn }),
         )?;
         Ok(())
     }
@@ -1497,6 +1538,16 @@ mod tests {
                         "createdAt": 1_800_000_000,
                     } }),
                 ),
+                // The latest turn, as `turn_reply` describes it.
+                "thread/turns/list" => answer(
+                    &mut socket,
+                    &request,
+                    serde_json::json!({ "data": [turn_reply["result"]["turn"].clone()], "nextCursor": null }),
+                ),
+                "turn/interrupt" => {
+                    answer(&mut socket, &request, serde_json::json!({}));
+                    return asked;
+                }
                 "thread/delete" => {
                     answer(&mut socket, &request, serde_json::json!({}));
                     return asked;
@@ -1777,6 +1828,46 @@ mod tests {
             writes[0]["params"]["toolOutput"]["output"],
             "event during a tool call"
         );
+    }
+
+    #[test]
+    fn interrupt_stops_the_running_turn_and_leaves_an_idle_thread_alone() {
+        let interrupt = |status: &'static str| {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("interrupt.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                fake_app_server_reply(
+                    listener,
+                    vec!["thread"],
+                    serde_json::json!({"result": {"turn": {"id": "turn-7", "status": status, "items": [], "error": null}}}),
+                    Duration::ZERO,
+                )
+            });
+            let outcome = interrupt_via_app_server(&socket).unwrap();
+            let asked: Vec<serde_json::Value> = server
+                .join()
+                .unwrap()
+                .iter()
+                .map(|body| serde_json::from_str(body).unwrap())
+                .collect();
+            (outcome, asked)
+        };
+
+        let (outcome, asked) = interrupt("inProgress");
+        assert_eq!(outcome, super::super::Interrupt::Stopped);
+        let last = asked.last().unwrap();
+        assert_eq!(last["method"], "turn/interrupt");
+        assert_eq!(
+            last["params"],
+            serde_json::json!({"threadId": "thread", "turnId": "turn-7"})
+        );
+
+        let (outcome, asked) = interrupt("completed");
+        assert_eq!(outcome, super::super::Interrupt::Idle);
+        assert!(asked
+            .iter()
+            .all(|request| request["method"] != "turn/interrupt"));
     }
 
     #[test]

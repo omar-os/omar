@@ -287,6 +287,19 @@ impl Backend for Claude {
         peer.deliver(text)
             .with_context(|| delivery_failed(target, "claude peer socket"))
     }
+    /// Esc, as the operator would press it. A working turn's footer offers
+    /// "esc to interrupt"; an idle one does not, and Esc there could edit a draft.
+    fn discover_and_interrupt(
+        &self,
+        _target: &Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(
+            screen,
+            "esc to interrupt",
+            "Escape",
+        ))
+    }
 }
 
 /// Environment a worker's Claude Code starts with, on either launch path.

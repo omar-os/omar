@@ -633,7 +633,8 @@ export async function startFakeServe({
       return readBody(request).then((body) => converse(body, response, chat));
     }
     if (request.method === "POST" && url.pathname === "/v1/chat/stop") {
-      if (chat.busy) publishChat("assistant", "**Stopped waiting for the assistant.** If it is stuck, open its terminal (Inspect terminal) to see why. A late reply still appears here.", null, false, [], chat, true, false, [], true);
+      // As the daemon does once the assistant's backend took the interrupt.
+      if (chat.busy) publishChat("assistant", "Interrupted", null, false, [], chat, true, false, [], true, true);
       return json(response, 200, { busy: false });
     }
     // The real daemon saves the image under the chat's state directory and
@@ -856,7 +857,7 @@ export async function startFakeServe({
     return last?.role === "assistant" && last.question === true;
   }
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false) {
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false, interrupted = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -865,6 +866,7 @@ export async function startFakeServe({
       progress,
       ...(runtime ? { runtime: true } : {}),
       ...(endsTurn ? { ends_turn: true } : {}),
+      ...(interrupted ? { interrupted: true } : {}),
       ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
@@ -937,7 +939,7 @@ export async function startFakeServe({
     if (request.text.includes(STALLED_MARKER)) return;
     if (request.text.includes(SIGNED_OUT_MARKER)) {
       // As the daemon's sign-in watch reports a lost login.
-      setTimeout(() => publishChat("assistant", "**The assistant is signed out of claude**, so it cannot answer. Sign it in again: run `omar connect claude --replace`, or open its terminal (Inspect terminal) and sign in there. Or choose another connected assistant from the backend menu. Then send your message again.", null, false, [], chat, true, false, [], true), stepMs);
+      setTimeout(() => publishChat("assistant", "**The assistant is signed out of claude**, so it cannot answer. Sign it in again: run `omar connect claude --replace`, or open its terminal (Inspect terminal, beside the message box) and sign in there. Or choose another connected assistant from the backend menu. Then send your message again.", null, false, [], chat, true, false, [], true), stepMs);
       return;
     }
 

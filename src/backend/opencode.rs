@@ -403,6 +403,15 @@ pub(crate) fn deliver_over_http(port: u16, session: &str, text: &str) -> Result<
     Ok(())
 }
 
+/// Stop the session's running turn, as the TUI's interrupt does; the TUI
+/// marks it "interrupted". An idle session answers `true` and is unchanged.
+pub(crate) fn abort_over_http(port: u16, session: &str) -> Result<super::Interrupt> {
+    let (status, _) = http_json(port, "POST", &format!("/session/{}/abort", session), None)
+        .context("abort the opencode session")?;
+    anyhow::ensure!(status == 200, "opencode answered {}", status);
+    Ok(super::Interrupt::Stopped)
+}
+
 /// Loopback HTTP is either immediate or wedged; nothing in between.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 

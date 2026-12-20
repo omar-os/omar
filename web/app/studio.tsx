@@ -184,6 +184,11 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     readOnly={readOnly} onReadOnly={setReadOnly} account={account} />;
 }
 
+/** Where Esc already means something: closing a menu, popover or dialog. */
+const ESC_OWNERS = 'dialog, [role="dialog"], [role="menu"], [role="listbox"], .quote-popover, .quote-comment';
+/** Open overlays that take Esc wherever focus is; a native dialog closes on it. */
+const OPEN_OVERLAYS = 'dialog[open], [role="dialog"], [role="menu"], .quote-comment';
+
 function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, onReadOnly, account }: StudioProps & {
   historyUrl: string;
   selectedId: string | null;
@@ -751,15 +756,42 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
-  async function stopWaiting() {
+  // One interrupt per wait: a second Esc before the notice lands sends nothing.
+  const interruptingRef = useRef(false);
+  async function interrupt() {
+    if (interruptingRef.current) return;
+    interruptingRef.current = true;
     const scope = scopeRef.current;
     try {
-      // The runtime's notice, arriving on the stream, ends the wait.
+      // The runtime interrupts the assistant; its "Interrupted" line, arriving
+      // on the stream, ends the wait.
       await agent.stop?.();
     } catch (cause) {
       if (scope === scopeRef.current) setError(describeError(cause));
+    } finally {
+      interruptingRef.current = false;
     }
   }
+  const canInterrupt = assistantBusy && !readOnly && !!agent.stop;
+  const interruptRef = useRef(interrupt);
+  interruptRef.current = interrupt;
+
+  // Esc interrupts the waiting turn, as in Claude Code. Not while an IME
+  // composes, nor when something else took the key: a popover or menu closing
+  // on Esc, or the terminal, where Esc belongs to the agent.
+  useEffect(() => {
+    if (!canInterrupt) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(ESC_OWNERS) || document.querySelector(OPEN_OVERLAYS)) return;
+      void interruptRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canInterrupt]);
 
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
@@ -1982,18 +2014,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
-            {assistantBusy ? (
-              <div className="waiting-row">
-                <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} />
-                {/* A turn can stall where no reply will come; the operator is never stuck behind it. */}
-                {!readOnly && agent.stop ? (
-                  <>
-                    <button type="button" className="waiting-inspect" onClick={() => void stopWaiting()}>Stop waiting</button>
-                    {!isDemo && conversationId ? <button type="button" className="waiting-inspect" onClick={() => setTerminalAgent(ASSISTANT)}>Inspect terminal</button> : null}
-                  </>
-                ) : null}
-              </div>
-            ) : null}
+            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
           <BlockedPrompts blocked={blocked} onAttach={readOnly ? undefined : setTerminalAgent} />
