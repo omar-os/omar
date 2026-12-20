@@ -23,6 +23,13 @@ impl Backend for Pi {
     fn executables(&self) -> &'static [&'static str] {
         &["pi"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "0.85.1",
+            max: "1.4.0",
+        })
+    }
     fn default_command(&self) -> &'static str {
         "pi"
     }

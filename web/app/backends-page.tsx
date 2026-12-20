@@ -64,6 +64,19 @@ function describeSandbox(status: BackendStatus): string | null {
   }
 }
 
+/** Its CLI's release, and whether OMAR is tested with it. */
+function versionNote(status: BackendStatus): string {
+  const version = `v${status.version}`;
+  switch (status.version_warning?.level) {
+    case "error":
+      return `${version} · older than supported (${status.tested?.min}); update it`;
+    case "warning":
+      return `${version} · untested, may break; report issues`;
+    default:
+      return version;
+  }
+}
+
 function describe(status: BackendStatus, rejected?: string): string {
   if (rejected) return "Signed in, but its test prompt failed";
   switch (status.status) {
@@ -401,6 +414,15 @@ export function BackendsPage({
                           </button>
                         </>
                       ) : null}
+                    </small>
+                  ) : null}
+                  {status.version ? (
+                    <small
+                      className="backend-version"
+                      data-level={status.version_warning?.level}
+                      title={status.version_warning?.message}
+                    >
+                      {versionNote(status)}
                     </small>
                   ) : null}
                   {apiKey(status.name)}

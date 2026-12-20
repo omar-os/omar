@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::Backend;
-use crate::backend_probe;
 
 /// A status command may reach its vendor's servers; past this it is unknown.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -304,9 +303,9 @@ fn last_words(text: &str) -> String {
 
 /// Ask one backend, through the executable its default command runs.
 pub fn connection(backend: &dyn Backend) -> Connection {
-    let command = backend.default_command();
-    let program = command.split_whitespace().next().unwrap_or(command);
-    if !backend_probe::backend_version_probe_succeeds(program) {
+    let program = super::version::program(backend);
+    // Its release is kept for the report (`installed_version`).
+    if super::version::probe(program).is_none() {
         return Connection::NotInstalled;
     }
     backend.connection(program)
@@ -366,12 +365,23 @@ pub fn sandbox_note(sandbox: &Connection, missing: bool) -> String {
     }
 }
 
-/// One backend as the CLI, MCP and Mission Control report it.
+/// The release of `backend` its last status check found, if installed.
+pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Option<String> {
+    if *connection == Connection::NotInstalled {
+        return None;
+    }
+    super::version::known(super::version::program(backend))
+}
+
+/// One backend as the CLI, MCP and Mission Control report it: its sign-in,
+/// and its release against the range OMAR is tested with.
 pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::Value {
     let mut value = serde_json::to_value(connection).expect("a connection serializes");
     let name = backend.kind().name();
     value["name"] = name.into();
     value["login"] = format!("omar connect {name}").into();
+    let version = installed_version(backend, connection);
+    super::version::annotate(&mut value, backend, version.as_deref());
     value
 }
 

@@ -24,6 +24,13 @@ impl Backend for Opencode {
     fn executables(&self) -> &'static [&'static str] {
         &["opencode"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "1.18.31",
+            max: "1.19.4",
+        })
+    }
     fn default_command(&self) -> &'static str {
         // opencode has no permission-skip flag.
         "opencode"

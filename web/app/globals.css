@@ -2901,6 +2901,19 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   min-width: 0;
 }
 
+.backend-version {
+  color: var(--text-3);
+  font-size: 0.82rem;
+}
+
+.backend-version[data-level="warning"] {
+  color: var(--warn);
+}
+
+.backend-version[data-level="error"] {
+  color: var(--danger);
+}
+
 .backend-note {
   color: var(--text-3);
   font-size: 0.82rem;

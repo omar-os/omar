@@ -98,6 +98,13 @@ impl Backend for Claude {
         // `claude.exe`, which is what the pane reports it is running.
         &["claude", "claude.exe"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "2.1.274",
+            max: "2.1.310",
+        })
+    }
     fn default_command(&self) -> &'static str {
         "claude --dangerously-skip-permissions"
     }

@@ -136,6 +136,12 @@ export type BackendStatus = Connection & {
    * store. `not_installed` means sbx is not. Absent from older runtimes.
    */
   sandbox?: Connection;
+  /** Its CLI's release, when installed. Absent from older runtimes. */
+  version?: string;
+  /** The releases OMAR supports (`min`) and is tested with (`max`). */
+  tested?: { min: string; max: string };
+  /** Set when `version` is older than supported (error) or newer than tested. */
+  version_warning?: { level: "error" | "warning"; message: string };
 };
 
 type Connection = {
