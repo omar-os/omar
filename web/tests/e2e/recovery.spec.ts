@@ -23,7 +23,7 @@ test("automatic recovery reports progress without runtime notices ending the tur
     await expect(page.locator(".messages .waiting")).toBeVisible();
     const runtimeNotice = page.locator(".message").filter({ hasText: "Your response is needed" });
     await expect(runtimeNotice.locator(".message-author")).toHaveText("OMAR");
-    await page.getByRole("button", { name: "Inspect terminal" }).click();
+    await page.locator(".composer-tools").getByRole("button", { name: "Inspect terminal" }).click();
     await expect(page.getByRole("dialog", { name: /Terminal/i })).toBeVisible();
     await page.getByRole("dialog", { name: /Terminal/i }).getByRole("button", { name: "Close terminal", exact: true }).click();
     await reply("I found Cargo and verified the build. Next: choose Run again to retry the workflow.", false);
