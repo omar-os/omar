@@ -670,6 +670,76 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_select_in_the_web_viewer_copies_through_osc_52() {
+        // The browser cannot see tmux's selection: with mouse on, a drag is
+        // tmux's copy-mode, and on release tmux's own copy-pipe-and-cancel
+        // sends the text as OSC 52. That is the only way it reaches the
+        // operator's clipboard, so pin it down against real tmux.
+        if !tmux_available() {
+            return;
+        }
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "off") {
+            eprintln!("skipping: this tmux server has set-clipboard off");
+            return;
+        }
+        use base64::Engine as _;
+        let session = "omar-terminal-drag-copy";
+        let _guard = test_session(session, None);
+        // Longer than the 120-column window, so it wraps onto a second row.
+        let line = format!("omar-copy-start-{}-omar-copy-end", "x".repeat(140));
+        tmux_text(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &exact_target(session),
+            &format!("printf '{line}\\n'; sleep 30"),
+        ])
+        .unwrap();
+        let mut attachment = Attachment::open_session(session).unwrap();
+        // Reads until `done` holds, or five seconds pass.
+        fn until(attachment: &Attachment, done: impl Fn(&str) -> bool) -> String {
+            let mut seen = String::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done(&seen) && std::time::Instant::now() < deadline {
+                if let Some(chunk) = attachment.read(std::time::Duration::from_millis(100)) {
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            seen
+        }
+        until(&attachment, |seen| seen.contains("omar-copy-end"));
+        // What xterm.js sends for a left drag from the first cell to the
+        // second row, in the SGR encoding tmux asks for.
+        for event in [
+            "\x1b[<0;1;1M",
+            "\x1b[<32;40;1M",
+            "\x1b[<32;60;2M",
+            "\x1b[<0;60;2m",
+        ] {
+            attachment.write(event.as_bytes()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let seen = until(&attachment, |seen| {
+            seen.find("]52;")
+                .is_some_and(|at| seen[at..].contains('\x07'))
+        });
+        let start = seen.find("]52;").expect("tmux sent no OSC 52 for the drag") + 4;
+        let body = &seen[start..start + seen[start..].find('\x07').unwrap()];
+        let encoded = &body[body.find(';').unwrap() + 1..];
+        let copied = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        // One line, though the screen showed it on two rows.
+        assert!(
+            copied.starts_with("omar-copy-start-xxx") && !copied.contains('\n'),
+            "the drag copied {copied:?}"
+        );
+    }
+
+    #[test]
     fn a_viewer_reflows_the_session_and_puts_it_back() {
         // The viewer resizes the session to its own shape rather than scaling a
         // picture of it — that is what makes the text crisp at any panel size.

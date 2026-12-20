@@ -41,3 +41,21 @@ export async function copyText(text: string): Promise<boolean> {
     focused?.focus();
   }
 }
+
+/** A Mac, as xterm.js decides it, so Option-drag means what it says. */
+export function isMac(platform = globalThis.navigator?.platform ?? ""): boolean {
+  return /Mac|iPhone|iPad|iPod/.test(platform);
+}
+
+/**
+ * The keys that copy a terminal selection: Cmd+C on a Mac, and Ctrl+Shift+C
+ * anywhere, as Linux terminals use. Not Ctrl+C, which interrupts the agent.
+ */
+export function isCopyChord(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">,
+  mac = isMac(),
+): boolean {
+  if (event.key.toLowerCase() !== "c" || event.altKey) return false;
+  if (mac && event.metaKey && !event.ctrlKey && !event.shiftKey) return true;
+  return event.ctrlKey && event.shiftKey && !event.metaKey;
+}
