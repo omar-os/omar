@@ -333,7 +333,7 @@ mod tests {
         let script = dir.path().join("claude.sh");
         std::fs::write(
             &script,
-            "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"other\"}'\nsleep 5\n",
+            "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"other\"}'\n",
         )
         .unwrap();
         let context: McpLaunchContext = serde_json::from_value(json!({
@@ -366,6 +366,8 @@ mod tests {
             pinned: true,
         };
         let error = claude.turn("hi", &sessions, None).await.unwrap_err();
+        // Reaped here, not left to tokio's orphan queue.
+        let _ = claude.engine.child.kill().await;
         assert!(
             error
                 .to_string()
