@@ -1,0 +1,141 @@
+name: Backend Versions
+
+# Each backend CLI release OMAR is tested with, recorded in
+# tests/ci/backend_versions.json (see tests/ci/backend_versions.py).
+# - Nightly: every release published since the newest recorded one, each on
+#   its own, through the backend's credential-free contract suite. Results
+#   are recorded, max-tested raised to the newest compatible, an incompatible
+#   release gets an issue, and a bot opens a PR. Never merged automatically.
+# - Pull requests touching backends: each backend's declared min and newest
+#   compatible release.
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  pull_request:
+    paths:
+      - 'src/backend/**'
+      - 'tests/ci/backend_versions*'
+      - '.github/workflows/backend-versions.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the ledger logic
+        run: cd tests/ci && python3 backend_versions_test.py
+      - id: plan
+        name: Releases to test
+        run: |
+          mode=$([ "${{ github.event_name }}" = pull_request ] && echo bounds || echo new)
+          matrix=$(python3 tests/ci/backend_versions.py plan "$mode")
+          echo "$matrix"
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
+  test:
+    name: ${{ matrix.backend }} ${{ matrix.version }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DISABLE_AUTOUPDATER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - run: .github/scripts/install-packages.sh tmux
+      - name: Build OMAR
+        run: cargo build --bin omar
+      - name: Install ${{ matrix.backend }} ${{ matrix.version }}
+        run: python3 tests/ci/backend_versions.py install "${{ matrix.backend }}" "${{ matrix.version }}"
+      - name: Contract suite
+        run: python3 tests/ci/backend_versions.py test "${{ matrix.backend }}" "${{ matrix.version }}" result.json
+      - name: Keep the result
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.backend }}-${{ matrix.version }}
+          path: result.json
+          if-no-files-found: ignore
+
+  record:
+    name: Record
+    needs: test
+    if: always() && github.event_name != 'pull_request' && needs.test.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      # A PR opened with GITHUB_TOKEN runs no workflows; a token in
+      # BACKEND_VERSIONS_TOKEN (contents + pull requests) lets CI run on it.
+      GH_TOKEN: ${{ secrets.BACKEND_VERSIONS_TOKEN || github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Fold results into the ledger and the declared ranges
+        run: |
+          mkdir -p results
+          python3 tests/ci/backend_versions.py record results \
+            --commit "$GITHUB_SHA" --run "$RUN_URL" --broken broken.json
+          cat broken.json
+      - name: An issue per incompatible release
+        run: |
+          jq -c '.[]' broken.json | while read -r result; do
+            backend=$(jq -r .backend <<<"$result")
+            version=$(jq -r .version <<<"$result")
+            title="$backend $version is incompatible with OMAR"
+            body=$(printf 'Nightly %s: %s %s failed its contract suite at %s.\n\n```\n%s\n```\n' \
+              "$RUN_URL" "$backend" "$version" "$GITHUB_SHA" "$(jq -r .failure <<<"$result")")
+            issue=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+              --jq "[.[] | select(.title == \"$title\")] | first | .number // empty")
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+          done
+      - name: Open a PR with the new ledger
+        run: |
+          git diff --quiet && { echo "Nothing new recorded."; exit 0; }
+          branch="bot/backend-versions-$(date -u +%F)-$GITHUB_RUN_ID"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -qam "Record backend CLI releases tested $(date -u +%F)"
+          git push -q origin "$branch"
+          summary=$(jq -r '.[] | "- \(.backend) \(.version): incompatible"' broken.json)
+          gh pr create --base main --head "$branch" \
+            --title "Record backend CLI releases tested $(date -u +%F)" \
+            --body "$(printf 'Nightly %s tested each newly published backend CLI release on its own.\n\nThis updates tests/ci/backend_versions.json and raises each `max` in src/backend/<backend>.rs to its newest compatible release.\n%s\n\nNot merged automatically: review the ledger diff.' "$RUN_URL" "$summary")"

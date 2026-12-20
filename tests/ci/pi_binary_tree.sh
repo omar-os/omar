@@ -9,7 +9,7 @@ set -euo pipefail
 OMAR_BIN="${OMAR_BIN:-target/debug/omar}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ORIGINAL_HOME="${HOME}"
-PI_VERSION="0.85.1"
+PI_VERSION="${PI_VERSION:-0.85.1}"
 
 if ! command -v tmux >/dev/null 2>&1; then
   echo "tmux is required" >&2

@@ -1,0 +1,78 @@
+{
+  "claude": {
+    "package": "@anthropic-ai/claude-code",
+    "results": [
+      {
+        "version": "2.1.274",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      },
+      {
+        "version": "2.1.310",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      }
+    ]
+  },
+  "codex": {
+    "package": "@openai/codex",
+    "results": [
+      {
+        "version": "0.154.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      },
+      {
+        "version": "0.164.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      }
+    ]
+  },
+  "opencode": {
+    "package": "opencode-ai",
+    "results": [
+      {
+        "version": "1.18.31",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      },
+      {
+        "version": "1.19.4",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      }
+    ]
+  },
+  "pi": {
+    "package": "@earendil-works/pi-coding-agent",
+    "results": [
+      {
+        "version": "0.85.1",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      },
+      {
+        "version": "1.4.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "PENDING",
+        "run": "PENDING"
+      }
+    ]
+  }
+}
