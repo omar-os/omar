@@ -387,3 +387,156 @@ test("a message sent mid-switch stays with its chat when the operator switches a
   expect(await chatTexts(page, second)).not.toContain("Meant for the first chat");
   expect(await chatTexts(page, first)).not.toContain("Meant for the second chat");
 });
+
+/** Selects all of `paragraph`, as a drag would, then ends the gesture. */
+async function selectParagraph(paragraph: import("@playwright/test").Locator) {
+  // Scrolled first, a frame apart: scrolling hides the "Chat about this" button.
+  await paragraph.evaluate(async (element) => {
+    element.scrollIntoView({ block: "center" });
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await paragraph.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  });
+}
+
+const passage = (topic: string) =>
+  `${topic}: ` + Array.from({ length: 8 }, (_, at) => `sentence ${at + 1} about ${topic} runs long enough to wrap`).join(", ") + ".";
+const passages = ["startup protocols", "nightly tests", "prompt detection"].map(passage);
+
+/** Sends long passages, so the thread has something to quote, and waits for the reply. */
+async function sendPassages(page: import("@playwright/test").Page) {
+  await page.getByLabel("Describe a workflow").fill(passages.join("\n\n"));
+  await page.getByLabel("Draft workflow").click();
+  const source = page.locator(".message.operator .message-body").first();
+  await expect(source.locator("p")).toHaveCount(3);
+  // The reply settles first, so the thread holds still while quoting.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(page.locator(".messages .waiting")).toHaveCount(0);
+  return source;
+}
+
+test("quotes sit in the composer as chips that show and edit their full text", async ({ page }) => {
+  await open(page);
+  const box = page.getByLabel("Describe a workflow");
+  const send = page.getByLabel("Draft workflow");
+  const source = await sendPassages(page);
+
+  const prompt = page.locator(".prompt-box");
+  const bare = (await prompt.boundingBox())!.height;
+  const comments = ["Use the official protocol", "Same mechanism as the code", "Sounds good"];
+  for (const [at, comment] of comments.entries()) {
+    await selectParagraph(source.locator("p").nth(at));
+    await page.getByRole("button", { name: "Chat about this" }).click();
+    await page.getByLabel("Comment on the quote").fill(comment);
+    await page.getByLabel("Comment on the quote").press("Enter");
+  }
+
+  // Three long quotes add one row of chips, not three blocks of text.
+  const chips = page.locator(".composer-quote");
+  await expect(chips).toHaveCount(3);
+  for (const chip of await chips.all()) expect((await chip.boundingBox())!.height).toBeLessThanOrEqual(36);
+  expect((await prompt.boundingBox())!.height - bare).toBeLessThanOrEqual(48);
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+
+  // Hovering a chip shows its whole quote and comment.
+  await page.getByRole("button", { name: "Quote 2", exact: true }).hover();
+  const preview = page.getByRole("tooltip");
+  await expect(preview).toBeVisible();
+  await expect(preview.locator("blockquote")).toHaveText(passages[1]);
+  await expect(preview.locator("p")).toHaveText(comments[1]);
+
+  // So does focusing it from the keyboard.
+  await page.mouse.move(0, 0);
+  await page.getByRole("button", { name: "Quote 1", exact: true }).focus();
+  await expect(preview).toBeVisible();
+  await expect(preview.locator("blockquote")).toHaveText(passages[0]);
+
+  // Clicking a chip edits its comment; Enter closes the editor.
+  await page.getByRole("button", { name: "Quote 3", exact: true }).click();
+  const editor = page.getByLabel("Comment on quote 3");
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue("Sounds good");
+  await editor.fill("Sounds good, ship it");
+  await editor.press("Enter");
+  await expect(editor).toBeHidden();
+  await expect(page.getByRole("button", { name: "Quote 3", exact: true })).toBeFocused();
+  await expect(preview.locator("p")).toHaveText("Sounds good, ship it");
+
+  await page.getByRole("button", { name: "Remove quote 2" }).click();
+  await expect(chips).toHaveCount(2);
+
+  // What is sent is the same blockquotes and comments as before.
+  const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("Go ahead"));
+  await box.fill("Go ahead");
+  await send.click();
+  expect((await sent).postDataJSON().text).toBe(
+    `> ${passages[0]}\n\n${comments[0]}\n\n> ${passages[2]}\n\nSounds good, ship it\n\nGo ahead`,
+  );
+  await expect(chips).toHaveCount(0);
+
+  // In the thread, each long quote is cut to a few lines until opened.
+  const message = page.locator(".message.operator").last();
+  const quotes = message.locator(".message-quote");
+  await expect(quotes).toHaveText([passages[0], passages[2]]);
+  const clamped = (await quotes.first().boundingBox())!.height;
+  expect(clamped).toBeLessThanOrEqual(80);
+  const more = message.getByRole("button", { name: "Show more" });
+  await expect(more).toHaveCount(2);
+  await more.first().click();
+  await expect(message.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+  expect((await quotes.first().boundingBox())!.height).toBeGreaterThan(clamped);
+});
+
+test("a quote's comment wraps, grows, takes Shift+Enter as a newline and Enter to add", async ({ page }) => {
+  await open(page);
+  const source = await sendPassages(page);
+  await selectParagraph(source.locator("p").first());
+  await page.getByRole("button", { name: "Chat about this" }).click();
+  const comment = page.getByLabel("Comment on the quote");
+  const oneLine = (await comment.boundingBox())!;
+
+  // A long comment wraps onto new lines and the box grows, never sideways.
+  await comment.pressSequentially("this comment is long enough that it has to wrap onto a second line and then a third one too");
+  await expect.poll(async () => (await comment.boundingBox())!.height).toBeGreaterThan(oneLine.height * 1.8);
+  expect((await comment.boundingBox())!.width).toBe(oneLine.width);
+  expect(await comment.evaluate((box) => box.scrollWidth <= box.clientWidth)).toBe(true);
+  // Up to a cap, then it scrolls.
+  await comment.fill(Array.from({ length: 20 }, (_, at) => `line ${at}`).join("\n"));
+  await expect.poll(async () => comment.evaluate((box) => box.scrollHeight > box.clientHeight)).toBe(true);
+  expect((await comment.boundingBox())!.height).toBeLessThan(200);
+
+  await comment.fill("first");
+  await comment.press("Shift+Enter");
+  await comment.pressSequentially("second");
+  await expect(comment).toHaveValue("first\nsecond");
+  // Enter that confirms an IME candidate does not add the quote.
+  await comment.dispatchEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+  await expect(comment).toBeVisible();
+  await expect(page.locator(".composer-quote")).toHaveCount(0);
+  await comment.press("Enter");
+  await expect(comment).toBeHidden();
+  await expect(page.locator(".composer-quote")).toHaveCount(1);
+
+  // The chip's editor keeps the newline and takes another the same way.
+  await page.getByRole("button", { name: "Quote 1", exact: true }).click();
+  const editor = page.getByLabel("Comment on quote 1");
+  await expect(editor).toHaveValue("first\nsecond");
+  await editor.press("Control+End");
+  await editor.press("Shift+Enter");
+  await editor.pressSequentially("third");
+  await editor.dispatchEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+  await expect(editor).toBeVisible();
+  await editor.press("Enter");
+  await expect(editor).toBeHidden();
+
+  // Enter in the composer sends, with the multi-line comment intact.
+  const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("Over to you"));
+  await page.getByLabel("Describe a workflow").fill("Over to you");
+  await page.getByLabel("Describe a workflow").press("Enter");
+  expect((await sent).postDataJSON().text).toBe(`> ${passages[0]}\n\nfirst\nsecond\nthird\n\nOver to you`);
+});

@@ -1918,14 +1918,101 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   color: var(--accent-text);
 }
 
-.prompt-box > .composer-quote {
+/* Quotes waiting to be sent: a chip each, about the size of an attachment,
+   so several long ones leave the thread in view. */
+.composer-quotes {
+  position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   margin: 10px 10px 0;
-  padding: 8px 10px;
-  border-radius: 9px;
+  padding: 0;
+  list-style: none;
+}
+
+.composer-quote {
+  display: flex;
+  align-items: center;
+  max-width: 220px;
+  height: 30px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
   background: var(--purple-soft);
+}
+
+.composer-quote.editing {
+  border-color: rgba(140, 99, 242, 0.75);
+}
+
+.quote-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px 0 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.quote-chip svg {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.quote-chip span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.quote-remove {
+  flex: none;
+  padding: 0 8px 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.quote-chip:hover,
+.quote-remove:hover {
+  color: var(--accent-text);
+}
+
+/* The full quote and comment, above the chips. Its bottom padding bridges the
+   gap to the chip, so the pointer can move in to scroll a long quote. */
+.quote-popover {
+  position: absolute;
+  z-index: 30;
+  bottom: 100%;
+  left: 0;
+  display: none;
+  width: min(560px, 100%);
+  padding-bottom: 6px;
+}
+
+.composer-quote:hover > .quote-popover,
+.composer-quote:focus-within > .quote-popover {
+  display: block;
+}
+
+/* The editor stays put while open; another chip's preview yields to it. */
+.composer-quotes:has(.editing) > .composer-quote:not(.editing) > .quote-popover {
+  display: none;
+}
+
+.quote-popover > div {
+  max-height: min(50vh, 360px);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
 }
 
 .composer-quote blockquote,
@@ -1939,21 +2026,32 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   white-space: pre-wrap;
 }
 
-.composer-quote > div {
-  flex: 1;
-  min-width: 0;
-}
-
-.composer-quote blockquote {
-  max-height: 6em;
-  overflow: auto;
-}
-
-.composer-quote p {
-  margin: 4px 0 0;
+.quote-popover p {
+  margin: 6px 0 0;
   color: var(--text);
   font-size: 0.9375rem;
   white-space: pre-wrap;
+}
+
+.quote-popover p.quote-no-comment {
+  color: var(--text-3);
+  font-style: italic;
+}
+
+.quote-popover textarea {
+  display: block;
+  width: 100%;
+  max-height: 10.5em;
+  margin-top: 8px;
+  padding: 6px 8px;
+  resize: none;
+  border: 1px solid rgba(140, 99, 242, 0.75);
+  border-radius: 7px;
+  outline: 0;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9375rem;
 }
 
 /* The comment on a quote, typed where the quote is in the thread. */
@@ -1961,7 +2059,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   position: fixed;
   z-index: 40;
   transform: translate(-50%, calc(-100% - 8px));
-  width: min(320px, calc(100vw - 32px));
+  width: min(420px, calc(100vw - 32px));
   padding: 6px;
   border: 1px solid rgba(140, 99, 242, 0.75);
   border-radius: 9px;
@@ -1969,34 +2067,42 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
 }
 
-.quote-comment input {
+.quote-comment textarea {
+  display: block;
   width: 100%;
+  max-height: 10.5em;
+  resize: none;
   border: 0;
   outline: 0;
+  padding: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 0.9375rem;
+  line-height: 1.5;
 }
 
 ::highlight(quote-pending) {
   background-color: var(--purple-soft);
 }
 
-.composer-quote button {
-  border: 0;
-  background: transparent;
-  color: var(--text-3);
-  font-size: 1.125rem;
-  line-height: 1;
-}
-
-.composer-quote button:hover {
-  color: var(--accent-text);
-}
-
 .message-quote {
   margin: 4px 0 2px;
+  max-height: 4.5em;
+  overflow: hidden;
+}
+
+.message-quote.open {
+  max-height: none;
+}
+
+.message-quote-more {
+  margin: 0 0 4px 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 0.8125rem;
 }
 
 /* Sent while the assistant was still replying: waits behind that turn. */

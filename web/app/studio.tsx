@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
+import { ComposerQuotes } from "./composer-quotes";
 import { attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
@@ -1973,15 +1974,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             className={`prompt-box${dropping ? " dropping" : ""}`}
             onSubmit={(event) => void submitPrompt(event)}
           >
-            {quotes.map(({ quote, comment }, index) => (
-              <div className="composer-quote" key={index}>
-                <div>
-                  <blockquote>{quote}</blockquote>
-                  {comment ? <p>{comment}</p> : null}
-                </div>
-                <button type="button" aria-label="Remove quote" onClick={() => setQuotes((current) => current.filter((_, at) => at !== index))}>×</button>
-              </div>
-            ))}
+            <ComposerQuotes quotes={quotes} onChange={setQuotes} />
             {attachments.length > 0 ? (
               <ul className="composer-attachments" aria-label="Attached files">
                 {attachments.map((attachment) => (
@@ -2008,14 +2001,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
-                // Plain Enter is a newline; Shift/Ctrl/Cmd+Enter sends.
-                if (!(event.shiftKey || event.ctrlKey || event.metaKey)) return;
-                if (event.nativeEvent.isComposing) return;
+                // Plain Enter sends; Shift/Ctrl/Cmd+Enter is a newline. Never
+                // mid-IME composition, where Enter picks a candidate.
+                if (event.shiftKey || event.ctrlKey || event.metaKey) return;
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
               placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
-              title="Enter for a new line, Shift+Enter to send"
+              title="Enter to send, Shift+Enter for a new line"
               aria-label="Describe a workflow"
             />
             <div>
@@ -2085,7 +2079,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   // The draft stays in the box; only sending waits for the
                   // runtime. Sent while the assistant is replying, it queues.
                   disabled={!composerReady || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
-                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Shift+Enter)" : "Shift+Enter to send, Enter for a new line"}
+                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Enter)" : "Enter to send, Shift+Enter for a new line"}
                 >
                   <WorkflowIcon name="send" size={19} />
                 </button>

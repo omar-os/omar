@@ -377,31 +377,28 @@ test("a delayed connection is solid, with its delay in a break in the line", asy
   expect(connections).toBe(4);
 });
 
-test("Enter writes a new line, Shift+Enter sends", async ({ page }) => {
+test("Enter sends, Shift+Enter writes a new line, IME composition never sends", async ({ page }) => {
   await useFakeServe(page);
   const composer = page.getByLabel("Describe a workflow");
-  await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Shift+Enter to send, Enter for a new line");
-  await expect(composer).toHaveAttribute("title", "Enter for a new line, Shift+Enter to send");
+  await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
+  await expect(composer).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
 
   await composer.fill("first line");
-  await composer.press("Enter");
+  await composer.press("Shift+Enter");
   await composer.pressSequentially("second line");
-  // Still composing: plain Enter must not send.
+  // Still composing: a modified Enter must not send.
   await expect(composer).toHaveValue("first line\nsecond line");
   await expect(page.locator(".messages")).not.toContainText("first line");
+  // Enter that confirms an IME candidate must not send either.
+  await composer.dispatchEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+  await expect(composer).toHaveValue("first line\nsecond line");
 
-  await composer.press("Shift+Enter");
+  await composer.press("Enter");
   await expect(composer).toHaveValue("");
   await expect(page.locator(".messages")).toContainText("first line second line");
   // The sent message keeps its line break rather than collapsing it.
   const sent = page.locator(".message.operator p").last();
   expect(await sent.evaluate((el) => (el as HTMLElement).innerText)).toBe("first line\nsecond line");
-
-  // Ctrl+Enter sends too.
-  await composer.fill("third");
-  await composer.press("Control+Enter");
-  await expect(composer).toHaveValue("");
-  await expect(page.locator(".message.operator p").last()).toHaveText("third");
 });
 
 test("a question from the assistant shows Input needed until the operator answers", async ({ page }) => {
@@ -411,7 +408,7 @@ test("a question from the assistant shows Input needed until the operator answer
   await expect(status).toHaveText("Draft");
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await expect(page.locator(".messages")).toContainText("Which agent should own");
   await expect(status).toHaveText("Input needed");
   await expect(status).toHaveClass(/status-input-needed/);
@@ -420,7 +417,7 @@ test("a question from the assistant shows Input needed until the operator answer
   await expect(status).toHaveText("Input needed");
 
   await page.getByLabel("Describe a workflow").fill("The planner");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await expect(status).not.toHaveText("Input needed");
 });
 
@@ -435,7 +432,7 @@ test("waiting holds one verb per turn and changes between turns", async ({
   const verb = waiting.locator(".waiting-verb");
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await expect(waiting).toBeVisible();
   // Seconds under a minute; larger units only appear when they apply.
   await expect(waiting.locator(".waiting-elapsed")).toHaveText(/^\d{1,2}s$/);
@@ -450,7 +447,7 @@ test("waiting holds one verb per turn and changes between turns", async ({
 
   // A new turn is a new wait, and reads as one.
   await page.getByLabel("Describe a workflow").fill("The planner");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await expect(waiting).toBeVisible();
   await expect(verb).not.toHaveText(first);
 });
@@ -908,7 +905,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
 
   await composer.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
 
   // Once there is a conversation it belongs at the bottom, under the thread.
   await expect(page.locator(".messages")).toContainText("Review the release plan");
@@ -1353,7 +1350,7 @@ test("commentary keeps the wait alive rather than ending it", async ({ page }) =
   await useFakeServe(page);
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
 
   // The assistant narrates while it works. That is the point of the feature —
   // ending the wait on it would put the operator back in the dark.
@@ -2634,7 +2631,7 @@ test("a drag resizes the view every frame and the session once", async ({
   });
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await page.getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("dialog")).toContainText("attached");
@@ -2681,7 +2678,7 @@ test("the terminal fits the panel and reflows to it", async ({ page }) => {
   })) as FakeServe;
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
-  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.press("Enter");
   await page.getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 

@@ -1,11 +1,37 @@
 "use client";
 
+import { useLayoutEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { isImageAttachment, splitAttachments, splitQuotes } from "./lib/composer";
 import { FILE_TAG, placeFiles } from "./lib/files";
 import { FileWidget } from "./file-widget";
+
+/**
+ * A quote in a sent message, cut to a few lines so a message quoting several
+ * long passages does not fill the thread. "Show more" opens it in place.
+ */
+function MessageQuote({ text }: { text: string }) {
+  const ref = useRef<HTMLQuoteElement>(null);
+  const [long, setLong] = useState(false);
+  const [open, setOpen] = useState(false);
+  useLayoutEffect(() => {
+    const quote = ref.current;
+    // Measured once laid out: whether the clamp hides anything.
+    if (quote && !open) setLong(quote.scrollHeight > quote.clientHeight + 1);
+  }, [text, open]);
+  return (
+    <>
+      <blockquote ref={ref} className={`message-quote${open ? " open" : ""}`}>{text}</blockquote>
+      {long ? (
+        <button type="button" className="message-quote-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show more"}
+        </button>
+      ) : null}
+    </>
+  );
+}
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -56,7 +82,7 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
           <p className="message-selection">[{message.selection.join(", ")}]</p>
         ) : null}
         {parts.map((part, index) => part.kind === "quote"
-          ? <blockquote key={index} className="message-quote">{part.text}</blockquote>
+          ? <MessageQuote key={index} text={part.text} />
           : (
             <div key={index} className="message-body">
               <Markdown
