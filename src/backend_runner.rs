@@ -19,6 +19,7 @@ mod agy;
 mod claude;
 mod codex_exec;
 mod opencode;
+mod pi;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
@@ -340,7 +341,7 @@ pub async fn run(path: &Path) -> Result<()> {
     anyhow::ensure!(
         matches!(
             config.backend.as_str(),
-            "cursor" | "agy" | "codex" | "claude" | "opencode"
+            "cursor" | "agy" | "codex" | "claude" | "opencode" | "pi"
         ),
         "unsupported protocol backend"
     );
@@ -383,12 +384,13 @@ pub async fn run(path: &Path) -> Result<()> {
             let mut driver = opencode::Opencode::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
+        "pi" => {
+            let mut driver = pi::Pi::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
         backend => {
-            // Only Claude and OpenCode can show a `per` lifetime's attempt a
-            // new conversation (cursor-agent's chats find earlier
-            // transcripts; the others resume one conversation), so omarc and
-            // the VM refuse such a launch. This fails closed if one gets
-            // through.
+            // Claude, OpenCode, and Pi can show a `per` lifetime's attempt a
+            // new conversation. The other backends fail closed here.
             if sessions.attempt().is_some() {
                 fresh_start()?;
             }
