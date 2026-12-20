@@ -73,6 +73,11 @@ class Record(unittest.TestCase):
             finally:
                 bv.ROOT = old
 
+    def test_a_backend_without_a_suite_is_not_planned(self):
+        planned = {row["backend"] for row in bv.plan("bounds", bv.load())}
+        self.assertEqual(planned, set(bv.SUITES))
+        self.assertNotIn("opencode", planned)
+
     def test_the_committed_ledger_matches_each_declaration(self):
         for backend, entry_ in bv.load().items():
             low, high = bv.declared(backend)

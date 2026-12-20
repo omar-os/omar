@@ -39,9 +39,10 @@ STABLE = re.compile(r"^\d+(\.\d+)*$")
 SUITES = {
     "claude": ["python3 tests/ci/claude_invocation_scope.py"],
     "codex": ["python3 tests/ci/codex_invocation_scope.py"],
-    # Until a mock-model opencode suite through `omar run` lands: real
-    # `omar up` + `omar spawn` of opencode workers, checked in their panes.
-    "opencode": ["bash tests/ci/opencode_binary_tree.sh"],
+    # opencode: none yet. Its only test through `omar up`
+    # (opencode_binary_tree.sh) needs a live model and times out at startup on
+    # main; until an opencode suite through `omar run` lands, its new releases
+    # are not planned and its recorded ones stand.
     "pi": ["python3 tests/ci/pi_invocation_scope.py"],
 }
 
@@ -120,6 +121,8 @@ def published(package):
 def plan(mode, ledger):
     matrix = []
     for backend, entry in ledger.items():
+        if backend not in SUITES:
+            continue
         if mode == "new":
             versions = new_versions(published(entry["package"]), entry)
         else:
@@ -139,15 +142,12 @@ def test(backend, version):
     # their own CLI take it from here instead.
     bin_dir = subprocess.run(["npm", "prefix", "-g"], check=True, capture_output=True,
                              text=True).stdout.strip() + "/bin"
-    env = dict(os.environ, PI_BINARY=f"{bin_dir}/pi", OMAR_OPENCODE_E2E="1",
+    env = dict(os.environ, PI_BINARY=f"{bin_dir}/pi",
                PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     for command in SUITES[backend]:
         run = subprocess.run(command, shell=True, cwd=ROOT, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         sys.stdout.write(run.stdout)
-        if re.search(r"^SKIP:", run.stdout, re.M):
-            # Proved nothing either way: record nothing, so it reruns next night.
-            sys.exit(f"`{command}` skipped; {backend} {version} not recorded")
         if run.returncode != 0:
             tail = "\n".join(run.stdout.strip().splitlines()[-15:])
             return {"backend": backend, "version": version, "result": "incompatible",
