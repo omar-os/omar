@@ -845,7 +845,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       /** What a run's ending, pause or checkpoint changes beyond the picture. */
       const control = (event: DiagramEvent) => {
         if (event.kind === "run_completed") {
-          // Release ownership synchronously: the EA can propose again before
+          // Release ownership synchronously: the OMAR agent can propose again before
           // the final run record is persisted or React commits this update.
           runRef.current = { ...record, status: "completed" };
           setRun(runRef.current);

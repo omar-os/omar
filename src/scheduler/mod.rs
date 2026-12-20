@@ -254,7 +254,7 @@ impl Scheduler {
         }
     }
 
-    /// Persistent schedulers refuse work for an EA being deleted.
+    /// Persistent schedulers refuse work for an OMAR agent being deleted.
     fn admit(&self, ea_id: u32) -> anyhow::Result<Option<crate::ea_lifecycle::Admission>> {
         let root = self.store_path.as_deref().and_then(Path::parent);
         root.map(|root| crate::ea_lifecycle::Admission::acquire(root, ea_id))
@@ -276,8 +276,8 @@ impl Scheduler {
         self.notify.notify_one();
     }
 
-    /// Cancel an event only if it belongs to the specified EA.
-    /// Fix S1: Atomic EA-scoped cancellation — no TOCTOU window where the event
+    /// Cancel an event only if it belongs to the specified OMAR agent.
+    /// Fix S1: Atomic OMAR-agent-scoped cancellation — no TOCTOU window where the event
     /// is temporarily absent from the queue (as happens with cancel + re-insert).
     /// Returns:
     ///   Ok(event) if found and ea_id matches (event removed)
@@ -311,7 +311,7 @@ impl Scheduler {
         result
     }
 
-    /// List events for a specific EA only.
+    /// List events for a specific OMAR agent only.
     pub fn list_by_ea(&self, ea_id: u32) -> Vec<ScheduledEvent> {
         self.transaction(false, |queue| {
             queue.iter().filter(|e| e.ea_id == ea_id).cloned().collect()
@@ -341,7 +341,7 @@ impl Scheduler {
         Ok(count)
     }
 
-    /// Cancel all events for a specific EA. Returns the number cancelled.
+    /// Cancel all events for a specific OMAR agent. Returns the number cancelled.
     pub fn cancel_by_ea(&self, ea_id: u32) -> usize {
         let (count, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
@@ -361,8 +361,8 @@ impl Scheduler {
         count
     }
 
-    /// Cancel all events for a given receiver within a specific EA only.
-    /// Fix V5: EA-scoped receiver cancellation prevents cross-EA event leaks.
+    /// Cancel all events for a given receiver within a specific OMAR agent only.
+    /// Fix V5: OMAR-agent-scoped receiver cancellation prevents cross-OMAR-agent event leaks.
     pub fn cancel_by_receiver_and_ea(&self, receiver: &str, ea_id: u32) -> usize {
         let (count, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
@@ -382,8 +382,8 @@ impl Scheduler {
         count
     }
 
-    /// Pop all events matching the given receiver, EA, and timestamp.
-    /// Fix V7: EA-scoped batching prevents cross-EA event delivery.
+    /// Pop all events matching the given receiver, OMAR agent, and timestamp.
+    /// Fix V7: OMAR-agent-scoped batching prevents cross-OMAR-agent event delivery.
     #[cfg(test)]
     pub fn pop_batch(&self, receiver: &str, ea_id: u32, timestamp: u64) -> Vec<ScheduledEvent> {
         let (batch, _) = self.transaction(true, |queue| {
@@ -587,7 +587,8 @@ struct DueDelivery {
 /// How often agent panes are read for a prompt nobody is answering.
 const PROMPT_SCAN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The EA and agent a session belongs to: `None` for the agent is the EA.
+/// The OMAR agent and agent a session belongs to: `None` for the agent is
+/// the OMAR agent.
 fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<String>)> {
     let rest = session.strip_prefix(base_prefix)?;
     if let Some(id) = rest.strip_prefix("ea-").and_then(|id| id.parse().ok()) {
@@ -597,7 +598,7 @@ fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<S
     Some((id.parse().ok()?, Some(agent.to_owned())))
 }
 
-/// What the EA is told about an agent waiting on a prompt.
+/// What the OMAR agent is told about an agent waiting on a prompt.
 fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
     format!(
         "Agent {agent} is blocked on a prompt in its terminal and cannot continue \
@@ -609,8 +610,8 @@ fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
 }
 
 /// Record and log each agent that started or stopped waiting on a prompt.
-/// The EA hears of an agent's; its own is shown in Mission Control, as a
-/// blocked EA cannot read a notice.
+/// The OMAR agent hears of an agent's; its own is shown in Mission Control,
+/// as a blocked OMAR agent cannot read a notice.
 pub(crate) fn report_prompts(
     scheduler: &Scheduler,
     watch: &mut crate::tmux::prompt::PromptWatch,
@@ -636,7 +637,7 @@ pub(crate) fn report_prompts(
             Change::Updated(_) => continue,
             Change::Cleared => format!("{session} moved past its prompt"),
         };
-        // Each watching process logs what it saw; one tells the EA.
+        // Each watching process logs what it saw; one tells the OMAR agent.
         eprintln!("{line}");
         ticker.push(line);
         let (Some(agent), true) = (agent, first) else {
@@ -647,9 +648,9 @@ pub(crate) fn report_prompts(
             queue.retain(|event| event.id != id);
             let payload = match &change {
                 Change::Blocked(excerpt) => blocked_notice(&agent, &session, excerpt),
-                // Moved on before the EA was told: it need not be.
+                // Moved on before the OMAR agent was told: it need not be.
                 Change::Cleared if queue.len() < queued => return,
-                // The EA was told it waits, so it is told it no longer does.
+                // The OMAR agent was told it waits, so it is told it no longer does.
                 _ => format!("Agent {agent} moved past its prompt and is running again."),
             };
             queue.push(ScheduledEvent {
@@ -963,7 +964,7 @@ mod tests {
 
     #[test]
     fn test_pop_batch_ea_scoped() {
-        // Fix V7: pop_batch must scope by ea_id to prevent cross-EA batching
+        // Fix V7: pop_batch must scope by ea_id to prevent cross-OMAR-agent batching
         let sched = Scheduler::new();
         let mut ev0 = make_event("auth", "alice", 100, "ea0-event");
         ev0.ea_id = 0;
@@ -972,13 +973,13 @@ mod tests {
         sched.insert(ev0);
         sched.insert(ev1);
 
-        // Pop only EA 0's auth events at timestamp 100
+        // Pop only OMAR agent 0's auth events at timestamp 100
         let batch = sched.pop_batch("auth", 0, 100);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].ea_id, 0);
         assert_eq!(batch[0].payload, "ea0-event");
 
-        // EA 1's auth event should still be in the queue
+        // OMAR agent 1's auth event should still be in the queue
         let remaining = sched.list_by_ea(1);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].ea_id, 1);
@@ -1012,15 +1013,15 @@ mod tests {
     #[test]
     fn test_cancel_by_receiver_and_ea() {
         let sched = Scheduler::new();
-        // EA 0 has "auth" events
+        // OMAR agent 0 has "auth" events
         let mut ev1 = make_event("auth", "alice", 100, "ea0-auth-1");
         ev1.ea_id = 0;
         let mut ev2 = make_event("auth", "carol", 200, "ea0-auth-2");
         ev2.ea_id = 0;
-        // EA 1 also has "auth" events
+        // OMAR agent 1 also has "auth" events
         let mut ev3 = make_event("auth", "dave", 300, "ea1-auth-1");
         ev3.ea_id = 1;
-        // EA 0 has "bob" events
+        // OMAR agent 0 has "bob" events
         let mut ev4 = make_event("bob", "alice", 400, "ea0-bob");
         ev4.ea_id = 0;
         sched.insert(ev1);
@@ -1028,15 +1029,15 @@ mod tests {
         sched.insert(ev3);
         sched.insert(ev4);
 
-        // Cancel only EA 0's "auth" events — EA 1's "auth" and EA 0's "bob" survive
+        // Cancel only OMAR agent 0's "auth" events — OMAR agent 1's "auth" and OMAR agent 0's "bob" survive
         let cancelled = sched.cancel_by_receiver_and_ea("auth", 0);
         assert_eq!(cancelled, 2);
         let remaining_ea0 = sched.list_by_ea(0);
         let remaining_ea1 = sched.list_by_ea(1);
         assert_eq!(remaining_ea0.len() + remaining_ea1.len(), 2);
-        // Verify EA 1's auth event survived
+        // Verify OMAR agent 1's auth event survived
         assert!(remaining_ea1.iter().any(|e| e.receiver == "auth"));
-        // Verify EA 0's bob event survived
+        // Verify OMAR agent 0's bob event survived
         assert!(remaining_ea0.iter().any(|e| e.receiver == "bob"));
     }
 
@@ -1048,7 +1049,7 @@ mod tests {
         let id = ev.id.clone();
         sched.insert(ev);
 
-        // Cancel with correct EA — should succeed
+        // Cancel with correct OMAR agent — should succeed
         let result = sched.cancel_if_ea(&id, 0);
         assert!(result.is_ok());
         assert_eq!(result.unwrap().payload, "ea0-event");
@@ -1063,10 +1064,10 @@ mod tests {
         let id = ev.id.clone();
         sched.insert(ev);
 
-        // Cancel with wrong EA — should fail and leave event in queue
+        // Cancel with wrong OMAR agent — should fail and leave event in queue
         let result = sched.cancel_if_ea(&id, 1);
         assert!(result.is_err());
-        assert!(result.unwrap_err()); // true = wrong EA (event exists but wrong owner)
+        assert!(result.unwrap_err()); // true = wrong OMAR agent (event exists but wrong owner)
                                       // Event must still be in the queue (atomic — no TOCTOU window)
         let remaining = sched.list_by_ea(0);
         assert_eq!(remaining.len(), 1);

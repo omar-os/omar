@@ -70,7 +70,7 @@ const CONNECT_PREFIX: &str = "/v1/backends/";
 const TERMINAL_POLL: Duration = Duration::from_millis(25);
 /// A selection names diagram components, and a diagram the operator can click
 /// through is far smaller than this. The cap is here because the names are
-/// echoed into the EA's pane, not because a real selection approaches it.
+/// echoed into the OMAR agent's pane, not because a real selection approaches it.
 const MAX_SELECTION: usize = 64;
 const MAX_SELECTION_NAME: usize = 128;
 /// Messages a stalled chat subscriber may fall behind by before it is dropped.
@@ -305,7 +305,7 @@ impl RunStatus {
     }
 }
 
-/// One entry in the operator/EA conversation. `design` is set only on
+/// One entry in the operator/OMAR agent conversation. `design` is set only on
 /// proposals, and carries a program the operator has *not* yet approved.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
@@ -430,7 +430,7 @@ struct Chat {
     announced: BTreeSet<String>,
 }
 
-/// A chat owns one EA; only the durable archive is shared between workspaces.
+/// A chat owns one OMAR agent; only the durable archive is shared between workspaces.
 struct Workspaces {
     history: Arc<Mutex<History>>,
     contexts: Mutex<BTreeMap<String, Arc<Context_>>>,
@@ -446,7 +446,7 @@ struct Workspaces {
     key_check: Mutex<crate::grants::KeyChecker>,
 }
 
-/// Session configuration is independent of any EA's live context.
+/// Session configuration is independent of any OMAR agent's live context.
 struct Settings {
     omar_dir: PathBuf,
     session_prefix: String,
@@ -475,9 +475,9 @@ struct Context_ {
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
     chat: Arc<Mutex<Chat>>,
-    /// Authenticates the EA's MCP sidecar on the agent-only endpoints.
+    /// Authenticates the OMAR agent's MCP sidecar on the agent-only endpoints.
     agent_token: Mutex<String>,
-    /// Serialize sends, replies and backend changes within this EA.
+    /// Serialize sends, replies and backend changes within this OMAR agent.
     chat_operation: Mutex<()>,
     /// Serialize what reaches the assistant's process: relaunches, stops and
     /// deliveries. Taken after `chat_operation` when both are held, never
@@ -560,7 +560,7 @@ impl Drop for Turn<'_> {
 }
 
 impl Context_ {
-    /// Hold this while serving the EA so its deletion waits for the work.
+    /// Hold this while serving the OMAR agent so its deletion waits for the work.
     fn admit(&self) -> Result<crate::ea_lifecycle::Admission> {
         crate::ea_lifecycle::Admission::acquire(&self.omar_dir, self.ea_id)
     }
@@ -633,7 +633,7 @@ pub enum AttachEa {
     /// or propose designs.
     AlreadyRunningWithoutServe(String),
     /// Launched, but the context its MCP sidecar will read does not carry this
-    /// server. The EA will follow instructions to use `omar_reply` and find no
+    /// server. The OMAR agent will follow instructions to use `omar_reply` and find no
     /// such tool, answering into a terminal nobody reads.
     LaunchedWithoutServe {
         session: String,
@@ -699,7 +699,7 @@ impl Serve {
                 }
                 crate::ea_lifecycle::wait_until(
                     40,
-                    "EA deletion is fenced; waiting for topology termination timed out; retry deletion",
+                    "OMAR agent deletion is fenced; waiting for topology termination timed out; retry deletion",
                     || {
                         !contexts.iter().any(|context| {
                             context
@@ -806,7 +806,7 @@ impl Serve {
             let _assistant = context.assistant.wait();
             // A held pane whose process exited is relaunched, like none.
             if !client.session_has_live_pane(&name)? {
-                // The EA's `assistant-command` file is its explicit override
+                // The OMAR agent's `assistant-command` file is its explicit override
                 // (`ea create --agent` writes it); a start honours its current content.
                 let command = {
                     let mut current = context.command.lock().unwrap();
@@ -918,8 +918,8 @@ impl Serve {
     ) -> Result<(Arc<Context_>, String)> {
         let _admission =
             crate::ea_lifecycle::Admission::acquire(&self.workspaces.settings.omar_dir, ea)?;
-        // The EA's chat context is where its parked runs are offered again
-        // after a restart; it exists once something asks for the EA.
+        // The OMAR agent's chat context is where its parked runs are offered again
+        // after a restart; it exists once something asks for the OMAR agent.
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         self.workspaces.get(&id)?;
         let contexts = self
@@ -1235,7 +1235,7 @@ impl Serve {
         Ok(())
     }
 
-    /// Record this server in the EA's MCP context.
+    /// Record this server in the OMAR agent's MCP context.
     ///
     /// Written whether or not an assistant is launched: it names this server,
     /// so a harness can act as the assistant without an agent process existing.
@@ -1258,13 +1258,13 @@ impl Serve {
         crate::manager::materialize_mcp_context_file(&context);
     }
 
-    /// Launch the executive assistant with a serve context, so it can converse
+    /// Launch the OMAR agent with a serve context, so it can converse
     /// with the operator and propose designs.
     ///
-    /// The context is baked into the EA's MCP config at launch, so an already
-    /// running EA cannot gain these tools without being restarted. A saved
+    /// The context is baked into the OMAR agent's MCP config at launch, so an already
+    /// running OMAR agent cannot gain these tools without being restarted. A saved
     /// Mission Control chat resumes its native conversation with the new MCP
-    /// context. An unrelated terminal EA still requires explicit replacement.
+    /// context. An unrelated terminal OMAR agent still requires explicit replacement.
     pub fn attach_ea(
         &self,
         config: &Config,
@@ -1350,10 +1350,10 @@ impl Serve {
         }
     }
 
-    /// Read back what the EA's MCP sidecar will actually load.
+    /// Read back what the OMAR agent's MCP sidecar will actually load.
     ///
     /// A stale `omar` on PATH writes a context without this field and exposes
-    /// no operator tools, and nothing downstream notices: the EA simply answers
+    /// no operator tools, and nothing downstream notices: the OMAR agent simply answers
     /// where no one is looking. Catch it at startup instead.
     fn verify_ea_context(&self, omar_dir: &Path, ea_id: EaId) -> Result<()> {
         let path = crate::manager::ea_mcp_context_path(omar_dir, ea_id);
@@ -2444,7 +2444,7 @@ fn handle_client(
                 .trim_end_matches("/check");
             check_backend(name)
         }
-        // EA-only, authenticated with the token handed to its MCP sidecar.
+        // OMAR-agent-only, authenticated with the token handed to its MCP sidecar.
         ("POST", "/v1/agent/reply") => agent_reply(&context, &read_body(content_length)?),
         ("POST", "/v1/agent/proposals") => {
             if content_length > MAX_BODY_BYTES {
@@ -2654,7 +2654,7 @@ fn handle_client(
     write_json(&mut stream, status, &body, origin)
 }
 
-/// Relay an operator message into the EA's tmux session.
+/// Relay an operator message into the OMAR agent's tmux session.
 /// Attach a WebSocket to an agent's tmux session.
 ///
 /// Steering an agent means typing into it, which is why this is a socket and
@@ -3534,7 +3534,7 @@ impl Workspaces {
             }
         };
         let _admission = crate::ea_lifecycle::Admission::acquire(&self.settings.omar_dir, ea_id)?;
-        // The EA's parked runs, unless a chat already offers them.
+        // The OMAR agent's parked runs, unless a chat already offers them.
         let mut parked = paused_runs(&self.settings.omar_dir, ea_id);
         for other in contexts.values() {
             let held = other.runs.lock().expect("runs poisoned");
@@ -3825,7 +3825,7 @@ fn approved_workflows(workspaces: &Arc<Workspaces>) -> Value {
     json!(entries)
 }
 
-/// Selection remembers where to open next, without touching another EA.
+/// Selection remembers where to open next, without touching another OMAR agent.
 fn messaging_chat(workspaces: &Arc<Workspaces>, body: &[u8]) -> (u16, Value) {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -3849,7 +3849,7 @@ fn messaging_chat(workspaces: &Arc<Workspaces>, body: &[u8]) -> (u16, Value) {
     {
         return (400, json!({"error":"Invalid messaging identity"}));
     }
-    // Serialize find/create with browser chat creation and EA allocation.
+    // Serialize find/create with browser chat creation and OMAR agent allocation.
     let _selection = workspaces.selection.lock().expect("selection poisoned");
     let key = format!("{}:{}", request.platform, request.account_id);
     let title = if request.platform == "slack" {
@@ -3888,7 +3888,7 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
                 .ea_id
                 .is_some_and(|ea| crate::ea_lifecycle::fenced(omar_dir, ea))
             {
-                return (410, json!({"error":"EA is deleting or deleted"}));
+                return (410, json!({"error":"OMAR agent is deleting or deleted"}));
             }
         }
         if let Err(error) = history.select(id) {
@@ -3936,7 +3936,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if request.text.trim().is_empty() {
         return (400, json!({"error": "message is empty"}));
     }
-    // The selection is echoed into the EA's pane, so it is untrusted input of
+    // The selection is echoed into the OMAR agent's pane, so it is untrusted input of
     // unbounded size unless bounded here.
     if request.selection.len() > MAX_SELECTION {
         return (
@@ -4290,14 +4290,14 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Mark the message so the EA knows where it came from and how to answer.
+/// Mark the message so the OMAR agent knows where it came from and how to answer.
 ///
 /// The system prompt alone is not enough: delivered into a pane, an operator
-/// message is indistinguishable from any other, and the EA answers in the
+/// message is indistinguishable from any other, and the OMAR agent answers in the
 /// terminal where nobody is looking. Topology agents get an `OMAR INVOCATION`
 /// envelope for the same reason.
 fn mission_control_envelope(text: &str, selection: &[String], live: Option<&LiveRun>) -> String {
-    // Named on their own line so the EA can tell the operator's words from the
+    // Named on their own line so the OMAR agent can tell the operator's words from the
     // components they had highlighted while writing them.
     let selected = if selection.is_empty() {
         String::new()
@@ -4398,7 +4398,7 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
     let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
     anyhow::ensure!(
         client.has_session(&session)?,
-        "the executive assistant is not running; start it with `omar` first"
+        "the OMAR agent is not running; start it with `omar` first"
     );
     client.deliver_prompt(
         &session,
@@ -4462,7 +4462,7 @@ fn agent_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         return (403, json!({"error": "forbidden"}));
     }
     // Compile before publishing. The operator never sees an unbuildable
-    // program, and the EA gets the compiler's diagnostic back as its tool
+    // program, and the OMAR agent gets the compiler's diagnostic back as its tool
     // result, so it can correct the program itself.
     let state = match compile_preview(&proposal.program, &proposal.files) {
         Ok(state) => state,
@@ -4715,7 +4715,7 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     start_run_locked(context, body)
 }
 
-/// Caller holds chat_operation and an EA admission lease.
+/// Caller holds chat_operation and an OMAR agent admission lease.
 fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if context
         .history
@@ -5543,7 +5543,7 @@ fn lineage_team(context: &Arc<Context_>, id: &str) -> Result<String, (u16, Value
 
 /// The workspaces one run owns, for the file viewer: its instances' current
 /// ones, the ones its checkpoints keep, and copies restored from any of them.
-/// Not the whole EA's history.
+/// Not the whole OMAR agent's history.
 fn run_workspaces(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     let team = match lineage_team(context, id) {
         Ok(team) => team,
@@ -6198,8 +6198,8 @@ fn persist_run(context: &Context_, record: &RunRecord) {
 /// status; a restart settles it (see `paused_runs`).
 pub fn stored_runs(omar_dir: &Path) -> Vec<Value> {
     let mut found = Vec::new();
-    // Every EA directory, registered or not: a session started with
-    // `--no-ea` still runs topologies under EA 0.
+    // Every OMAR agent directory, registered or not: a session started with
+    // `--no-ea` still runs topologies under OMAR agent 0.
     let ea_ids: Vec<EaId> = fs::read_dir(omar_dir.join("ea"))
         .map(|entries| {
             entries
@@ -6243,7 +6243,7 @@ pub fn stored_runs(omar_dir: &Path) -> Vec<Value> {
     found
 }
 
-/// The runs an EA's staging holds that a daemon starting over must offer
+/// The runs an OMAR agent's staging holds that a daemon starting over must offer
 /// again under their own ids. Each team's latest run is the one that can
 /// hold it. It counts as paused when its record says so, or when the daemon
 /// died between the deployment parking and the record saying so, which the
@@ -8146,7 +8146,7 @@ mod tests {
         let mid = request(resumed.address(), "GET", "/v1/runs/mid-pause", None);
         assert!(mid.contains("\"status\":\"paused\""), "{mid}");
         assert_eq!(resumed.session_runs(Some(0)).len(), 2);
-        // A second chat on the same EA does not offer the runs twice.
+        // A second chat on the same OMAR agent does not offer the runs twice.
         assert!(request(resumed.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
         assert_eq!(resumed.session_runs(None).len(), 2);
     }
@@ -8225,7 +8225,7 @@ mod tests {
     }
 
     /// The file viewer sees one run's workspaces, not every workspace the
-    /// EA ever had: the deployment's own, plus copies restored from them.
+    /// OMAR agent ever had: the deployment's own, plus copies restored from them.
     #[test]
     fn a_run_lists_only_its_own_workspaces() {
         let server = test_server();
@@ -8262,7 +8262,7 @@ mod tests {
             [mine.id.as_str(), copy.id.as_str()].into_iter().collect()
         );
         assert!(request(address, "GET", "/v1/runs/nobody/workspaces", None).contains(" 404 "));
-        // Still every workspace for the EA-wide listing the CLI uses.
+        // Still every workspace for the OMAR-agent-wide listing the CLI uses.
         assert_eq!(crate::workspace::list(root, 0).unwrap().len(), 3);
     }
 
@@ -9067,7 +9067,7 @@ while True:
 
     #[test]
     fn an_unbuildable_proposal_never_reaches_the_operator() {
-        // The EA gets the compiler diagnostic back as its tool result, so it
+        // The OMAR agent gets the compiler diagnostic back as its tool result, so it
         // can correct the program rather than the operator seeing a broken one.
         let server = test_server();
         let body = json!({
@@ -9087,7 +9087,7 @@ while True:
     #[test]
     fn the_manager_session_is_not_under_the_agent_prefix() {
         // `TmuxClient` resolves most lookups through a prefix-filtered session
-        // list, but the EA is named `<base>ea-<id>` while agents are
+        // list, but the OMAR agent is named `<base>ea-<id>` while agents are
         // `<base><id>-<name>`. Anything reaching for the manager session must
         // use an exact tmux query, or it silently reports "not found".
         let prefix = crate::ea::ea_prefix(0, "omar-agent-");
@@ -9251,7 +9251,7 @@ while True:
 
     #[test]
     fn operator_messages_are_labelled_with_how_to_answer() {
-        // Without this the EA answers in its pane, where nobody is looking.
+        // Without this the OMAR agent answers in its pane, where nobody is looking.
         let envelope = mission_control_envelope("review the release plan", &[], None);
         assert!(envelope.starts_with("OMAR MISSION CONTROL"));
         assert!(envelope.contains("omar_reply"));
@@ -9267,7 +9267,7 @@ while True:
     #[test]
     fn a_selection_tells_the_ea_what_this_refers_to() {
         // The operator writes "make this one retry" with two nodes highlighted.
-        // Without the selection the EA cannot resolve "this one" at all.
+        // Without the selection the OMAR agent cannot resolve "this one" at all.
         let envelope = mission_control_envelope(
             "give this one a retry",
             &["n1.agent".to_string(), "n1.out".to_string()],
@@ -9315,7 +9315,7 @@ while True:
 
     #[test]
     fn an_oversized_selection_is_refused() {
-        // It is echoed into the EA's pane, so it is bounded input.
+        // It is echoed into the OMAR agent's pane, so it is bounded input.
         let server = test_server();
         let selection: Vec<String> = (0..MAX_SELECTION + 1).map(|i| format!("p{i}")).collect();
         let body = json!({"text": "hi", "selection": selection}).to_string();
@@ -9363,7 +9363,7 @@ while True:
         let path = crate::manager::ea_mcp_context_path(&omar_dir, 0);
         std::fs::create_dir_all(path.parent().expect("context dir")).expect("dir");
 
-        // What a runtime older than the EA tools writes: no `serve` at all.
+        // What a runtime older than the OMAR agent tools writes: no `serve` at all.
         std::fs::write(&path, r#"{"ea_id":0,"topology":null}"#).expect("write");
         let error = server
             .verify_ea_context(&omar_dir, 0)
@@ -10116,7 +10116,7 @@ while True:
         let listing = request(server.address(), "GET", "/v1/chats", None);
         let body: Value = serde_json::from_str(listing.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["conversations"].as_array().unwrap().len(), 1);
-        // A viewer can't conjure a chat (or the EA one would be given).
+        // A viewer can't conjure a chat (or the OMAR agent one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
     }

@@ -215,7 +215,7 @@ async function readError(response: Response): Promise<string> {
   return `Runtime returned HTTP ${response.status}.`;
 }
 
-/** Send an operator message to the EA. Replies arrive on the chat stream. */
+/** Send an operator message to the OMAR agent. Replies arrive on the chat stream. */
 export async function sendChat(
   serveUrl: string,
   text: string,
@@ -292,7 +292,7 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Subscribe to the operator/EA conversation. The stream replays history on
+ * Subscribe to the operator/OMAR agent conversation. The stream replays history on
  * connect, so a reload does not lose the thread.
  */
 export function subscribeToChat(

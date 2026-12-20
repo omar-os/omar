@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live smoke test of Omar-backed ultracode, for the `omar-live` runner.
 
-Starts a real Omar runtime, asks its Claude EA for a parallel 2-agent Claude
+Starts a real Omar runtime, asks its Claude OMAR agent for a parallel 2-agent Claude
 Code Workflow routed through the `omar` helper (one default backend, one
 codex), and checks from disk that each workflow agent ran as an Omar worker
 and left no Claude or Codex session history behind. Costs a few cents of
@@ -143,7 +143,7 @@ def main():
                 return False
             return "bypass permissions" in text and "❯" in text
 
-        wait_for(time.time() + 120, ready, "the EA prompt")
+        wait_for(time.time() + 120, ready, "the OMAR agent prompt")
         schema = "{type:'object', properties:{count:{type:'integer'}}, required:['count']}"
         task = (f"Count the .rs files directly in {ROOT}/src/backend (not in subdirectories) "
                 "and return {count: <integer>}.")
@@ -161,14 +161,14 @@ def main():
             journal = find_journal(slug_dir)
             if re.search(r"done \d+:\d\d", pane(tmux_server, ea)):
                 done_at.append(time.time())
-                # The EA may say "done" while the workflow still runs; allow it a grace period.
+                # The OMAR agent may say "done" while the workflow still runs; allow it a grace period.
                 return len(journal_results(journal)) >= 2 or time.time() - done_at[0] > 30
             return False
 
         try:
-            wait_for(deadline, finished, "the EA to finish")
+            wait_for(deadline, finished, "the OMAR agent to finish")
         except TimeoutError as err:
-            check("EA finishes within the deadline", False, str(err))
+            check("OMAR agent finishes within the deadline", False, str(err))
         time.sleep(5)  # worker teardown and Codex thread deletion
         stop.set()
         poller.join()
@@ -218,18 +218,18 @@ def main():
             (a1, b1), (a2, b2) = workers.values()
             check("workers ran at the same time", max(a1, a2) <= min(b1, b2), f"{workers}")
 
-        # Workers inherit the EA's workdir, so their transcripts would land in slug_dir too.
+        # Workers inherit the OMAR agent's workdir, so their transcripts would land in slug_dir too.
         own, extra = stray_transcripts(CLAUDE_PROJECTS, slug_dir, claude_before)
-        check("only the EA's own Claude transcript in its project", len(own) == 1, f"{own}")
+        check("only the OMAR agent's own Claude transcript in its project", len(own) == 1, f"{own}")
         check("no new Claude transcript elsewhere", not extra, f"{extra}")
         extra = files(CODEX_SESSIONS, "*") - codex_before
         check("no new Codex session file", not extra, f"{sorted(extra)}")
         if failures:
-            print(f"--- EA pane ---\n{pane(tmux_server, ea)}")
+            print(f"--- OMAR agent pane ---\n{pane(tmux_server, ea)}")
     except Exception as err:  # noqa: BLE001
         check("test ran to completion", False, repr(err))
         if tmux_server:
-            print(f"--- EA pane ---\n{pane(tmux_server, 'omar-agent-ea-0')}")
+            print(f"--- OMAR agent pane ---\n{pane(tmux_server, 'omar-agent-ea-0')}")
     finally:
         stop.set()
         subprocess.run([omar, "rm", "-s", session], capture_output=True)

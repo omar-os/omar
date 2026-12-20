@@ -1459,7 +1459,7 @@ def testAgentModel : IO Unit := do
   assertEqual "model plan" ops #["begin_mutation", "kill_agent", "spawn_agent", "commit_plan"]
   IO.println "agent model tests passed"
 
-/-- Every complete program in the EA's prompt — a fenced block with a team
+/-- Every complete program in the OMAR agent's prompt — a fenced block with a team
     and a `main` — compiles, so the examples it designs from cannot drift
     from the language. -/
 def testPromptExamples : IO Unit := do
@@ -1469,12 +1469,12 @@ def testPromptExamples : IO Unit := do
   let programs := blocks.filter fun block =>
     (block.splitOn "team ").length > 1 && (block.splitOn "main ").length > 1
   if !programs.any (fun block => (block.splitOn "context ").length > 1) then
-    throw (IO.userError "the EA prompt has no example program with a context")
+    throw (IO.userError "the OMAR agent prompt has no example program with a context")
   for program in programs do
     match compileSource "Example" program with
     | .ok _ => pure ()
-    | .error message => throw (IO.userError s!"EA prompt example: {message}\n{program}")
-  IO.println s!"{programs.size} EA prompt examples compile"
+    | .error message => throw (IO.userError s!"OMAR agent prompt example: {message}\n{program}")
+  IO.println s!"{programs.size} OMAR agent prompt examples compile"
 
 def main : IO UInt32 := do
   try

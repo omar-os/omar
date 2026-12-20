@@ -6,7 +6,7 @@
 //! source with the Makefile. Then each running session goes `down` (its
 //! running workflows pause at their next tag boundary), the build is
 //! installed where this omar is, and the new build restarts each session at
-//! the same URL with its EA chats, resuming the workflows that were running.
+//! the same URL with its OMAR agent chats, resuming the workflows that were running.
 //! Sessions the operator had stopped, and workflows they had paused, stay so.
 //!
 //! Each upgrade reports its stage to `~/.omar/upgrade.json`. Mission Control
@@ -268,7 +268,7 @@ enum Install {
     Make(PathBuf),
 }
 
-/// A running workflow: its id and the EA it belongs to, which `resume`
+/// A running workflow: its id and the OMAR agent it belongs to, which `resume`
 /// needs to find it.
 struct Run {
     id: String,

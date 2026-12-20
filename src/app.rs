@@ -19,7 +19,7 @@ pub enum ConfirmAction {
     Kill,
     /// Quit and reset persisted OMAR runtime state.
     ResetQuit,
-    /// Delete the currently active EA (blocked only if it is the last one)
+    /// Delete the currently active OMAR agent (blocked only if it is the last one)
     DeleteEa,
 }
 
@@ -42,13 +42,13 @@ pub struct AgentInfo {
 /// A node in the chain-of-command tree
 #[derive(Debug, Clone)]
 pub struct CommandTreeNode {
-    /// Display name (e.g. "Executive Assistant", "Project Manager: rest-api")
+    /// Display name (e.g. "OMAR Agent", "Project Manager: rest-api")
     pub name: String,
-    /// Full tmux session name (empty for EA root)
+    /// Full tmux session name (empty for OMAR agent root)
     pub session_name: String,
     /// Health state of this agent
     pub health: HealthState,
-    /// Depth in the tree (0 = EA, 1 = PM, 2 = worker)
+    /// Depth in the tree (0 = OMAR agent, 1 = PM, 2 = worker)
     pub depth: usize,
     /// Whether this is the last sibling at its depth
     pub is_last_sibling: bool,
@@ -61,7 +61,7 @@ pub struct CommandTreeNode {
 
 /// Application state
 pub struct App {
-    // EA fields
+    // OMAR agent fields
     pub active_ea: EaId,
     pub registered_eas: Vec<EaInfo>,
     pub base_prefix: String,
@@ -98,7 +98,7 @@ pub struct App {
     pub show_settings: bool,
     pub settings_selected: usize,
     pub config: Config,
-    /// Session name of the agent shown in the bottom panel (the EA's manager session)
+    /// Session name of the agent shown in the bottom panel (the OMAR agent's manager session)
     pub focus_parent: String,
     /// Stack for Esc navigation (drill-up restores previous parent)
     focus_stack: Vec<String>,
@@ -136,13 +136,13 @@ impl App {
         let base_prefix = config.dashboard.session_prefix.clone();
 
         let registered_eas = ea::ensure_default_ea(&omar_dir).unwrap_or_else(|e| {
-            eprintln!("warn: ensure default EA: {}", e);
+            eprintln!("warn: ensure default OMAR agent: {}", e);
             ea::load_registry(&omar_dir)
         });
         let registered_eas = ea::hide_archived(&omar_dir, registered_eas);
         let active_ea = ea::resolve_active_ea(&omar_dir, &registered_eas);
 
-        // EA-scoped prefix and manager session
+        // OMAR-agent-scoped prefix and manager session
         let session_prefix = ea::ea_prefix(active_ea, &base_prefix);
         let manager_session = ea::ea_manager_session(active_ea, &base_prefix);
 
@@ -216,12 +216,12 @@ impl App {
         }
     }
 
-    /// EA state directory for the active EA
+    /// OMAR agent state directory for the active OMAR agent
     pub fn state_dir(&self) -> PathBuf {
         ea::ea_state_dir(self.active_ea, &self.omar_dir)
     }
 
-    /// Manager session name for the active EA
+    /// Manager session name for the active OMAR agent
     pub fn manager_session_name(&self) -> String {
         ea::ea_manager_session(self.active_ea, &self.base_prefix)
     }
@@ -254,12 +254,12 @@ impl App {
         &self.client
     }
 
-    /// Refresh the list of agents (scoped to active EA)
+    /// Refresh the list of agents (scoped to active OMAR agent)
     pub fn refresh(&mut self) -> Result<()> {
         self.apply_dashboard_launch_handoff()?;
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
-        // Pick up out-of-band EA switches (e.g. via the MCP `switch_ea` tool)
+        // Pick up out-of-band OMAR agent switches (e.g. via the MCP `switch_ea` tool)
         // that mutated `~/.omar/active_ea` while the dashboard was running.
         // `load_active_ea` returns None on read/parse failure, in which case
         // we keep the current value rather than crash the UI loop.
@@ -279,12 +279,12 @@ impl App {
         // Ensure manager exists
         self.ensure_manager()?;
 
-        // Get all sessions (used for both active EA state and multi-EA CoC sidebar)
+        // Get all sessions (used for both active OMAR agent state and multi-OMAR-agent CoC sidebar)
         let all_sessions = self.client.list_all_sessions()?;
-        // Only snapshot health for OMAR-owned sessions. Every EA session name
+        // Only snapshot health for OMAR-owned sessions. Every OMAR agent session name
         // starts with `base_prefix` (e.g. "omar-agent-") and the manager is
         // `<base_prefix>ea-<id>` — so the prefix check covers both agents and
-        // managers across all EAs. This avoids running a tmux `capture-pane`
+        // managers across all OMAR agents. This avoids running a tmux `capture-pane`
         // per unrelated shell session on hosts where the user has many tmux
         // sessions for their own work.
         let mut health_snapshot: HashMap<String, HealthState> = HashMap::new();
@@ -381,7 +381,7 @@ impl App {
                 .retain(|a| a.session.name.to_lowercase().contains(&filter));
         }
 
-        // Reload projects from EA-scoped file (picks up API-side changes)
+        // Reload projects from OMAR-agent-scoped file (picks up API-side changes)
         let state_dir = self.state_dir();
         self.projects = projects::load_projects_from(&state_dir);
 
@@ -389,7 +389,7 @@ impl App {
         self.agent_parents = memory::load_agent_parents_from(&state_dir);
         self.worker_tasks = memory::load_worker_tasks_from(&state_dir);
 
-        // Build multi-EA CoC: all EAs sorted by ID, each with its real subtree and health.
+        // Build multi-OMAR-agent CoC: all OMAR agents sorted by ID, each with its real subtree and health.
 
         let mut sorted_eas = self.registered_eas.clone();
         sorted_eas.sort_by_key(|e| e.id);
@@ -480,7 +480,7 @@ impl App {
 
         // Capture the pre-handoff backend so we only restart the manager when
         // the user actually switched backends. `omar -a claude` while already
-        // on claude shouldn't kill the running EA — that throws away the
+        // on claude shouldn't kill the running OMAR agent — that throws away the
         // backend's in-memory conversation for nothing.
         let backend_changed = self.default_command != handoff.default_command;
 
@@ -534,10 +534,10 @@ impl App {
             return Ok(());
         }
 
-        // Reload registry on cache miss so we have the latest EA names
+        // Reload registry on cache miss so we have the latest OMAR agent names
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
-        // Get EA name for prompt
+        // Get OMAR agent name for prompt
         let ea_name = self
             .registered_eas
             .iter()
@@ -634,13 +634,13 @@ impl App {
         let manager_session = self.manager_session_name();
         let mut indices = Vec::new();
         if self.focus_parent == manager_session {
-            // Root view: show agents that are direct children of EA, plus orphans
+            // Root view: show agents that are direct children of OMAR agent, plus orphans
             for (i, agent) in self.agents.iter().enumerate() {
                 let parent = self.agent_parents.get(&agent.session.name);
                 match parent {
-                    // Explicit child of EA (manager session)
+                    // Explicit child of OMAR agent (manager session)
                     Some(p) if *p == manager_session => indices.push(i),
-                    // Has a live parent that is NOT the EA → belongs deeper in the tree
+                    // Has a live parent that is NOT the OMAR agent → belongs deeper in the tree
                     Some(p) if self.agents.iter().any(|a| a.session.name == *p) => {}
                     // Parent is dead or missing → show as orphan at root
                     _ => indices.push(i),
@@ -694,7 +694,7 @@ impl App {
     /// Drill down into the selected agent (Tab).
     pub fn drill_down(&mut self) {
         let session_name = if self.manager_selected {
-            // On EA: hint to select a child if children exist, otherwise silent
+            // On OMAR agent: hint to select a child if children exist, otherwise silent
             if !self.focus_child_indices.is_empty() {
                 self.set_status("Highlight sub-agents to drill into them");
             }
@@ -939,7 +939,7 @@ impl App {
         Ok(())
     }
 
-    /// Generate a unique agent name (within the active EA's namespace).
+    /// Generate a unique agent name (within the active OMAR agent's namespace).
     pub fn generate_agent_name(&self) -> String {
         let mut existing: std::collections::HashSet<String> =
             self.agents.iter().map(|a| a.session.name.clone()).collect();
@@ -1098,7 +1098,7 @@ impl App {
         self.client.capture_pane(&self.focus_parent, lines)
     }
 
-    /// Add a project and update memory (EA-scoped)
+    /// Add a project and update memory (OMAR-agent-scoped)
     pub fn add_project(&mut self, name: &str) {
         let state_dir = self.state_dir();
         let _ = projects::add_project_in(&state_dir, name);
@@ -1115,21 +1115,21 @@ impl App {
         );
     }
 
-    // ── Multi-EA methods ──
+    // ── Multi-OMAR-agent methods ──
 
-    /// Switch the dashboard to a different EA. Full reload of all state.
+    /// Switch the dashboard to a different OMAR agent. Full reload of all state.
     pub fn switch_ea(&mut self, ea_id: EaId) -> Result<()> {
         self.activate_ea_local(ea_id)?;
         ea::save_active_ea(&self.omar_dir, ea_id)?;
 
-        // Refresh discovers agents via the new prefix and reloads all EA state
+        // Refresh discovers agents via the new prefix and reloads all OMAR agent state
         self.refresh()?;
         let ea_label = self
             .registered_eas
             .iter()
             .find(|ea| ea.id == ea_id)
             .map(|ea| ea.name.clone())
-            .unwrap_or_else(|| format!("EA {}", ea_id));
+            .unwrap_or_else(|| format!("OMAR agent {}", ea_id));
         self.set_status(format!("Switched to {}", ea_label));
         self.ea_input_mode = false;
         self.ea_input.clear();
@@ -1146,7 +1146,7 @@ impl App {
     fn activate_ea_local(&mut self, ea_id: EaId) -> Result<()> {
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if !self.registered_eas.iter().any(|e| e.id == ea_id) {
-            anyhow::bail!("EA {} not registered", ea_id);
+            anyhow::bail!("OMAR agent {} not registered", ea_id);
         }
 
         self.active_ea = ea_id;
@@ -1163,7 +1163,7 @@ impl App {
         Ok(())
     }
 
-    /// Cycle to the next registered EA
+    /// Cycle to the next registered OMAR agent
     pub fn cycle_next_ea(&mut self) {
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if self.registered_eas.len() <= 1 {
@@ -1180,11 +1180,11 @@ impl App {
         let next_idx = (current_idx + 1) % self.registered_eas.len();
         let next_ea = self.registered_eas[next_idx].id;
         if let Err(e) = self.switch_ea(next_ea) {
-            self.set_status(format!("Error switching EA: {}", e));
+            self.set_status(format!("Error switching OMAR agent: {}", e));
         }
     }
 
-    /// Cycle to the previous registered EA
+    /// Cycle to the previous registered OMAR agent
     pub fn cycle_previous_ea(&mut self) {
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
         if self.registered_eas.len() <= 1 {
@@ -1205,14 +1205,14 @@ impl App {
         };
         let prev_ea = self.registered_eas[prev_idx].id;
         if let Err(e) = self.switch_ea(prev_ea) {
-            self.set_status(format!("Error switching EA: {}", e));
+            self.set_status(format!("Error switching OMAR agent: {}", e));
         }
     }
 
-    /// Create a new EA and add it to the registry
+    /// Create a new OMAR agent and add it to the registry
     pub fn create_ea(&mut self, name: String, desc: Option<String>) -> Result<EaId> {
         let created = match &self.session {
-            // The runtime registers the EA and allocates its chat/workspace.
+            // The runtime registers the OMAR agent and allocates its chat/workspace.
             Some(session) => crate::sessions::rpc(
                 session,
                 serde_json::json!({"op": "create_ea", "name": name}),
@@ -1222,25 +1222,25 @@ impl App {
                 value["id"]
                     .as_u64()
                     .map(|id| id as EaId)
-                    .ok_or_else(|| anyhow::anyhow!("runtime returned no EA id"))
+                    .ok_or_else(|| anyhow::anyhow!("runtime returned no OMAR agent id"))
             }),
             None => ea::register_ea(&self.omar_dir, &name, desc.as_deref()),
         };
         match created {
             Ok(ea_id) => {
                 self.registered_eas = ea::load_visible_registry(&self.omar_dir);
-                self.set_status(format!("Created EA {}: {}", ea_id, name));
+                self.set_status(format!("Created OMAR agent {}: {}", ea_id, name));
                 Ok(ea_id)
             }
             Err(e) => {
-                self.set_status(format!("Error creating EA: {}", e));
+                self.set_status(format!("Error creating OMAR agent: {}", e));
                 Err(e)
             }
         }
     }
 
-    /// Delete the specified EA: kill all its tmux sessions, remove state, unregister.
-    /// Blocked if it is the last EA. Switches to the lowest remaining EA when active.
+    /// Delete the specified OMAR agent: kill all its tmux sessions, remove state, unregister.
+    /// Blocked if it is the last OMAR agent. Switches to the lowest remaining OMAR agent when active.
     pub fn delete_ea(&mut self, ea_id: EaId) -> Result<()> {
         if let Some(session) = self.session.as_ref() {
             let session_name = session.name.clone();
@@ -1257,26 +1257,26 @@ impl App {
                     .iter()
                     .map(|ea| ea.id)
                     .min()
-                    .ok_or_else(|| anyhow::anyhow!("runtime deleted the final EA"))?;
+                    .ok_or_else(|| anyhow::anyhow!("runtime deleted the final OMAR agent"))?;
                 self.switch_ea(survivor)?;
             }
             let value = value.map_err(|error| {
                 anyhow::anyhow!(
-                "EA deletion incomplete: {error:#}. Inspect omar logs -s {session_name}; retry D if this EA is still listed, or restart the session to finish cleanup.")
+                "OMAR agent deletion incomplete: {error:#}. Inspect omar logs -s {session_name}; retry D if this OMAR agent is still listed, or restart the session to finish cleanup.")
             })?;
             self.set_status(format!(
-                "Deleted EA {} ({} agents, {} events)",
+                "Deleted OMAR agent {} ({} agents, {} events)",
                 ea_id, value["agents_killed"], value["events_cancelled"]
             ));
             return Ok(());
         }
         if self.registered_eas.len() <= 1 {
-            self.set_status("Cannot delete the only EA");
+            self.set_status("Cannot delete the only OMAR agent");
             self.pending_confirm = None;
             return Ok(());
         }
 
-        // Kill all tmux sessions for this EA
+        // Kill all tmux sessions for this OMAR agent
         let ea_prefix = ea::ea_prefix(ea_id, &self.base_prefix);
         let manager_session = ea::ea_manager_session(ea_id, &self.base_prefix);
         let ea_client = TmuxClient::new(&ea_prefix);
@@ -1330,11 +1330,11 @@ impl App {
 
         let events_cancelled = self.scheduler.cancel_by_ea(ea_id);
 
-        // Unregister EA
+        // Unregister OMAR agent
         ea::unregister_ea(&self.omar_dir, ea_id)?;
         self.registered_eas = ea::load_visible_registry(&self.omar_dir);
 
-        // Switch to lowest remaining EA if we just deleted the active EA
+        // Switch to lowest remaining OMAR agent if we just deleted the active OMAR agent
         if self.active_ea == ea_id {
             let next_id = self
                 .registered_eas
@@ -1347,7 +1347,7 @@ impl App {
         }
 
         self.set_status(format!(
-            "Deleted EA {} ({} workers, {} events)",
+            "Deleted OMAR agent {} ({} workers, {} events)",
             ea_id,
             sessions_to_delete.len(),
             events_cancelled
@@ -1360,11 +1360,11 @@ impl App {
 /// Build the chain-of-command tree from current agents and parent mappings.
 ///
 /// Tree structure (recursive, arbitrary depth):
-///   EA (root, depth 0)
+///   OMAR agent (root, depth 0)
 ///   ├── Agent with children (depth 1)
 ///   │   └── Sub-agent (depth 2)
 ///   │       └── Sub-sub-agent (depth 3) ...
-///   └── Orphan agents with no parent (depth 1, under EA)
+///   └── Orphan agents with no parent (depth 1, under OMAR agent)
 pub fn build_tree(
     agents: &[AgentInfo],
     manager: Option<&AgentInfo>,
@@ -1374,10 +1374,10 @@ pub fn build_tree(
 ) -> Vec<CommandTreeNode> {
     let mut nodes = Vec::new();
 
-    // Root: EA
+    // Root: OMAR agent
     let ea_health = manager.map(|m| m.health).unwrap_or(HealthState::Idle);
     nodes.push(CommandTreeNode {
-        name: "Executive Assistant".to_string(),
+        name: "OMAR Agent".to_string(),
         session_name: manager_session.to_string(),
         health: ea_health,
         depth: 0,
@@ -1392,7 +1392,7 @@ pub fn build_tree(
 
     for agent in agents {
         if let Some(parent_session) = agent_parents.get(&agent.session.name) {
-            // Check that the parent actually exists (either as agent or EA)
+            // Check that the parent actually exists (either as agent or OMAR agent)
             let parent_exists = *parent_session == manager_session
                 || agents.iter().any(|a| a.session.name == *parent_session);
             if parent_exists {
@@ -1408,7 +1408,7 @@ pub fn build_tree(
         }
     }
 
-    // Recursively add nodes starting from EA's children
+    // Recursively add nodes starting from OMAR agent's children
     let ea_children = children_map.get(manager_session);
     let total_root_children = ea_children.map(|c| c.len()).unwrap_or(0) + orphans.len();
 
@@ -1466,20 +1466,20 @@ pub fn build_tree(
         }
     }
 
-    // Add EA's direct children
+    // Add OMAR agent's direct children
     let ea_direct_count = ea_children.map(|c| c.len()).unwrap_or(0);
     add_children(
         &mut nodes,
         &children_map,
         manager_session,
         1,
-        &[true], // EA is always last at depth 0
+        &[true], // OMAR agent is always last at depth 0
         session_prefix,
         total_root_children,
         0,
     );
 
-    // Add orphan agents (no parent or dead parent) under EA
+    // Add orphan agents (no parent or dead parent) under OMAR agent
     if !orphans.is_empty() {
         for (orphan_idx, orphan) in orphans.iter().enumerate() {
             let short = orphan
@@ -1535,7 +1535,7 @@ fn focus_view_index(
 }
 
 /// Build the next unique agent name for `prefix`, skipping names already in
-/// `existing`. Must use the EA-scoped prefix: `refresh()` filters
+/// `existing`. Must use the OMAR-agent-scoped prefix: `refresh()` filters
 /// `self.agents` by that prefix, so a name built from the base prefix is
 /// invisible to the dashboard.
 fn next_agent_name(prefix: &str, existing: &std::collections::HashSet<&str>) -> String {
@@ -1607,7 +1607,7 @@ mod tests {
     use crate::scheduler;
     use crate::tmux::{HealthState, Session, TmuxClient};
 
-    /// Manager session name used in tests (EA 0 with "omar-agent-" prefix)
+    /// Manager session name used in tests (OMAR agent 0 with "omar-agent-" prefix)
     const TEST_MANAGER: &str = "omar-agent-ea-0";
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1803,7 +1803,7 @@ mod tests {
     #[test]
     fn dashboard_launch_handoff_preserves_manager_when_backend_unchanged() {
         // Regression guard for the no-op case: `omar -a claude` typed while
-        // the EA is already running under claude must NOT kill the manager
+        // the OMAR agent is already running under claude must NOT kill the manager
         // tmux session, since that throws away the backend's in-memory
         // conversation for no behavioral change.
         if !std::process::Command::new("tmux")
@@ -2143,7 +2143,7 @@ mod tests {
         let config =
             test_config_with_prefix(format!("omar-test-archived-{}-", uuid::Uuid::new_v4()));
         let app = App::new_with_omar_dir(&config, TickerBuffer::new(), scheduler, omar_dir.clone());
-        assert_eq!(app.active_ea, 0, "archived EA is not resumed");
+        assert_eq!(app.active_ea, 0, "archived OMAR agent is not resumed");
         let ids = |eas: Vec<EaInfo>| eas.iter().map(|ea| ea.id).collect::<Vec<_>>();
         assert_eq!(ids(app.registered_eas.clone()), vec![0]);
         assert_eq!(ids(ea::load_registry(&omar_dir)), vec![0, research]);
@@ -2388,7 +2388,7 @@ default_workdir = "."
         let tree = build_tree(&agents, Some(&ea), &parents, "omar-agent-", TEST_MANAGER);
 
         assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].name, "Executive Assistant");
+        assert_eq!(tree[0].name, "OMAR Agent");
         assert_eq!(tree[0].depth, 0);
     }
 
@@ -2413,9 +2413,9 @@ default_workdir = "."
 
         let tree = build_tree(&agents, Some(&ea), &parents, "omar-agent-", TEST_MANAGER);
 
-        // EA + rest-api + 2 children = 4 nodes
+        // OMAR agent + rest-api + 2 children = 4 nodes
         assert_eq!(tree.len(), 4);
-        assert_eq!(tree[0].name, "Executive Assistant");
+        assert_eq!(tree[0].name, "OMAR Agent");
         assert_eq!(tree[0].depth, 0);
         assert_eq!(tree[1].name, "rest-api");
         assert_eq!(tree[1].depth, 1);
@@ -2439,7 +2439,7 @@ default_workdir = "."
 
         let tree = build_tree(&agents, Some(&ea), &parents, "omar-agent-", TEST_MANAGER);
 
-        // EA + 2 orphans directly under EA = 3 nodes
+        // OMAR agent + 2 orphans directly under OMAR agent = 3 nodes
         assert_eq!(tree.len(), 3);
         assert_eq!(tree[1].name, "debug");
         assert_eq!(tree[1].depth, 1);
@@ -2451,7 +2451,7 @@ default_workdir = "."
 
     #[test]
     fn test_build_tree_deep_hierarchy() {
-        // EA -> agent-a -> agent-b -> agent-c (3 levels deep)
+        // OMAR agent -> agent-a -> agent-b -> agent-c (3 levels deep)
         let agents = vec![
             make_agent("omar-agent-a", HealthState::Running),
             make_agent("omar-agent-b", HealthState::Running),
@@ -2466,7 +2466,7 @@ default_workdir = "."
         let tree = build_tree(&agents, Some(&ea), &parents, "omar-agent-", TEST_MANAGER);
 
         assert_eq!(tree.len(), 4);
-        assert_eq!(tree[0].name, "Executive Assistant");
+        assert_eq!(tree[0].name, "OMAR Agent");
         assert_eq!(tree[0].depth, 0);
         assert_eq!(tree[1].name, "a");
         assert_eq!(tree[1].depth, 1);
@@ -2488,7 +2488,7 @@ default_workdir = "."
 
         let tree = build_tree(&agents, Some(&ea), &parents, "omar-agent-", TEST_MANAGER);
 
-        // worker1 should be orphan under EA since parent doesn't exist
+        // worker1 should be orphan under OMAR agent since parent doesn't exist
         assert_eq!(tree.len(), 2);
         assert_eq!(tree[1].name, "worker1");
         assert_eq!(tree[1].depth, 1);
@@ -2498,7 +2498,7 @@ default_workdir = "."
 
     #[test]
     fn test_focus_children_root_shows_direct_ea_children_and_orphans() {
-        // EA -> api (with children: api-worker, auth), orphan
+        // OMAR agent -> api (with children: api-worker, auth), orphan
         let agents = [
             make_agent("omar-agent-api", HealthState::Running),
             make_agent("omar-agent-api-worker", HealthState::Running),
@@ -2524,7 +2524,7 @@ default_workdir = "."
             }
         }
 
-        // Root should show: api (EA child) + orphan (no parent)
+        // Root should show: api (OMAR agent child) + orphan (no parent)
         assert_eq!(indices.len(), 2);
         assert_eq!(agents[indices[0]].session.name, "omar-agent-api");
         assert_eq!(agents[indices[1]].session.name, "omar-agent-orphan");
@@ -2549,7 +2549,7 @@ default_workdir = "."
 
     #[test]
     fn next_agent_name_uses_ea_scoped_prefix_so_refresh_keeps_the_agent() {
-        // Simulates EA 0: refresh() filters agents by the EA-scoped prefix
+        // Simulates OMAR agent 0: refresh() filters agents by the OMAR-agent-scoped prefix
         // "omar-agent-0-". A name built from the base prefix ("omar-agent-")
         // would be stripped out, which is exactly the bug this guards against.
         let ea_prefix = "omar-agent-0-";
@@ -2559,7 +2559,7 @@ default_workdir = "."
 
         assert!(
             name.starts_with(ea_prefix),
-            "generated name {:?} must start with EA-scoped prefix {:?}",
+            "generated name {:?} must start with OMAR-agent-scoped prefix {:?}",
             name,
             ea_prefix
         );
@@ -2624,7 +2624,7 @@ default_workdir = "."
 
     #[test]
     fn drilling_into_childless_agent_yields_empty_view_with_cursor_on_parent() {
-        // `api` is the EA's only live child and has no sub-agents of its own.
+        // `api` is the OMAR agent's only live child and has no sub-agents of its own.
         // Drilling into it must still succeed so the user can spawn the first
         // grandchild with 'n'; the cursor parks on the focus parent because
         // there is no child at index 0 to land on.
@@ -2682,10 +2682,10 @@ default_workdir = "."
     fn test_breadcrumb_building() {
         let session_prefix = "omar-agent-";
 
-        // At root: just ["EA"]
+        // At root: just ["OMAR agent"]
         let focus_stack: Vec<String> = vec![];
         let focus_parent = TEST_MANAGER.to_string();
-        let mut crumbs = vec!["EA".to_string()];
+        let mut crumbs = vec!["OMAR agent".to_string()];
         for session in &focus_stack {
             if *session == TEST_MANAGER {
                 continue;
@@ -2699,12 +2699,12 @@ default_workdir = "."
                 .unwrap_or(&focus_parent);
             crumbs.push(short.to_string());
         }
-        assert_eq!(crumbs, vec!["EA"]);
+        assert_eq!(crumbs, vec!["OMAR agent"]);
 
-        // Drilled into agent: ["EA", "rest-api"]
+        // Drilled into agent: ["OMAR agent", "rest-api"]
         let focus_stack = vec![TEST_MANAGER.to_string()];
         let focus_parent = "omar-agent-rest-api".to_string();
-        let mut crumbs = vec!["EA".to_string()];
+        let mut crumbs = vec!["OMAR agent".to_string()];
         for session in &focus_stack {
             if *session == TEST_MANAGER {
                 continue;
@@ -2718,7 +2718,7 @@ default_workdir = "."
                 .unwrap_or(&focus_parent);
             crumbs.push(short.to_string());
         }
-        assert_eq!(crumbs, vec!["EA", "rest-api"]);
+        assert_eq!(crumbs, vec!["OMAR agent", "rest-api"]);
     }
 
     // ── attached session tests ──
@@ -3008,7 +3008,7 @@ default_workdir = "."
         );
         assert!(
             !state_dir.exists(),
-            "EA state should be removed after successful delete"
+            "OMAR agent state should be removed after successful delete"
         );
     }
 }

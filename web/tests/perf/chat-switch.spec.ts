@@ -42,7 +42,7 @@ let runtime: Runtime;
 
 test.beforeAll(async () => {
   runtime = await startRuntime(PORT);
-  // A long-running runtime has opened each chat before; register their EAs
+  // A long-running runtime has opened each chat before; register their OMAR agents
   // now so the first measured switch does not include that one-off cost.
   for (const chat of [DESIGN, LONG, SHORT]) {
     const response = await fetch(`${runtime.origin}/v1/chats/${chat.id}/activate`, { method: "POST", body: "{}" });

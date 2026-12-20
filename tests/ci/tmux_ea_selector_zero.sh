@@ -90,14 +90,14 @@ EOF
   wait_for_session "omar-agent-3-capx-services"
 
   output="$(HOME="$home_dir" "$OMAR_BIN" -s "$session_id" --ea 0 list 2>&1)"
-  if ! grep -q "EA 3: cap-x" <<<"$output"; then
+  if ! grep -q "OMAR agent 3: cap-x" <<<"$output"; then
     echo "$output" >&2
-    fail "Expected --ea 0 to resolve to existing EA name cap-x"
+    fail "Expected --ea 0 to resolve to existing OMAR agent name cap-x"
   fi
 
   if ! grep -q "capx-services" <<<"$output"; then
     echo "$output" >&2
-    fail "Expected output to include cap-x worker session for EA 3"
+    fail "Expected output to include cap-x worker session for OMAR agent 3"
   fi
 
   python3 - "$state_dir/eas.json" <<'PY'
@@ -110,7 +110,7 @@ with open(path) as handle:
 
 if len(eas) != 1 or eas[0]["id"] != 3 or eas[0]["name"] != "cap-x":
     raise SystemExit(
-        "Registry should remain a single EA with id 3/name cap-x; did --ea 0 insert default EA 0?"
+        "Registry should remain a single OMAR agent with id 3/name cap-x; did --ea 0 insert default OMAR agent 0?"
     )
 PY
 
@@ -146,12 +146,12 @@ EOF
 
   if [ "$status" -eq 0 ]; then
     echo "$output" >&2
-    fail "Expected --ea 0 to fail when multiple non-zero EAs are present"
+    fail "Expected --ea 0 to fail when multiple non-zero OMAR agents are present"
   fi
 
-  if ! grep -q "EA '0' not found" <<<"$output"; then
+  if ! grep -q "OMAR agent '0' not found" <<<"$output"; then
     echo "$output" >&2
-    fail "Expected resolver error for numeric zero with >1 non-zero EAs"
+    fail "Expected resolver error for numeric zero with >1 non-zero OMAR agents"
   fi
 
   tmux_cmd kill-session -t "omar-agent-3-capx-services" 2>/dev/null || true
@@ -160,4 +160,4 @@ EOF
 run_case_single_ea_no_zero
 run_case_multi_ea_still_fails
 
-echo "PASS: numeric zero EA selector does not create Default and correctly errors with ambiguity"
+echo "PASS: numeric zero OMAR agent selector does not create Default and correctly errors with ambiguity"

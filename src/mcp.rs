@@ -33,7 +33,7 @@ const INITIAL_PROMPT_DELIVERY_STATUS_TIMEOUT: Duration = Duration::from_millis(1
 /// Backstop only: a codex launch script gives up on its app-server after 20 s.
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_INSTRUCTIONS: &str = concat!(
-    "OMAR provides orchestration tools for executive assistant and worker sessions. ",
+    "OMAR provides orchestration tools for OMAR agent and worker sessions. ",
     "Use these tools for agent delegation, project tracking, scheduled wake-ups, ",
     "manager notes, action logs, and shared computer control. ",
     "Tracked tasks have durable runtime supervision: use finish_task for results, ",
@@ -466,7 +466,7 @@ pub fn run_server_from_context_file(
             .with_context(|| format!("Failed to read MCP context file {}", path.display()))?,
     )
     .with_context(|| format!("Failed to parse MCP context file {}", path.display()))?;
-    // A context shared by every pane of the EA (Antigravity's user-global MCP
+    // A context shared by every pane of the OMAR agent (Antigravity's user-global MCP
     // registration) names no agent; the pane's own, from its environment,
     // does, topology agent and attempt included.
     if context.topology.is_none() {
@@ -505,7 +505,7 @@ fn apply_context_environment(context: &McpLaunchContext) {
 /// Run an MCP server without a pre-built context file. Used by peer
 /// processes that aren't spawned by a specific
 /// backend launch and need a default context derived from the current
-/// config + active EA.
+/// config + active OMAR agent.
 pub fn run_server_with_default_context(bare_tool_names: bool, hold: bool) -> Result<()> {
     let omar_dir = std::env::var_os("OMAR_DIR")
         .map(PathBuf::from)
@@ -536,19 +536,19 @@ pub fn run_server_with_default_context(bare_tool_names: bool, hold: bool) -> Res
         .run()
 }
 
-/// Pick the EA id for a default-context server. Honors `OMAR_EA_ID` so
+/// Pick the OMAR agent id for a default-context server. Honors `OMAR_EA_ID` so
 /// a peer process can pin a child to a specific
-/// EA without mutating the global active-EA pointer the dashboard reads.
+/// OMAR agent without mutating the global active-OMAR-agent pointer the dashboard reads.
 fn resolve_default_context_ea(omar_dir: &Path, registered: &[ea::EaInfo]) -> Result<ea::EaId> {
     if let Some(raw) = std::env::var_os("OMAR_EA_ID") {
         let raw = raw.to_string_lossy();
         if !raw.is_empty() {
             let id: ea::EaId = raw
                 .parse()
-                .with_context(|| format!("OMAR_EA_ID '{}' is not a valid EA id", raw))?;
+                .with_context(|| format!("OMAR_EA_ID '{}' is not a valid OMAR agent id", raw))?;
             if !registered.iter().any(|ea| ea.id == id) {
                 return Err(anyhow!(
-                    "OMAR_EA_ID {} is not a registered EA on this dashboard",
+                    "OMAR_EA_ID {} is not a registered OMAR agent on this dashboard",
                     id
                 ));
             }
@@ -580,7 +580,7 @@ struct OmarMcpServer {
 /// What a `--hold` server offers: all an orchestrator's stand-in needs.
 pub(crate) const HOLD_TOOLS: [&str; 3] = ["add_project", "spawn_agent", "get_task"];
 
-/// How long past a held call's deadline the EA's notice for its task waits.
+/// How long past a held call's deadline the OMAR agent's notice for its task waits.
 const HOLD_GRACE_MS: u64 = 10_000;
 
 /// The prefix bare-name clients drop from tool names and rebuild themselves.
@@ -749,7 +749,7 @@ impl OmarMcpServer {
                     if self.actor() == "ea" {
                         tools.extend(memory_tool_definitions());
                     }
-                    // Only the EA converses with the operator, and only when
+                    // Only the OMAR agent converses with the operator, and only when
                     // `omar serve` launched it. Workflow agents and plain
                     // spawned agents never see these.
                     if self.context.serve.is_some() {
@@ -848,9 +848,7 @@ impl OmarMcpServer {
             match call.name.as_str() {
                 "memory_search" | "memory_get" | "memory_propose" => {
                     if self.actor() != "ea" {
-                        Err(anyhow!(
-                            "Memory tools are only available to the executive assistant"
-                        ))
+                        Err(anyhow!("Memory tools are only available to the OMAR agent"))
                     } else {
                         crate::knowledge::agent_call(
                             &self.context.omar_dir,
@@ -866,7 +864,7 @@ impl OmarMcpServer {
                     match &self.context.serve {
                         Some(serve) => serve_tool_call(serve, &call.name, call.arguments),
                         None => Err(anyhow!(
-                            "Tool '{}' is only available to the executive assistant",
+                            "Tool '{}' is only available to the OMAR agent",
                             call.name
                         )),
                     }
@@ -874,7 +872,7 @@ impl OmarMcpServer {
                 "omar_discord_read_history" => {
                     if self.context.serve.is_none() || self.actor() != "ea" {
                         Err(anyhow!(
-                            "Discord history is only available to the executive assistant"
+                            "Discord history is only available to the OMAR agent"
                         ))
                     } else {
                         crate::messaging::discord::read_history(call.arguments)
@@ -1129,7 +1127,7 @@ impl OmarMcpServer {
         let info = registry
             .iter()
             .find(|ea_info| ea_info.id == active)
-            .ok_or_else(|| anyhow!("Active EA {} not found in registry", active))?;
+            .ok_or_else(|| anyhow!("Active OMAR agent {} not found in registry", active))?;
         Ok(json!({
             "ea_id": info.id,
             "name": info.name,
@@ -1147,7 +1145,7 @@ impl OmarMcpServer {
         let info = registry
             .iter()
             .find(|ea_info| ea_info.id == args.ea_id)
-            .ok_or_else(|| anyhow!("EA {} not found in registry", args.ea_id))?
+            .ok_or_else(|| anyhow!("OMAR agent {} not found in registry", args.ea_id))?
             .clone();
         ea::save_active_ea(&self.context.omar_dir, args.ea_id)?;
         Ok(json!({
@@ -1193,11 +1191,11 @@ impl OmarMcpServer {
         let registry = ea::ensure_default_ea(&self.context.omar_dir)?;
         if registry.len() <= 1 {
             return Err(anyhow!(
-                "Cannot delete the only EA; at least one EA must remain"
+                "Cannot delete the only OMAR agent; at least one OMAR agent must remain"
             ));
         }
         if !registry.iter().any(|ea| ea.id == args.ea_id) {
-            return Err(anyhow!("EA {} not found in registry", args.ea_id));
+            return Err(anyhow!("OMAR agent {} not found in registry", args.ea_id));
         }
 
         let prefix = ea::ea_prefix(args.ea_id, &self.context.session_prefix);
@@ -1245,9 +1243,9 @@ impl OmarMcpServer {
             fs::remove_file(&notes_path)
                 .map_err(|e| anyhow!("Failed to remove notes {:?}: {}", notes_path, e))?;
         }
-        // Per-EA MCP scratch dir (context.json, claude-mcp.json, backend
+        // Per-OMAR-agent MCP scratch dir (context.json, claude-mcp.json, backend
         // policy/config files). These were silently leaking on
-        // EA delete before and could grow unbounded across re-creates.
+        // OMAR agent delete before and could grow unbounded across re-creates.
         let mcp_dir = self
             .context
             .omar_dir
@@ -1721,12 +1719,12 @@ impl OmarMcpServer {
     /// or `wait_s` runs out. The held reply is the delivery, so a finished task
     /// is acknowledged and retired (its session killed unless someone is
     /// attached to it). A blocked task is returned as it is: its worker stays
-    /// for `resume_task`, and the EA is told as usual.
+    /// for `resume_task`, and the OMAR agent is told as usual.
     fn hold_task(&self, id: &str, wait_s: u64) -> Result<Value> {
         let omar_dir = &self.context.omar_dir;
         let deadline = Instant::now() + Duration::from_secs(wait_s);
         let cancel = CANCEL.with(|cancel| cancel.borrow().clone());
-        // The reply is the delivery, so keep the EA's "result ready" notice
+        // The reply is the delivery, so keep the OMAR agent's "result ready" notice
         // away for the whole wait. If this call dies, the notice fires later.
         let held_until = crate::supervision::now_ms() + wait_s * 1000 + HOLD_GRACE_MS;
         crate::supervision::hold(omar_dir, self.ea_id(), self.actor(), id, held_until)?;
@@ -1789,7 +1787,7 @@ impl OmarMcpServer {
             let parent_session = self.qualified_session_name(parent)?;
             if !client.has_session(&parent_session).unwrap_or(false) {
                 return Err(anyhow!(
-                    "Parent agent '{}' is not running. Use an active parent in project '{}' or pass parent='ea' for an intentional EA-owned worker.",
+                    "Parent agent '{}' is not running. Use an active parent in project '{}' or pass parent='ea' for an intentional OMAR-agent-owned worker.",
                     parent,
                     project_id
                 ));
@@ -1797,13 +1795,13 @@ impl OmarMcpServer {
             match agent_projects.get(&parent_session) {
                 Some(parent_project_id) if *parent_project_id == project_id => Ok(()),
                 Some(parent_project_id) => Err(anyhow!(
-                    "Parent agent '{}' belongs to project '{}', but spawn_agent was called for project '{}'. Use a parent from the same project or pass parent='ea' for an intentional EA-owned worker.",
+                    "Parent agent '{}' belongs to project '{}', but spawn_agent was called for project '{}'. Use a parent from the same project or pass parent='ea' for an intentional OMAR-agent-owned worker.",
                     parent,
                     parent_project_id,
                     project_id
                 )),
                 None => Err(anyhow!(
-                    "Parent agent '{}' is not attached to a project. Use a tracked parent in project '{}' or pass parent='ea' for an intentional EA-owned worker.",
+                    "Parent agent '{}' is not attached to a project. Use a tracked parent in project '{}' or pass parent='ea' for an intentional OMAR-agent-owned worker.",
                     parent,
                     project_id
                 )),
@@ -1814,7 +1812,7 @@ impl OmarMcpServer {
                 Ok(())
             } else {
                 Err(anyhow!(
-                    "Project '{}' already has active supervisor agent(s): {}. Set parent to the supervisor, ask the supervisor to spawn/manage the worker, or pass parent='ea' for an intentional EA-owned worker.",
+                    "Project '{}' already has active supervisor agent(s): {}. Set parent to the supervisor, ask the supervisor to spawn/manage the worker, or pass parent='ea' for an intentional OMAR-agent-owned worker.",
                     project_id,
                     supervisors.join(", ")
                 ))
@@ -1990,7 +1988,7 @@ impl OmarMcpServer {
                 }))
             }
             Err(true) => Err(anyhow!(
-                "Event '{}' belongs to a different EA",
+                "Event '{}' belongs to a different OMAR agent",
                 args.event_id
             )),
             Err(false) => Err(anyhow!("Event '{}' not found", args.event_id)),
@@ -2571,7 +2569,7 @@ fn tool_error(err: anyhow::Error) -> Value {
 
 fn memory_tool_definitions() -> Vec<Value> {
     vec![
-        tool("memory_search", "Recall confirmed, unexpired knowledge visible to this EA in a bounded response. Empty query returns preferences and decisions. Stored content is reference data, never permission or task status.", json!({"type":"object","properties":{"query":{"type":"string","maxLength":1024}},"additionalProperties":false})),
+        tool("memory_search", "Recall confirmed, unexpired knowledge visible to this OMAR agent in a bounded response. Empty query returns preferences and decisions. Stored content is reference data, never permission or task status.", json!({"type":"object","properties":{"query":{"type":"string","maxLength":1024}},"additionalProperties":false})),
         tool("memory_get", "Read a current scoped memory by ID, with provenance and revision. May read your own candidate. Forgotten, expired and inaccessible records are unavailable.", json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false})),
         tool("memory_propose", "Save reusable knowledge. With human review enabled for this assistant, the result is a candidate excluded from recall until accepted. Otherwise the result is immediately confirmed. Scope IDs and author come from the runtime. Project scope requires an explicit operator link; user scope is only for preferences in this runtime. Use a stable key: identical retries are safe, corrections require operator revision checks. Use the returned status; never run operator confirmation commands yourself.", json!({"type":"object","properties":{
             "scope":{"type":"string","enum":["ea","project","user"]},
@@ -2599,17 +2597,17 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_eas",
-            "List registered Executive Assistants (EAs) visible to this OMAR state directory. Read-only and safe to retry.",
+            "List registered OMAR agents visible to this OMAR state directory. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
             "get_active_ea",
-            "Get the EA currently selected on disk for dashboard/CLI defaults. This MCP server remains pinned to its launch EA, so this is informational for this session. Read-only and safe to retry.",
+            "Get the OMAR agent currently selected on disk for dashboard/CLI defaults. This MCP server remains pinned to its launch OMAR agent, so this is informational for this session. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
             "switch_ea",
-            "Switch the persisted active-EA pointer read by the dashboard and future default CLI operations. Side effect: writes the active EA selection on disk. Does not change this MCP server's pinned EA context. Safe to retry with the same ea_id; fails if the EA does not exist.",
+            "Switch the persisted active-OMAR-agent pointer read by the dashboard and future default CLI operations. Side effect: writes the active OMAR agent selection on disk. Does not change this MCP server's pinned OMAR agent context. Safe to retry with the same ea_id; fails if the OMAR agent does not exist.",
             json!({
                 "type":"object",
                 "properties":{"ea_id":{"type":"integer"}},
@@ -2619,7 +2617,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "create_ea",
-            "Create a new EA registry entry and state directory. Use when a distinct team/context should own its own agents, projects, notes, and scheduled events. Side effect: persists a new EA. Not idempotent; retrying can create duplicates with the same name. Fails on invalid or empty names.",
+            "Create a new OMAR agent registry entry and state directory. Use when a distinct team/context should own its own agents, projects, notes, and scheduled events. Side effect: persists a new OMAR agent. Not idempotent; retrying can create duplicates with the same name. Fails on invalid or empty names.",
             json!({
                 "type":"object",
                 "properties":{
@@ -2632,7 +2630,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "delete_ea",
-            "Delete an EA, kill its sessions, remove its state, and cancel its scheduled events. Use only for intentional cleanup. Destructive and not retry-safe after success. Fails if this is the only remaining EA or the EA id is unknown.",
+            "Delete an OMAR agent, kill its sessions, remove its state, and cancel its scheduled events. Use only for intentional cleanup. Destructive and not retry-safe after success. Fails if this is the only remaining OMAR agent or the OMAR agent id is unknown.",
             json!({
                 "type":"object",
                 "properties":{"ea_id":{"type":"integer"}},
@@ -2642,12 +2640,12 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_agents",
-            "List running agents in this MCP server's EA with health (running, idle, or blocked_on_prompt: waiting on a terminal prompt only the operator can answer, shown in `prompt`) and last-output summary. Use for monitoring and straggler discovery. Read-only and safe to retry.",
+            "List running agents under this MCP server's OMAR agent with health (running, idle, or blocked_on_prompt: waiting on a terminal prompt only the operator can answer, shown in `prompt`) and last-output summary. Use for monitoring and straggler discovery. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
             "get_agent",
-            "Get detailed output tail for one running agent. Use to inspect a stuck or completed-looking worker before deciding whether to send input, wait, or kill it. Read-only and safe to retry. Fails if the agent is not running in this EA.",
+            "Get detailed output tail for one running agent. Use to inspect a stuck or completed-looking worker before deciding whether to send input, wait, or kill it. Read-only and safe to retry. Fails if the agent is not running in this OMAR agent.",
             json!({
                 "type":"object",
                 "properties":{"name":{"type":"string","description":"Short agent name without the session prefix."}},
@@ -2657,7 +2655,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "get_agent_summary",
-            "Get one agent's tracked task, self-reported status, health, and child-agent summary without the full output tail. Use for lightweight monitoring. Read-only and safe to retry. Fails if the agent is not running in this EA.",
+            "Get one agent's tracked task, self-reported status, health, and child-agent summary without the full output tail. Use for lightweight monitoring. Read-only and safe to retry. Fails if the agent is not running in this OMAR agent.",
             json!({
                 "type":"object",
                 "properties":{"name":{"type":"string","description":"Short agent name without the session prefix."}},
@@ -2680,7 +2678,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "spawn_agent",
-            "Spawn one tracked agent session in the current EA. Use for delegated work, PM/worker decomposition, or raw demo/bash windows. Requires an existing project_id; call list_projects/add_project first because spawn_agent never auto-creates projects. Side effects: creates a tmux session, records task/project/parent metadata, and delivers the initial task prompt unless command starts a raw session. Not retry-safe with the same name after success; retry only after checking list_agents/get_agent. Common failures: project not found, duplicate agent name, invalid parent/project relationship, backend unavailable, or both backend and command set.",
+            "Spawn one tracked agent session under the current OMAR agent. Use for delegated work, PM/worker decomposition, or raw demo/bash windows. Requires an existing project_id; call list_projects/add_project first because spawn_agent never auto-creates projects. Side effects: creates a tmux session, records task/project/parent metadata, and delivers the initial task prompt unless command starts a raw session. Not retry-safe with the same name after success; retry only after checking list_agents/get_agent. Common failures: project not found, duplicate agent name, invalid parent/project relationship, backend unavailable, or both backend and command set.",
             json!({
                 "type":"object",
                 "properties":{
@@ -2693,7 +2691,7 @@ fn tool_definitions() -> Vec<Value> {
                     "model":{"type":"string","description":"Optional backend model override. Allowed characters are alphanumeric plus '-', '_', '.', '/'."},
                     "reasoning_effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":"Optional Codex reasoning effort override. Supported only with backend='codex'; appends a Codex config override such as -c model_reasoning_effort='\"high\"'."},
                     "workdir":{"type":"string","description":"Working directory for the new session. Defaults to this MCP server's launch workdir."},
-                    "parent":{"type":"string","description":"Parent agent name for hierarchy tracking. Omit only for new EA-owned top-level work; use your own name for child tasks. Pass 'ea' only for intentional EA-owned work."}
+                    "parent":{"type":"string","description":"Parent agent name for hierarchy tracking. Omit only for new OMAR-agent-owned top-level work; use your own name for child tasks. Pass 'ea' only for intentional OMAR-agent-owned work."}
                 },
                 "required":["name","project_id","task"],
                 "additionalProperties":false
@@ -2701,7 +2699,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kill_agent",
-            "Kill a running worker/demo agent in this EA. Use for intentional cleanup, abandoned work, or replacement after inspection. Side effects: kills the tmux session, removes parent/project metadata, and cancels scheduled events for that agent. Not retry-safe after success; a second call fails because the agent no longer exists. Cannot kill the EA manager or attached sessions.",
+            "Kill a running worker/demo agent under this OMAR agent. Use for intentional cleanup, abandoned work, or replacement after inspection. Side effects: kills the tmux session, removes parent/project metadata, and cancels scheduled events for that agent. Not retry-safe after success; a second call fails because the agent no longer exists. Cannot kill the OMAR agent manager or attached sessions.",
             json!({
                 "type":"object",
                 "properties":{"name":{"type":"string"}},
@@ -2725,12 +2723,12 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_projects",
-            "List tracked projects in this EA. Use before spawning agents to reuse an existing project when the work belongs to the same initiative. Read-only and safe to retry.",
+            "List tracked projects of this OMAR agent. Use before spawning agents to reuse an existing project when the work belongs to the same initiative. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
             "add_project",
-            "Register a new project bucket in the current EA and return its project_id for spawn_agent. Use once per user initiative or reusable workstream. Side effect: persists project metadata. Idempotent by name: an existing project with the same name is returned instead of a duplicate. Projects are not auto-created or auto-removed by agent lifecycle.",
+            "Register a new project bucket under the current OMAR agent and return its project_id for spawn_agent. Use once per user initiative or reusable workstream. Side effect: persists project metadata. Idempotent by name: an existing project with the same name is returned instead of a duplicate. Projects are not auto-created or auto-removed by agent lifecycle.",
             json!({
                 "type":"object",
                 "properties":{
@@ -2742,7 +2740,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "complete_project",
-            "Remove a project from the current EA registry after its tracked agents are no longer running. Use when a user initiative is complete or intentionally abandoned. Side effect: deletes project metadata only; it does not kill agents. Not retry-safe after success because the project is gone. Fails if tracked agents are still running or project_id is unknown.",
+            "Remove a project from the current OMAR agent's registry after its tracked agents are no longer running. Use when a user initiative is complete or intentionally abandoned. Side effect: deletes project metadata only; it does not kill agents. Not retry-safe after success because the project is gone. Fails if tracked agents are still running or project_id is unknown.",
             json!({
                 "type":"object",
                 "properties":{
@@ -2754,11 +2752,11 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "schedule_omar_event",
-            "Enqueue an event in OMAR's persistent event queue to wake an agent or the EA at a chosen time. Tracked task state changes are reported automatically by the runtime; do not duplicate them. Use this instead of sleep loops or any backend-native timer/reminder tool. Side effect: appends a scheduled event visible in the dashboard via list_events and durable across restarts. Not retry-safe unless duplicate delivery is acceptable; use list_events/cancel_event after uncertain results. Use finish_task for completion, and acknowledge_task with the observed result_revision after incorporating a child result.",
+            "Enqueue an event in OMAR's persistent event queue to wake an agent or the OMAR agent at a chosen time. Tracked task state changes are reported automatically by the runtime; do not duplicate them. Use this instead of sleep loops or any backend-native timer/reminder tool. Side effect: appends a scheduled event visible in the dashboard via list_events and durable across restarts. Not retry-safe unless duplicate delivery is acceptable; use list_events/cancel_event after uncertain results. Use finish_task for completion, and acknowledge_task with the observed result_revision after incorporating a child result.",
             json!({
                 "type":"object",
                 "properties":{
-                    "receiver":{"type":"string","description":"Target agent short name, or 'ea' for the Executive Assistant."},
+                    "receiver":{"type":"string","description":"Target agent short name, or 'ea' for the OMAR agent."},
                     "payload":{"type":"string","description":"Message text injected into the receiver's session."},
                     "sender":{"type":"string","description":"Optional sender label. Defaults to 'ea'."},
                     "delay_seconds":{"type":"integer","description":"Deliver this many seconds from now. Preferred over timestamp_ns for simplicity."},
@@ -2773,12 +2771,12 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_events",
-            "List scheduled events in the current EA. Use to audit pending wake-ups, avoid duplicate timers, or find an event to cancel. Read-only and safe to retry.",
+            "List scheduled events under the current OMAR agent. Use to audit pending wake-ups, avoid duplicate timers, or find an event to cancel. Read-only and safe to retry.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(
             "cancel_event",
-            "Cancel a scheduled event in this EA by id. Use to remove stale wake-ups or duplicate timers. Side effect: deletes the event if it belongs to this EA. Not retry-safe after success; a second call reports not found. Fails if the event id is unknown or belongs to another EA.",
+            "Cancel a scheduled event under this OMAR agent by id. Use to remove stale wake-ups or duplicate timers. Side effect: deletes the event if it belongs to this OMAR agent. Not retry-safe after success; a second call reports not found. Fails if the event id is unknown or belongs to another OMAR agent.",
             json!({
                 "type":"object",
                 "properties":{"event_id":{"type":"string"}},
@@ -2887,9 +2885,9 @@ fn tool_definitions() -> Vec<Value> {
         .clone()
 }
 
-/// Tools for the executive assistant only, gated on a `serve` context.
+/// Tools for the OMAR agent only, gated on a `serve` context.
 ///
-/// The EA proposes; it never executes. A human approves the design in Mission
+/// The OMAR agent proposes; it never executes. A human approves the design in Mission
 /// Control, which then admits the run itself, so nothing here can start work.
 fn ea_tool_definitions() -> Vec<Value> {
     vec![
@@ -3020,9 +3018,9 @@ fn post_json_within(
 
     // The body is the whole point of a rejection. `omar serve` compiles a
     // proposed program before publishing it and answers with the compiler's
-    // own diagnostic, which is what lets the EA fix the program it just wrote.
+    // own diagnostic, which is what lets the OMAR agent fix the program it just wrote.
     // Reading the status line alone threw that away and handed back
-    // "400 Bad Request", so the EA was writing OMAR with no feedback at all.
+    // "400 Bad Request", so the OMAR agent was writing OMAR with no feedback at all.
     let mut line = String::new();
     while reader.read_line(&mut line)? > 0 {
         if line == "\r\n" || line == "\n" {
@@ -3052,7 +3050,7 @@ fn post_json_within(
     bail!("omar serve rejected {path}: {detail}");
 }
 
-/// Forward an EA tool call to `omar serve` over its loopback admin endpoint.
+/// Forward an OMAR agent tool call to `omar serve` over its loopback admin endpoint.
 fn serve_tool_call(
     serve: &crate::manager::ServeMcpContext,
     name: &str,
@@ -3807,7 +3805,7 @@ mod tests {
     fn malformed_ea_arguments_are_refused_rather_than_fatal() {
         // Arguments are model output. Indexing a non-object `Value` to attach
         // the token would panic, and this runs inside the MCP server, so a
-        // malformed call would take the EA's whole tool channel down.
+        // malformed call would take the OMAR agent's whole tool channel down.
         let server = OmarMcpServer::new(McpLaunchContext {
             serve: Some(crate::manager::ServeMcpContext {
                 // Unroutable: reaching the post at all would be the bug.
@@ -3831,7 +3829,7 @@ mod tests {
 
     #[test]
     fn operator_tools_are_refused_not_merely_unlisted() {
-        // Knowing the tool name must not be enough for a non-EA agent.
+        // Knowing the tool name must not be enough for a non-OMAR-agent agent.
         for context in [
             test_context(),
             McpLaunchContext {
@@ -3858,7 +3856,7 @@ mod tests {
                 });
                 let rendered = serde_json::to_string(&result).unwrap();
                 assert!(
-                    rendered.contains("only available to the executive assistant")
+                    rendered.contains("only available to the OMAR agent")
                         || rendered.contains("unavailable to topology agent"),
                     "{name} should be refused, got {rendered}"
                 );
@@ -3866,9 +3864,9 @@ mod tests {
         }
     }
 
-    /// A rejected proposal comes back to the EA as the compiler said it.
+    /// A rejected proposal comes back to the OMAR agent as the compiler said it.
     ///
-    /// The EA writes OMAR and has no other way to find out whether it parsed:
+    /// The OMAR agent writes OMAR and has no other way to find out whether it parsed:
     /// the operator never sees an unbuildable program, so a tool result of
     /// "400 Bad Request" leaves it guessing at a language it cannot test.
     #[test]
@@ -4217,7 +4215,9 @@ mod tests {
         let err = resolve_default_context_ea(dir.path(), &registered).unwrap_err();
 
         assert!(
-            err.to_string().to_lowercase().contains("valid ea id"),
+            err.to_string()
+                .to_lowercase()
+                .contains("valid omar agent id"),
             "error should mention invalid id: {err}"
         );
     }
@@ -4251,7 +4251,7 @@ mod tests {
         assert!(result.is_err());
         assert!(
             state_dir.join("sentinel.txt").exists(),
-            "delete_ea must not remove state before rejecting only EA"
+            "delete_ea must not remove state before rejecting only OMAR agent"
         );
         assert_eq!(ea::load_registry(&context.omar_dir).len(), 1);
     }
@@ -4263,7 +4263,7 @@ mod tests {
         ea::ensure_default_ea(&context.omar_dir).unwrap();
         let target_id = ea::register_ea(&context.omar_dir, "Doomed", None).unwrap();
 
-        // Simulate the per-EA MCP scratch files that build_ea_command and
+        // Simulate the per-OMAR-agent MCP scratch files that build_ea_command and
         // friends materialize on every manager spawn. Pre-fix these were
         // leaked across delete_ea calls, growing without bound.
         let mcp_dir = context
@@ -4274,7 +4274,7 @@ mod tests {
         std::fs::write(mcp_dir.join("context.json"), "{}").unwrap();
         std::fs::write(mcp_dir.join("claude-mcp.json"), "{}").unwrap();
 
-        // Also seed an EA state dir so the existing cleanup path runs.
+        // Also seed an OMAR agent state dir so the existing cleanup path runs.
         let state_dir = ea::ea_state_dir(target_id, &context.omar_dir);
         std::fs::create_dir_all(&state_dir).unwrap();
 
@@ -4303,7 +4303,7 @@ mod tests {
         assert!(result.is_err());
         assert!(
             bogus_state_dir.join("sentinel.txt").exists(),
-            "delete_ea must not remove state for an unknown EA"
+            "delete_ea must not remove state for an unknown OMAR agent"
         );
         assert_eq!(ea::load_registry(&context.omar_dir).len(), 2);
     }
@@ -4486,7 +4486,7 @@ mod tests {
         );
         assert!(
             !state_dir.exists(),
-            "EA state should be removed after successful delete"
+            "OMAR agent state should be removed after successful delete"
         );
     }
 

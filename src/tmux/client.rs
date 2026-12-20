@@ -1283,9 +1283,9 @@ impl TmuxClient {
     /// Find a session by exact name.
     ///
     /// Unfiltered, unlike `list_sessions`: the caller has already named one
-    /// session, and the prefix is for enumerating an EA's agents rather than
+    /// session, and the prefix is for enumerating an OMAR agent's agents rather than
     /// for deciding whether a named one exists. Filtering here could not see
-    /// the EA's own pane at all -- the manager is `<prefix>ea-<id>` where a
+    /// the OMAR agent's own pane at all -- the manager is `<prefix>ea-<id>` where a
     /// worker is `<prefix><ea>-<name>` -- so `ensure_session_not_attached`
     /// called it missing while `has_session`, which asks tmux directly, found
     /// it.
@@ -1776,12 +1776,12 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             .payload
             .starts_with("Agent worker is blocked on a prompt"));
         assert!(told.payload.contains(&format!("tmux attach -t {worker}")));
-        // The EA reads the worker's notice: it is delivered, so gone.
+        // The OMAR agent reads the worker's notice: it is delivered, so gone.
         assert!(scheduler.cancel_if_ea(&told.id, 3).is_ok());
 
         client.send_keys(&worker, "Enter").unwrap();
         client.send_keys(&reviewer, "Enter").unwrap();
-        // The EA, told the worker waits, hears that it no longer does; the
+        // The OMAR agent, told the worker waits, hears that it no longer does; the
         // reviewer's notice, unread, is withdrawn.
         let events = notices(&mut watch, &|events| {
             events

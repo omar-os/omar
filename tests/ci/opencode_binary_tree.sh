@@ -8,7 +8,7 @@
 #   flag, and `--prompt` is treated as the first user message — so when the
 #   agent.md template was passed via --prompt the LLM read it descriptively.
 # - Fix landed in build_agent_command + spawn_worker + MCP spawn_agent_internal.
-# - This test proves a binary-tree (1 root EA + 2 leaves) of opencode workers
+# - This test proves a binary-tree (1 root OMAR agent + 2 leaves) of opencode workers
 #   spawns autonomously without the wizard regression, and that distinct
 #   models can be used per node via the `--model` override on spawn_agent.
 #
@@ -131,21 +131,21 @@ fail() {
   exit 1
 }
 
-# Start a session; its runtime launches the EA (root) with the configured
+# Start a session; its runtime launches the OMAR agent (root) with the configured
 # default_command (opencode + model_a) on the session's own tmux server.
 session_json="$(cd "$REPO_ROOT" && HOME="$home_dir" "$OMAR_BIN" up -s opencode-tree --json)"
 session_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<<"$session_json")"
 server="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tmux_server"])' <<<"$session_json")"
 ea_session="omar-agent-ea-0"
-wait_for_session "$ea_session" 60 || fail "EA session never came up"
+wait_for_session "$ea_session" 60 || fail "OMAR agent session never came up"
 
-# Wait for the EA's opencode TUI to become interactive. We don't have a
+# Wait for the OMAR agent's opencode TUI to become interactive. We don't have a
 # precise readiness marker for opencode, so allow up to 90s.
 sleep 30
 
 # Spawn 2 worker children directly via the omar spawn CLI. We deliberately
 # bypass the manager protocol's PLAN/ACCEPT loop so the test does not depend
-# on the EA LLM choosing to spawn workers in any particular shape.
+# on the OMAR agent LLM choosing to spawn workers in any particular shape.
 omar_cmd spawn -n leaf1 -c "opencode -m $model_a" >/dev/null 2>&1 \
   || fail "failed to spawn leaf1"
 omar_cmd spawn -n leaf2 -c "opencode -m $model_b" >/dev/null 2>&1 \

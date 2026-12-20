@@ -1,7 +1,7 @@
 //! Scoped, versioned knowledge. Never authority for permissions or task state.
 //!
 //! The runtime directory is the ownership boundary. Projects below are UUID
-//! contexts explicitly linked to EAs, not the EA-local tasks.md project numbers.
+//! contexts explicitly linked to OMAR agents, not the OMAR-agent-local tasks.md project numbers.
 //! Agent writes can be held for review by the operator. These are application
 //! rules, not isolation from processes with the same UID and unrestricted shell.
 
@@ -207,7 +207,7 @@ fn scope(store: &Store, ea: u32, name: ScopeName) -> Result<Scope> {
             store
                 .links
                 .get(&ea)
-                .context("EA has no linked memory project")?
+                .context("OMAR agent has no linked memory project")?
                 .clone(),
         ),
     })
@@ -240,7 +240,7 @@ fn check_text(text: &str, source: &str, expires: Option<u64>) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
-    /// EA-private by default; user means all EAs in this runtime only
+    /// OMAR-agent-private by default; user means all OMAR agents in this runtime only
     scope: ScopeName,
     /// Stable key within scope; identical retries return the current record
     key: String,
@@ -260,7 +260,7 @@ fn save(root: &Path, ea: u32, input: Save, from_operator: bool) -> Result<Value>
     );
     ensure!(
         input.scope != ScopeName::User || input.kind == Kind::Preference,
-        "user scope is for preferences; use project or EA for facts"
+        "user scope is for preferences; use project or OMAR agent for facts"
     );
     transaction(root, |store| {
         let scope = scope(store, ea, input.scope)?;
@@ -274,7 +274,7 @@ fn save(root: &Path, ea: u32, input: Save, from_operator: bool) -> Result<Value>
                 current.status != Status::Forgotten,
                 "memory key was forgotten; retries cannot restore it"
             );
-            // An agent cannot use a duplicate key to inspect another EA's candidate.
+            // An agent cannot use a duplicate key to inspect another OMAR agent's candidate.
             ensure!(
                 from_operator || current.status == Status::Confirmed || record.proposed_by_ea == ea,
                 "memory key unavailable"
@@ -382,11 +382,11 @@ pub enum Action {
     },
     /// Create a shared context; does not reuse tasks.md project numbers
     ProjectCreate { name: String },
-    /// List memory projects and the selected EA's link
+    /// List memory projects and the selected OMAR agent's link
     ProjectList,
-    /// Explicitly share this project's confirmed memories with the selected EA
+    /// Explicitly share this project's confirmed memories with the selected OMAR agent
     ProjectLink { id: String },
-    /// Stop future project recall for this EA; does not erase shared records
+    /// Stop future project recall for this OMAR agent; does not erase shared records
     ProjectUnlink,
 }
 
@@ -641,7 +641,7 @@ pub fn agent_call(root: &Path, ea: u32, tool: &str, args: Value) -> Result<Value
 
 /// Called by registry retirement (under the deletion fence in managed runtimes).
 /// Shared knowledge survives its originating chat; private content and candidate
-/// proposals from the deleted EA do not.
+/// proposals from the deleted OMAR agent do not.
 pub fn delete_ea(root: &Path, ea: u32) -> Result<()> {
     if !root.join("knowledge/store.json").exists() {
         return Ok(());

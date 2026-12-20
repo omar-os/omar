@@ -43,8 +43,8 @@ SELF = Path(__file__).resolve()
 
 ALLOWED = {
     'tests/ci/claude_workflow_contract.py':
-        "probes CLI features only the EA's interactive TUI uses (Workflow, inline --agents MCP, "
-        "PreToolUse deny, history opt-out) against pinned Claude in PR CI; the EA is "
+        "probes CLI features only the OMAR agent's interactive TUI uses (Workflow, inline --agents MCP, "
+        "PreToolUse deny, history opt-out) against pinned Claude in PR CI; the OMAR agent is "
         "operator-facing and has no headless launch to go through. The nightly checks "
         "the same features through OMAR in topology-live.yml's ultracode-live job.",
     'tests/ci/claude_prompt_contract.py':

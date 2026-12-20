@@ -304,21 +304,21 @@ pub struct StartOptions {
 }
 #[derive(Subcommand, Debug)]
 pub enum EaAction {
-    /// List the session's EAs
+    /// List the session's OMAR agents
     List,
-    /// Allocate an independent EA namespace
+    /// Allocate an independent OMAR agent namespace
     Create {
         #[arg(long)]
         name: String,
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Launch or relaunch an EA's assistant
+    /// Launch or relaunch an OMAR agent's assistant
     Start {
-        /// EA id or name
+        /// OMAR agent id or name
         name: String,
     },
-    /// Manage the selected EA's scheduled events
+    /// Manage the selected OMAR agent's scheduled events
     Event {
         #[command(subcommand)]
         action: crate::EventAction,
@@ -734,8 +734,8 @@ fn prepare_dashboard(cli: &Cli, session: Session) -> Result<()> {
         session.state
     );
     // Same precedence as every other session command: explicit `--ea`, an
-    // inherited EA only with inherited routing, else EA 0. A dashboard that
-    // is already running keeps its EA unless one is named.
+    // inherited OMAR agent only with inherited routing, else OMAR agent 0. A dashboard that
+    // is already running keeps its OMAR agent unless one is named.
     let explicit =
         cli.ea.is_some() || (cli.session.is_none() && std::env::var_os("OMAR_EA_ID").is_some());
     let ea = ea::resolve_ea_selector(&session.directory, Some(&ea_selector(cli)))?;
@@ -794,7 +794,7 @@ fn inside_tmux_server(server: &str) -> bool {
 
 /// Relaunch inside the session's own tmux server.
 /// A dashboard that is already running there is joined (with a launch handoff
-/// when an EA was named); otherwise a fresh one is started. From a pane on
+/// when an OMAR agent was named); otherwise a fresh one is started. From a pane on
 /// that server (`nested`) this client switches to the dashboard session.
 /// Never returns on success: the process becomes the tmux client.
 fn relaunch_dashboard(
@@ -947,7 +947,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
     }
     anyhow::ensure!(
         cli.ea.is_none(),
-        "a new session starts with EA 0; create more with omar --session <session> ea create"
+        "a new session starts with OMAR agent 0; create more with omar --session <session> ea create"
     );
     // `--ui` insists on the bundled Mission Control; it is served whenever the build has it.
     if options.ui && !crate::web_assets::is_bundled() {
@@ -1432,7 +1432,9 @@ fn handle_operation(
         return Ok(json!(ea::load_registry(&session.directory)));
     }
     if op == "create_ea" {
-        let name = operation["name"].as_str().context("EA name is required")?;
+        let name = operation["name"]
+            .as_str()
+            .context("OMAR agent name is required")?;
         let command = operation["agent"]
             .as_str()
             .map(|name| {
@@ -1451,7 +1453,7 @@ fn handle_operation(
             .or_else(|_| ea::resolve_ea_selector(&session.directory, Some(ea)).map(|ea| ea.id))?;
         let result = server.session_delete_ea(id, scheduler);
         if let Err(error) = &result {
-            eprintln!("EA {id} deletion failed: {error:#}");
+            eprintln!("OMAR agent {id} deletion failed: {error:#}");
         }
         return result;
     }
@@ -1621,7 +1623,7 @@ async fn daemon(directory: &Path) -> Result<()> {
         .iter()
         .map(|ea| ea.id)
         .min()
-        .context("session has no EAs")?;
+        .context("session has no OMAR agents")?;
     let server = Arc::new(Serve::start(
         launch.address,
         &config,
@@ -1630,7 +1632,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     )?);
     // Asked now, so the composer's backend menu opens on an answer.
     crate::serve::refresh_backend_status_in_background();
-    // Every public port binds before the EA starts: a busy one fails here
+    // Every public port binds before the OMAR agent starts: a busy one fails here
     // instead of launching an assistant only to tear it down.
     session.url = format!("http://{}", server.address());
     session.view_url = match launch.view_address {
@@ -1658,12 +1660,12 @@ async fn daemon(directory: &Path) -> Result<()> {
     };
     match server.attach_ea(&config, directory, initial_ea, false, !launch.no_ea)? {
         crate::serve::AttachEa::Attached(_) if launch.no_ea => {}
-        crate::serve::AttachEa::Attached(session) => eprintln!("Executive assistant running in {session}"),
+        crate::serve::AttachEa::Attached(session) => eprintln!("OMAR agent running in {session}"),
         crate::serve::AttachEa::AlreadyRunningWithoutServe(session) => eprintln!(
-            "Executive assistant {session} is running without this runtime's context; restart it with manager start"
+            "OMAR agent {session} is running without this runtime's context; restart it with manager start"
         ),
         crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
-            eprintln!("Executive assistant {session} launched without serve context: {reason}")
+            eprintln!("OMAR agent {session} launched without serve context: {reason}")
         }
     }
     // A session owns exactly one scheduled-event delivery loop, even with no clients.
@@ -2369,7 +2371,7 @@ mod tests {
         let earlier = "Error: an older start\n";
         fs::write(
             &log,
-            format!("{earlier}Starting manager agent (EA 0)...\nError: cannot listen on 0.0.0.0:8080: port 8080 is already in use\n\nCaused by:\n    Address already in use (os error 98)\n"),
+            format!("{earlier}Starting manager agent (OMAR agent 0)...\nError: cannot listen on 0.0.0.0:8080: port 8080 is already in use\n\nCaused by:\n    Address already in use (os error 98)\n"),
         )
         .unwrap();
         assert_eq!(

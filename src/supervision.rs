@@ -467,7 +467,7 @@ pub fn inherited_hook_response(input: &Value, backend: &str) -> Result<Value> {
     backend_hook_response(&context, input, backend)
 }
 
-/// MCP is also used without a dashboard (including an EA launched by serve).
+/// MCP is also used without a dashboard (including an OMAR agent launched by serve).
 /// Elect one fallback consumer across these processes. The OS releases the
 /// lease on exit, so another connected agent takes over automatically.
 pub fn start_fallback_runtime(context: &crate::manager::McpLaunchContext) {

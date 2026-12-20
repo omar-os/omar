@@ -5,7 +5,7 @@ import { sendChat, subscribeToChat } from "./runtime-client";
 /**
  * The workflow builder the operator talks to.
  *
- * Drafting is a conversation, not a request/response: the EA may ask a
+ * Drafting is a conversation, not a request/response: the OMAR agent may ask a
  * question, explain itself, or propose a program, and a proposal may never
  * come. So messages arrive on a subscription rather than resolving a promise.
  */
@@ -19,7 +19,7 @@ export type DesignAgent = {
   ): () => void;
 };
 
-/** Backed by the real EA through `omar serve`. */
+/** Backed by the real OMAR agent through `omar serve`. */
 export function eaDesignAgent(serveUrl: string): DesignAgent {
   let conversationId: string | undefined;
   return {
@@ -35,7 +35,7 @@ export function eaDesignAgent(serveUrl: string): DesignAgent {
 /**
  * Offline stand-in for demo mode and CI.
  *
- * It answers on the same interface the EA does, so the studio's conversation
+ * It answers on the same interface the OMAR agent does, so the studio's conversation
  * and confirmation logic is the code that ships rather than a test-only path.
  * It always proposes the same program — a fixture, not a drafting model.
  */
