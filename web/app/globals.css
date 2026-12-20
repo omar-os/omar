@@ -3352,26 +3352,28 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   inset: 0;
   width: min(520px, calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
-  overflow: auto;
-  padding: 28px;
+  overflow: hidden;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 24px 80px #0006;
 }
+.deploy-confirmation[open] { display: flex; flex-direction: column; }
 .deploy-confirmation::backdrop { background: #080b12aa; }
-.deploy-confirmation h2 { margin: 12px 0 20px; font-size: 1.5rem; }
-.deploy-confirmation p { margin: 12px 0; line-height: 1.6; font-size: 1rem; }
-.deploy-confirmation-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
-.deploy-options { margin: 16px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.deploy-confirmation-body { overflow: auto; min-height: 0; padding: 24px 24px 16px; }
+.deploy-confirmation h2 { margin: 8px 0 12px; font-size: 1.375rem; }
+.deploy-confirmation p { margin: 8px 0; line-height: 1.5; font-size: 0.9375rem; }
+.deploy-confirmation-actions { display: flex; justify-content: flex-end; gap: 12px; padding: 16px 24px 20px; border-top: 1px solid var(--line); }
+.deploy-options { margin: 12px 0 0; padding: 8px 12px 10px; border: 1px solid var(--line); border-radius: 10px; }
 .deploy-options legend { padding: 0 6px; font-size: 0.875rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .deploy-check { display: flex; align-items: center; gap: 8px; font-size: 1rem; }
 .deploy-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.9375rem; color: var(--muted); margin-top: 10px; }
 .deploy-field select, .deploy-field input { font: inherit; color: var(--text); background: var(--panel-raised, var(--panel)); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
 .deploy-period { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .deploy-period input { width: 100%; }
-.deploy-hint { margin: 8px 0 0; font-size: 0.875rem; color: var(--muted); }
+.deploy-confirmation .deploy-hint { margin: 4px 0 0; line-height: 1.4; font-size: 0.875rem; color: var(--muted); }
 .deploy-invalid { color: var(--danger, #e5484d); }
 
 /* Workspace artifacts are a full-width inspector; editing opens separately. */
@@ -3459,8 +3461,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .run-feedback details { margin-top: 8px; }
 .run-feedback summary { cursor: pointer; }
 .run-feedback pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8125rem; }
-.deploy-timeout { display: grid; gap: 8px; margin-top: 20px; font-size: 1rem; }
-.deploy-timeout select { padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; }
+.deploy-timeout { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 1rem; }
+.deploy-timeout select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; }
 
 .diagram-heading { flex-wrap: wrap; }
 .diagram-heading > div:first-child { min-width: 0; overflow-wrap: anywhere; }
