@@ -29,7 +29,7 @@ impl Backend for Opencode {
     fn tested(&self) -> Option<super::version::Tested> {
         Some(super::version::Tested {
             min: "1.18.31",
-            max: "1.19.4",
+            max: "1.19.5",
         })
     }
     fn default_command(&self) -> &'static str {

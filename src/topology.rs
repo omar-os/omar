@@ -5949,7 +5949,14 @@ impl AgentLauncher {
                 crate::grants::foreign_keys(agent)
             },
         };
-        self.client.new_session_with_backend_env(
+        // A protocol runner that fails as it starts (signed out, a session
+        // it refuses) leaves its words on a held pane, for `wait_ready`.
+        let create = match resolved.readiness(&command) {
+            crate::backend::Readiness::Channel => TmuxClient::launch_session_with_backend_env,
+            _ => TmuxClient::new_session_with_backend_env,
+        };
+        create(
+            &self.client,
             &session,
             &command,
             Some(workdir),
@@ -5966,12 +5973,20 @@ impl AgentLauncher {
         Ok(command)
     }
 
-    /// Wait for a launched worker's banner, when its backend paints one.
+    /// Wait for a launched worker's banner, when its backend paints one, or
+    /// its protocol runner's socket, failing with what a runner that exited
+    /// first said.
     fn wait_ready(&self, name: &str, agent: &AgentState, command: &str) -> Result<()> {
         let Some(backend) = crate::backend::by_name(canonical_backend(&agent.backend)) else {
             return Ok(());
         };
-        if let crate::backend::Readiness::Banner(markers) = backend.readiness(command) {
+        let readiness = backend.readiness(command);
+        if let crate::backend::Readiness::Channel = readiness {
+            self.client
+                .wait_backend_ready(&self.client.session_for(name), WORKER_START_TIMEOUT)
+                .with_context(|| format!("agent '{name}' did not start"))?;
+        }
+        if let crate::backend::Readiness::Banner(markers) = readiness {
             if !self.client.wait_for_markers(
                 &self.client.session_for(name),
                 markers,

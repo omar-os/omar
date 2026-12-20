@@ -276,6 +276,12 @@ class Handler(BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if self.path == "/global/health":
             return self.reply(200, {"healthy": True})
+        # Signed in to one provider, and no model chosen.
+        if self.path == "/config":
+            return self.reply(200, {})
+        if self.path == "/config/providers":
+            return self.reply(200, {"providers": [{"id": "fake", "models": {"m": {}}}],
+                                    "default": {"fake": "m"}})
         if self.path == "/event":
             events = queue.Queue()
             subscribers.append(events)
@@ -697,11 +703,11 @@ def fresh_worker_per_invocation(backend='claude'):
 
 def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSION',
                                        says='an-old-conversation', recorded='an-old-conversation',
-                                       value='1', prepare=None, runner=False):
+                                       value='1', prepare=None, tui=False):
     """`says` is in the error; `recorded` is the conversation the attempt
     records the worker reporting: None for none, OTHER for one not its own.
     `fault`, if any, is set to `value`, and `prepare` is handed the private
-    HOME. `runner` keeps a workflow agent under the protocol runner."""
+    HOME. `tui` runs workflow agents on the terminal fallback."""
     environment = fault and {fault: value}
     if backend == 'claude':
         # A TUI reports its conversation before it is handed anything. Under
@@ -710,13 +716,8 @@ def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSI
         # runs the terminal fallback; backend_runner::claude refuses a
         # mismatch there.
         environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='claude')
-    if backend == 'opencode' and not runner:
-        # Under the protocol runner the runner itself refuses the session,
-        # before it reports one, and its pane ends: the run fails closed, but
-        # OMAR sees only the pane gone, not opencode's answer. So the answer
-        # is checked on the terminal fallback, and the runner once with
-        # `runner`.
-        environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='opencode')
+    if tui:
+        environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS=backend)
     with scratch('omar-scope-', BIN, 'scope-test') as directory:
         result, events, attempts = run(Path(directory), env=environment,
                                        prepare=prepare, **on(backend))
@@ -1028,9 +1029,10 @@ if __name__ == '__main__':
                                        recorded=None)
     a_reused_conversation_fails_closed('opencode', 'FAKE_NO_API_SESSION', says='/api/session',
                                        recorded=None)
-    a_reused_conversation_fails_closed('opencode', 'FAKE_IGNORE_ID',
-                                       says='did not start a fresh conversation', recorded=None,
-                                       runner=True)
+    # The protocol runner refuses each itself, as it starts; the terminal
+    # fallback's provision refuses the first the same way.
+    a_reused_conversation_fails_closed('opencode', 'FAKE_IGNORE_ID', says='ses_old', recorded=None,
+                                       tui=True)
     fresh_worker_per_invocation('codex')
     # codex mints the id: a thread forked from another, one that already holds
     # a message, one created before the attempt began, or one an earlier

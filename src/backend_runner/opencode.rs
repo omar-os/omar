@@ -111,6 +111,19 @@ impl Opencode {
         // The port was free when picked, not held: the server answering must
         // be this runner's own.
         tokio::task::spawn_blocking(move || served_by_worker(port, std::process::id())).await??;
+        // Caught here, before the inbox opens, the launch fails with it and
+        // the operator sees it; a failed turn later ends the pane.
+        let (_, settings) = http(port, "GET", "/config".into(), None).await?;
+        let (_, providers) = http(port, "GET", "/config/providers".into(), None).await?;
+        let settings: Value = serde_json::from_str(&settings).unwrap_or_default();
+        if let Some(said) = unavailable(
+            settings["model"].as_str(),
+            &serde_json::from_str(&providers).unwrap_or_default(),
+        ) {
+            bail!(failure(
+                &json!({"name": "ProviderAuthError", "data": {"message": said}})
+            ));
+        }
         let session = match (sessions.attempt(), sessions.current().await) {
             // A restarted attempt would resume what it already said.
             (Some(_), Some(_)) => bail!("an attempt's protocol runner cannot restart"),
@@ -152,6 +165,28 @@ impl Opencode {
             session,
             instructions: std::fs::read_to_string(&config.prompt_file)?,
         })
+    }
+}
+
+/// Why no turn could run: opencode loads only the providers it holds a
+/// credential for (`/config/providers`), so a configured `model` none of them
+/// offers, or no provider at all, means it is not signed in.
+pub(crate) fn unavailable(model: Option<&str>, providers: &Value) -> Option<String> {
+    let loaded = providers["providers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match model {
+        Some(model) => {
+            let (provider, id) = model.split_once('/').unwrap_or((model, ""));
+            let offered = loaded
+                .iter()
+                .any(|p| p["id"] == provider && !p["models"][id].is_null());
+            (!offered).then(|| format!("no signed-in provider offers {model}"))
+        }
+        None => loaded
+            .is_empty()
+            .then(|| "no provider is signed in".to_owned()),
     }
 }
 
@@ -511,6 +546,35 @@ mod tests {
         // A turn ends at its idle, whatever follows it.
         let idle = steps.iter().position(|s| *s == Step::Idle).unwrap();
         assert!(matches!(steps[idle - 1], Step::Error(_)));
+    }
+
+    /// Recorded from opencode 1.19.5 serve: `/config/providers` with the
+    /// mock provider configured, and with an Anthropic model and no key.
+    #[test]
+    fn a_model_no_loaded_provider_offers_is_caught_before_any_turn() {
+        let signed_in: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/protocol/opencode/providers_signed_in.json"
+        ))
+        .unwrap();
+        let signed_out: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/protocol/opencode/providers_signed_out.json"
+        ))
+        .unwrap();
+        assert_eq!(unavailable(Some("omar_mock/mock"), &signed_in), None);
+        assert_eq!(unavailable(None, &signed_in), None);
+        assert_eq!(
+            unavailable(Some("omar_mock/other"), &signed_in).as_deref(),
+            Some("no signed-in provider offers omar_mock/other")
+        );
+        let said = unavailable(Some("anthropic/claude-haiku-4-5"), &signed_out).unwrap();
+        let message = failure(&json!({"name": "ProviderAuthError", "data": {"message": said}}));
+        assert_eq!(
+            message,
+            "OpenCode is not signed in for its model (no signed-in provider offers \
+             anthropic/claude-haiku-4-5); sign it in with `omar connect opencode`, then \
+             relaunch the agent"
+        );
+        assert!(unavailable(None, &signed_out).is_some());
     }
 
     #[test]

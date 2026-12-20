@@ -890,6 +890,20 @@ impl TmuxClient {
         self.create_session(name, command, workdir, backend, environment, granted, false)
     }
 
+    /// `new_session_with_backend_env` for a caller that then calls
+    /// `wait_backend_ready`: held, like `launch_session`, if it exits first.
+    pub(crate) fn launch_session_with_backend_env(
+        &self,
+        name: &str,
+        command: &str,
+        workdir: Option<&str>,
+        backend: Option<&str>,
+        environment: &[(String, String)],
+        granted: &Granted,
+    ) -> Result<()> {
+        self.create_session(name, command, workdir, backend, environment, granted, true)
+    }
+
     /// Start an agent whose caller then calls `wait_backend_ready`: its pane
     /// is held if the process exits first, so a backend that dies at startup
     /// leaves its error on screen for that wait to report.
