@@ -114,14 +114,21 @@ impl Backend for Codex {
             connection::CHECK_PROMPT,
         ])
     }
+    /// Under the protocol runner, the thread the runner opened; otherwise
+    /// the one thread the TUI's app-server has loaded.
     fn conversation_id(&self, target: &super::Target<'_>) -> Option<String> {
-        let socket = from_stamp(target.stamp?)?;
+        let stamp = target.stamp?;
+        if managed::from_stamp(stamp).is_some() {
+            return managed::conversation_id(stamp);
+        }
+        let socket = from_stamp(stamp)?;
         CodexSession::open(&socket).ok()?.only_thread().ok()
     }
     /// Codex mints a thread's id and takes none, so the id is reported, not
     /// chosen. An attempt's launch starts an app-server of its own, never
-    /// resumes or uses the exec runner, and its TUI opens one thread as it
-    /// attaches: `conversation_id` takes it only while it is the only one.
+    /// resumes or uses the exec runner. Under the protocol runner the runner
+    /// starts its one thread; in the TUI fallback the TUI opens one as it
+    /// attaches, and `conversation_id` takes it only while it is the only one.
     fn fresh_conversation(&self) -> bool {
         true
     }
@@ -130,13 +137,20 @@ impl Backend for Codex {
     }
     /// Asked of the live app-server: the thread is still its only one, was
     /// not forked, is no subagent's, holds no user message, and was created
-    /// once the attempt began.
+    /// once the attempt began. The protocol runner's app-server answers only
+    /// its runner, which holds one thread and leaves what `thread/start`
+    /// said of it beside its socket: the same questions are asked of that.
     fn prove_fresh(
         &self,
         target: &super::Target<'_>,
         id: &str,
         since: std::time::SystemTime,
     ) -> Result<()> {
+        if let Some(socket) = target.stamp.and_then(managed::from_stamp) {
+            let started = std::fs::read(thread_file(&socket))
+                .context("the protocol runner left no thread/start reply")?;
+            return new_thread(&serde_json::from_slice(&started)?, id, since);
+        }
         let socket = target
             .stamp
             .and_then(from_stamp)
@@ -150,6 +164,8 @@ impl Backend for Codex {
         )?;
         new_thread(&read["thread"], id, since)
     }
+    /// A worker under the protocol runner holds an ephemeral thread, which
+    /// leaves nothing behind; `from_stamp` finds no app-server for it.
     fn forget(&self, target: &super::Target<'_>) {
         let Some(socket) = target.stamp.and_then(from_stamp) else {
             return;
@@ -170,53 +186,18 @@ impl Backend for Codex {
     fn model_flag(&self, model: &str) -> Option<String> {
         Some(format!("-m {}", crate::manager::shell_single_quote(model)))
     }
-    /// Conversations stay in the operator's normal home. A dedicated
-    /// app-server owns the per-agent overrides and a socket the TUI connects
-    /// to explicitly; custom flags that the TUI refuses to attach with use a
-    /// native exec runner instead, preserving Codex config layers.
+    /// A workflow agent, which nobody types into, runs under OMAR's protocol
+    /// runner on an app-server of its own, with no TUI in front. Everyone
+    /// else gets the TUI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let resumed = super::saved_conversation(launch.context, "codex")
-            .map(|id| resume_command(launch.base_command, &id));
-        let base_command = resumed.as_deref().unwrap_or(launch.base_command);
-        let mcp_context = launch.context;
-        let instructions = std::fs::read_to_string(launch.prompt_file).map(|body| {
-            launch
-                .substitutions
-                .iter()
-                .fold(body, |body, (pattern, replacement)| {
-                    body.replace(pattern, replacement)
-                })
-        });
-        let (tui_command, reasoning_effort) = codex_launch_reasoning_effort(base_command);
-        if !codex_refuses_to_attach(&tui_command) {
-            if let Some(command) = instructions.ok().and_then(|instructions| {
-                codex_server_command(
-                    mcp_context,
-                    &instructions,
-                    reasoning_effort.as_deref(),
-                    &tui_command,
-                )
-            }) {
-                return command;
+        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Codex) {
+            if let Some(command) = app_server_command(launch.base_command, launch.context) {
+                let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
+                return managed_agent_command("codex", &command, &rendered, launch.context, None)
+                    .unwrap_or_else(|error| super::launch_failed(&error));
             }
         }
-        // The exec runner resumes one conversation turn after turn, which is
-        // what a per-lifetime attempt must never do.
-        if is_attempt(mcp_context) {
-            return failed_launch(
-                "an agent that resets its conversation (per lifetime) needs an app-server of its own, which could not be set up",
-            );
-        }
-        let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
-        let protocol = (|| -> Result<String> {
-            let (mut command, initial_session) = codex_exec_command(launch.base_command)?;
-            let overrides =
-                codex_mcp_overrides(mcp_context).context("cannot configure Codex MCP")?;
-            command.push(' ');
-            command.push_str(&overrides);
-            managed_agent_command("codex", &command, &rendered, mcp_context, initial_session)
-        })();
-        protocol.unwrap_or_else(|error| failed_launch(&format!("{error:#}")))
+        tui_launch(launch)
     }
 
     /// Detached panes have no client to answer OSC 10/11 palette queries.
@@ -242,6 +223,56 @@ impl Backend for Codex {
         }
         Ok(codex_launch_socket(command).map(|socket| format!("codex:{}", socket.display())))
     }
+}
+
+/// A TUI launch. Conversations stay in the operator's normal home. A
+/// dedicated app-server owns the per-agent overrides and a socket the TUI
+/// connects to explicitly; custom flags that the TUI refuses to attach with
+/// use a native exec runner instead, preserving Codex config layers. The
+/// fallback for a workflow agent, and how every agent a person may chat with
+/// runs.
+fn tui_launch(launch: &Launch<'_>) -> String {
+    let resumed = super::saved_conversation(launch.context, "codex")
+        .map(|id| resume_command(launch.base_command, &id));
+    let base_command = resumed.as_deref().unwrap_or(launch.base_command);
+    let mcp_context = launch.context;
+    let instructions = std::fs::read_to_string(launch.prompt_file).map(|body| {
+        launch
+            .substitutions
+            .iter()
+            .fold(body, |body, (pattern, replacement)| {
+                body.replace(pattern, replacement)
+            })
+    });
+    let (tui_command, reasoning_effort) = codex_launch_reasoning_effort(base_command);
+    if !codex_refuses_to_attach(&tui_command) {
+        if let Some(command) = instructions.ok().and_then(|instructions| {
+            codex_server_command(
+                mcp_context,
+                &instructions,
+                reasoning_effort.as_deref(),
+                &tui_command,
+            )
+        }) {
+            return command;
+        }
+    }
+    // The exec runner resumes one conversation turn after turn, which is
+    // what a per-lifetime attempt must never do.
+    if is_attempt(mcp_context) {
+        return failed_launch(
+            "an agent that resets its conversation (per lifetime) needs an app-server of its own, which could not be set up",
+        );
+    }
+    let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
+    let protocol = (|| -> Result<String> {
+        let (mut command, initial_session) = codex_exec_command(launch.base_command)?;
+        let overrides = codex_mcp_overrides(mcp_context).context("cannot configure Codex MCP")?;
+        command.push(' ');
+        command.push_str(&overrides);
+        managed_agent_command("codex", &command, &rendered, mcp_context, initial_session)
+    })();
+    protocol.unwrap_or_else(|error| failed_launch(&format!("{error:#}")))
 }
 
 /// Codex loads a project's `.codex/hooks.json` only when the project is
@@ -424,6 +455,12 @@ fn is_attempt(context: &McpLaunchContext) -> bool {
 /// knows all three (tests/ci/codex_event_wake.py, under `--strict-config`).
 const NO_MEMORIES: &str =
     " -c features.memories=false -c memories.use_memories=false -c memories.generate_memories=false";
+
+/// Where a protocol runner leaves its thread as `thread/start` gave it: next
+/// to its socket.
+pub(crate) fn thread_file(socket: &Path) -> PathBuf {
+    socket.with_extension("thread.json")
+}
 
 /// Whether `thread`, as `thread/read` gives it, is the new thread `id` that an
 /// attempt begun at `since` opened, and nothing older or derived.
@@ -648,7 +685,7 @@ pub(crate) fn codex_launch_reasoning_effort(base_command: &str) -> (String, Opti
 
 /// Where Codex's API key is read from: `codex exec` reads it, and OMAR
 /// delivers a vault key in it.
-const API_KEY_VAR: &str = "CODEX_API_KEY";
+pub(crate) const API_KEY_VAR: &str = "CODEX_API_KEY";
 
 /// Interactive Codex (app-server and TUI) reads no key from the environment,
 /// neither CODEX_API_KEY nor OPENAI_API_KEY (codex-cli 0.163): signed out it
@@ -658,14 +695,87 @@ const API_KEY_VAR: &str = "CODEX_API_KEY";
 /// `"$@"` for both commands. The key never goes to a file, and the operator's
 /// Codex home is not changed.
 fn api_key_provider() -> String {
+    format!(
+        "if [ -n \"${{{API_KEY_VAR}:-}}\" ]; then set -- {}; fi; ",
+        api_key_flags()
+    )
+}
+
+/// The flags that select [`API_KEY_VAR`]'s provider, as a line takes them.
+pub(crate) fn api_key_flags() -> String {
     let provider = format!(
         "model_providers.omar-api-key={{name=\"OpenAI\",base_url=\"https://api.openai.com/v1\",env_key=\"{API_KEY_VAR}\",wire_api=\"responses\"}}"
     );
     format!(
-        "if [ -n \"${{{API_KEY_VAR}:-}}\" ]; then set -- -c {} -c {}; fi; ",
+        "-c {} -c {}",
         shell_single_quote(&provider),
         shell_single_quote("model_provider=\"omar-api-key\"")
     )
+}
+
+/// What `--dangerously-bypass-approvals-and-sandbox` sets, in the config form
+/// the app-server takes.
+const NO_APPROVALS: &str =
+    "-c 'approval_policy=\"never\"' -c 'sandbox_mode=\"danger-full-access\"'";
+
+/// A workflow agent's app-server line, for the protocol runner
+/// (`backend_runner::codex`): the worker's flags in the form the server takes
+/// them, OMAR's MCP server, and for an attempt no memories. The runner adds
+/// the vault key's provider and opens the thread with the instructions.
+/// `None` for a word the server has no form of (a profile, `--search`, a
+/// directory, a wrapper script): such an agent keeps the launch it had.
+pub(crate) fn app_server_command(base_command: &str, context: &McpLaunchContext) -> Option<String> {
+    let words = shlex::split(base_command)?;
+    let executable = words
+        .iter()
+        .position(|word| detect_token(word).is_some_and(|b| b.kind() == Kind::Codex))?;
+    let mut line = Vec::new();
+    for word in &words[..executable] {
+        let (name, value) = word.split_once('=')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        line.push(format!("{name}={}", shell_single_quote(value)));
+    }
+    line.push(shell_single_quote(&words[executable]));
+    let mut flags = Vec::new();
+    let mut rest = words[executable + 1..].iter();
+    while let Some(word) = rest.next() {
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (word.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| rest.next().cloned());
+        match flag {
+            "--dangerously-bypass-approvals-and-sandbox" if inline.is_none() => {
+                flags.push(NO_APPROVALS.to_owned())
+            }
+            // The flag belongs before the subcommand.
+            HOOK_TRUST if inline.is_none() => line.push(HOOK_TRUST.to_owned()),
+            "--no-alt-screen" if inline.is_none() => {}
+            "--strict-config" if inline.is_none() => flags.push(flag.to_owned()),
+            "-m" | "--model" => {
+                let model = serde_json::to_string(&value()?).ok()?;
+                flags.push(format!(
+                    "-c {}",
+                    shell_single_quote(&format!("model={model}"))
+                ));
+            }
+            "-c" | "--config" => flags.push(format!("-c {}", shell_single_quote(&value()?))),
+            "--enable" | "--disable" => {
+                flags.push(format!("{flag} {}", shell_single_quote(&value()?)))
+            }
+            _ => return None,
+        }
+    }
+    line.push("app-server".to_owned());
+    line.extend(flags);
+    line.push(codex_mcp_overrides(context)?);
+    Some(format!(
+        "{}{}",
+        line.join(" "),
+        if is_attempt(context) { NO_MEMORIES } else { "" }
+    ))
 }
 
 /// Isolate the live connection, not the user's saved conversations. Both the
@@ -1666,7 +1776,17 @@ mod tests {
                 native_session: "unused".into(),
             }),
         });
-        let line = build_agent_command(Codex.default_command(), &prompt, &[], &attempt);
+        // The TUI fallback (OMAR_TUI_WORKFLOW_AGENTS=codex).
+        let fallback = |prompt: &Path| {
+            tui_launch(&Launch {
+                base_command: &Codex.normalize_command(Codex.default_command()),
+                prompt_file: prompt,
+                substitutions: &[],
+                shell_expr: "",
+                context: &attempt,
+            })
+        };
+        let line = fallback(&prompt);
         let server = line
             .split(" app-server ")
             .nth(1)
@@ -1701,7 +1821,7 @@ mod tests {
             agent.contains(" backend-runner --backend codex "),
             "{agent}"
         );
-        let line = build_agent_command(Codex.default_command(), &missing, &[], &attempt);
+        let line = fallback(&missing);
         assert!(line.starts_with("printf "), "{line}");
         assert!(line.ends_with("exit 1"), "{line}");
         assert!(
@@ -1714,6 +1834,127 @@ mod tests {
         );
         assert!(Codex.fresh_conversation());
         assert_eq!(Codex.freshness(), super::super::Freshness::Reported);
+    }
+
+    /// A workflow agent runs under the protocol runner on its own
+    /// app-server, never in the TUI: the pane runs `omar backend-runner`,
+    /// whose config carries the server's whole line, and the runner opens the
+    /// thread and reports it.
+    #[test]
+    fn a_workflow_agent_launches_under_the_protocol_runner() {
+        let dir = short_tempdir();
+        let prompt = dir.path().join("prompt.md");
+        std::fs::write(&prompt, "be helpful").unwrap();
+        let mut context = test_mcp_context(dir.path());
+        let launch = |context: &McpLaunchContext, base: &str| {
+            build_agent_command(&format!("{base} -m 'gpt-x'"), &prompt, &[], context)
+        };
+        // An agent a person may chat with keeps the TUI.
+        assert!(!launch(&context, "codex").contains("backend-runner"));
+        context.topology = Some(crate::manager::TopologyMcpContext {
+            team: "Scoped".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            attempt: Some(crate::manager::TopologyAttempt {
+                id: "attempt".into(),
+                key: "key".into(),
+                native_session: "unused".into(),
+            }),
+        });
+        let line = launch(&context, "codex");
+        assert!(line.contains("backend-runner --backend codex"), "{line}");
+        assert!(
+            !line.contains("--remote") && !line.contains("--listen"),
+            "{line}"
+        );
+        let socket = managed::managed_launch_socket(&line).expect("a runner socket");
+        assert_eq!(Codex.readiness(&line), super::super::Readiness::Channel);
+        let config = line.rsplit_once("--config-file ").unwrap().1;
+        let config = managed::unquote_single(config).unwrap();
+        let config: crate::backend_runner::Config =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(config.backend, "codex");
+        assert_eq!(config.socket, socket);
+        let command = &config.command;
+        assert!(command.starts_with("'codex' app-server "), "{command}");
+        for part in [
+            NO_APPROVALS,
+            "-c 'model=\"gpt-x\"'",
+            "mcp_servers.omar.command=",
+            NO_MEMORIES.trim(),
+        ] {
+            assert!(command.contains(part), "{part} missing from {command}");
+        }
+        assert!(!command.contains("check_for_update"), "{command}");
+        assert_eq!(
+            std::fs::read_to_string(&config.prompt_file).unwrap(),
+            "be helpful"
+        );
+        // OMAR reads the thread back from the runner, and the runner has
+        // shown it new.
+        let stamp = managed::stamp(&line).unwrap();
+        let target = super::super::Target {
+            name: "t",
+            pane_pid: std::process::id(),
+            stamp: Some(&stamp),
+        };
+        assert_eq!(Codex.conversation_id(&target), None);
+        std::fs::write(crate::backend_runner::session_file(&socket), "thread-1").unwrap();
+        assert_eq!(Codex.conversation_id(&target).as_deref(), Some("thread-1"));
+        // Shown new from what `thread/start` said of it, as a TUI's thread
+        // is from `thread/read`.
+        let since = std::time::SystemTime::now() - Duration::from_secs(5);
+        assert!(Codex.prove_fresh(&target, "thread-1", since).is_err());
+        let started = |preview: &str| {
+            let thread = serde_json::json!({
+                "id": "thread-1", "forkedFromId": null, "parentThreadId": null,
+                "preview": preview,
+                "createdAt": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            });
+            std::fs::write(thread_file(&socket), thread.to_string()).unwrap();
+        };
+        started("");
+        Codex.prove_fresh(&target, "thread-1", since).unwrap();
+        assert!(Codex.prove_fresh(&target, "thread-2", since).is_err());
+        started("an earlier message");
+        let error = Codex.prove_fresh(&target, "thread-1", since).unwrap_err();
+        assert!(error.to_string().contains("already holds"), "{error:#}");
+        // A flag the app-server has no form of keeps the launch it had: for
+        // an attempt, the exec runner's refusal.
+        let profile = launch(&context, "codex --profile work");
+        assert!(!profile.contains("backend-runner"), "{profile}");
+        assert!(profile.contains("(per lifetime)"), "{profile}");
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    /// The TUI's flags, in the form the app-server takes them.
+    #[test]
+    fn a_worker_line_becomes_its_app_server_line() {
+        let dir = short_tempdir();
+        let context = test_mcp_context(dir.path());
+        let overrides = codex_mcp_overrides(&context).unwrap();
+        let line = |base: &str| app_server_command(base, &context);
+        assert_eq!(
+            line("FOO=a\\ b codex --dangerously-bypass-approvals-and-sandbox --model=o3 -c model_reasoning_effort='\"high\"' --enable x --strict-config --dangerously-bypass-hook-trust --no-alt-screen").unwrap(),
+            format!(
+                "FOO='a b' 'codex' {HOOK_TRUST} app-server {NO_APPROVALS} -c 'model=\"o3\"' \
+                 -c 'model_reasoning_effort=\"high\"' --enable 'x' --strict-config {overrides}"
+            )
+        );
+        for refused in [
+            "codex --profile p",
+            "codex -p p",
+            "codex --search",
+            "codex -C /tmp",
+            "codex resume abc",
+            "wrapper.sh codex",
+            "codex -m",
+            "codex -cx=1",
+        ] {
+            assert_eq!(line(refused), None, "{refused}");
+        }
     }
 
     /// The thread a new TUI opened: none older, forked, a subagent's, or

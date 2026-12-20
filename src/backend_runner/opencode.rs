@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::{Config, Driver, Sessions};
+use super::{start_server, Config, Driver, Sessions, Started};
 use crate::backend::opencode::{
     create_session, free_port, http_json, served_by_worker, PROVISION_TIMEOUT,
 };
@@ -43,9 +43,6 @@ async fn http(
     })
     .await?
 }
-
-/// How many times the runner starts `opencode serve` that exits at once.
-const START_TRIES: u32 = 3;
 
 /// Why a server that was started never answered.
 enum Unanswered {
@@ -90,24 +87,20 @@ impl Opencode {
         // Servers started together on a data directory no opencode has used
         // yet race to set it up, and the losers exit at once ("Unexpected
         // error"): one that exits before it answers is started again.
-        let mut tries = 0;
-        let (child, port) = loop {
-            tries += 1;
+        let (child, port) = start_server("opencode", async || {
             let port = free_port().context("no free loopback port for opencode serve")?;
             let mut child = super::spawn(&launch_line(&config.command, port), config, context)?;
             match answered(&mut child, port).await {
-                Ok(()) => break (child, port),
-                Err(Exited(status)) if tries < START_TRIES => {
-                    eprintln!(
-                        "[opencode] serve exited before it answered ({status}); starting it again"
-                    );
-                }
-                Err(Exited(status)) => bail!("opencode serve exited before it answered: {status}"),
+                Ok(()) => Ok(Started::Up((child, port))),
+                Err(Exited(status)) => Ok(Started::Exited(anyhow::anyhow!(
+                    "opencode serve exited before it answered: {status}"
+                ))),
                 Err(Silent) => bail!(
                     "opencode serve did not answer on port {port} within {PROVISION_TIMEOUT:?}"
                 ),
             }
-        };
+        })
+        .await?;
         // The port was free when picked, not held: the server answering must
         // be this runner's own.
         tokio::task::spawn_blocking(move || served_by_worker(port, std::process::id())).await??;

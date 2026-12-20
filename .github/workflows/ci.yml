@@ -332,7 +332,7 @@ jobs:
           cargo build --bin omar
           python3 tests/ci/pi_invocation_scope.py
       # Real pinned Codex, with a local deterministic provider: no credentials.
-      - name: Verify real Codex runs a per-task agent in a new thread each time
+      - name: Verify real Codex runs workflow agents headless, a new thread per task
         run: |
           npm install -g @openai/codex@0.154.0
           cargo build --bin omar

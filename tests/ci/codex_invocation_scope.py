@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Real Codex runs an agent with a `per` lifetime in a new thread every time.
+"""Real Codex runs workflow agents headless, a new thread per `per` window.
 
 `coder : Codex per task` is invoked twice, beside `keeper : Codex`
-invoked twice, under a real `omar run` with the real codex (0.154.0 in CI,
-or whichever is first on PATH) and its own app-server and TUI. The model is
-a local deterministic Responses server, so no credentials are needed: it
-answers each invocation by calling OMAR's tools, and records every request
-codex sent it, which is the whole conversation the model was shown. HOME and
-CODEX_HOME are disposable; nothing of the operator's codex is read.
+invoked twice, under a real `omar up` + `omar run` with the real codex (a
+pinned release in PR CI, the latest nightly, or whichever is first on PATH).
+Nothing here starts codex itself: the launch line is the one production
+builds (`build_agent_command`), the pane runs `omar backend-runner`, and the
+runner drives Codex's app-server over its JSON-RPC protocol, with no TUI.
+HOME and CODEX_HOME are new, holding only the model's provider, so no
+directory is trusted and no prompt was ever answered: the instance
+workspace is OMAR's fresh git worktree. The model is a local deterministic
+Responses server, so no credentials are needed: it answers each invocation
+by calling OMAR's tools, and records every request codex sent it, which is
+the whole conversation the model was shown.
 
 A second scenario runs two coder invocations of one tag under `per tag`, and
 checks they shared one window, one native conversation and one worker.
 
 Checked:
+- every model request came from the app-server OMAR's runner drives: its
+  `originator` is the client name OMAR gives (`omar`), where the TUI sends
+  its own; and no TUI app-server was started for any agent;
 - the second coder request holds nothing of the first: its sentinel is in
   the first coder's requests and in none of the second's;
 - the keeper's second request still holds its first, so the check can tell;
@@ -71,6 +79,7 @@ main Scoped {
 '''
 
 requests = []
+originators = []
 
 
 def turn(request):
@@ -118,6 +127,7 @@ class Responses(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get('content-length', '0'))))
         requests.append(request)
+        originators.append(self.headers.get('originator'))
         n = len(requests)
         try:
             calls = turn(request)
@@ -160,6 +170,7 @@ class Responses(BaseHTTPRequestHandler):
 
 def execute(program_text):
     requests.clear()
+    originators.clear()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Responses)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # Short: codex binds no socket path of 96 bytes or more (scratch is in /tmp).
@@ -168,9 +179,9 @@ def execute(program_text):
         codex_home = home / '.codex'
         codex_home.mkdir(parents=True)
         # Memories on, as an operator may have them: an attempt's server must
-        # turn them off regardless.
-        (codex_home / 'config.toml').write_text(f'''check_for_update_on_startup=false
-model="scope-test"
+        # turn them off regardless. No project is trusted, and the update
+        # check is codex's default.
+        (codex_home / 'config.toml').write_text(f'''model="scope-test"
 model_provider="scope_test"
 [features]
 memories=true
@@ -180,8 +191,6 @@ base_url="http://127.0.0.1:{server.server_port}/v1"
 wire_api="responses"
 requires_openai_auth=false
 supports_websockets=false
-[projects.{json.dumps(str(home))}]
-trust_level="trusted"
 ''')
         version = subprocess.run(['codex', '--version'], capture_output=True, text=True)
         print((version.stdout + version.stderr).strip())
@@ -203,6 +212,7 @@ trust_level="trusted"
                 env=environment, capture_output=True, text=True, timeout=400)
             attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
                         for line in path.read_text().splitlines()]
+            # A TUI's app-server logs here; the runner's speaks on its stdio.
             servers = list(home.rglob('codex-runtime/*/server.log'))
         finally:
             server.shutdown()
@@ -210,10 +220,17 @@ trust_level="trusted"
     return result, attempts, servers
 
 
+def headless(servers):
+    """Every model request came from the runner's app-server; no TUI ran."""
+    assert requests and set(originators) == {'omar'}, originators
+    assert servers == [], servers
+
+
 def per_task():
     result, attempts, servers = execute(PROGRAM)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
+    headless(servers)
     # What the model was shown, per invocation.
     shown = [json.dumps(r.get('input', [])) for r in requests]
     first = [s for s in shown if 'Step one' in s]
@@ -232,16 +249,16 @@ def per_task():
     assert all(UUID.match(i or '') for i in ids) and ids[0] != ids[1], ids
     assert all(a['backend'] == 'Codex' and a['verification'] == 'reported'
                for a in attempts), attempts
-    # One server per worker: the keeper's and each attempt's.
-    assert len(servers) == 3, servers
-    print(f'PASS: real codex ran p.coder in two threads ({ids[0]}, {ids[1]}); '
-          'the second model request held nothing of the first; keeper kept its own')
+    print(f'PASS: real codex ran p.coder headless under the protocol runner in two threads '
+          f'({ids[0]}, {ids[1]}); the second model request held nothing of the first; '
+          'keeper kept its own')
 
 
 def per_tag():
     result, attempts, servers = execute(PER_TAG)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
+    headless(servers)
     # The second invocation was handed to the same worker, in the same
     # conversation, so it was shown the first's secret.
     assert 'Output p.result = "leaked"' in output, output
