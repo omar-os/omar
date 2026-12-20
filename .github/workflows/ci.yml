@@ -375,6 +375,32 @@ jobs:
             lake exe omarc "$source" "${source%.omar}.json"
           done
 
+      - name: Compile the EA prompt's example programs
+        working-directory: lang
+        run: |
+          mkdir -p /tmp/omar-ea-examples
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          # A fenced block with a `main` line is a whole program; the rest
+          # (a lone timer, a task with annotations) are fragments.
+          text = pathlib.Path("../prompts/executive-assistant.md").read_text(encoding="utf-8")
+          programs = [
+              block
+              for block in re.findall(r"```\n(.*?)```", text, re.S)
+              if re.search(r"^main\b", block, re.M)
+          ]
+          assert len(programs) >= 3, "the EA prompt lost its example programs"
+          out = pathlib.Path("/tmp/omar-ea-examples")
+          for index, program in enumerate(programs):
+              (out / f"ea{index}.omar").write_text(program, encoding="utf-8")
+          PY
+          for source in /tmp/omar-ea-examples/*.omar; do
+            echo "--- $source"
+            lake exe omarc "$source" "${source%.omar}.json"
+          done
+
       - name: Verify top-level OMAR source execution
         env:
           OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc

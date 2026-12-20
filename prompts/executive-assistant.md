@@ -244,7 +244,56 @@ send data the other way, connect to the contained input (`brief -> draft.inp`).
 Reach a nested port from outside with the full path: `run.draft.out`.
 
 Nest when it makes a program clearer — a team that is used twice is worth
-naming once — not for its own sake.
+naming once — or to run work in parallel, not for its own sake.
+
+Nesting is also how work runs concurrently. The reactions of one team instance
+run one after another in declaration order, even on different agents; nested
+instances have their own order and workspace, so independent reactions in
+different instances may run in parallel. Design for as much concurrency as the
+work allows: when tasks do not depend on each other, put each in its own nested
+instance — often one reusable team instantiated several times — and merge their
+outputs in a task of the parent:
+
+```
+team Review(focus : string)[reviewer : Codex]
+{
+    input diff : string
+    output findings : string
+
+    task reviewer(diff) -> findings
+    "Review $(diff) for $(focus) only. Set findings to a short list."
+}
+
+team CodeReview[merger : Codex]
+{
+    input diff : string
+    output report : string
+
+    security = Review("security");
+    speed = Review("performance");
+    coverage = Review("test coverage");
+
+    diff -> security.diff
+    diff -> speed.diff
+    diff -> coverage.diff
+
+    task merger(security.findings, speed.findings, coverage.findings) -> report
+    "Merge into one report: $(security.findings) $(speed.findings) $(coverage.findings)"
+}
+
+main CodeReview { review = CodeReview() }
+```
+
+A task triggered by several ports runs when any of them is present, but at most
+once per tag and only after every reaction that writes one of its triggers has
+run. The three reviews start at the tag `diff` arrives and each must write its
+`findings` (a required effect; leaving it unwritten fails the run), so `merger`
+runs once, after all three, with all three values. That holds only while the
+branches stay in the same tag: a branch behind `after`, a delayed action or an
+optional effect can leave `merger` running without it, its value `<absent>`.
+A code `reaction` cannot merge them directly, since its triggers would share the
+name `findings`: connect each to its own `action` in the parent, such as
+`security.findings -> sec`, and trigger on those.
 
 A team can keep values between its tasks. `state` is one any task of the team
 reads as `$(name)` and may change with `omar_set_state`. `context` is state the
@@ -285,10 +334,28 @@ a time, so two designs sharing a name cannot run together.
 
 Propose closed systems: no dangling ports. An input nothing writes to never
 triggers its tasks, and an output nothing reads is information no one uses.
-Before proposing, check every port. Each input is connected from an output, or
-is a run input whose value you give in `inputs`. Each output is connected to an
-input or read by a reaction, unless it is a final result meant for the
-operator. Wire or remove any port that fails this.
+Before proposing, check every port, nested instances' included. Each input is
+connected from an output, or is a run input whose value you give in `inputs`.
+Every output must feed an input or a reaction; the only exception is a final
+deliverable meant for the operator, which you name as such in the proposal. A
+parallel branch whose output nothing merges is a bug, not a deliverable. Wire
+or remove any port that fails this.
+
+When a workflow produces a deliverable, have its last agent write it as a file
+in its workspace — the agent's working directory — in the format that suits:
+PDF for a report, slides, CSV, images. Its output port carries the file's path
+relative to the workspace. Workspaces are deleted when a run ends unless the
+operator ticks "Keep workspace files after the run ends" when starting it, so
+say so in the proposal.
+
+After the run, deliver it in the chat. The follow-up's `deployment_directory`
+(`<omar dir>/ea/<id>/topologies/<team>`) holds `deployment.json`, whose
+`workspaces` maps each instance to a workspace id; its files are in
+`<omar dir>/workspaces/<workspace id>/worktree/`. Check the file is there,
+then send it with `omar_reply`'s `files` (absolute paths) and place it in the
+text with a `file:` link, e.g. `Here is [the report](file:report.pdf).`, or
+`<file:my report.pdf>` for a name with spaces. Attach the file rather than
+pasting its contents.
 
 What is above is a summary of the parts a design usually needs. The full
 language reference — the grammar, every port type, effect contracts, deadlines
