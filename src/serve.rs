@@ -2437,6 +2437,9 @@ fn handle_client(
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
         ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
+        ("POST", "/v1/agents/blocked/dismiss") => {
+            dismiss_blocked(&context, &read_body(content_length)?)
+        }
         ("GET", "/v1/agents") => (200, chat_agents(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
         ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
@@ -3133,6 +3136,34 @@ fn blocked_agents(context: &Context_) -> Value {
         })
         .collect();
     json!({"assistant": client.blocked_on_prompt(&assistant), "agents": agents})
+}
+
+/// The operator dismissed an agent's notice, or the assistant's (`agent`
+/// null): it waits on nobody until its backend says so again, for every
+/// viewer and for the OMAR agent's `list_agents` alike. The prompt watch
+/// clears its record at its next look.
+fn dismiss_blocked(context: &Context_, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Request {
+        agent: Option<String>,
+    }
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let session = match &request.agent {
+        Some(agent) => format!("{prefix}{agent}"),
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+    };
+    let client = TmuxClient::new(&prefix);
+    if !client.has_session(&session).unwrap_or(false) {
+        return (404, json!({"error": "no such agent"}));
+    }
+    match client.operator_saw(&session) {
+        Ok(()) => (200, json!({})),
+        Err(error) => (500, json!({"error": error.to_string()})),
+    }
 }
 
 /// The agents this chat's OMAR agent spawned, as `list_agents` and
@@ -10899,6 +10930,71 @@ while True:
             !agents.iter().any(|agent| agent["agent"] == working),
             "{body}"
         );
+    }
+
+    /// Mission Control's × clears what OMAR holds, not only what one page
+    /// shows: the hook's mark, and a launch still unconfirmed.
+    #[test]
+    fn dismissing_a_blocked_agent_clears_its_mark_for_everyone() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        // A prefix of its own, so its assistant is no other test's.
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("omar-dismiss-{}-", std::process::id());
+        let omar_dir = std::env::temp_dir().join(format!("omar-serve-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&omar_dir).unwrap();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, &omar_dir, 0).unwrap();
+        let base = &config.dashboard.session_prefix;
+        let prefix = crate::ea::ea_prefix(0, base);
+        let client = TmuxClient::new(prefix.clone());
+        let session = format!("{prefix}worker");
+        let assistant = crate::ea::ea_manager_session(0, base);
+        for session in [&session, &assistant] {
+            client.new_session(session, "sleep 30", None).unwrap();
+            client
+                .set_waiting_mark(session, Some("Do you want to proceed?"))
+                .unwrap();
+            crate::tmux::tmux_command()
+                .args(["set-option", "-t", session, "@omar_launch_since", "1"])
+                .output()
+                .unwrap();
+        }
+
+        let dismiss = |body: &str| {
+            request(
+                server.address(),
+                "POST",
+                "/v1/agents/blocked/dismiss",
+                Some(body),
+            )
+        };
+        let marks = |session: &str| (client.waiting_mark(session), client.launch_since(session));
+        let unknown = dismiss(r#"{"agent":"nobody-here"}"#);
+        let worker = dismiss(r#"{"agent":"worker"}"#);
+        let after_worker = (marks(&session), marks(&assistant));
+        let assistant_dismissed = dismiss(r#"{"agent":null}"#);
+        let after_assistant = marks(&assistant);
+        for session in [&session, &assistant] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        assert!(worker.starts_with("HTTP/1.1 200"), "{worker}");
+        // Each its own: the assistant's holds until it is dismissed.
+        assert_eq!(
+            after_worker,
+            (
+                (None, None),
+                (Some("Do you want to proceed?".into()), Some(1))
+            )
+        );
+        assert!(
+            assistant_dismissed.starts_with("HTTP/1.1 200"),
+            "{assistant_dismissed}"
+        );
+        assert_eq!(after_assistant, (None, None));
     }
 
     #[test]

@@ -517,7 +517,36 @@ pub fn start_fallback_runtime(context: &crate::manager::McpLaunchContext) {
     });
 }
 
-pub fn run_hook(path: &Path, backend: &str, event: Option<&str>) -> Result<()> {
+/// The tmux session a launch context's agent runs in: its OMAR agent's own
+/// for the OMAR agent.
+fn context_session(context: &crate::manager::McpLaunchContext) -> String {
+    match context.agent_name.as_deref() {
+        None | Some("ea") => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{agent}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix)
+        ),
+    }
+}
+
+/// What a Claude Code hook says about a dialog its session waits on, told
+/// to the prompt watch on that session (`tmux::prompt::hook_event`). The
+/// context file names the session, as it does for every coordination hook.
+pub fn prompt_signal(context: &crate::manager::McpLaunchContext, input: &Value) {
+    if context.topology.is_some() {
+        return;
+    }
+    let client = match &context.tmux_server {
+        Some(server) => crate::tmux::TmuxClient::on_server("", Some(server.clone())),
+        // The pane's own server, which `TMUX` names to its processes.
+        None => crate::tmux::TmuxClient::new(""),
+    };
+    crate::tmux::prompt::hook_event(&client, &context_session(context), input);
+}
+
+/// `prompt_only`: the hook is there only for what it says about a dialog
+/// (see `prompt_signal`), and answers nothing.
+pub fn run_hook(path: &Path, backend: &str, event: Option<&str>, prompt_only: bool) -> Result<()> {
     use std::io::Read;
     let context = serde_json::from_slice(&fs::read(path)?)?;
     let mut raw = String::new();
@@ -529,6 +558,13 @@ pub fn run_hook(path: &Path, backend: &str, event: Option<&str>) -> Result<()> {
     };
     if let Some(event) = event {
         input["hook_event_name"] = json!(event);
+    }
+    if backend == "claude" {
+        prompt_signal(&context, &input);
+    }
+    if prompt_only {
+        println!("{{}}");
+        return Ok(());
     }
     println!("{}", backend_hook_response(&context, &input, backend)?);
     Ok(())

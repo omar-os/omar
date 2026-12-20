@@ -120,6 +120,8 @@ test("a dismissed notice stays dismissed until that agent is blocked again", asy
   await summary.getByRole("button", { name: "Dismiss worker-1" }).click();
   await expect(summary).toContainText("1 agent may need you");
   await expect(summary.getByRole("listitem")).toHaveCount(1);
+  // The runtime is told, so it clears for every page and for the OMAR agent.
+  await expect.poll(() => fake.dismissed).toEqual(["worker-1"]);
 
   // Still blocked across polls: still dismissed.
   await page.waitForTimeout(3500);
@@ -136,4 +138,11 @@ test("a dismissed notice stays dismissed until that agent is blocked again", asy
   await expect(summary).toContainText("1 agent may need you");
   await summary.getByRole("button", { name: /may need you/ }).click();
   await expect(summary.getByRole("listitem", { name: "worker-1 is waiting on a prompt" })).toBeVisible();
+
+  // The assistant's is dismissed by no name.
+  fake.setBlocked({ assistant: DIALOG });
+  const notice = page.getByRole("alert", { name: "The assistant is waiting on a prompt" });
+  await notice.getByRole("button", { name: "Dismiss The assistant" }).click();
+  await expect(notice).toBeHidden();
+  await expect.poll(() => fake.dismissed).toEqual(["worker-1", "worker-2", null]);
 });

@@ -1000,6 +1000,19 @@ export async function fetchBlockedAgents(serveUrl: string): Promise<BlockedAgent
     : agents;
 }
 
+/**
+ * The operator dismissed an agent's notice (`ASSISTANT` for the assistant's):
+ * the runtime clears it for every viewer and for the OMAR agent, until the
+ * agent waits on a prompt again.
+ */
+export async function dismissBlocked(serveUrl: string, agent: string): Promise<void> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agents/blocked/dismiss`, {
+    method: "POST",
+    body: JSON.stringify({ agent: agent === ASSISTANT ? null : agent }),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+}
+
 /** The worker agents this chat's OMAR agent spawned; `null` from a runtime
  * that predates the endpoint. */
 export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | null> {

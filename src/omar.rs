@@ -349,6 +349,10 @@ enum Commands {
         format: String,
         #[arg(long)]
         event: Option<String>,
+        /// Only tell OMAR what the event says about a dialog the agent waits
+        /// on; answer nothing.
+        #[arg(long, hide = true)]
+        prompt_only: bool,
     },
 
     /// Claude Code hooks, wired into Claude launch settings by Omar.
@@ -848,7 +852,8 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             context_file,
             format,
             event,
-        }) => supervision::run_hook(&context_file, &format, event.as_deref()),
+            prompt_only,
+        }) => supervision::run_hook(&context_file, &format, event.as_deref(), prompt_only),
         Some(Commands::ClaudeHook {
             hook: ClaudeHookKind::WorkflowGuard,
         }) => {

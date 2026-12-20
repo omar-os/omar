@@ -95,6 +95,8 @@ export async function startFakeServe({
   const runs = new Map();
   /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
   let blocked = { assistant: null, agents: [] };
+  /** Who the page dismissed, by `POST /v1/agents/blocked/dismiss`: null for the assistant. */
+  const dismissed = [];
   /** The chat's spawned worker agents, as `GET /v1/agents` lists them. */
   let chatAgents = [];
   /** Images attached to messages, by the name the runtime serves them under. */
@@ -465,6 +467,14 @@ export async function startFakeServe({
     // watch records it; a test sets it with `setBlocked`.
     if (request.method === "GET" && url.pathname === "/v1/agents/blocked") {
       return json(response, 200, blocked);
+    }
+    // The real daemon clears the dismissed agent's mark, and its next look
+    // stops listing it; the fake only records who was dismissed.
+    if (request.method === "POST" && url.pathname === "/v1/agents/blocked/dismiss") {
+      return readBody(request).then((body) => {
+        dismissed.push(JSON.parse(body).agent);
+        json(response, 200, {});
+      });
     }
     // The workers the chat's OMAR agent spawned; a test sets them with `setAgents`.
     if (request.method === "GET" && url.pathname === "/v1/agents") {
@@ -1388,6 +1398,10 @@ export async function startFakeServe({
       return viewKeystrokes;
     },
     agentToken,
+    /** Who the page dismissed: an agent's name, or null for the assistant. */
+    get dismissed() {
+      return [...dismissed];
+    },
     /** Mark the assistant or agents as waiting on a terminal prompt. */
     setBlocked(next) {
       blocked = { assistant: null, agents: [], ...next };

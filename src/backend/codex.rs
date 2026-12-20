@@ -180,6 +180,17 @@ impl Backend for Codex {
     fn readiness_markers(&self) -> &'static [&'static str] {
         &["OpenAI Codex"]
     }
+    /// The TUI has started once the app-server OMAR runs for it has loaded
+    /// its thread, which the TUI asks for only past its startup screens.
+    /// A TUI with no app-server of OMAR's gives no signal.
+    fn launch_confirmed(&self, target: &super::Target<'_>) -> Option<bool> {
+        let socket = target.stamp.and_then(from_stamp)?;
+        Some(
+            CodexSession::open(&socket)
+                .and_then(|mut session| session.call("thread/loaded/list", serde_json::json!({})))
+                .is_ok_and(|listed| listed["data"].as_array().is_some_and(|d| !d.is_empty())),
+        )
+    }
     fn normalize_command(&self, command: &str) -> String {
         ensure_codex_runtime_flags(command)
     }
