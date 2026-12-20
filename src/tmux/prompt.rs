@@ -141,7 +141,8 @@ pub fn excerpt(screen: &str) -> String {
 
 /// Whether a still screen is a prompt only a person can answer. While a
 /// launch is unfinished, any screen that is neither a startup dialog OMAR
-/// answers nor the ready backend is one; after it, only a dialog is.
+/// answers nor the ready backend is one, and so is any other dialog: a
+/// first-run screen can carry the backend's banner. After it, only a dialog is.
 pub fn is_prompt(
     backend: Option<&dyn crate::backend::Backend>,
     screen: &str,
@@ -150,14 +151,16 @@ pub fn is_prompt(
 ) -> bool {
     match backend {
         Some(backend) if startup_pending => {
-            backend.startup_gate(screen).is_none() && !backend.startup_finished(screen, pane_pid)
+            backend.startup_gate(screen).is_none()
+                && (looks_like_dialog(screen) || !backend.startup_finished(screen, pane_pid))
         }
         _ => looks_like_dialog(screen),
     }
 }
 
 struct Seen {
-    screen: String,
+    /// The bottom of the screen, as `excerpt` cuts it.
+    shown: String,
     since: Instant,
     blocked: bool,
 }
@@ -183,9 +186,10 @@ impl PromptWatch {
     }
 
     /// One look at a session's screen. `prompt` says whether the screen is a
-    /// prompt; it only counts once the screen has not changed for the settle
-    /// time. A blocked session clears when its screen changes to anything
-    /// that is not a prompt.
+    /// prompt; it only counts once the bottom of the screen, where a dialog
+    /// and any progress line are, has not changed for the settle time, so a
+    /// dialog under an animated banner still settles. A blocked session
+    /// clears when that changes to anything that is not a prompt.
     pub fn observe(
         &mut self,
         session: &str,
@@ -193,17 +197,18 @@ impl PromptWatch {
         prompt: bool,
         now: Instant,
     ) -> Option<Change> {
+        let shown = excerpt(screen);
         let seen = self.seen.entry(session.to_owned()).or_insert_with(|| Seen {
-            screen: screen.to_owned(),
+            shown: shown.clone(),
             since: now,
             blocked: false,
         });
-        if seen.screen != screen {
-            seen.screen = screen.to_owned();
+        if seen.shown != shown {
+            seen.shown = shown.clone();
             seen.since = now;
             if seen.blocked {
                 if prompt {
-                    return Some(Change::Updated(excerpt(screen)));
+                    return Some(Change::Updated(shown));
                 }
                 seen.blocked = false;
                 return Some(Change::Cleared);
@@ -212,7 +217,7 @@ impl PromptWatch {
         }
         if !seen.blocked && prompt && now.saturating_duration_since(seen.since) >= self.settle {
             seen.blocked = true;
-            return Some(Change::Blocked(excerpt(screen)));
+            return Some(Change::Blocked(shown));
         }
         if seen.blocked && !prompt {
             // Same screen, but no longer a prompt: the launch finished.
@@ -261,7 +266,7 @@ impl PromptWatch {
                 self.seen.insert(
                     session.name.clone(),
                     Seen {
-                        screen: screen.clone(),
+                        shown: excerpt(&screen),
                         since: now,
                         blocked: true,
                     },
@@ -337,14 +342,31 @@ mod tests {
   Press enter to confirm or esc to cancel
 ";
 
+    /// Claude Code 2.1.353's first run (a fresh HOME). No startup gate
+    /// knows it, and it carries both of Claude's readiness markers.
     const ONBOARDING_THEME: &str = "\
+Welcome to Claude Code v2.1.353
+
+ Let's get started.
+
  Choose the text style that looks best with your terminal
+ To change this later, run /theme
 
- ❯ Dark mode
-   Light mode
-   Light mode (colorblind-friendly)
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
 
- Enter to select · ↑/↓ to navigate
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log(\"Hello, World!\");
+  2 +  console.log(\"Hello, Claude!\");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
 ";
 
     const SHELL_QUESTION: &str = "\
@@ -464,6 +486,9 @@ Restart now to finish? (y/n)
         assert!(!is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, true, 0));
         assert!(is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, false, 0));
         assert!(!is_prompt(Some(claude), CLAUDE_READY_2_1_353, true, 0));
+        // First run: it shows Claude's banner, yet is no ready composer.
+        assert!(claude.startup_finished(ONBOARDING_THEME, 0));
+        assert!(is_prompt(Some(claude), ONBOARDING_THEME, true, 0));
         // After launch only a dialog counts.
         assert!(!is_prompt(Some(claude), "Press any key to begin", false, 0));
         assert!(is_prompt(Some(claude), CLAUDE_EXTERNAL_IMPORTS, false, 0));
@@ -495,6 +520,31 @@ Restart now to finish? (y/n)
             Some(Change::Cleared)
         );
         assert_eq!(watch.observe("a", CLAUDE_IDLE, false, at(60)), None);
+    }
+
+    #[test]
+    fn a_dialog_under_an_animated_banner_still_blocks() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8));
+        let start = Instant::now();
+        let claude = crate::backend::of(crate::backend::Kind::Claude);
+        let mut blocked = None;
+        for second in 0..10 {
+            // Art twinkles well above the bottom of the screen.
+            let stars = if second % 2 == 0 {
+                "*   ░░"
+            } else {
+                " *  ░░"
+            };
+            let screen = format!("{stars}\n{}{ONBOARDING_THEME}", "\n".repeat(20));
+            assert!(is_prompt(Some(claude), &screen, true, 0));
+            let at = start + Duration::from_secs(second);
+            blocked = blocked.or(watch.observe("first-run", &screen, true, at));
+        }
+        let Some(Change::Blocked(text)) = blocked else {
+            panic!("{blocked:?}")
+        };
+        assert!(text.contains("❯ ✔ Auto (match terminal)"), "{text}");
+        assert!(!text.contains('*'), "{text}");
     }
 
     #[test]
