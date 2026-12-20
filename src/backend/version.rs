@@ -230,7 +230,7 @@ mod tests {
     }
 
     /// Where a backend's release is pinned, as the text after which it
-    /// follows (past any of ` =:'"@`).
+    /// follows (past any of ` =:-'"@`, so `${PI_VERSION:-0.85.1}` too).
     fn pin_markers(kind: Kind) -> &'static [&'static str] {
         match kind {
             Kind::Claude => &["@anthropic-ai/claude-code", "CLAUDE_VERSION"],
@@ -272,7 +272,7 @@ mod tests {
             for marker in pin_markers(kind) {
                 for (at, _) in text.match_indices(marker) {
                     let rest = text[at + marker.len()..]
-                        .trim_start_matches([' ', '=', ':', '\'', '"', '@']);
+                        .trim_start_matches([' ', '=', ':', '-', '\'', '"', '@']);
                     let version: String = rest
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
@@ -295,7 +295,7 @@ mod tests {
         let pins = pins_in(
             "npm install -g @anthropic-ai/claude-code@2.1.274 opencode-ai@1.18.31\n\
              npm install -g @anthropic-ai/claude-code@latest \"opencode-ai@$OPENCODE_VERSION\"\n\
-             ARG CURSOR_VERSION=2026.10.22-27dcf5f\nPI_VERSION = '0.85.1'\n\
+             ARG CURSOR_VERSION=2026.10.22-27dcf5f\nPI_VERSION = '0.85.1'\nPI_VERSION=\"${PI_VERSION:-0.85.1}\"\n\
              \"@earendil-works/pi-coding-agent\": \"0.85.1\"\n",
             "f",
         );
@@ -311,16 +311,22 @@ mod tests {
                 ("opencode", "1.18.31"),
                 ("pi", "0.85.1"),
                 ("pi", "0.85.1"),
+                ("pi", "0.85.1"),
             ]
         );
     }
 
-    /// CI tests what each backend declares: its newest pin is its `max`, and
-    /// no pin is older than its `min`. Raising a pin without the declaration,
-    /// or the declaration without a pin, fails here.
+    /// CI tests what each backend declares. A backend in the compatibility
+    /// ledger (tests/ci/backend_versions.json, kept by the nightly) declares
+    /// as `max` its newest compatible release there, and a `min` it records;
+    /// any other's `max` is pinned somewhere CI runs. No pin leaves the range.
     #[test]
     fn ci_pins_stay_in_each_backends_tested_range() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ledger: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("tests/ci/backend_versions.json")).unwrap(),
+        )
+        .unwrap();
         let mut pins = Vec::new();
         for path in pinned_files(root) {
             if let Ok(text) = std::fs::read_to_string(&path) {
@@ -352,7 +358,26 @@ mod tests {
                     ));
                 }
             }
-            if !mine.iter().any(|p| compare(&p.version, tested.max).is_eq()) {
+            if let Some(results) = ledger[name]["results"].as_array() {
+                let compatible: Vec<&str> = results
+                    .iter()
+                    .filter(|r| r["result"] == "compatible")
+                    .filter_map(|r| r["version"].as_str())
+                    .collect();
+                let newest = compatible.iter().copied().max_by(|a, b| compare(a, b));
+                if newest != Some(tested.max) {
+                    problems.push(format!(
+                        "{name} declares {} as tested, but the ledger's newest compatible is {newest:?}",
+                        tested.max
+                    ));
+                }
+                if !compatible.contains(&tested.min) {
+                    problems.push(format!(
+                        "{name} declares {} as supported, but the ledger has no compatible result for it",
+                        tested.min
+                    ));
+                }
+            } else if !mine.iter().any(|p| compare(&p.version, tested.max).is_eq()) {
                 problems.push(format!(
                     "{name} declares {} as tested, but nothing CI runs pins it",
                     tested.max
