@@ -46,7 +46,7 @@ ALLOWED = {
         "probes CLI features only the OMAR agent's interactive TUI uses (Workflow, inline --agents MCP, "
         "PreToolUse deny, history opt-out) against pinned Claude in PR CI; the OMAR agent is "
         "operator-facing and has no headless launch to go through. The nightly checks "
-        "the same features through OMAR in topology-live.yml's ultracode-live job.",
+        "the same features through OMAR in topology-live.yml's claude-live job.",
     'tests/ci/claude_prompt_contract.py':
         "PR-CI probe that the pinned CLI keeps its coding prompt with OMAR's append flags; "
         "no agent is launched.",

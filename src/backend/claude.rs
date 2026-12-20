@@ -369,7 +369,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
             base_command,
             launch.shell_expr,
             shell_single_quote(&mcp_config.display().to_string()),
-            // Only workers lose Workflow; the OMAR agent runs ultracode workflows.
+            // Only workers lose Workflow; the OMAR agent runs Claude workflows.
             shell_single_quote(&format!(
                 "{},Workflow",
                 backend_native_disallowed_tools_csv()

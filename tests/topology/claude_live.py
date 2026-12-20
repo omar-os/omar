@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live smoke test of Omar-backed ultracode, for the `omar-live` runner.
+"""Live smoke test of Claude workflows on Omar, for the `omar-live` runner.
 
 Starts a real Omar runtime, asks its Claude OMAR agent for a parallel 2-agent Claude
 Code Workflow routed through the `omar` helper (one default backend, one
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 CODEX_SESSIONS = Path.home() / ".codex/sessions"
-DEADLINE_S = int(os.environ.get("ULTRACODE_TIMEOUT_SECONDS", "360"))
+DEADLINE_S = int(os.environ.get("CLAUDE_LIVE_TIMEOUT_SECONDS", "360"))
 failures = []
 
 
@@ -120,9 +120,9 @@ def main():
         subprocess.run(["cargo", "build", "--quiet", "--bin", "omar"], cwd=ROOT, check=True)
         omar = str(ROOT / "target/debug/omar")
     run_id = uuid.uuid4().hex[:8]
-    session = f"ultracode-live-{run_id}"
+    session = f"claude-live-{run_id}"
     names = {"default": f"count-default-{run_id}", "codex": f"count-codex-{run_id}"}
-    workdir = Path(tempfile.mkdtemp(prefix="omar-ultracode-")).resolve()
+    workdir = Path(tempfile.mkdtemp(prefix="omar-claude-live-")).resolve()
     slug_dir = CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(workdir))
     expected = len(list((ROOT / "src/backend").glob("*.rs")))
     claude_before = top_level_transcripts(CLAUDE_PROJECTS)
@@ -157,6 +157,7 @@ def main():
         schema = "{type:'object', properties:{count:{type:'integer'}}, required:['count']}"
         task = (f"Count the .rs files directly in {ROOT}/src/backend (not in subdirectories) "
                 "and return {count: <integer>}.")
+        # "ultracode" is Claude Code's keyword that opts the turn into its Workflow tool.
         send(tmux_server, ea, f"ultracode: Use the Workflow tool to run one script that starts two agents in "
              f"parallel with Promise.all, both through the omar helper: "
              f"omar('{names['default']}', '{task}', {{schema: {schema}}}) with no backend, and "

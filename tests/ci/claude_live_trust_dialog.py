@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("live", ROOT / "tests/topology/ultracode_live.py")
+spec = importlib.util.spec_from_file_location("live", ROOT / "tests/topology/claude_live.py")
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
 
