@@ -61,6 +61,25 @@ def send(tmux, session, *keys, literal=False):
     run(["tmux", "-L", tmux, "send-keys", "-t", session, *(["-l"] if literal else []), *keys])
 
 
+def claude_ready(tmux, session):
+    """Whether Claude shows its prompt; answers its folder-trust dialog first.
+
+    As OMAR does (`Claude::startup_gate`): Down while "No, exit" is selected,
+    Enter only once "Yes" shows selected. Claude drops keys for a moment after
+    painting the dialog, and its menu wraps, so a blind Down then Enter can
+    confirm "No, exit" and end the session.
+    """
+    text = pane(tmux, session)
+    if "Yes, I trust this" in text:
+        selected = [line.strip()[1:].strip() for line in text.splitlines() if line.strip().startswith("❯")]
+        if any(line.startswith("Yes, I trust this") for line in selected):
+            send(tmux, session, "Enter")
+        elif any(line.startswith("No, exit") for line in selected):
+            send(tmux, session, "Down")
+        return False
+    return "bypass permissions" in text and "❯" in text
+
+
 def wait_for(deadline, condition, what):
     while time.time() < deadline:
         value = condition()
@@ -134,16 +153,7 @@ def main():
         ea = "omar-agent-ea-0"
         deadline = time.time() + DEADLINE_S
 
-        def ready():
-            text = pane(tmux_server, ea)
-            if "Yes, I trust this folder" in text:
-                send(tmux_server, ea, "Down")
-                time.sleep(0.5)
-                send(tmux_server, ea, "Enter")
-                return False
-            return "bypass permissions" in text and "❯" in text
-
-        wait_for(time.time() + 120, ready, "the OMAR agent prompt")
+        wait_for(time.time() + 120, lambda: claude_ready(tmux_server, ea), "the OMAR agent prompt")
         schema = "{type:'object', properties:{count:{type:'integer'}}, required:['count']}"
         task = (f"Count the .rs files directly in {ROOT}/src/backend (not in subdirectories) "
                 "and return {count: <integer>}.")
