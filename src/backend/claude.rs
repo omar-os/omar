@@ -181,6 +181,17 @@ impl Backend for Claude {
             .all(|marker| screen.contains(marker))
             || resolve_peer(pane_pid).is_some()
     }
+    /// Launched with OMAR's hooks, Claude Code says it is through its
+    /// startup dialogs by running the SessionStart hook, which it does only
+    /// then (checked on 2.1.274 and 2.1.353, past trust, MCP server and
+    /// external import dialogs): until then, not started. Its peer socket is
+    /// no sign, as it listens from the first screen on. Launched with the
+    /// operator's own `--settings`, it gives no sign; the banner is all.
+    fn launch_confirmed(&self, target: &Target<'_>) -> Option<bool> {
+        claude_pids(target.pane_pid)
+            .any(|pid| process_argv(pid).is_some_and(|argv| argv.contains(" agent-hook ")))
+            .then_some(false)
+    }
     /// `--session-id` names the conversation a launch opens, and Claude Code
     /// refuses one it already has, so a new id is a new conversation. Auto
     /// memory would hand it what an earlier one saved, so an attempt runs
@@ -490,9 +501,14 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     );
     let guard = format!("{exe} claude-hook workflow-guard");
     let handler = serde_json::json!([{"hooks":[{"type":"command","command":hook,"timeout":5}]}]);
+    // The events that say only whether a dialog waits on the user: see
+    // `tmux::prompt`. SessionStart, UserPromptSubmit and Stop say it too.
+    let signal = serde_json::json!({"hooks":[{"type":"command","command":format!("{hook} --prompt-only"),"timeout":5}]});
     let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
-        "PreToolUse":[{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}]
+        "PreToolUse":[signal,{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}],
+        "Notification":[signal],"PostToolUse":[signal],"PostToolUseFailure":[signal],
+        "SubagentStop":[signal],"SessionEnd":[signal]
     }});
     format!(
         "{command} --settings {}",
@@ -586,6 +602,11 @@ pub(crate) fn resolve_peer(pane_pid: u32) -> Option<Peer> {
     std::iter::once(pane_pid)
         .chain(child_pids(pane_pid))
         .find_map(|pid| claude_peer(&sessions, pid).filter(|_| accepts_peer_messages(pid)))
+}
+
+/// The processes a pane's Claude Code may be: the pane's own, or a child.
+fn claude_pids(pane_pid: u32) -> impl Iterator<Item = u32> {
+    std::iter::once(pane_pid).chain(child_pids(pane_pid))
 }
 
 /// The two newline-delimited JSON frames a peer sends: authenticate, then the
@@ -1195,6 +1216,45 @@ mod tests {
             "{task}"
         );
         assert!(task.contains("claude-hook task-complete"), "{task}");
+    }
+
+    /// The events that tell the prompt watch a dialog waits on the user, or
+    /// is over, run OMAR's hook to say only that: PostToolUse answers
+    /// nothing, as the coordination state is no news after every tool.
+    #[test]
+    fn claude_tells_omar_of_its_dialogs_through_its_coordination_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooked = with_coordination_hooks("claude", &test_mcp_context(dir.path()));
+        let words = shlex::split(&hooked).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&words[2]).unwrap();
+        assert_eq!(words[..2], ["claude", "--settings"]);
+        let commands = |event: &str| -> Vec<String> {
+            settings["hooks"][event]
+                .as_array()
+                .unwrap_or_else(|| panic!("no {event} hook: {settings}"))
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap().clone())
+                .map(|hook| hook["command"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for event in [
+            "Notification",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "SubagentStop",
+            "SessionEnd",
+        ] {
+            let signal = &commands(event)[0];
+            assert!(signal.contains(" agent-hook --context-file "), "{signal}");
+            assert!(signal.ends_with(" --prompt-only"), "{signal}");
+        }
+        // No matcher: it must see every tool, and every notification type.
+        assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
+        assert!(commands("PreToolUse")[1].contains("workflow-guard"));
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            assert!(!commands(event)[0].contains("--prompt-only"));
+        }
     }
 
     #[test]

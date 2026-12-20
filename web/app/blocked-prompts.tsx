@@ -20,10 +20,14 @@ const TICK_MS = 15_000;
 export function BlockedPrompts({
   blocked,
   onAttach,
+  onDismiss,
 }: {
   blocked: BlockedAgent[];
   /** Absent on a view-only port, where the terminal takes no keystrokes. */
   onAttach?: (agent: string) => void;
+  /** Tells the runtime, so the notice clears for everyone. Absent on a
+   * view-only port, where a dismissal is this page's alone. */
+  onDismiss?: (agent: string) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [tracked, setTracked] = useState(() => ({
@@ -60,8 +64,10 @@ export function BlockedPrompts({
       if (!next.delete(agent)) next.add(agent);
       return next;
     });
-  const dismiss = (agent: string) =>
+  const dismiss = (agent: string) => {
     setTracked((current) => ({ ...current, dismissed: new Set(current.dismissed).add(agent) }));
+    onDismiss?.(agent);
+  };
 
   const row = ({ agent, prompt }: BlockedAgent) => {
     const name = agent === ASSISTANT ? "The assistant" : agent;

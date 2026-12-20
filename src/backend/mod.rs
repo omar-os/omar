@@ -418,6 +418,14 @@ pub trait Backend: Send + Sync {
         let markers = self.readiness_markers();
         !markers.is_empty() && markers.iter().all(|marker| screen.contains(marker))
     }
+    /// Whether a launched terminal UI has finished starting, by a signal the
+    /// backend gives besides its screen: `None` when it gives none. The
+    /// prompt watch (`tmux::prompt`) reports a launch that has not, after a
+    /// while, as waiting on someone. `Some(false)` also when a hook of OMAR's
+    /// will say so, by clearing the launch (`tmux::prompt::hook_event`).
+    fn launch_confirmed(&self, _target: &Target<'_>) -> Option<bool> {
+        None
+    }
     /// How a caller learns that a launched pane can take work. A launch under
     /// OMAR's protocol runner has no banner: the runner's socket is the proof,
     /// and delivery waits on it. Otherwise the backend's banner, or nothing

@@ -1,38 +1,83 @@
 //! Agents waiting on a terminal prompt OMAR cannot answer.
 //!
-//! A TUI backend can stop on a dialog OMAR does not recognize: a trust,
-//! login, update or onboarding screen at launch, or an approval mid-turn.
-//! Nothing then moves until a person answers it. [`PromptWatch`] notices a
-//! pane that has sat still on such a screen and records it on the session
-//! (`@omar_blocked_prompt`), where every OMAR process can read it; it clears
-//! the record once the pane moves on.
+//! Nothing in a TUI backend moves while it waits on a person: a trust,
+//! login or onboarding dialog at launch, or a permission or question
+//! mid-turn. [`PromptWatch`] learns of it from the backend, never from the
+//! words on its screen, which an idle reply or a busy footer can share with
+//! any dialog. Nor from a status file the backend keeps: one can be stale,
+//! or written by anyone. What OMAR knows lives on the session, in tmux, and
+//! ends with it.
+//!
+//! - At launch: the backend has not confirmed it started a while after the
+//!   launch, on a screen that is still and is no startup dialog OMAR answers
+//!   itself. Whatever that screen asks, a known dialog reworded or one never
+//!   seen, it stops the launch. Claude confirms by running OMAR's own
+//!   SessionStart hook ([`hook_event`]), which it does only once every
+//!   startup dialog is answered; another backend by
+//!   [`Backend::launch_confirmed`], or its banner.
+//! - After it: the backend's own hook says so. Claude runs OMAR's
+//!   Notification hook for a permission prompt (AskUserQuestion included) or
+//!   an MCP elicitation, which marks the session with its screen then
+//!   (`@omar_waiting`). A backend without such a hook, or a Claude launched
+//!   with the operator's own `--settings` (OMAR adds no hooks then), is never
+//!   reported after launch.
+//!
+//! Claude says nothing when a prompt is denied, so a mark clears on whichever
+//! comes first: a later hook of the session (a prompt, a tool call, a stop,
+//! its end); the operator attaching to the session's terminal and detaching
+//! again (`TmuxClient::operator_saw`); Mission Control's dismiss; or the
+//! session ending, as tmux keeps the mark on it.
+//!
+//! A blocked session is recorded on it (`@omar_blocked_prompt`), where every
+//! OMAR process can read it, with the bottom of its screen to show what it
+//! asks; the record is cleared once the backend moves on.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::TmuxClient;
+use crate::backend::{Backend, Target};
 
-/// How long a pane must sit unchanged on a prompt before it counts as one.
-/// Long enough that a dialog OMAR answers itself, or a slow repaint, is
-/// never reported; short enough that an operator learns of it promptly.
+/// How long a launch must look stuck before it counts. Long enough that a
+/// dialog OMAR answers itself, or one answered at once, is never reported;
+/// short enough that an operator learns of it promptly.
 pub const PROMPT_SETTLE: Duration = Duration::from_secs(8);
+
+/// How long a launch may go unconfirmed before its screen is taken to wait
+/// on someone. Longer than a slow start, with its MCP servers.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most lines of the screen kept to show what the prompt asks.
 const EXCERPT_LINES: usize = 14;
 /// Most characters kept, so a wide screen cannot bloat every status reply.
 const EXCERPT_CHARS: usize = 1200;
-/// A dialog is drawn at the bottom of the screen; the transcript above it
-/// is not read for one.
-const DIALOG_LINES: usize = 20;
+
+/// Claude Code's Notification types for a dialog that waits on its user: a
+/// tool's permission, AskUserQuestion included, and an MCP server's
+/// question. Not `idle_prompt`, which an idle composer sends.
+const WAITS_ON_USER: [&str; 2] = ["permission_prompt", "elicitation_dialog"];
+
+/// Claude Code hook events that each mean a dialog is over: the user wrote,
+/// a tool ran or failed after its approval, a turn ended, or the session.
+/// All are on 2.1.274 and 2.1.353.
+const MOVED_ON: [&str; 7] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "SubagentStop",
+    "SessionEnd",
+];
 
 /// What changed for a session at one observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// The pane has sat on a prompt for [`PROMPT_SETTLE`]: its excerpt.
+    /// The session waits on someone: its excerpt.
     Blocked(String),
-    /// Still on a prompt, but it changed, e.g. the selection moved.
+    /// Still waiting, but what it shows changed, e.g. the selection moved.
     Updated(String),
-    /// The pane moved past the prompt.
+    /// The backend moved on, or the operator saw it.
     Cleared,
 }
 
@@ -41,81 +86,6 @@ fn content(line: &str) -> &str {
     line.trim()
         .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
         .trim()
-}
-
-/// The option a selection cursor points at: `❯ Yes`, `› 1. Update now`.
-fn selected_option(line: &str) -> Option<&str> {
-    let rest = content(line)
-        .strip_prefix(['❯', '›', '>', '→', '▸', '▶', '●', '◉'])?
-        .trim_start();
-    (!rest.is_empty()).then_some(rest)
-}
-
-/// The number of a numbered option: `1. Yes`, `2) No`.
-fn option_number(text: &str) -> Option<u32> {
-    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-    let after = text[digits.len()..].chars().next()?;
-    ((after == '.' || after == ')') && text[digits.len() + 1..].starts_with(' '))
-        .then(|| digits.parse().ok())
-        .flatten()
-}
-
-/// A key hint under a dialog: `Enter to confirm · Esc to cancel`.
-fn key_hint(line: &str) -> bool {
-    let line = line.to_lowercase();
-    [
-        "enter to ",
-        "esc to ",
-        "press enter",
-        "to confirm",
-        "to select",
-        "to navigate",
-        "enter continue",
-        "esc skip",
-    ]
-    .iter()
-    .any(|hint| line.contains(hint))
-}
-
-/// A yes/no question awaiting its answer: `Continue? (y/n)`.
-fn yes_no(line: &str) -> bool {
-    let line = content(line).to_lowercase();
-    ["(y/n)", "[y/n]", "(yes/no)", "[yes/no]"]
-        .iter()
-        .any(|ask| line.ends_with(ask) || line.ends_with(&format!("{ask}:")))
-}
-
-/// Whether the bottom of a screen is an interactive dialog: a numbered
-/// choice with its cursor, a cursor over options with a key hint, or a yes/no
-/// question. Backend-agnostic: it reads only the conventions TUIs share, so
-/// it needs no knowledge of the particular dialog. A composer alone (`❯ `,
-/// even with a draft in it) is not a dialog.
-pub fn looks_like_dialog(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().filter(|l| !content(l).is_empty()).collect();
-    let lines = &lines[lines.len().saturating_sub(DIALOG_LINES)..];
-    if lines.last().is_some_and(|line| yes_no(line)) {
-        return true;
-    }
-    let hinted = lines.iter().any(|line| key_hint(line));
-    lines.iter().enumerate().any(|(index, line)| {
-        let Some(selected) = selected_option(line) else {
-            return false;
-        };
-        let neighbours = [index.checked_sub(1), Some(index + 1)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| lines.get(i))
-            .map(|l| content(l));
-        if let Some(number) = option_number(selected) {
-            // `❯ 1. Yes` next to `2. No`: a numbered choice needs no hint.
-            return neighbours
-                .filter_map(option_number)
-                .any(|n| n == number + 1 || n + 1 == number);
-        }
-        // `❯ No, exit` over `  Yes, I trust this folder`: a plain list needs
-        // its hint, or a composer over a status line would pass.
-        hinted && neighbours.count() > 0
-    })
 }
 
 /// The bottom of the screen, where the prompt is: its lines with words in
@@ -139,92 +109,155 @@ pub fn excerpt(screen: &str) -> String {
     format!("…{}", &text[cut..])
 }
 
-/// Whether a still screen is a prompt only a person can answer. While a
-/// launch is unfinished, any screen that is neither a startup dialog OMAR
-/// answers nor the ready backend is one, and so is any other dialog: a
-/// first-run screen can carry the backend's banner. After it, only a dialog is.
-pub fn is_prompt(
-    backend: Option<&dyn crate::backend::Backend>,
-    screen: &str,
-    startup_pending: bool,
-    pane_pid: u32,
-) -> bool {
-    match backend {
-        Some(backend) if startup_pending => {
-            backend.startup_gate(screen).is_none()
-                && (looks_like_dialog(screen) || !backend.startup_finished(screen, pane_pid))
+/// What one of OMAR's Claude Code hooks (`omar agent-hook`, run by Claude
+/// for its session) tells the watch: a dialog waits on the user, it is over,
+/// or the launch is through. Recorded on the session, never in a file.
+pub fn hook_event(client: &TmuxClient, session: &str, input: &serde_json::Value) {
+    let event = input["hook_event_name"].as_str().unwrap_or("");
+    let _ = match event {
+        "Notification"
+            if WAITS_ON_USER.contains(&input["notification_type"].as_str().unwrap_or("")) =>
+        {
+            // Claude has drawn its dialog by now: it tells some seconds on.
+            let Ok(screen) = client.capture_viewport(session) else {
+                return;
+            };
+            let shown = excerpt(&screen);
+            let shown = if shown.is_empty() {
+                "(a dialog)"
+            } else {
+                &shown
+            };
+            client.set_waiting_mark(session, Some(shown))
         }
-        _ => looks_like_dialog(screen),
-    }
+        // Claude runs hooks only past its startup dialogs.
+        "SessionStart" => client.confirm_launch(session),
+        _ if MOVED_ON.contains(&event) => client.set_waiting_mark(session, None),
+        _ => return,
+    };
+}
+
+/// Whether a launch waits on someone: `age` since it began, its backend not
+/// having confirmed it started.
+fn launch_waits(backend: &dyn Backend, screen: &str, age: Duration, timeout: Duration) -> bool {
+    // A dialog OMAR answers itself is no one else's to answer.
+    age >= timeout && backend.startup_gate(screen).is_none()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 struct Seen {
-    /// The bottom of the screen, as `excerpt` cuts it.
+    /// What the session shows: the bottom of its screen, as `excerpt` cuts
+    /// it, or the mark its backend left.
     shown: String,
-    since: Instant,
+    /// Since when `shown` has not changed.
+    still_since: Instant,
+    /// Since when the launch has looked stuck, while it does.
+    waiting_since: Option<Instant>,
     blocked: bool,
 }
 
-/// Watches panes for a prompt nobody is answering.
+impl Seen {
+    fn new(shown: String, now: Instant) -> Self {
+        Self {
+            shown,
+            still_since: now,
+            waiting_since: None,
+            blocked: false,
+        }
+    }
+}
+
+/// Watches backend sessions for a prompt nobody is answering.
 pub struct PromptWatch {
     settle: Duration,
+    launch_timeout: Duration,
     seen: HashMap<String, Seen>,
+    /// The backend's launch signal, apart so a test can stand in for one.
+    pub(crate) launch_confirmed: fn(&dyn Backend, &Target<'_>) -> Option<bool>,
 }
 
 impl Default for PromptWatch {
     fn default() -> Self {
-        Self::new(PROMPT_SETTLE)
+        Self::new(PROMPT_SETTLE, LAUNCH_TIMEOUT)
     }
 }
 
 impl PromptWatch {
-    pub fn new(settle: Duration) -> Self {
+    pub fn new(settle: Duration, launch_timeout: Duration) -> Self {
         Self {
             settle,
+            launch_timeout,
             seen: HashMap::new(),
+            launch_confirmed: |backend, target| backend.launch_confirmed(target),
         }
     }
 
-    /// One look at a session's screen. `prompt` says whether the screen is a
-    /// prompt; it only counts once the bottom of the screen, where a dialog
-    /// and any progress line are, has not changed for the settle time, so a
-    /// dialog under an animated banner still settles. A blocked session
-    /// clears when that changes to anything that is not a prompt.
+    /// One look at a launching session. `waiting` says whether it looks
+    /// stuck; it counts once it has for the settle time and the bottom of
+    /// the screen, where a dialog and any progress line are, has not changed
+    /// for as long. A blocked session clears once it no longer looks stuck.
     pub fn observe(
         &mut self,
         session: &str,
         screen: &str,
-        prompt: bool,
+        waiting: bool,
         now: Instant,
     ) -> Option<Change> {
         let shown = excerpt(screen);
-        let seen = self.seen.entry(session.to_owned()).or_insert_with(|| Seen {
-            shown: shown.clone(),
-            since: now,
-            blocked: false,
-        });
-        if seen.shown != shown {
+        let seen = self
+            .seen
+            .entry(session.to_owned())
+            .or_insert_with(|| Seen::new(shown.clone(), now));
+        let moved = seen.shown != shown;
+        if moved {
             seen.shown = shown.clone();
-            seen.since = now;
-            if seen.blocked {
-                if prompt {
-                    return Some(Change::Updated(shown));
-                }
-                seen.blocked = false;
-                return Some(Change::Cleared);
-            }
-            return None;
+            seen.still_since = now;
         }
-        if !seen.blocked && prompt && now.saturating_duration_since(seen.since) >= self.settle {
+        if !waiting {
+            seen.waiting_since = None;
+            return std::mem::take(&mut seen.blocked).then_some(Change::Cleared);
+        }
+        let since = *seen.waiting_since.get_or_insert(now);
+        if seen.blocked {
+            return moved.then_some(Change::Updated(shown));
+        }
+        let settled = |t: Instant| now.saturating_duration_since(t) >= self.settle;
+        if settled(since) && settled(seen.still_since) {
             seen.blocked = true;
             return Some(Change::Blocked(shown));
         }
-        if seen.blocked && !prompt {
-            // Same screen, but no longer a prompt: the launch finished.
-            seen.blocked = false;
-            return Some(Change::Cleared);
-        }
         None
+    }
+
+    /// One look at a started session: `mark`, what its backend's hook said
+    /// it waits on its user at. Claude tells some seconds after its dialog
+    /// shows, so a mark counts at once.
+    pub fn observe_mark(
+        &mut self,
+        session: &str,
+        mark: Option<&str>,
+        now: Instant,
+    ) -> Option<Change> {
+        let seen = self
+            .seen
+            .entry(session.to_owned())
+            .or_insert_with(|| Seen::new(String::new(), now));
+        seen.waiting_since = None;
+        let Some(mark) = mark else {
+            return std::mem::take(&mut seen.blocked).then_some(Change::Cleared);
+        };
+        let moved = seen.shown != mark;
+        seen.shown = mark.to_owned();
+        if !std::mem::replace(&mut seen.blocked, true) {
+            return Some(Change::Blocked(mark.to_owned()));
+        }
+        moved.then(|| Change::Updated(mark.to_owned()))
     }
 
     /// Look at every backend session whose name starts with `prefix`,
@@ -244,35 +277,53 @@ impl PromptWatch {
         for session in sessions.iter().filter(|s| s.name.starts_with(prefix)) {
             // Only a backend's own terminal can hold its prompt; a plain
             // shell or a test double is not watched.
-            let Some(backend) = client.session_backend(&session.name) else {
+            let Some(backend) = client
+                .session_backend(&session.name)
+                .and_then(|name| crate::backend::by_name(&name))
+            else {
                 continue;
             };
             let Ok(screen) = client.capture_viewport(&session.name) else {
                 continue;
             };
             live.insert(session.name.clone());
-            let backend = crate::backend::by_name(&backend);
-            let prompt = is_prompt(
-                backend,
-                &screen,
-                client.startup_pending(&session.name),
-                session.pane_pid,
-            );
+            let launching = client.launch_since(&session.name).filter(|_| {
+                let stamp = client.session_delivery(&session.name);
+                let target = Target {
+                    name: &session.name,
+                    pane_pid: session.pane_pid,
+                    stamp: stamp.as_deref(),
+                };
+                // The banner only for a backend with nothing better.
+                let started = (self.launch_confirmed)(backend, &target)
+                    .unwrap_or_else(|| backend.startup_finished(&screen, session.pane_pid));
+                if started {
+                    let _ = client.confirm_launch(&session.name);
+                }
+                !started
+            });
             // A record left by an earlier process: this one clears it, and
             // does not report it again.
-            if !self.seen.contains_key(&session.name)
-                && client.blocked_on_prompt(&session.name).is_some()
-            {
-                self.seen.insert(
-                    session.name.clone(),
-                    Seen {
-                        shown: excerpt(&screen),
-                        since: now,
-                        blocked: true,
-                    },
-                );
+            if !self.seen.contains_key(&session.name) {
+                if let Some(recorded) = client.blocked_on_prompt(&session.name) {
+                    let mut seen = Seen::new(recorded, now);
+                    seen.waiting_since = Some(now);
+                    seen.blocked = true;
+                    self.seen.insert(session.name.clone(), seen);
+                }
             }
-            let Some(change) = self.observe(&session.name, &screen, prompt, now) else {
+            let change = match launching {
+                Some(since) => {
+                    let age = Duration::from_secs(unix_now().saturating_sub(since));
+                    let waits = launch_waits(backend, &screen, age, self.launch_timeout);
+                    self.observe(&session.name, &screen, waits, now)
+                }
+                None => {
+                    let mark = client.waiting_mark(&session.name);
+                    self.observe_mark(&session.name, mark.as_deref(), now)
+                }
+            };
+            let Some(change) = change else {
                 continue;
             };
             let recorded = client.blocked_on_prompt(&session.name);
@@ -369,11 +420,6 @@ Welcome to Claude Code v2.1.353
  ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
 ";
 
-    const SHELL_QUESTION: &str = "\
-Installing update 2.0.1
-Restart now to finish? (y/n)
-";
-
     /// The ready composer, with a draft and a numbered list in the reply.
     const CLAUDE_IDLE: &str = "\
 ⏺ Here is the plan:
@@ -422,32 +468,228 @@ Restart now to finish? (y/n)
   ⏵⏵ bypass permissions on (shift+tab to cycle)
 ";
 
+    /// Claude Code 2.1.353, idle after a reply that quotes a key hint, with
+    /// a suggestion ghosted in its composer: reported as a prompt in the
+    /// field. A 148-column pane, the reply wrapped where Claude wrapped it.
+    const CLAUDE_IDLE_HINT_IN_REPLY: &str = "\
+● I've started three workers in parallel, one for each of your requests. #603 (the OpenCode driver) has merged since my last update. No PRs or
+  results yet.
+
+  1. claude-min-314 raises Claude's minimum supported version to 2.1.314 (option a).
+    - It opens a small PR to main that raises the minimum and moves CI's oldest Claude test from 2.1.274 to 2.1.314. Users on older Claude will get
+      OMAR's \"older than supported\" error instead of a silent hang.
+    - It spends up to 30 minutes looking for why 2.1.312 and older hang, and writes up what it finds. It won't try to make old versions work.
+    - The evidence will be a real run that fails on 2.1.312 and passes on 2.1.314.
+    - It then updates #584 to match: the version log records 2.1.314 as compatible and 2.1.274 and 2.1.310 as incompatible. That should clear
+      #584's one red check.
+  2. esc-interrupt reworks #597 to behave like Claude.
+    - The Stop waiting and Inspect terminal buttons go away; the message box already has its own terminal button.
+    - Pressing Esc while the assistant is thinking stops the wait and interrupts the assistant's turn, so it doesn't keep working and reply later.
+      The thinking line becomes a red \"Interrupted\" that stays in the conversation.
+    - Each backend uses its own interrupt: Escape for Claude, Codex's built-in interrupt for Codex. Where a backend has no safe interrupt, Esc only
+      stops the wait, and the PR will say which backends that applies to.
+    - Esc does nothing while you're typing with an input method like pinyin, while a quote popover is open (Esc closes it), or when nothing is
+      waiting.
+    - The signed-out detection and #590's \"Attach to answer\" stay as they are.
+    - Touch devices get some way to interrupt without a keyboard, such as a clickable \"Esc to interrupt\" hint on the indicator.
+  3. resolve-conflicts-3 fixes conflicts on your open PRs.
+    - #599 (Pi driver) and #600 (Codex driver) now conflict with #603. Both will reuse #603's shared code instead of duplicating it.
+    - #595 (the \"OMAR agent\" rename) conflicts again. The rename will also cover any new \"EA\" wording.
+    - #588 and #584 are mergeable right now, and the worker will check them again at the end.
+
+  I'll report each one with its PR links and CI results as it finishes.
+
+✻ Sautéed for 1m 21s · done 5:40 AM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ turn on require branches up to date before merging
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+
+    /// Idle Claude after a short reply: a `●` bullet over a numbered list,
+    /// key hints mid-text, and a question ending in `(y/n)` right above the
+    /// composer.
+    const CLAUDE_IDLE_SHORT_REPLY: &str = "\
+● 1. Press Enter to confirm the merge.
+  2. Esc to cancel it.
+  › Selected: the first one
+  Shall I go ahead? (y/n)
+
+────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+
+    /// Idle Codex: an earlier message, then a reply quoting key hints and a
+    /// `(y/n)` and ending on one, with a draft in the composer.
+    const CODEX_IDLE_HINT_IN_REPLY: &str = "\
+› 1. fix the login
+  2. then run the tests
+
+• The installer asks \"Continue? (y/n)\" mid-run; I answered it.
+  > Note: the old dialog said Enter to confirm · Esc to cancel.
+  1. Fixed the login
+  2. Ran the tests
+  Press enter to confirm the deploy when ready (y/n)
+
+› press enter to deploy
+
+  ⏎ send   ⌃J newline   ⌃T transcript   ⌃C quit
+";
+
+    /// Claude Code busy on a long turn: its own footer offers "esc to
+    /// interrupt", and a running tool its background hint. Reported as a
+    /// prompt in the field.
+    const CLAUDE_BUSY: &str = "\
+● Bash(cargo test --workspace)
+  ⎿  Running… (ctrl+b twice to run in background)
+
+✻ Skedaddling… (9m 22s · ↓ 12.3k tokens)
+  ⎿  Tip: Press Esc twice to rewind the conversation
+
+────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #597 · esc to interrupt
+";
+
+    /// Busy Claude holding a queued message, shown as a `❯` block over the
+    /// spinner. Reported as a prompt in the field.
+    const CLAUDE_BUSY_QUEUED: &str = "\
+● Reading src/tmux/prompt.rs
+
+❯ FYI: the operator says the dialog detector flags idle panes; press Enter
+  to confirm nothing, just keep going and
+  check the footer too.
+
+✽ Imagining… (13m 23s · ↑ 4.1k tokens)
+
+────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt
+";
+
+    /// Claude Code asking for a tool's permission mid-turn, in the
+    /// composer's place.
+    const CLAUDE_PERMISSION: &str = "\
+● Bash(rm -rf target)
+────────────────────────────────────────────────────────────────────
+ Bash command
+
+   rm -rf target
+   Remove build output
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for rm commands in /tmp/w
+   3. No, and tell Claude what to do differently (esc)
+
+ Esc to cancel · Tab to amend
+";
+
+    /// Every screen above, dialog or not.
+    const SCREENS: [&str; 16] = [
+        CLAUDE_EXTERNAL_IMPORTS,
+        CLAUDE_LOGIN,
+        CODEX_APPROVAL,
+        ONBOARDING_THEME,
+        CLAUDE_IDLE,
+        CODEX_IDLE,
+        CLAUDE_TRUST_2_1_353,
+        CLAUDE_READY_2_1_353,
+        CLAUDE_IDLE_HINT_IN_REPLY,
+        CLAUDE_IDLE_SHORT_REPLY,
+        CODEX_IDLE_HINT_IN_REPLY,
+        CLAUDE_BUSY,
+        CLAUDE_BUSY_QUEUED,
+        CLAUDE_PERMISSION,
+        "",
+        "❯ \n",
+    ];
+
+    fn claude() -> &'static dyn Backend {
+        crate::backend::of(crate::backend::Kind::Claude)
+    }
+
+    /// Reported as prompts in the field (#604) when the screen was read for
+    /// a dialog. Started, a backend waits on nobody until its hook says so,
+    /// whatever its screen shows; and once it does, whatever it shows.
     #[test]
-    fn unknown_dialogs_are_recognized_as_dialogs() {
-        for screen in [
-            CLAUDE_EXTERNAL_IMPORTS,
-            CLAUDE_LOGIN,
-            CODEX_APPROVAL,
-            ONBOARDING_THEME,
-            SHELL_QUESTION,
-            CLAUDE_TRUST_2_1_353,
-        ] {
-            assert!(looks_like_dialog(screen), "missed:\n{screen}");
+    fn a_started_backend_waits_only_when_its_hook_says_so() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8), LAUNCH_TIMEOUT);
+        let start = Instant::now();
+        for (index, _screen) in SCREENS.iter().enumerate() {
+            for second in [0, 10, 60, 600] {
+                let at = start + Duration::from_secs(second);
+                assert_eq!(watch.observe_mark(&index.to_string(), None, at), None);
+            }
+        }
+        for screen in SCREENS {
+            let mark = excerpt(screen);
+            assert_eq!(
+                watch.observe_mark(screen, Some(&mark), start),
+                Some(Change::Blocked(mark))
+            );
         }
     }
 
     #[test]
-    fn a_ready_composer_is_not_a_dialog() {
+    fn a_mark_blocks_at_once_and_clears_when_it_goes() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8), LAUNCH_TIMEOUT);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mark = excerpt(CLAUDE_PERMISSION);
+        // Claude told some seconds after its dialog showed: no settle.
+        assert_eq!(
+            watch.observe_mark("a", Some(&mark), at(0)),
+            Some(Change::Blocked(mark.clone()))
+        );
+        // Reported once, however long it stays.
+        assert_eq!(watch.observe_mark("a", Some(&mark), at(600)), None);
+        // Asked again with another dialog before the first cleared.
+        let asked = excerpt(CLAUDE_EXTERNAL_IMPORTS);
+        assert_eq!(
+            watch.observe_mark("a", Some(&asked), at(601)),
+            Some(Change::Updated(asked.clone()))
+        );
+        assert_eq!(
+            watch.observe_mark("a", None, at(602)),
+            Some(Change::Cleared)
+        );
+        assert_eq!(watch.observe_mark("a", None, at(603)), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_launch_waits_on_someone_after_the_timeout() {
+        let claude = claude();
+        let codex = crate::backend::of(crate::backend::Kind::Codex);
+        let at = Duration::from_secs;
+        let waits = |backend, screen, age| launch_waits(backend, screen, age, LAUNCH_TIMEOUT);
+        // A dialog OMAR has no gate for, or any other screen: a slow start
+        // first, then stuck. Nothing about it is recognized.
         for screen in [
-            CLAUDE_IDLE,
-            CLAUDE_READY_2_1_353,
-            CODEX_IDLE,
-            "",
-            "$ ",
-            "❯ \n",
+            CLAUDE_EXTERNAL_IMPORTS,
+            CLAUDE_LOGIN,
+            "Press any key to begin",
         ] {
-            assert!(!looks_like_dialog(screen), "false alarm:\n{screen}");
+            assert!(!waits(claude, screen, at(29)), "{screen}");
+            assert!(waits(claude, screen, at(30)), "{screen}");
         }
+        // First run: Claude's banner, yet Claude has not started.
+        assert!(waits(claude, ONBOARDING_THEME, at(30)));
+        // A gate OMAR answers itself, however long it shows.
+        assert!(!waits(claude, CLAUDE_TRUST_2_1_353, at(300)));
+        assert!(!waits(
+            claude,
+            "Claude Code running in Bypass Permissions mode\n❯",
+            at(300)
+        ));
+        let update = "Update available! 1.0 -> 2.0\n› 1. Update now\n  2. Skip\n  3. Skip until next version\nPress enter to continue";
+        assert!(codex.startup_gate(update).is_some());
+        assert!(!waits(codex, update, at(300)));
     }
 
     #[test]
@@ -473,60 +715,42 @@ Restart now to finish? (y/n)
     }
 
     #[test]
-    fn a_launch_blocks_on_any_screen_it_cannot_place() {
-        let claude = crate::backend::of(crate::backend::Kind::Claude);
-        // Unknown to OMAR, and not a dialog shape either.
-        assert!(is_prompt(Some(claude), "Press any key to begin", true, 0));
-        // A gate OMAR answers itself.
-        let trust = "Accessing workspace:\n/tmp/w\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel";
-        assert!(!is_prompt(Some(claude), trust, true, 0));
-        assert!(!is_prompt(Some(claude), "Claude Code\n❯ ", true, 0));
-        // The 2.1.353 trust dialog is answered at launch; left on screen
-        // afterwards, nobody answers it.
-        assert!(!is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, true, 0));
-        assert!(is_prompt(Some(claude), CLAUDE_TRUST_2_1_353, false, 0));
-        assert!(!is_prompt(Some(claude), CLAUDE_READY_2_1_353, true, 0));
-        // First run: it shows Claude's banner, yet is no ready composer.
-        assert!(claude.startup_finished(ONBOARDING_THEME, 0));
-        assert!(is_prompt(Some(claude), ONBOARDING_THEME, true, 0));
-        // After launch only a dialog counts.
-        assert!(!is_prompt(Some(claude), "Press any key to begin", false, 0));
-        assert!(is_prompt(Some(claude), CLAUDE_EXTERNAL_IMPORTS, false, 0));
-    }
-
-    #[test]
-    fn a_prompt_blocks_once_settled_and_clears_when_the_pane_moves_on() {
-        let mut watch = PromptWatch::new(Duration::from_secs(8));
+    fn a_stuck_launch_blocks_once_settled_and_clears_when_it_moves_on() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8), LAUNCH_TIMEOUT);
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        assert_eq!(watch.observe("a", CLAUDE_LOGIN, true, at(0)), None);
-        assert_eq!(watch.observe("a", CLAUDE_LOGIN, true, at(7)), None);
+        let dialog = CLAUDE_EXTERNAL_IMPORTS;
+        assert_eq!(watch.observe("a", dialog, true, at(0)), None);
+        assert_eq!(watch.observe("a", dialog, true, at(7)), None);
         assert_eq!(
-            watch.observe("a", CLAUDE_LOGIN, true, at(8)),
-            Some(Change::Blocked(excerpt(CLAUDE_LOGIN)))
+            watch.observe("a", dialog, true, at(8)),
+            Some(Change::Blocked(excerpt(dialog)))
         );
         // Reported once.
-        assert_eq!(watch.observe("a", CLAUDE_LOGIN, true, at(30)), None);
+        assert_eq!(watch.observe("a", dialog, true, at(30)), None);
         // The operator moves the cursor: still waiting, nothing new to say.
-        let moved = CLAUDE_LOGIN
-            .replace(" ❯ 1.", "   1.")
-            .replace("   2.", " ❯ 2.");
+        let moved = dialog.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
         assert_eq!(
             watch.observe("a", &moved, true, at(31)),
             Some(Change::Updated(excerpt(&moved)))
         );
+        // Answered: the backend confirms its launch.
         assert_eq!(
             watch.observe("a", CLAUDE_IDLE, false, at(32)),
             Some(Change::Cleared)
         );
         assert_eq!(watch.observe("a", CLAUDE_IDLE, false, at(60)), None);
+        // A wait answered before it settles is never reported.
+        assert_eq!(watch.observe("b", dialog, true, at(0)), None);
+        assert_eq!(watch.observe("b", CLAUDE_IDLE, false, at(5)), None);
+        assert_eq!(watch.observe("b", dialog, true, at(6)), None);
+        assert_eq!(watch.observe("b", dialog, true, at(13)), None);
     }
 
     #[test]
-    fn a_dialog_under_an_animated_banner_still_blocks() {
-        let mut watch = PromptWatch::new(Duration::from_secs(8));
+    fn a_stuck_launch_under_an_animated_banner_still_blocks() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8), LAUNCH_TIMEOUT);
         let start = Instant::now();
-        let claude = crate::backend::of(crate::backend::Kind::Claude);
         let mut blocked = None;
         for second in 0..10 {
             // Art twinkles well above the bottom of the screen.
@@ -536,7 +760,6 @@ Restart now to finish? (y/n)
                 " *  ░░"
             };
             let screen = format!("{stars}\n{}{ONBOARDING_THEME}", "\n".repeat(20));
-            assert!(is_prompt(Some(claude), &screen, true, 0));
             let at = start + Duration::from_secs(second);
             blocked = blocked.or(watch.observe("first-run", &screen, true, at));
         }
@@ -548,16 +771,15 @@ Restart now to finish? (y/n)
     }
 
     #[test]
-    fn a_working_pane_never_blocks() {
-        let mut watch = PromptWatch::new(Duration::from_secs(8));
+    fn a_launch_still_moving_never_blocks() {
+        let mut watch = PromptWatch::new(Duration::from_secs(8), LAUNCH_TIMEOUT);
         let start = Instant::now();
         for second in 0..60 {
-            // A dialog that keeps repainting, e.g. a spinner beside it, is
-            // still moving, and a still pane that is no prompt is just idle.
-            let screen = format!("{CODEX_APPROVAL}\n⠋ {second}");
+            // A launch that keeps repainting its bottom line is busy, not
+            // waiting.
+            let screen = format!("Loading MCP servers\n⠋ {second}");
             let at = start + Duration::from_secs(second);
             assert_eq!(watch.observe("busy", &screen, true, at), None);
-            assert_eq!(watch.observe("idle", CODEX_IDLE, false, at), None);
         }
     }
 }

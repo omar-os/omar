@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import select
+import subprocess
 import sys
 import time
 import tty
@@ -32,6 +33,10 @@ if backend == 'claude-unknown':
     while not data.endswith(b'\r'):
         data += os.read(sys.stdin.fileno(), 1024)
     log.write_bytes(data)
+    # Through its launch, as Claude Code says by running OMAR's
+    # SessionStart hook, which clears the launch.
+    subprocess.run(['tmux', 'set-option', '-u', '-t', os.environ['TMUX_PANE'],
+                    '@omar_launch_since'], check=True)
     sys.stdout.write('\x1b[2J\x1b[HClaude Code\r\n\u276f ')
     sys.stdout.flush()
     while True:

@@ -56,6 +56,7 @@ import type { BlockedAgent, TimelineStep } from "./lib/runtime-client";
 import {
   answerPanel,
   ASSISTANT,
+  dismissBlocked,
   fetchBlockedAgents,
   sessionAgentName,
   attachmentUrl,
@@ -2029,7 +2030,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
-          <BlockedPrompts blocked={blocked} onAttach={readOnly ? undefined : setTerminalAgent} />
+          <BlockedPrompts
+            blocked={blocked}
+            onAttach={readOnly ? undefined : setTerminalAgent}
+            onDismiss={readOnly ? undefined : (agent) => void dismissBlocked(serveUrl, agent).catch(() => {})}
+          />
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
           {error ? (

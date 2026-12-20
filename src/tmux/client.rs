@@ -59,6 +59,16 @@ const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
 /// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
 const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
+/// When a launch began, in Unix seconds, until its backend confirms it has
+/// started; see `tmux::prompt`. Apart from `SESSION_STARTUP_VAR`, which a
+/// banner on screen clears.
+const LAUNCH_SINCE_VAR: &str = "@omar_launch_since";
+/// What a started backend's own hook said it waits on its user for: the
+/// screen when it said so. See `tmux::prompt`.
+const WAITING_VAR: &str = "@omar_waiting";
+/// Set while an operator's terminal, one that can type, is attached; its
+/// detach means the operator has seen the session.
+const ATTACHED_VAR: &str = "@omar_attached";
 /// How long a startup navigation key may go unanswered before it is resent.
 const STARTUP_KEY_RETRY: Duration = Duration::from_secs(1);
 /// How long `wait_backend_ready` watches a backend with no socket to wait
@@ -119,6 +129,22 @@ fn tmux_command_for_server(server: Option<&str>) -> Command {
         }
     }
     cmd
+}
+
+/// The tmux hooks, on attach and on detach, that clear what a backend's
+/// session waits on once an operator has attached to it and detached again:
+/// by `tmux attach` or in Mission Control's terminal alike, as both attach a
+/// tmux client. A read-only viewer is no operator. A detached client's
+/// formats are gone in the detach hook, so its attach records that it could
+/// type.
+fn seen_hooks() -> [String; 2] {
+    [
+        format!("if-shell -F '#{{client_readonly}}' '' 'set-option {ATTACHED_VAR} 1'"),
+        format!(
+            "if-shell -F '#{{{ATTACHED_VAR}}}' 'set-option -u {ATTACHED_VAR} ; \
+             set-option -u {WAITING_VAR} ; set-option -u {LAUNCH_SINCE_VAR}'"
+        ),
+    ]
 }
 
 fn exact_session_target(target: &str) -> String {
@@ -636,9 +662,60 @@ impl TmuxClient {
         .map(drop)
     }
 
-    /// Whether the session's launch has not yet reached its ready screen.
-    pub(crate) fn startup_pending(&self, session: &str) -> bool {
-        self.startup_state(session, SESSION_STARTUP_VAR).as_deref() == Some("1")
+    /// When the session's launch began, while its backend has yet to
+    /// confirm it started.
+    pub(crate) fn launch_since(&self, session: &str) -> Option<u64> {
+        self.startup_state(session, LAUNCH_SINCE_VAR)?.parse().ok()
+    }
+
+    pub(crate) fn confirm_launch(&self, session: &str) -> Result<()> {
+        let target = exact_session_target(session);
+        self.run(&[
+            "set-option",
+            "-u",
+            "-t",
+            target.trim_start_matches('='),
+            LAUNCH_SINCE_VAR,
+        ])
+        .map(drop)
+    }
+
+    /// The screen a started backend's hook said it waits on its user at;
+    /// `None` while it waits on nobody.
+    pub(crate) fn waiting_mark(&self, session: &str) -> Option<String> {
+        self.startup_state(session, WAITING_VAR)
+    }
+
+    pub(crate) fn set_waiting_mark(&self, session: &str, excerpt: Option<&str>) -> Result<()> {
+        let target = exact_session_target(session);
+        let target = target.trim_start_matches('=');
+        match excerpt {
+            Some(excerpt) => self.run(&["set-option", "-t", target, WAITING_VAR, excerpt]),
+            None => self.run(&["set-option", "-u", "-t", target, WAITING_VAR]),
+        }
+        .map(drop)
+    }
+
+    /// The operator has seen what the session waits on: it waits on nobody
+    /// OMAR should tell of, until its backend says so again. What detaching
+    /// from it does (see `seen_hooks`), and the dismiss in Mission Control.
+    pub(crate) fn operator_saw(&self, session: &str) -> Result<()> {
+        let target = exact_session_target(session);
+        let target = target.trim_start_matches('=');
+        self.run(&[
+            "set-option",
+            "-u",
+            "-t",
+            target,
+            WAITING_VAR,
+            ";",
+            "set-option",
+            "-u",
+            "-t",
+            target,
+            LAUNCH_SINCE_VAR,
+        ])
+        .map(drop)
     }
 
     /// What the pane shows now, without scrollback or escapes.
@@ -1039,6 +1116,22 @@ impl TmuxClient {
         // for any npm-installed backend, and banner text scrolls away.
         if let Some(backend) = backend {
             let _ = self.set_session_backend(name, backend.kind().name());
+            let target = exact_session_target(name);
+            let target = target.trim_start_matches('=');
+            let [attached, detached] = seen_hooks();
+            let _ = self.run(&[
+                "set-hook",
+                "-t",
+                target,
+                "client-attached",
+                &attached,
+                ";",
+                "set-hook",
+                "-t",
+                target,
+                "client-detached",
+                &detached,
+            ]);
         }
         if let Some(stamp) = &setup.stamp {
             let _ = self.set_session_delivery(name, stamp);
@@ -1056,6 +1149,18 @@ impl TmuxClient {
                     exact_session_target(name).trim_start_matches('='),
                     SESSION_STARTUP_VAR,
                     "1",
+                ])?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .to_string();
+                self.run(&[
+                    "set-option",
+                    "-t",
+                    exact_session_target(name).trim_start_matches('='),
+                    LAUNCH_SINCE_VAR,
+                    &now,
                 ])?;
             }
         }
@@ -1337,6 +1442,7 @@ impl TmuxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// A grant reaches the pane's environment through tmux's stdin, intact
     /// whatever it holds, and a removed variable is gone from it.
@@ -1632,6 +1738,16 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         client
     }
 
+    /// A watch for a backend launched with OMAR's hooks, as Claude is: only
+    /// its SessionStart hook confirms its launch, which the fake does as the
+    /// hook would, by clearing `@omar_launch_since`. Its launches time out at
+    /// once.
+    fn hooked_watch(settle: Duration) -> super::super::prompt::PromptWatch {
+        let mut watch = super::super::prompt::PromptWatch::new(settle, Duration::ZERO);
+        watch.launch_confirmed = |_, _| Some(false);
+        watch
+    }
+
     /// Scans with every watch until each has reported a change of the wanted
     /// kind, or panics after ten seconds. Returns every change reported
     /// meanwhile, with whether that watch changed the session's record.
@@ -1662,7 +1778,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
 
     #[test]
     fn an_unknown_startup_dialog_blocks_the_agent_until_answered() {
-        use super::super::prompt::{Change, PromptWatch};
+        use super::super::prompt::Change;
         if !tmux_available() {
             eprintln!("Skipping test: tmux not available");
             return;
@@ -1674,8 +1790,8 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         // Two processes watch the same pane, as the runtime and an MCP
         // server's fallback loop do: both see it, one changes the record.
         let mut watches = [
-            PromptWatch::new(Duration::from_millis(600)),
-            PromptWatch::new(Duration::from_millis(700)),
+            hooked_watch(Duration::from_millis(600)),
+            hooked_watch(Duration::from_millis(700)),
         ];
         let changes = scan_until(&mut watches, &client, &session, |c| {
             matches!(c, Change::Blocked(_))
@@ -1714,7 +1830,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         assert!(error.contains("waiting on a prompt"), "{error}");
         assert!(error.ends_with(excerpt.as_str()), "{error}");
         // A watch started after it was recorded adopts it without a word.
-        let mut late = PromptWatch::new(Duration::from_millis(600));
+        let mut late = hooked_watch(Duration::from_millis(600));
         for _ in 0..10 {
             assert!(late.scan(&client, &session).is_empty());
             thread::sleep(Duration::from_millis(100));
@@ -1741,6 +1857,241 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
     }
 
+    /// A started Claude with a permission dialog on screen, as its hooks
+    /// see it: `hook` runs one of OMAR's hooks for it.
+    fn started_with_dialog(session: &str) -> TmuxClient {
+        let client = TmuxClient::new("");
+        let dialog = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel";
+        client
+            .new_session_with_backend(
+                session,
+                &format!("printf '{dialog}'; sleep 60"),
+                None,
+                Some("claude"),
+            )
+            .unwrap();
+        assert!(client.launch_since(session).is_some());
+        hook(&client, session, json!({"hook_event_name": "SessionStart"}));
+        assert_eq!(client.launch_since(session), None);
+        client
+    }
+
+    fn hook(client: &TmuxClient, session: &str, input: serde_json::Value) {
+        super::super::prompt::hook_event(client, session, &input);
+    }
+
+    fn notification(kind: &str) -> serde_json::Value {
+        json!({"hook_event_name": "Notification", "notification_type": kind,
+               "message": "Claude needs your permission"})
+    }
+
+    /// Scans a few times, and returns what changed.
+    fn scan_a_while(
+        watch: &mut super::super::prompt::PromptWatch,
+        client: &TmuxClient,
+        session: &str,
+    ) -> Vec<(String, super::super::prompt::Change, bool)> {
+        let mut changes = Vec::new();
+        for _ in 0..5 {
+            changes.extend(watch.scan(client, session));
+            thread::sleep(Duration::from_millis(100));
+        }
+        changes
+    }
+
+    /// After launch only Claude's own hooks count: a dialog on screen is
+    /// nothing until its Notification says it waits, and any later hook of
+    /// the session ends it.
+    #[test]
+    fn a_hook_marks_a_dialog_until_a_later_hook_of_the_session() {
+        use super::super::prompt::Change;
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let session = format!("omar-test-marked-{}", std::process::id());
+        let _guard = SessionGuard(session.clone());
+        let client = started_with_dialog(&session);
+        let mut watch = hooked_watch(Duration::from_secs(60));
+        assert_eq!(scan_a_while(&mut watch, &client, &session), []);
+        // An idle composer's notification waits on nobody.
+        hook(&client, &session, notification("idle_prompt"));
+        assert_eq!(client.waiting_mark(&session), None);
+        assert_eq!(scan_a_while(&mut watch, &client, &session), []);
+        for later in [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Stop",
+            "SubagentStop",
+            "SessionEnd",
+        ] {
+            for kind in ["permission_prompt", "elicitation_dialog"] {
+                hook(&client, &session, notification(kind));
+                // The screen when it said so; no settle, as Claude took its own.
+                let excerpt = client.waiting_mark(&session).unwrap();
+                assert!(excerpt.starts_with("Do you want to proceed?"), "{excerpt}");
+                let blocked = watch.scan(&client, &session);
+                assert_eq!(
+                    blocked,
+                    [(session.clone(), Change::Blocked(excerpt.clone()), true)]
+                );
+                assert_eq!(client.blocked_on_prompt(&session), Some(excerpt));
+                hook(&client, &session, json!({"hook_event_name": later}));
+                assert_eq!(client.waiting_mark(&session), None, "{later}");
+                let cleared = watch.scan(&client, &session);
+                assert_eq!(
+                    cleared,
+                    [(session.clone(), Change::Cleared, true)],
+                    "{later}"
+                );
+                assert_eq!(client.blocked_on_prompt(&session), None);
+            }
+        }
+        // The session ends, and what it held with it.
+        hook(&client, &session, notification("permission_prompt"));
+        assert_eq!(watch.scan(&client, &session).len(), 1);
+        client.kill_session(&session).unwrap();
+        assert_eq!(scan_a_while(&mut watch, &client, &session), []);
+        assert_eq!(client.waiting_mark(&session), None);
+        assert_eq!(client.blocked_on_prompt(&session), None);
+    }
+
+    /// A tmux client of the test server's `session`, read-only or not,
+    /// from `tmux attach` or Mission Control's terminal, until dropped.
+    struct Attached {
+        client: Option<Box<dyn std::any::Any>>,
+        session: String,
+    }
+
+    /// A `tmux attach` process, and the terminal it needs to stay, killed
+    /// on drop.
+    struct Killed {
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        _terminal: Box<dyn portable_pty::MasterPty + Send>,
+    }
+
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Attached {
+        fn new(session: &str, read_only: bool, mission_control: bool) -> Self {
+            let client: Box<dyn std::any::Any> = if mission_control {
+                Box::new(if read_only {
+                    crate::terminal::Attachment::open_session_read_only(session, None).unwrap()
+                } else {
+                    crate::terminal::Attachment::open_session(session).unwrap()
+                })
+            } else {
+                let pty = portable_pty::native_pty_system()
+                    .openpty(portable_pty::PtySize::default())
+                    .unwrap();
+                let mut command = portable_pty::CommandBuilder::new("tmux");
+                if let Ok(server) = std::env::var("OMAR_TMUX_SERVER") {
+                    if !server.trim().is_empty() {
+                        command.args(["-L", server.trim()]);
+                    }
+                }
+                command.args(["attach-session", "-t", &exact_session_target(session)]);
+                if read_only {
+                    command.arg("-r");
+                }
+                command.env_remove("TMUX");
+                command.env("TERM", "xterm-256color");
+                Box::new(Killed {
+                    child: pty.slave.spawn_command(command).unwrap(),
+                    _terminal: pty.master,
+                })
+            };
+            let attached = Self {
+                client: Some(client),
+                session: session.to_owned(),
+            };
+            attached.wait_clients(1);
+            attached
+        }
+
+        fn wait_clients(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let clients = TmuxClient::new("")
+                    .run(&["list-clients", "-t", &exact_session_target(&self.session)])
+                    .unwrap_or_default();
+                if clients.lines().count() == count {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "clients: {clients}");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            drop(self.client.take());
+            self.wait_clients(0);
+        }
+    }
+
+    /// Claude says nothing when a dialog is denied: the mark holds until the
+    /// operator has attached to the terminal and detached again. A viewer
+    /// that cannot type is no operator.
+    #[test]
+    fn a_denied_dialog_stays_marked_until_the_operator_attaches_and_detaches() {
+        use super::super::prompt::Change;
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        for path in ["tmux attach", "Mission Control"] {
+            let session = format!("omar-test-denied-{}", std::process::id());
+            let _guard = SessionGuard(session.clone());
+            let client = started_with_dialog(&session);
+            let mut watch = hooked_watch(Duration::from_secs(60));
+            hook(&client, &session, notification("permission_prompt"));
+            let excerpt = client.waiting_mark(&session).unwrap();
+            assert_eq!(watch.scan(&client, &session).len(), 1);
+            // Denied with Esc: no hook runs, and the screen may not change.
+            client.send_keys(&session, "Escape").unwrap();
+            assert_eq!(scan_a_while(&mut watch, &client, &session), [], "{path}");
+            assert_eq!(client.blocked_on_prompt(&session), Some(excerpt.clone()));
+            let mission_control = path == "Mission Control";
+            let attach = |read_only| Attached::new(&session, read_only, mission_control);
+            drop(attach(true));
+            assert_eq!(
+                client.waiting_mark(&session),
+                Some(excerpt.clone()),
+                "{path}"
+            );
+            assert_eq!(scan_a_while(&mut watch, &client, &session), [], "{path}");
+            // Attached: still marked while the operator looks. A launch not
+            // yet confirmed is seen too.
+            client
+                .run(&["set-option", "-t", &session, LAUNCH_SINCE_VAR, "1"])
+                .unwrap();
+            let operator = attach(false);
+            assert_eq!(
+                client.waiting_mark(&session),
+                Some(excerpt.clone()),
+                "{path}"
+            );
+            drop(operator);
+            assert_eq!(client.waiting_mark(&session), None, "{path}");
+            assert_eq!(client.launch_since(&session), None, "{path}");
+            assert_eq!(
+                watch.scan(&client, &session),
+                [(session.clone(), Change::Cleared, true)],
+                "{path}"
+            );
+            assert_eq!(client.blocked_on_prompt(&session), None);
+        }
+    }
+
     #[test]
     fn the_ea_hears_an_agent_is_blocked_and_when_it_moves_on() {
         use super::super::prompt::PromptWatch;
@@ -1757,7 +2108,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         launch_unknown_dialog(dirs[1].path(), &reviewer);
         let scheduler = crate::scheduler::Scheduler::new();
         let ticker = crate::scheduler::TickerBuffer::new();
-        let mut watch = PromptWatch::new(Duration::from_millis(600));
+        let mut watch = hooked_watch(Duration::from_millis(600));
         let notices =
             |watch: &mut PromptWatch,
              until: &dyn Fn(&[crate::scheduler::ScheduledEvent]) -> bool| {
