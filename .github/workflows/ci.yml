@@ -22,6 +22,9 @@ jobs:
         run: python3 tests/ci/repo_rules.py
       - name: Test the nightly failure report
         run: python3 tests/ci/report_nightly_failure.py
+      # Nightly/live tests start backends only through omar, as production does.
+      - name: Check live tests use production's launch path
+        run: python3 tests/ci/same_mechanism.py
       # CONTRIBUTING.md rules 1 and 2: no added docs, no binary files.
       - name: Check this change
         run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
@@ -334,6 +337,12 @@ jobs:
           npm install -g @openai/codex@0.154.0
           cargo build --bin omar
           python3 tests/ci/codex_invocation_scope.py
+      # Real pinned Claude Code, with a local deterministic model: no credentials.
+      - name: Verify real Claude runs workflow agents under the protocol runner
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.353
+          cargo build --bin omar
+          python3 tests/ci/claude_invocation_scope.py
       - name: Verify safety properties are proved through serve
         run: |
           cargo build --bin omar
