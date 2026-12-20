@@ -3,9 +3,11 @@
 
 `coder : Claude per task` is invoked twice, beside an ordinary
 `keeper : Claude` invoked twice. A fake `claude` on PATH stands in for the
-CLI the way an operator's own is found: it paints a banner, registers a peer
-socket under the `--session-id` it was given, logs everything it is handed,
-and answers through the real `omar mcp-server` named in its `--mcp-config`.
+CLI the way an operator's own is found: in print mode it speaks stream-json
+to OMAR's protocol runner (how workflow agents run), and otherwise paints a
+banner and registers a peer socket (the TUI fallback); either way under the
+`--session-id` it was given. It logs everything it is handed, and answers
+through the real `omar mcp-server` named in its `--mcp-config`.
 No model, no credentials.
 
 Checked, from what the fake logged and the run recorded:
@@ -146,11 +148,24 @@ topology = context["topology"]
 session = flag("--session-id") or "chosen-by-claude"
 if os.environ.get("FAKE_WRONG_SESSION") and flag("--session-id"):
     session = "an-old-conversation"
+system_file = flag("--append-system-prompt-file")
 write({"event": "launch", "agent": topology["agent"], "attempt": topology.get("attempt"),
        "session_id": flag("--session-id"), "argv": " ".join(argv),
-       "system_prompt": flag("--append-system-prompt"),
+       "system_prompt": Path(system_file).read_text() if system_file
+       else flag("--append-system-prompt"),
        "no_memory": [os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
                      os.environ.get("CLAUDE_CODE_DISABLE_ORG_MEMORY")]})
+if "-p" in argv:
+    # Print mode, as OMAR's protocol runner drives a workflow agent: a user
+    # message per stream-json line, each turn opened by `system/init` and
+    # closed by `result`.
+    for frame in map(json.loads, sys.stdin):
+        if frame.get("type") == "user":
+            print(json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True)
+            answer(frame["message"]["content"])
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                              "result": "done", "session_id": session}), flush=True)
+    sys.exit(0)
 print("\x1b[2J\x1b[H Claude Code v0\n" + "─" * 40 + "\n❯ \n" + "─" * 40, flush=True)
 
 home = Path(os.environ["HOME"])
@@ -555,7 +570,13 @@ def fresh_worker_per_invocation(backend='claude'):
                 assert launch['session_id'] == launch['attempt']['native_session'], launch
         assert opened[0] != opened[1], coder
         assert all(launch['attempt'] for launch in coder), coder
-        assert keeper[0]['session_id'] is None and keeper[0]['attempt'] is None, keeper
+        assert keeper[0]['attempt'] is None, keeper
+        if backend == 'claude':
+            # The protocol runner names every conversation it opens, the
+            # keeper's too: one of its own, not an attempt's.
+            assert keeper[0]['session_id'] not in (None, *opened), keeper
+        else:
+            assert keeper[0]['session_id'] is None, keeper
         coder_messages = [m for m in messages if m['agent'] == 'p.coder']
         keeper_messages = [m for m in messages if m['agent'] == 'p.keeper']
         assert [m['history_before'] for m in coder_messages] == [0, 0], coder_messages
@@ -641,8 +662,16 @@ def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSI
     records the worker reporting: None for none, OTHER for one not its own.
     `fault`, if any, is set to `value`, and `prepare` is handed the private
     HOME."""
+    environment = fault and {fault: value}
+    if backend == 'claude':
+        # A TUI reports its conversation before it is handed anything. Under
+        # the protocol runner OMAR names it (proven new: no transcript holds
+        # it) and Claude first reports it in the turn's `system/init`, so this
+        # runs the terminal fallback; backend_runner::claude refuses a
+        # mismatch there.
+        environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='claude')
     with scratch('omar-scope-', BIN, 'scope-test') as directory:
-        result, events, attempts = run(Path(directory), env=fault and {fault: value},
+        result, events, attempts = run(Path(directory), env=environment,
                                        prepare=prepare, **on(backend))
         output = result.stdout + result.stderr
         assert result.returncode != 0, output

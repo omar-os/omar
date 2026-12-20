@@ -325,6 +325,55 @@ mod tests {
         assert!(message.contains("not signed in") && message.contains("omar connect"));
     }
 
+    /// An attempt's Claude that reports some other conversation in its
+    /// `system/init` fails the turn; the runner never takes its word.
+    #[tokio::test]
+    async fn an_attempt_in_another_conversation_fails_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        std::fs::write(
+            &script,
+            "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"other\"}'\nsleep 5\n",
+        )
+        .unwrap();
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
+        }))
+        .unwrap();
+        let config = Config {
+            backend: "claude".into(),
+            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
+            context_file: dir.path().join("context"),
+            prompt_file: dir.path().join("prompt"),
+            socket: dir.path().join("socket"),
+            initial_session: None,
+        };
+        let queue = super::super::Queue {
+            path: dir.path().join("inbox"),
+            state: tokio::sync::Mutex::new(Default::default()),
+            changed: tokio::sync::Notify::new(),
+        };
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "claude",
+            file: dir.path().join("session"),
+        };
+        let mut claude = Claude {
+            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            session: "chosen".into(),
+            pinned: true,
+        };
+        let error = claude.turn("hi", &sessions, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("opened conversation other, not chosen"),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn the_launch_line_opens_or_resumes_exactly_the_chosen_conversation() {
         let fresh = launch_line("claude --model 'haiku'", "abc", false);
