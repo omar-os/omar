@@ -2001,8 +2001,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
-                // Plain Enter sends; Shift/Ctrl/Cmd+Enter is a newline. Never
-                // mid-IME composition, where Enter picks a candidate.
+                // Plain Enter sends; Shift+Enter is a newline. A modified Enter
+                // never sends, nor does Enter mid-IME composition, where it
+                // picks a candidate.
                 if (event.shiftKey || event.ctrlKey || event.metaKey) return;
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 event.preventDefault();
