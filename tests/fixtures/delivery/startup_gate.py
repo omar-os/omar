@@ -20,6 +20,22 @@ if repo:
 backend, log_path = sys.argv[1:]
 log = Path(log_path)
 tty.setraw(sys.stdin.fileno())
+# `claude-unknown` stops on a dialog OMAR has no startup gate for, and
+# starts only once a person answers it with Enter.
+if backend == 'claude-unknown':
+    sys.stdout.write('\x1b[2J\x1b[H' + "Allow external CLAUDE.md file imports?\r\n\r\n"
+                     "\u276f 1. Yes, allow external imports\r\n"
+                     "  2. No, disable external imports\r\n\r\n"
+                     "Enter to confirm \u00b7 Esc to exit")
+    sys.stdout.flush()
+    data = b''
+    while not data.endswith(b'\r'):
+        data += os.read(sys.stdin.fileno(), 1024)
+    log.write_bytes(data)
+    sys.stdout.write('\x1b[2J\x1b[HClaude Code\r\n\u276f ')
+    sys.stdout.flush()
+    while True:
+        time.sleep(1)
 # `claude-deaf` paints its dialog before it reads keys, as Claude Code
 # sometimes does, and loses whatever arrives in that window.
 deaf = backend == 'claude-deaf'

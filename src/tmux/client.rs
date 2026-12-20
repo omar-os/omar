@@ -57,6 +57,8 @@ const SESSION_BACKEND_VERSION_VAR: &str = "OMAR_BACKEND_VERSION";
 /// Session-environment key describing the backend's side channel, if it has one.
 const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
+/// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
+const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
 /// How long a startup navigation key may go unanswered before it is resent.
 const STARTUP_KEY_RETRY: Duration = Duration::from_secs(1);
 /// How long `wait_backend_ready` watches a backend with no socket to wait
@@ -514,7 +516,8 @@ impl TmuxClient {
             self.check_launch_alive(session)?;
             anyhow::ensure!(
                 Instant::now() < deadline,
-                "no delivery channel available for {session} ({backend}); composer untouched"
+                "no delivery channel available for {session} ({backend}); composer untouched{}",
+                self.waiting_on_prompt(session)
             );
             thread::sleep(opts.poll_interval);
         }
@@ -598,6 +601,41 @@ impl TmuxClient {
         (!value.is_empty()).then(|| value.to_owned())
     }
 
+    /// The screen of a prompt the session waits on, as `PromptWatch` recorded
+    /// it; `None` while it is not blocked on one.
+    pub fn blocked_on_prompt(&self, session: &str) -> Option<String> {
+        self.startup_state(session, BLOCKED_PROMPT_VAR)
+    }
+
+    /// Said after an error, when the session waits on a prompt: the reason.
+    fn waiting_on_prompt(&self, session: &str) -> String {
+        self.blocked_on_prompt(session)
+            .map(|excerpt| {
+                format!("; it is waiting on a prompt only the operator can answer (attach to its terminal):\n{excerpt}")
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_blocked_on_prompt(&self, session: &str, excerpt: Option<&str>) -> Result<()> {
+        let target = exact_session_target(session);
+        let target = target.trim_start_matches('=');
+        match excerpt {
+            Some(excerpt) => self.run(&["set-option", "-t", target, BLOCKED_PROMPT_VAR, excerpt]),
+            None => self.run(&["set-option", "-u", "-t", target, BLOCKED_PROMPT_VAR]),
+        }
+        .map(drop)
+    }
+
+    /// Whether the session's launch has not yet reached its ready screen.
+    pub(crate) fn startup_pending(&self, session: &str) -> bool {
+        self.startup_state(session, SESSION_STARTUP_VAR).as_deref() == Some("1")
+    }
+
+    /// What the pane shows now, without scrollback or escapes.
+    pub(crate) fn capture_viewport(&self, session: &str) -> Result<String> {
+        self.run(&["capture-pane", "-p", "-t", &exact_pane_target(session)])
+    }
+
     /// Resolve only known launch-time gates, before any protocol prompt is sent.
     /// The launch stamp is cleared permanently once the native TUI is ready;
     /// normal delivery never scans or edits an existing conversation's composer.
@@ -669,7 +707,8 @@ impl TmuxClient {
             self.check_launch_alive(session)?;
             anyhow::ensure!(
                 start.elapsed() < timeout,
-                "{name} startup did not become ready for {session}"
+                "{name} startup did not become ready for {session}{}",
+                self.waiting_on_prompt(session)
             );
             previous = observation;
             thread::sleep(Duration::from_millis(100));
@@ -1546,6 +1585,202 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         ));
         // One Down heard after the deaf window, then one Enter.
         assert_eq!(std::fs::read(&log).unwrap(), b"\x1b[B\r");
+    }
+
+    /// Launches the fake backend's `claude-unknown` mode: a startup dialog
+    /// OMAR has no gate for, answered with Enter.
+    fn launch_unknown_dialog(dir: &std::path::Path, session: &str) -> TmuxClient {
+        let script = dir.join("startup.py");
+        std::fs::write(
+            &script,
+            include_str!("../../tests/fixtures/delivery/startup_gate.py"),
+        )
+        .unwrap();
+        let client = TmuxClient::new("");
+        let command = format!(
+            "python3 {} claude-unknown {}",
+            crate::manager::shell_single_quote(&script.display().to_string()),
+            crate::manager::shell_single_quote(&dir.join("keys").display().to_string())
+        );
+        client
+            .new_session_with_backend(session, &command, None, Some("claude"))
+            .unwrap();
+        client
+    }
+
+    /// Scans with every watch until each has reported a change of the wanted
+    /// kind, or panics after ten seconds. Returns every change reported
+    /// meanwhile, with whether that watch changed the session's record.
+    fn scan_until(
+        watches: &mut [super::super::prompt::PromptWatch],
+        client: &TmuxClient,
+        session: &str,
+        wanted: fn(&super::super::prompt::Change) -> bool,
+    ) -> Vec<(super::super::prompt::Change, bool)> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            for watch in watches.iter_mut() {
+                seen.extend(
+                    watch
+                        .scan(client, session)
+                        .into_iter()
+                        .map(|(_, change, first)| (change, first)),
+                );
+            }
+            if seen.iter().filter(|(change, _)| wanted(change)).count() == watches.len() {
+                return seen;
+            }
+            assert!(Instant::now() < deadline, "no change for {session}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn an_unknown_startup_dialog_blocks_the_agent_until_answered() {
+        use super::super::prompt::{Change, PromptWatch};
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("omar-test-prompt-{}", std::process::id());
+        let _guard = SessionGuard(session.clone());
+        let client = launch_unknown_dialog(dir.path(), &session);
+        // Two processes watch the same pane, as the runtime and an MCP
+        // server's fallback loop do: both see it, one changes the record.
+        let mut watches = [
+            PromptWatch::new(Duration::from_millis(600)),
+            PromptWatch::new(Duration::from_millis(700)),
+        ];
+        let changes = scan_until(&mut watches, &client, &session, |c| {
+            matches!(c, Change::Blocked(_))
+        });
+        let [(Change::Blocked(excerpt), first), (Change::Blocked(same), second)] = &changes[..]
+        else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(excerpt, same);
+        // Only the first to see it is the one to tell anyone.
+        assert!(*first && !*second, "{changes:?}");
+        assert!(
+            excerpt.starts_with("Allow external CLAUDE.md file imports?"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.ends_with("Enter to confirm · Esc to exit"),
+            "{excerpt}"
+        );
+        // Every process reads it from the session, not from a watch.
+        assert_eq!(client.blocked_on_prompt(&session).as_ref(), Some(excerpt));
+        // A delivery that gives up says why, where it used to say only that
+        // startup never finished.
+        let error = client
+            .deliver_prompt(
+                &session,
+                "must not send",
+                &DeliveryOptions {
+                    startup_timeout: Duration::from_millis(200),
+                    poll_interval: Duration::from_millis(50),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not become ready"), "{error}");
+        assert!(error.contains("waiting on a prompt"), "{error}");
+        assert!(error.ends_with(excerpt.as_str()), "{error}");
+        // A watch started after it was recorded adopts it without a word.
+        let mut late = PromptWatch::new(Duration::from_millis(600));
+        for _ in 0..10 {
+            assert!(late.scan(&client, &session).is_empty());
+            thread::sleep(Duration::from_millis(100));
+        }
+        for watch in watches.iter_mut() {
+            assert!(watch.scan(&client, &session).is_empty());
+        }
+
+        client.send_keys(&session, "Enter").unwrap();
+        let changes = scan_until(&mut watches, &client, &session, |c| *c == Change::Cleared);
+        assert_eq!(changes, [(Change::Cleared, true), (Change::Cleared, false)]);
+        assert_eq!(client.blocked_on_prompt(&session), None);
+        let late_saw: Vec<_> = late.scan(&client, &session).into_iter().collect();
+        assert_eq!(late_saw, [(session.clone(), Change::Cleared, false)]);
+        assert_eq!(std::fs::read(dir.path().join("keys")).unwrap(), b"\r");
+        // The backend went on to start, and stays clear.
+        assert!(client
+            .capture_viewport(&session)
+            .unwrap()
+            .contains("Claude Code"));
+        thread::sleep(Duration::from_millis(800));
+        for watch in watches.iter_mut().chain([&mut late]) {
+            assert!(watch.scan(&client, &session).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_ea_hears_an_agent_is_blocked_and_when_it_moves_on() {
+        use super::super::prompt::PromptWatch;
+        if !tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let base = format!("omar-test-notice-{}-", std::process::id());
+        let (worker, reviewer) = (format!("{base}3-worker"), format!("{base}3-reviewer"));
+        let (_worker_guard, _reviewer_guard) =
+            (SessionGuard(worker.clone()), SessionGuard(reviewer.clone()));
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let client = launch_unknown_dialog(dirs[0].path(), &worker);
+        launch_unknown_dialog(dirs[1].path(), &reviewer);
+        let scheduler = crate::scheduler::Scheduler::new();
+        let ticker = crate::scheduler::TickerBuffer::new();
+        let mut watch = PromptWatch::new(Duration::from_millis(600));
+        let notices =
+            |watch: &mut PromptWatch,
+             until: &dyn Fn(&[crate::scheduler::ScheduledEvent]) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    crate::scheduler::report_prompts(&scheduler, watch, &base, &ticker);
+                    let events = scheduler.list_by_ea(3);
+                    if until(&events) {
+                        return events;
+                    }
+                    assert!(Instant::now() < deadline, "{events:?}");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            };
+        let events = notices(&mut watch, &|events| events.len() == 2);
+        for event in &events {
+            assert_eq!(event.receiver, "ea");
+            assert!(event.payload.contains("is blocked on a prompt"));
+            assert!(event.payload.contains("❯ 1. Yes, allow external imports"));
+        }
+        let told = events
+            .iter()
+            .find(|e| e.id == format!("prompt-{worker}"))
+            .unwrap();
+        assert!(told
+            .payload
+            .starts_with("Agent worker is blocked on a prompt"));
+        assert!(told.payload.contains(&format!("tmux attach -t {worker}")));
+        // The EA reads the worker's notice: it is delivered, so gone.
+        assert!(scheduler.cancel_if_ea(&told.id, 3).is_ok());
+
+        client.send_keys(&worker, "Enter").unwrap();
+        client.send_keys(&reviewer, "Enter").unwrap();
+        // The EA, told the worker waits, hears that it no longer does; the
+        // reviewer's notice, unread, is withdrawn.
+        let events = notices(&mut watch, &|events| {
+            events
+                .iter()
+                .all(|e| e.payload.contains("moved past its prompt"))
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0].payload,
+            "Agent worker moved past its prompt and is running again."
+        );
+        assert_eq!(client.blocked_on_prompt(&worker), None);
+        assert_eq!(client.blocked_on_prompt(&reviewer), None);
     }
 
     #[test]

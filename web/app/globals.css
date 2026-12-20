@@ -3933,3 +3933,67 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .gate-error {
   color: var(--danger);
 }
+
+/* An agent stopped on a prompt in its terminal: nothing moves until the
+   operator answers it, so it is said beside the chat and on its card. */
+.blocked-prompts {
+  display: grid;
+  gap: 8px;
+  margin: 0 16px 8px;
+}
+.blocked-prompt {
+  padding: 8px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.875rem;
+}
+.blocked-prompt header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.blocked-prompt header > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.blocked-prompt header strong { flex: 1; font-weight: 600; }
+.blocked-prompt header button {
+  padding: 3px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.blocked-prompt header button:hover { background: var(--warn-line); }
+.blocked-prompt pre {
+  max-height: 12em;
+  margin: 6px 0 0;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--pre-bg);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  white-space: pre;
+}
+.builder-panel.solo .blocked-prompts {
+  width: min(100% - 32px, 720px);
+  margin-left: auto;
+  margin-right: auto;
+}
+.omar-reaction.blocked-on-prompt .omar-reaction-body {
+  stroke: var(--warn);
+  stroke-width: 1.8;
+}
+.omar-prompt-badge rect { fill: var(--warn); }
+.omar-prompt-badge text {
+  fill: #1b1405;
+  font-size: 11px;
+  font-weight: 600;
+}

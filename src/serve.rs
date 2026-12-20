@@ -2392,6 +2392,7 @@ fn handle_client(
             start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
+        ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
         ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
@@ -3067,6 +3068,26 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
             "installed": crate::sandbox::installed(),
         },
     })
+}
+
+/// The chat's assistant and agents that wait on a prompt in their terminal,
+/// which only the operator can answer, each with the screen it shows.
+/// `tmux::prompt::PromptWatch` records them; this only reads.
+fn blocked_agents(context: &Context_) -> Value {
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let client = TmuxClient::new(&prefix);
+    let assistant = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    let agents: Vec<Value> = client
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|session| {
+            let prompt = client.blocked_on_prompt(&session.name)?;
+            let agent = session.name.strip_prefix(&prefix)?;
+            Some(json!({"agent": agent, "prompt": prompt}))
+        })
+        .collect();
+    json!({"assistant": client.blocked_on_prompt(&assistant), "agents": agents})
 }
 
 /// Backend status as last asked of each CLI. Asking takes seconds (every
@@ -10419,6 +10440,43 @@ while True:
             Some("disconnect")
         );
         let _ = client.kill_session(&session);
+    }
+
+    #[test]
+    fn agents_blocked_on_a_prompt_are_listed_with_its_screen() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let server = test_server();
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let client = TmuxClient::new(prefix.clone());
+        let blocked = format!("{prefix}promptwaits-{}", std::process::id());
+        let working = format!("{prefix}promptworks-{}", std::process::id());
+        for session in [&blocked, &working] {
+            client.new_session(session, "sleep 30", None).unwrap();
+        }
+        client
+            .set_blocked_on_prompt(&blocked, Some("Update now?\n❯ 1. Yes\n  2. No"))
+            .unwrap();
+
+        let response = request(server.address(), "GET", "/v1/agents/blocked", None);
+        for session in [&blocked, &working] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let agents = body["agents"].as_array().unwrap();
+        let name = blocked.strip_prefix(&prefix).unwrap();
+        assert!(
+            agents.contains(&json!({"agent": name, "prompt": "Update now?\n❯ 1. Yes\n  2. No"}))
+        );
+        let working = working.strip_prefix(&prefix).unwrap();
+        assert!(
+            !agents.iter().any(|agent| agent["agent"] == working),
+            "{body}"
+        );
     }
 
     #[test]

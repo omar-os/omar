@@ -584,10 +584,98 @@ struct DueDelivery {
     batch: Vec<ScheduledEvent>,
 }
 
+/// How often agent panes are read for a prompt nobody is answering.
+const PROMPT_SCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The EA and agent a session belongs to: `None` for the agent is the EA.
+fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<String>)> {
+    let rest = session.strip_prefix(base_prefix)?;
+    if let Some(id) = rest.strip_prefix("ea-").and_then(|id| id.parse().ok()) {
+        return Some((id, None));
+    }
+    let (id, agent) = rest.split_once('-')?;
+    Some((id.parse().ok()?, Some(agent.to_owned())))
+}
+
+/// What the EA is told about an agent waiting on a prompt.
+fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
+    format!(
+        "Agent {agent} is blocked on a prompt in its terminal and cannot continue \
+         until someone answers it. Its screen:\n{excerpt}\n\
+         Tell the operator. They can answer it in Mission Control (Attach to answer) \
+         or with `tmux attach -t {session}`. list_agents and get_agent show its health \
+         as blocked_on_prompt until it moves on."
+    )
+}
+
+/// Record and log each agent that started or stopped waiting on a prompt.
+/// The EA hears of an agent's; its own is shown in Mission Control, as a
+/// blocked EA cannot read a notice.
+pub(crate) fn report_prompts(
+    scheduler: &Scheduler,
+    watch: &mut crate::tmux::prompt::PromptWatch,
+    base_prefix: &str,
+    ticker: &TickerBuffer,
+) {
+    use crate::tmux::prompt::Change;
+    let client = crate::tmux::TmuxClient::new("");
+    for (session, change, first) in watch.scan(&client, base_prefix) {
+        let Some((ea_id, agent)) = session_owner(&session, base_prefix) else {
+            continue;
+        };
+        let id = format!("prompt-{session}");
+        let line = match &change {
+            Change::Blocked(excerpt) => {
+                // Its first words, not the frame drawn around them.
+                let first = excerpt
+                    .lines()
+                    .find(|l| l.chars().any(char::is_alphanumeric))
+                    .unwrap_or("");
+                format!("{session} is blocked on a prompt: {}", first.trim())
+            }
+            Change::Updated(_) => continue,
+            Change::Cleared => format!("{session} moved past its prompt"),
+        };
+        // Each watching process logs what it saw; one tells the EA.
+        eprintln!("{line}");
+        ticker.push(line);
+        let (Some(agent), true) = (agent, first) else {
+            continue;
+        };
+        scheduler.transaction(true, |queue| {
+            let queued = queue.len();
+            queue.retain(|event| event.id != id);
+            let payload = match &change {
+                Change::Blocked(excerpt) => blocked_notice(&agent, &session, excerpt),
+                // Moved on before the EA was told: it need not be.
+                Change::Cleared if queue.len() < queued => return,
+                // The EA was told it waits, so it is told it no longer does.
+                _ => format!("Agent {agent} moved past its prompt and is running again."),
+            };
+            queue.push(ScheduledEvent {
+                id,
+                sender: "omar".into(),
+                receiver: "ea".into(),
+                timestamp: now_ns(),
+                created_at: now_ns(),
+                payload,
+                recurring_ns: None,
+                ea_id,
+            });
+        });
+    }
+}
+
 pub async fn run_event_loop(scheduler: Arc<Scheduler>, ticker: TickerBuffer, base_prefix: String) {
     let external_poll_interval = std::time::Duration::from_millis(500);
     let mut last_supervision = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    let mut prompts = crate::tmux::prompt::PromptWatch::default();
+    let mut last_prompt_scan = std::time::Instant::now() - PROMPT_SCAN;
     loop {
+        if last_prompt_scan.elapsed() >= PROMPT_SCAN {
+            last_prompt_scan = std::time::Instant::now();
+            report_prompts(&scheduler, &mut prompts, &base_prefix, &ticker);
+        }
         if last_supervision.elapsed() >= std::time::Duration::from_secs(5) {
             last_supervision = std::time::Instant::now();
             if let Some(root) = scheduler.store_path.as_deref().and_then(Path::parent) {

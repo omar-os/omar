@@ -31,6 +31,7 @@ import { useWorkflowNames } from "./lib/workflow-names";
 import { WorkflowIcon } from "./workflow-icon";
 import { StepInspector } from "./step-inspector";
 import { Waiting } from "./waiting";
+import { BlockedPrompts } from "./blocked-prompts";
 import {
   eaDesignAgent,
   scriptedDesignAgent,
@@ -50,10 +51,12 @@ import {
   type ProposedDesign,
   type RunRecord,
 } from "./lib/protocol";
-import type { TimelineStep } from "./lib/runtime-client";
+import type { BlockedAgent, TimelineStep } from "./lib/runtime-client";
 import {
   answerPanel,
   ASSISTANT,
+  fetchBlockedAgents,
+  sessionAgentName,
   attachmentUrl,
   chatFileUrl,
   checkServeHealth,
@@ -106,6 +109,8 @@ type Daemon =
   | { state: "offline"; reason: string };
 
 const HEALTH_POLL_MS = 5000;
+/** How often the runtime is asked which agents wait on a terminal prompt. */
+const BLOCKED_POLL_MS = 3000;
 /** How often a live run's snapshot and panel are refetched, at most. */
 const SNAPSHOT_REFRESH_MS = 1000;
 /** Events that change what the run is, not only what it shows: applied and
@@ -553,6 +558,37 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       clearInterval(timer);
     };
   }, [isDemo, serveUrl, onReadOnly, healthProbe]);
+
+  // Agents stopped on a prompt only the operator can answer. Polled while the
+  // runtime is reachable and the page is shown; a runtime without the
+  // endpoint (404) is not asked again.
+  const [blocked, setBlocked] = useState<BlockedAgent[]>([]);
+  useEffect(() => {
+    if (isDemo || daemon.state !== "live") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      let next: BlockedAgent[] | null = [];
+      if (document.visibilityState !== "hidden") {
+        next = await fetchBlockedAgents(serveUrl).catch(() => []);
+      }
+      if (cancelled) return;
+      if (next === null) return setBlocked([]);
+      setBlocked((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+      timer = setTimeout(() => void poll(), BLOCKED_POLL_MS);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      // Another chat's runtime, or none reachable: what was said no longer holds.
+      setBlocked([]);
+    };
+  }, [isDemo, serveUrl, daemon.state]);
+  const blockedAgents = useMemo(
+    () => new Map(blocked.filter((item) => item.agent !== ASSISTANT).map((item) => [item.agent, item.prompt])),
+    [blocked],
+  );
 
   // One agent for the lifetime of a mode. Demo mode never reaches the network.
   const agent = useMemo(
@@ -1937,6 +1973,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
+          <BlockedPrompts blocked={blocked} onAttach={readOnly ? undefined : setTerminalAgent} />
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
           {error ? (
@@ -2177,6 +2214,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             highlight={traceHighlight ?? (timelineOpen ? highlighted : undefined)}
             focus={shownTab === "properties" ? propertyFocus : undefined}
             onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
+            blocked={blockedAgents}
+            agentKey={sessionAgentName}
             // A web agent has no pane; double-clicking it opens the panel it is
             // answered through instead, which is the only thing there is.
             onOpenPanel={run ? setPanelAgent : undefined}
