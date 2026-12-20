@@ -561,6 +561,15 @@ pub(crate) fn protocol_workflow_agents(kind: Kind) -> bool {
     })
 }
 
+/// A launch line that only says why the protocol launch could not be built,
+/// and fails, so the pane shows the reason.
+pub(crate) fn launch_failed(error: &anyhow::Error) -> String {
+    format!(
+        "printf '%s\n' {} >&2; exit 1",
+        crate::manager::shell_single_quote(&format!("OMAR protocol launch failed: {error:#}"))
+    )
+}
+
 /// Native IDs are scoped to both the EA (one per chat) and backend. Never use
 /// a backend's global "last session", which may belong to another window.
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {

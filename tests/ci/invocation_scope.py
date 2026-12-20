@@ -223,8 +223,11 @@ while True:
 # opencode's loopback server, as much of it as OMAR uses. Sessions live in a
 # store shared by every fake process, as opencode's global database is, and
 # `/api/session` hands back an existing session rather than refuse, as the
-# real one does.
+# real one does. `opencode serve` (how OMAR's protocol runner drives a
+# workflow agent) paints nothing and reports each message's turn on `/event`:
+# busy, then idle once answered.
 FAKE_OPENCODE = COMMON + r'''
+import queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
@@ -244,7 +247,17 @@ if os.environ.get("FAKE_IGNORE_ID"):
 
 write({"event": "launch", "agent": topology["agent"], "attempt": topology.get("attempt"),
        "session_id": os.environ.get("OMAR_OPENCODE_SESSION"), "argv": " ".join(argv)})
-print("\x1b[2J\x1b[H opencode\n tab agents   ctrl+p commands", flush=True)
+serving = argv[:1] == ["serve"]
+if not serving:
+    print("\x1b[2J\x1b[H opencode\n tab agents   ctrl+p commands", flush=True)
+subscribers = []
+def publish(kind, id):
+    for subscriber in list(subscribers):
+        subscriber.put({"type": kind, "properties": {"sessionID": id, "status": {"type": "busy"}}})
+def turn(id, text):
+    publish("session.status", id)
+    answer(text)
+    publish("session.idle", id)
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body=None):
@@ -261,6 +274,23 @@ class Handler(BaseHTTPRequestHandler):
         write({"event": "request", "agent": topology["agent"], "method": method,
                "path": self.path})
         parts = self.path.strip("/").split("/")
+        if self.path == "/global/health":
+            return self.reply(200, {"healthy": True})
+        if self.path == "/event":
+            events = queue.Queue()
+            subscribers.append(events)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"type":"server.connected","properties":{}}\n\n')
+            self.wfile.flush()
+            try:
+                while True:
+                    self.wfile.write(f"data: {json.dumps(events.get())}\n\n".encode())
+                    self.wfile.flush()
+            except OSError:
+                subscribers.remove(events)
+                return
         with lock:
             all = sessions()
             if method == "POST" and self.path == "/api/session":
@@ -270,12 +300,14 @@ class Handler(BaseHTTPRequestHandler):
                 all.setdefault(id, ["preseeded"] if os.environ.get("FAKE_PRESEEDED") else [])
                 save(all)
                 session = id
+                write({"event": "opened", "agent": topology["agent"], "session_id": id})
                 return self.reply(200, {"data": {"id": id}})
             if method == "POST" and self.path == "/session":
                 id = f"ses_{uuid.uuid4().hex}"
                 all[id] = []
                 save(all)
                 session = id
+                write({"event": "opened", "agent": topology["agent"], "session_id": id})
                 return self.reply(200, {"id": id})
             if method == "POST" and self.path == "/tui/select-session":
                 return self.reply(200, True)
@@ -294,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
                     all[id].append(text)
                     save(all)
                     self.reply(204)
-                    threading.Thread(target=answer, args=(text,), daemon=True).start()
+                    threading.Thread(target=turn if serving else lambda _, text: answer(text),
+                                     args=(id, text), daemon=True).start()
                     return
         self.reply(404, {"name": "NotFoundError"})
     def do_GET(self):
@@ -555,6 +588,13 @@ def fresh_worker_per_invocation(backend='claude'):
         messages = [e for e in events if e['event'] == 'message']
         coder = [e for e in launches if e['agent'] == 'p.coder']
         keeper = [e for e in launches if e['agent'] == 'p.keeper']
+        if backend == 'opencode':
+            # Workflow agents run `opencode serve` under the protocol runner,
+            # which opens each session on the server it started.
+            assert all(launch['argv'].startswith('serve ') for launch in launches), launches
+            sessions = {e['pid']: e['session_id'] for e in events if e['event'] == 'opened'}
+            for launch in launches:
+                launch['session_id'] = sessions.get(launch['pid'])
 
         # Two invocations, two workers, two conversations, each the one its
         # attempt named, or the one its CLI minted; the agent-scoped keeper
@@ -571,9 +611,9 @@ def fresh_worker_per_invocation(backend='claude'):
         assert opened[0] != opened[1], coder
         assert all(launch['attempt'] for launch in coder), coder
         assert keeper[0]['attempt'] is None, keeper
-        if backend == 'claude':
-            # The protocol runner names every conversation it opens, the
-            # keeper's too: one of its own, not an attempt's.
+        if backend in ('claude', 'opencode'):
+            # The protocol runner opens every conversation, the keeper's too:
+            # one of its own, not an attempt's.
             assert keeper[0]['session_id'] not in (None, *opened), keeper
         else:
             assert keeper[0]['session_id'] is None, keeper
@@ -657,11 +697,11 @@ def fresh_worker_per_invocation(backend='claude'):
 
 def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSION',
                                        says='an-old-conversation', recorded='an-old-conversation',
-                                       value='1', prepare=None):
+                                       value='1', prepare=None, runner=False):
     """`says` is in the error; `recorded` is the conversation the attempt
     records the worker reporting: None for none, OTHER for one not its own.
     `fault`, if any, is set to `value`, and `prepare` is handed the private
-    HOME."""
+    HOME. `runner` keeps a workflow agent under the protocol runner."""
     environment = fault and {fault: value}
     if backend == 'claude':
         # A TUI reports its conversation before it is handed anything. Under
@@ -670,6 +710,13 @@ def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSI
         # runs the terminal fallback; backend_runner::claude refuses a
         # mismatch there.
         environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='claude')
+    if backend == 'opencode' and not runner:
+        # Under the protocol runner the runner itself refuses the session,
+        # before it reports one, and its pane ends: the run fails closed, but
+        # OMAR sees only the pane gone, not opencode's answer. So the answer
+        # is checked on the terminal fallback, and the runner once with
+        # `runner`.
+        environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='opencode')
     with scratch('omar-scope-', BIN, 'scope-test') as directory:
         result, events, attempts = run(Path(directory), env=environment,
                                        prepare=prepare, **on(backend))
@@ -981,6 +1028,9 @@ if __name__ == '__main__':
                                        recorded=None)
     a_reused_conversation_fails_closed('opencode', 'FAKE_NO_API_SESSION', says='/api/session',
                                        recorded=None)
+    a_reused_conversation_fails_closed('opencode', 'FAKE_IGNORE_ID',
+                                       says='did not start a fresh conversation', recorded=None,
+                                       runner=True)
     fresh_worker_per_invocation('codex')
     # codex mints the id: a thread forked from another, one that already holds
     # a message, one created before the attempt began, or one an earlier
