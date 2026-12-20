@@ -434,6 +434,16 @@ impl TmuxClient {
             .context("Failed to parse window activity timestamp")
     }
 
+    /// When a session was created, in Unix seconds.
+    pub fn session_created(&self, name: &str) -> Option<i64> {
+        let target = exact_pane_target(name);
+        self.run(&["display-message", "-t", &target, "-p", "#{session_created}"])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     /// Send keys to a pane
     pub fn send_keys(&self, target: &str, keys: &str) -> Result<()> {
         let target = exact_pane_target(target);

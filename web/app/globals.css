@@ -206,6 +206,110 @@ button {
 .terminal-button:hover:not(:disabled) { border-color: var(--purple); }
 .terminal-button:disabled { opacity: 0.5; cursor: default; }
 
+/* The chat's worker agents: a composer button that opens upward. */
+.agents-menu { position: relative; display: flex; }
+.agents-trigger { position: relative; display: flex; align-items: center; }
+.agents-trigger[aria-expanded="true"] { border-color: var(--purple); }
+.agents-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--purple);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 17px;
+  text-align: center;
+}
+.agents-badge.needs-you { background: var(--warn); color: #1b1405; }
+.agents-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100vw - 32px));
+  max-height: min(60vh, 520px, var(--room, 520px));
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+}
+.agents-popover header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-2);
+}
+.agents-popover header span { color: var(--text-3); font-size: 0.8rem; }
+.agents-popover ul { margin: 0; padding: 4px 0; overflow-y: auto; list-style: none; }
+.agents-empty { margin: 0; padding: 12px; color: var(--text-3); font-size: 0.9rem; }
+.agent-row {
+  display: grid;
+  gap: 2px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.875rem;
+}
+.agent-row:last-child { border-bottom: 0; }
+.agent-row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.agent-row-head > i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.agent-row[data-state="running"] .agent-row-head > i { background: var(--purple); }
+.agent-row[data-state="blocked_on_prompt"] .agent-row-head > i { background: var(--warn); }
+.agent-row[data-state="finished"] .agent-row-head > i { background: var(--dia-done-meta); }
+.agent-row[data-state="failed"] .agent-row-head > i { background: var(--danger); }
+.agent-row-head strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-state, .agent-age { color: var(--text-3); font-size: 0.8rem; white-space: nowrap; }
+.agent-row[data-state="blocked_on_prompt"] .agent-state { color: var(--warn); }
+.agent-age { font-variant-numeric: tabular-nums; }
+.agent-row-head button {
+  padding: 1px 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.agent-row-head button:hover { border-color: var(--purple); color: var(--accent-text); }
+.agent-meta { padding-left: 15px; color: var(--text-3); font-size: 0.8rem; }
+.agent-meta:empty { display: none; }
+.agent-task, .agent-output {
+  margin: 0;
+  padding-left: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-task { color: var(--text-2); }
+.agent-output {
+  color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+}
+
 .diagram-heading,
 .run-stats,
 .prompt-box > div,
@@ -3936,44 +4040,94 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 
 /* An agent stopped on a prompt in its terminal: nothing moves until the
    operator answers it, so it is said beside the chat and on its card. */
+/* Above the composer, so capped: the conversation stays in view however
+   many agents wait. One line each collapsed; screens open on demand. */
 .blocked-prompts {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+  max-height: min(32vh, 240px);
   margin: 0 16px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .blocked-prompt {
-  padding: 8px 12px;
+  padding: 4px 8px;
   border: 1px solid var(--warn-line);
   border-radius: 8px;
   background: var(--warn-bg);
   color: var(--warn-text);
   font-size: 0.875rem;
 }
-.blocked-prompt header {
+.blocked-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
-.blocked-prompt header > i {
+.blocked-toggle strong { flex: 1; font-weight: 600; }
+.blocked-list {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 2px;
+  padding: 4px 0 0;
+  border-top: 1px solid var(--warn-line);
+  list-style: none;
+}
+.blocked-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+.blocked-line > i {
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--warn);
 }
-.blocked-prompt header strong { flex: 1; font-weight: 600; }
-.blocked-prompt header button {
-  padding: 3px 10px;
+.blocked-line strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.blocked-since {
+  color: var(--text-3);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.blocked-line button {
+  padding: 1px 8px;
   border: 1px solid var(--warn-line);
   border-radius: 6px;
   background: transparent;
   color: inherit;
   font: inherit;
+  font-size: 0.8rem;
   cursor: pointer;
 }
-.blocked-prompt header button:hover { background: var(--warn-line); }
+.blocked-line button:hover,
+.blocked-line button[aria-expanded="true"] { background: var(--warn-line); }
+.blocked-line .blocked-dismiss {
+  padding: 0 6px;
+  border-color: transparent;
+  font-size: 1rem;
+  line-height: 1;
+}
 .blocked-prompt pre {
-  max-height: 12em;
-  margin: 6px 0 0;
+  max-height: 10em;
+  margin: 4px 0 2px;
   overflow: auto;
   padding: 6px 8px;
   border-radius: 6px;

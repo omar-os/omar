@@ -15,6 +15,7 @@ import {
 } from "./protocol.ts";
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
+import { parseChatAgents, type ChatAgent } from "./agents.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -989,6 +990,15 @@ export async function fetchBlockedAgents(serveUrl: string): Promise<BlockedAgent
   return typeof body.assistant === "string"
     ? [{ agent: ASSISTANT, prompt: body.assistant }, ...agents]
     : agents;
+}
+
+/** The worker agents this chat's OMAR agent spawned; `null` from a runtime
+ * that predates the endpoint. */
+export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | null> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agents`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  return parseChatAgents(await response.json());
 }
 
 /** How an agent's name is spelled in its tmux session, as serve flattens it. */

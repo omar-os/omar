@@ -2393,6 +2393,7 @@ fn handle_client(
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
         ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
+        ("GET", "/v1/agents") => (200, chat_agents(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
         ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
@@ -3088,6 +3089,74 @@ fn blocked_agents(context: &Context_) -> Value {
         })
         .collect();
     json!({"assistant": client.blocked_on_prompt(&assistant), "agents": agents})
+}
+
+/// The agents this chat's OMAR agent spawned, as `list_agents` and
+/// `get_agent_summary` describe them to it. Only its own sessions: another
+/// OMAR agent's never carry this prefix, and a workflow run's agents have no
+/// spawned task. Each is attached through `/v1/agents/<name>/terminal`.
+fn chat_agents(context: &Context_) -> Value {
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let client = TmuxClient::new(&prefix);
+    let state_dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir);
+    let assignments = crate::memory::load_worker_tasks_from(&state_dir);
+    let projects = crate::memory::load_agent_projects_from(&state_dir);
+    let project_names: BTreeMap<usize, String> = crate::projects::load_projects_from(&state_dir)
+        .into_iter()
+        .map(|project| (project.id, project.name))
+        .collect();
+    let parents = crate::memory::load_agent_parents_from(&state_dir);
+    let tasks = crate::supervision::tasks_of(&context.omar_dir, context.ea_id).unwrap_or_default();
+    let agents: Vec<Value> = client
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|session| {
+            let assignment = assignments.get(&session.name)?;
+            let name = session.name.strip_prefix(&prefix)?;
+            // A name reused after a kill keeps its old, finished task too.
+            let task = tasks
+                .iter()
+                .filter(|task| task.session == session.name)
+                .min_by_key(|task| task.status.terminal());
+            let output = crate::mcp::clean_human_output(
+                &client
+                    .capture_pane_plain(&session.name, 50)
+                    .unwrap_or_default(),
+            );
+            // The window's, as `get_agent` reads it: a session's own activity
+            // moves only on input, so a busy agent would read as idle.
+            let activity = client
+                .get_pane_activity(&session.name)
+                .unwrap_or(session.activity);
+            let (health, prompt) = crate::mcp::agent_health(
+                &client,
+                &session.name,
+                activity,
+                context.health_idle_warning,
+            );
+            let project = projects
+                .get(&session.name)
+                .map(|id| json!({"id": id, "name": project_names.get(id)}));
+            // Absent when the OMAR agent itself spawned it.
+            let parent = parents
+                .get(&session.name)
+                .and_then(|parent| parent.strip_prefix(&prefix));
+            Some(json!({
+                "name": name,
+                "backend": client.session_backend(&session.name),
+                "health": health,
+                "prompt": prompt,
+                "status": task.map(|task| &task.status),
+                "task": assignment,
+                "project": project,
+                "parent": parent,
+                "started": client.session_created(&session.name),
+                "last_output": crate::mcp::last_output_line(&output),
+            }))
+        })
+        .collect();
+    json!({ "agents": agents })
 }
 
 /// Backend status as last asked of each CLI. Asking takes seconds (every
@@ -10475,6 +10544,82 @@ while True:
         let working = working.strip_prefix(&prefix).unwrap();
         assert!(
             !agents.iter().any(|agent| agent["agent"] == working),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn agents_lists_only_what_this_chats_omar_agent_spawned() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let server = test_server();
+        let omar_dir = server.context.omar_dir.clone();
+        let base = Config::default().dashboard.session_prefix;
+        let ours = crate::ea::ea_prefix(0, &base);
+        let theirs = crate::ea::ea_prefix(1, &base);
+        let client = TmuxClient::new("");
+        let pid = std::process::id();
+        let spawned = format!("{ours}listed-{pid}");
+        let run_agent = format!("{ours}flow_planner-{pid}");
+        let other = format!("{theirs}elsewhere-{pid}");
+        for session in [&spawned, &run_agent, &other] {
+            client
+                .new_session(session, "echo compiling crate; sleep 30", None)
+                .unwrap();
+        }
+        let state = crate::ea::ea_state_dir(0, &omar_dir);
+        let project = crate::projects::add_project_in(&state, "Bug fixes").unwrap();
+        crate::memory::save_worker_task_in(&state, &spawned, "Fix the flaky test");
+        crate::memory::save_agent_project_in(&state, &spawned, project);
+        crate::supervision::register(
+            &omar_dir,
+            crate::supervision::Task {
+                id: String::new(),
+                ea_id: 0,
+                agent: format!("listed-{pid}"),
+                session: spawned.clone(),
+                parent: "ea".into(),
+                parent_task_id: None,
+                project_id: project,
+                assignment: "Fix the flaky test".into(),
+                status: crate::supervision::Status::Completed,
+                result: None,
+                result_revision: 0,
+                acknowledged: false,
+                retired: false,
+                held_until_ms: 0,
+            },
+        )
+        .unwrap();
+        // Another OMAR agent's worker, recorded in its own state.
+        let elsewhere = crate::ea::ea_state_dir(1, &omar_dir);
+        crate::memory::save_worker_task_in(&elsewhere, &other, "Not this chat's");
+        thread::sleep(Duration::from_millis(300));
+
+        let response = request(server.address(), "GET", "/v1/agents", None);
+        for session in [&spawned, &run_agent, &other] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let agents = body["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1, "{body}");
+        let agent = &agents[0];
+        assert_eq!(agent["name"], format!("listed-{pid}"));
+        assert_eq!(agent["task"], "Fix the flaky test");
+        assert_eq!(agent["status"], "completed");
+        assert_eq!(
+            agent["project"],
+            json!({"id": project, "name": "Bug fixes"})
+        );
+        assert_eq!(agent["parent"], Value::Null);
+        assert_eq!(agent["last_output"], "compiling crate");
+        assert!(agent["started"].as_i64().unwrap() > 0, "{body}");
+        assert!(
+            matches!(agent["health"].as_str(), Some("running" | "idle")),
             "{body}"
         );
     }

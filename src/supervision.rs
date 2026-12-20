@@ -316,6 +316,18 @@ fn preview(text: &str, limit: usize) -> String {
     value
 }
 
+/// Every task one OMAR agent's agents were given, for read-only listings.
+pub fn tasks_of(root: &Path, ea: u32) -> Result<Vec<Task>> {
+    read(root, |ledger| {
+        Ok(ledger
+            .tasks
+            .values()
+            .filter(|task| task.ea_id == ea)
+            .cloned()
+            .collect())
+    })
+}
+
 pub fn get_task(root: &Path, ea: u32, actor: &str, args: &Value) -> Result<Value> {
     let id = args["task_id"].as_str().context("task_id is required")?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;

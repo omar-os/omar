@@ -22,12 +22,14 @@ type IconName =
   | "message"
   | "code"
   | "robot"
+  | "agents"
   | "terminal"
   | "folder";
 
 export function WorkflowIcon({ name, size = 18 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
     robot: <><rect x="4" y="8" width="16" height="12" rx="3" /><path d="M12 8V4M2 13v3M22 13v3M10 16h4" /><circle cx="9" cy="12.5" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="12.5" r="1" fill="currentColor" stroke="none" /></>,
+    agents: <><circle cx="9" cy="8" r="3.2" /><path d="M3 19a6 6 0 0 1 12 0M16 5.2a3 3 0 0 1 0 5.6M17.5 14a5 5 0 0 1 3.5 5" /></>,
     terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>,
     folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
     arrow: <><path d="m5 12 14 0M14 7l5 5-5 5" /></>,
