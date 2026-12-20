@@ -95,6 +95,8 @@ export async function startFakeServe({
   const runs = new Map();
   /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
   let blocked = { assistant: null, agents: [] };
+  /** The chat's spawned worker agents, as `GET /v1/agents` lists them. */
+  let chatAgents = [];
   /** Images attached to messages, by the name the runtime serves them under. */
   const attachments = new Map();
   /** Files the assistant attached to replies, by id. */
@@ -463,6 +465,10 @@ export async function startFakeServe({
     // watch records it; a test sets it with `setBlocked`.
     if (request.method === "GET" && url.pathname === "/v1/agents/blocked") {
       return json(response, 200, blocked);
+    }
+    // The workers the chat's OMAR agent spawned; a test sets them with `setAgents`.
+    if (request.method === "GET" && url.pathname === "/v1/agents") {
+      return json(response, 200, { agents: chatAgents });
     }
     if (request.method === "GET" && url.pathname === "/v1/agent") {
       return json(response, 200, {
@@ -1385,6 +1391,10 @@ export async function startFakeServe({
     /** Mark the assistant or agents as waiting on a terminal prompt. */
     setBlocked(next) {
       blocked = { assistant: null, agents: [], ...next };
+    },
+    /** List worker agents as the chat's OMAR agent's spawned ones. */
+    setAgents(next) {
+      chatAgents = next;
     },
     publishRuntime(text) {
       return publishChat("assistant", text, null, false, [], activeChat, true);

@@ -336,7 +336,7 @@ fn append_debug_log(context: &McpLaunchContext, line: &str) {
     }
 }
 
-fn last_output_line(output: &str) -> String {
+pub(crate) fn last_output_line(output: &str) -> String {
     output
         .lines()
         .rev()
@@ -348,7 +348,7 @@ fn last_output_line(output: &str) -> String {
         .collect()
 }
 
-fn clean_human_output(output: &str) -> String {
+pub(crate) fn clean_human_output(output: &str) -> String {
     static ANSI_RE: OnceLock<Regex> = OnceLock::new();
     static ESCAPED_ANSI_RE: OnceLock<Regex> = OnceLock::new();
     static CONTROL_RE: OnceLock<Regex> = OnceLock::new();
@@ -390,7 +390,7 @@ fn health_from_activity(activity: i64, idle_warning: i64) -> &'static str {
 
 /// An agent waiting on a prompt only a person can answer reports that, and
 /// the prompt's screen, in place of running or idle.
-fn agent_health(
+pub(crate) fn agent_health(
     client: &TmuxClient,
     session: &str,
     activity: i64,

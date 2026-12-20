@@ -31,6 +31,7 @@ import { useWorkflowNames } from "./lib/workflow-names";
 import { WorkflowIcon } from "./workflow-icon";
 import { StepInspector } from "./step-inspector";
 import { Waiting } from "./waiting";
+import { AgentsPanel } from "./agents-panel";
 import { BlockedPrompts } from "./blocked-prompts";
 import {
   eaDesignAgent,
@@ -1889,6 +1890,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     </button>
   );
 
+  // The workers the chat's OMAR agent spawned, each attached like the assistant.
+  const agentsPanel = (
+    <AgentsPanel
+      key={serveUrl}
+      serveUrl={serveUrl}
+      live={daemon.state === "live"}
+      disabled={switchingChat || !conversationId}
+      onAttach={setTerminalAgent}
+    />
+  );
+
   function askAboutStep(request: string) {
     setPrompt(request);
     if (builderWidth === 0) setBuilder(DEFAULT_BUILDER);
@@ -2048,6 +2060,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <div className="composer-tools">
                 <span className="composer-status view-only-badge" role="status">View only</span>
                 {assistantTerminal}
+                {agentsPanel}
               </div>
             </div>
           ) : (
@@ -2116,6 +2129,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   />
                 )}
                 {!isDemo ? assistantTerminal : null}
+                {!isDemo ? agentsPanel : null}
                 {!isDemo ? (
                   <button
                     type="button"
