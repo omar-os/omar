@@ -550,6 +550,17 @@ fn forget_worker(client: &crate::tmux::TmuxClient, session: &str) {
     }
 }
 
+/// Whether a workflow (topology) agent on `kind` runs under OMAR's protocol
+/// runner, through the backend's machine protocol, rather than in its
+/// terminal UI. `OMAR_TUI_WORKFLOW_AGENTS` names backends (comma-separated)
+/// kept on the terminal path, the fallback until a driver has proven itself.
+pub(crate) fn protocol_workflow_agents(kind: Kind) -> bool {
+    !std::env::var("OMAR_TUI_WORKFLOW_AGENTS").is_ok_and(|kept| {
+        kept.split(',')
+            .any(|name| by_name(name.trim()).is_some_and(|b| b.kind() == kind))
+    })
+}
+
 /// Native IDs are scoped to both the EA (one per chat) and backend. Never use
 /// a backend's global "last session", which may belong to another window.
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {

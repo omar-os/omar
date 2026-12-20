@@ -31,6 +31,9 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         && key != "OMAR_JEV_MODEL"
         && key != "OMAR_JEV_ON_ERROR"
         && key != "OMAR_SBX_BIN"
+        // Backends whose workflow agents keep the terminal UI
+        // (`backend::protocol_workflow_agents`).
+        && key != "OMAR_TUI_WORKFLOW_AGENTS"
         // Where omar upgrade gets builds, which Mission Control's upgrade
         // (src/upgrade.rs) starts from inside a session too.
         && key != "OMAR_RELEASES_URL"

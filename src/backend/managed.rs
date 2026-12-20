@@ -19,6 +19,14 @@ pub(crate) fn from_stamp(stamp: &str) -> Option<PathBuf> {
     (!rest.is_empty()).then(|| PathBuf::from(rest))
 }
 
+/// The native conversation the runner behind `stamp` holds, once it has one.
+pub(crate) fn conversation_id(stamp: &str) -> Option<String> {
+    let socket = from_stamp(stamp)?;
+    std::fs::read_to_string(crate::backend_runner::session_file(&socket))
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// Hand a message to the runner's inbox. A reply names the accepted message;
 /// anything else is a rejection, and nothing was queued.
 pub(crate) fn deliver(socket: &std::path::Path, text: &str) -> Result<()> {

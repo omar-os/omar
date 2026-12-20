@@ -2,12 +2,13 @@
 //! through one `--settings`, and OMAR's tools over MCP.
 use std::path::{Path, PathBuf};
 
-use super::{connection, Connection, Login};
+use super::{connection, managed, Connection, Login};
 use super::{delivery_failed, NotReady, PaneSetup, Target, MCP_TOOL_TIMEOUT_SEC, WRITE_TIMEOUT};
 use super::{detect, detect_token, Backend, Kind, Launch};
 use crate::manager::{
-    actor_file, backend_native_disallowed_tools_csv, materialize_mcp_context_file, mcp_ea_dir,
-    omar_server_exe, shell_single_quote, write_private_file, McpLaunchContext,
+    actor_file, backend_native_disallowed_tools_csv, managed_agent_command,
+    materialize_mcp_context_file, materialize_prompt_file, mcp_ea_dir, omar_server_exe,
+    shell_single_quote, write_private_file, McpLaunchContext,
 };
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -140,7 +141,12 @@ impl Backend for Claude {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec!["-p", connection::CHECK_PROMPT])
     }
+    /// Under the protocol runner, the conversation the runner opened; in a
+    /// terminal UI, the one Claude Code registered for its process.
     fn conversation_id(&self, target: &Target<'_>) -> Option<String> {
+        if let Some(stamp) = target.stamp.filter(|s| managed::from_stamp(s).is_some()) {
+            return managed::conversation_id(stamp);
+        }
         let directory = claude_sessions_dir()?;
         std::iter::once(target.pane_pid)
             .chain(child_pids(target.pane_pid))
@@ -178,63 +184,19 @@ impl Backend for Claude {
             crate::manager::shell_single_quote(model)
         ))
     }
+    /// A workflow agent, which nobody types into, runs under OMAR's protocol
+    /// runner in print mode's stream-json protocol: no dialog Claude Code
+    /// paints can hold it. Everyone else gets the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let base_command = with_coordination_hooks(launch.base_command, launch.context);
-        let attempt = launch
-            .context
-            .topology
-            .as_ref()
-            .and_then(|topology| topology.attempt.as_ref());
-        let base_command = match attempt {
-            Some(attempt) => format!(
-                "{base_command} --session-id {}",
-                shell_single_quote(&attempt.native_session)
-            ),
-            None => base_command,
-        };
-        let command = match materialize_claude_mcp_config(launch.context) {
-            Some(mcp_config) => format!(
-                "{} --append-system-prompt \"{}\" --mcp-config {} --disallowedTools {}",
-                base_command,
-                launch.shell_expr,
-                shell_single_quote(&mcp_config.display().to_string()),
-                // Only workers lose Workflow; the EA runs ultracode workflows.
-                shell_single_quote(&format!(
-                    "{},Workflow",
-                    backend_native_disallowed_tools_csv()
-                )),
-            ),
-            None => format!(
-                "{} --append-system-prompt \"{}\"",
-                base_command, launch.shell_expr
-            ),
-        };
-        // With no Claude Code transcript a worker stays out of the Claude app
-        // sidebar.
-        let skip_history = if super::ephemeral_worker(launch.context) {
-            "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 "
-        } else {
-            ""
-        };
-        // Auto memory (with the team and subagent memory it gates) lives
-        // outside the workspace and outlives the run, and org memory stores
-        // are shared by every conversation that syncs them: either would
-        // carry one attempt's notes into the next. Env vars, since Claude
-        // keeps only the last `--settings`, which the hooks may use.
-        let no_memory = if attempt.is_some() {
-            "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_ORG_MEMORY=1 "
-        } else {
-            ""
-        };
-        // A prompt suggestion is one more model request after every turn,
-        // for a hint that no one reads in a worker's terminal.
-        let no_suggestions =
-            if launch.context.agent_name.is_some() || launch.context.topology.is_some() {
-                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "
-            } else {
-                ""
-            };
-        format!("{no_memory}{skip_history}{no_suggestions}{command}")
+        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Claude) {
+            return protocol_launch(launch).unwrap_or_else(|error| {
+                format!(
+                    "printf '%s\n' {} >&2; exit 1",
+                    shell_single_quote(&format!("OMAR protocol launch failed: {error:#}"))
+                )
+            });
+        }
+        tui_launch(launch)
     }
     /// The prompt goes in by file, so it never touches argv and is unbounded;
     /// the placeholders are resolved on disk since nothing pipes it through
@@ -301,6 +263,12 @@ impl Backend for Claude {
     /// Every launch passes through here, so this is where a claude pane is
     /// told to take OMAR's events over its peer socket.
     fn prepare_pane(&self, _session: &str, command: &str) -> Result<PaneSetup> {
+        if managed::managed_launch_socket(command).is_some() {
+            return Ok(PaneSetup {
+                command: command.to_string(),
+                ..PaneSetup::default()
+            });
+        }
         Ok(PaneSetup::interactive(&ensure_claude_inbound_settings(
             command,
         )))
@@ -314,6 +282,97 @@ impl Backend for Claude {
         peer.deliver(text)
             .with_context(|| delivery_failed(target, "claude peer socket"))
     }
+}
+
+/// Environment a worker's Claude Code starts with, on either launch path.
+fn worker_env(context: &McpLaunchContext) -> String {
+    // With no Claude Code transcript a worker stays out of the Claude app
+    // sidebar.
+    let skip_history = if super::ephemeral_worker(context) {
+        "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 "
+    } else {
+        ""
+    };
+    // Auto memory (with the team and subagent memory it gates) lives
+    // outside the workspace and outlives the run, and org memory stores
+    // are shared by every conversation that syncs them: either would
+    // carry one attempt's notes into the next. Env vars, since Claude
+    // keeps only the last `--settings`, which the hooks may use.
+    let no_memory = if context
+        .topology
+        .as_ref()
+        .is_some_and(|t| t.attempt.is_some())
+    {
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_ORG_MEMORY=1 "
+    } else {
+        ""
+    };
+    // A prompt suggestion is one more model request after every turn,
+    // for a hint that no one reads in a worker's terminal.
+    let no_suggestions = if context.agent_name.is_some() || context.topology.is_some() {
+        "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false "
+    } else {
+        ""
+    };
+    format!("{no_memory}{skip_history}{no_suggestions}")
+}
+
+/// A worker's terminal-UI launch: the fallback for a workflow agent, and how
+/// every agent a person may chat with runs.
+fn tui_launch(launch: &Launch<'_>) -> String {
+    let base_command = with_coordination_hooks(launch.base_command, launch.context);
+    let attempt = launch
+        .context
+        .topology
+        .as_ref()
+        .and_then(|topology| topology.attempt.as_ref());
+    let base_command = match attempt {
+        Some(attempt) => format!(
+            "{base_command} --session-id {}",
+            shell_single_quote(&attempt.native_session)
+        ),
+        None => base_command,
+    };
+    let command = match materialize_claude_mcp_config(launch.context) {
+        Some(mcp_config) => format!(
+            "{} --append-system-prompt \"{}\" --mcp-config {} --disallowedTools {}",
+            base_command,
+            launch.shell_expr,
+            shell_single_quote(&mcp_config.display().to_string()),
+            // Only workers lose Workflow; the EA runs ultracode workflows.
+            shell_single_quote(&format!(
+                "{},Workflow",
+                backend_native_disallowed_tools_csv()
+            )),
+        ),
+        None => format!(
+            "{} --append-system-prompt \"{}\"",
+            base_command, launch.shell_expr
+        ),
+    };
+    format!("{}{command}", worker_env(launch.context))
+}
+
+/// A workflow agent's launch: the worker's line, which the runner puts in
+/// print mode on the conversation it chooses (see `backend_runner::claude`).
+/// The instructions go in by file, as the system prompt; each turn carries
+/// only its message.
+fn protocol_launch(launch: &Launch<'_>) -> Result<String> {
+    let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
+    let mcp_config = materialize_claude_mcp_config(launch.context)
+        .context("cannot write Claude's MCP config")?;
+    let command = format!(
+        "{}{} --append-system-prompt-file {} --mcp-config {} --disallowedTools {}",
+        worker_env(launch.context),
+        with_coordination_hooks(launch.base_command, launch.context),
+        shell_single_quote(&rendered.display().to_string()),
+        shell_single_quote(&mcp_config.display().to_string()),
+        shell_single_quote(&format!(
+            "{},Workflow",
+            backend_native_disallowed_tools_csv()
+        )),
+    );
+    managed_agent_command("claude", &command, &rendered, launch.context, None)
 }
 
 /// `--settings '{"crossSessionInbound":"accept"}'`, as it goes on a launch line.
@@ -877,7 +936,7 @@ mod tests {
 
         context.agent_name = Some("worker".into());
         let launch = |context: &McpLaunchContext| {
-            Claude.launch_command(&Launch {
+            tui_launch(&Launch {
                 base_command: "claude",
                 prompt_file: &prompt,
                 substitutions: &[],
@@ -961,7 +1020,7 @@ mod tests {
         };
         context.topology = Some(topology.clone());
         let launch = |context: &McpLaunchContext| {
-            Claude.launch_command(&Launch {
+            tui_launch(&Launch {
                 base_command: "claude --dangerously-skip-permissions",
                 prompt_file: Path::new("/tmp/system.md"),
                 substitutions: &[],
@@ -993,6 +1052,77 @@ mod tests {
             super::super::fresh_conversation_backends(),
             ["claude", "codex", "opencode", "pi", "jev", "stub"]
         );
+    }
+
+    /// A workflow agent runs under the protocol runner, never in the TUI:
+    /// the pane runs `omar backend-runner`, whose config carries the
+    /// worker's whole line, and the runner picks the conversation.
+    #[test]
+    fn a_workflow_agent_launches_under_the_protocol_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = test_mcp_context(dir.path());
+        let prompt = dir.path().join("system.md");
+        std::fs::write(&prompt, "instructions").unwrap();
+        let launch = |context: &McpLaunchContext| {
+            Claude.launch_command(&Launch {
+                base_command: "claude --dangerously-skip-permissions --model 'haiku'",
+                prompt_file: &prompt,
+                substitutions: &[],
+                shell_expr: "$(cat system.md)",
+                context,
+            })
+        };
+        // An agent a person may chat with keeps the terminal UI.
+        assert!(!launch(&context).contains("backend-runner"));
+        context.topology = Some(TopologyMcpContext {
+            team: "Scoped".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            attempt: Some(crate::manager::TopologyAttempt {
+                id: "attempt".into(),
+                key: "key".into(),
+                native_session: "11111111-1111-4111-8111-111111111111".into(),
+            }),
+        });
+        let line = launch(&context);
+        assert!(line.contains("backend-runner --backend claude"), "{line}");
+        let socket = managed::managed_launch_socket(&line).expect("a runner socket");
+        assert_eq!(Claude.readiness(&line), super::super::Readiness::Channel);
+        let config = line.rsplit_once("--config-file ").unwrap().1;
+        let config = managed::unquote_single(config).unwrap();
+        let config: crate::backend_runner::Config =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(config.backend, "claude");
+        assert_eq!(config.socket, socket);
+        let command = &config.command;
+        assert!(
+            command
+                .starts_with("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_ORG_MEMORY=1 "),
+            "{command}"
+        );
+        for part in [
+            "claude --dangerously-skip-permissions --model 'haiku'",
+            "claude-hook task-complete",
+            "--append-system-prompt-file",
+            "--mcp-config",
+            "Workflow'",
+        ] {
+            assert!(command.contains(part), "{part} missing from {command}");
+        }
+        // The runner names the conversation, and prompts in print mode.
+        assert!(!command.contains("--session-id") && !command.contains(" -p "));
+        // OMAR reads the conversation back from the runner, not the process.
+        let stamp = managed::stamp(&line).unwrap();
+        let target = Target {
+            name: "t",
+            pane_pid: std::process::id(),
+            stamp: Some(&stamp),
+        };
+        assert_eq!(Claude.conversation_id(&target), None);
+        std::fs::write(crate::backend_runner::session_file(&socket), "abc").unwrap();
+        assert_eq!(Claude.conversation_id(&target).as_deref(), Some("abc"));
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 
     #[test]
