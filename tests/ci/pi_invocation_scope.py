@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Real Pi runs an agent with a `per` lifetime in a new conversation every time.
+"""Real Pi runs workflow agents through OMAR's protocol runner, and an agent
+with a `per` lifetime in a new conversation every time.
 
 `coder : Pi per task` is invoked twice, beside `keeper : Pi`
-invoked twice, under a real `omar run` with real pi (pinned, or PI_BINARY)
-and OMAR's own extension. The model is a local deterministic Responses
+invoked twice, under a real `omar up` + `omar run` with real pi (pinned, or
+PI_BINARY) and OMAR's own extension. Nothing here starts pi itself: the
+launch line is the one production builds (`build_agent_command`), the pane
+runs `omar backend-runner`, and the runner starts pi in its RPC mode. HOME is
+new and empty, and the workspace is OMAR's fresh, untrusted git worktree. The model is a local deterministic Responses
 server, so no credentials are needed: it answers each invocation by calling
 OMAR's tools, and records every request pi sent it, which is the whole
 conversation the model was shown.
@@ -12,6 +16,9 @@ A second scenario runs two coder invocations of one tag under `per tag`, and
 checks they shared one window, one native conversation and one worker.
 
 Checked:
+- every agent ran under the protocol runner: the keeper's launch config
+  names `pi`, and every model request came from a pi started with
+  `--mode rpc` (the provider fixture says so in a header), none from the TUI;
 - the second coder request holds nothing of the first: its sentinel is in
   the first coder's requests and in none of the second's;
 - the keeper's second request still holds its first, so the check can tell;
@@ -70,6 +77,7 @@ main Scoped {
 '''
 
 requests = []
+modes = []  # each request's `x-omar-pi-mode`: `rpc` under the runner
 
 
 def turn(request):
@@ -103,6 +111,7 @@ class Responses(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get('content-length', '0'))))
         requests.append(request)
+        modes.append(self.headers.get('x-omar-pi-mode', ''))
         # Pi offers OMAR's tools under the names OMAR's prompts use
         # (`omar_set_port`), as its extension adds `omar_` to the bare MCP name.
         tools = {'omar_' + t['name'].removeprefix('omar_').removeprefix('omar_'): t['name']
@@ -159,6 +168,7 @@ def pi_command(root):
 
 def execute(program_text):
     requests.clear()
+    modes.clear()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Responses)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with scratch('omar-pi-scope-', BIN, 'pi-scope-test') as root:
@@ -202,16 +212,28 @@ def execute(program_text):
                 env=environment, capture_output=True, text=True, timeout=400)
             attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
                         for line in path.read_text().splitlines()]
+            # The keeper's runner config; each attempt's goes with its attempt.
+            launches = [json.loads(path.read_text()) for path in home.rglob('protocol-*.json')
+                        if not path.name.endswith('.inbox.json')]
         finally:
             server.shutdown()
 
-    return result, attempts
+    return result, attempts, launches
+
+
+def assert_protocol_runner(launches, expected):
+    """Pi ran under OMAR's protocol runner, from production's launch line, in
+    RPC mode; never in its terminal UI."""
+    assert [l['backend'] for l in launches] == ['pi'] * expected, launches
+    assert all('--mode' not in l['command'].split() for l in launches), launches
+    assert modes and set(modes) == {'rpc'}, set(modes)
 
 
 def per_task():
-    result, attempts = execute(PROGRAM)
+    result, attempts, launches = execute(PROGRAM)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
+    assert_protocol_runner(launches, 1)
     # What the model was shown, per invocation.
     shown = [json.dumps(r.get('input', [])) for r in requests]
     first = [s for s in shown if 'Step one' in s]
@@ -229,14 +251,15 @@ def per_task():
     ids = [a['native_session_id'] for a in finished]
     assert all(UUID.match(i or '') for i in ids) and ids[0] != ids[1], ids
     assert all(a['backend'] == 'Pi' and a['verification'] == 'chosen' for a in attempts), attempts
-    print(f'PASS: real pi ran p.coder in two conversations ({ids[0]}, {ids[1]}); '
+    print(f'PASS: real pi ran p.coder under the protocol runner in two conversations ({ids[0]}, {ids[1]}); '
           'the second model request held nothing of the first; keeper kept its own')
 
 
 def per_tag():
-    result, attempts = execute(PER_TAG)
+    result, attempts, launches = execute(PER_TAG)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
+    assert_protocol_runner(launches, 0)
     # The second invocation was handed to the same worker, in the same
     # conversation, so it was shown the first's secret.
     assert 'Output p.result = "leaked"' in output, output

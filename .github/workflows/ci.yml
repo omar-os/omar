@@ -327,7 +327,7 @@ jobs:
         with:
           node-version: 22
       # Real pinned Pi, with a local deterministic provider: no credentials.
-      - name: Verify real Pi runs a per-task agent in a new conversation each time
+      - name: Verify real Pi runs workflow agents under the protocol runner, a per-task agent in a new conversation each time
         run: |
           cargo build --bin omar
           python3 tests/ci/pi_invocation_scope.py

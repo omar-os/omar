@@ -187,9 +187,12 @@ while True:
     threading.Thread(target=serve, args=(peer.accept()[0],), daemon=True).start()
 '''
 
-# pi, as OMAR's extension makes it look: a socket at OMAR_PI_SOCKET that
-# reports the conversation and takes each message. The conversation is the
-# `--session-id` it was given under `--no-session`, as pi >= 0.80.3 opens one.
+# pi, as OMAR's protocol runner drives a workflow agent (`--mode rpc`:
+# `get_state` reports the conversation, a `prompt` per message, each run
+# closed by `agent_settled`), or as OMAR's extension makes the TUI look (a
+# socket at OMAR_PI_SOCKET that reports the conversation and takes each
+# message). The conversation is the `--session-id` it was given under
+# `--no-session`, as pi >= 0.80.3 opens one.
 FAKE_PI = COMMON + r'''
 context = json.loads(Path(os.environ["OMAR_MCP_CONTEXT_FILE"]).read_text())
 server = [os.environ["OMAR_BINARY"], "mcp-server", "--context-file",
@@ -203,7 +206,21 @@ if os.environ.get("FAKE_IGNORE_SESSION_ID") or session is None:
     session = str(uuid.uuid4())
 write({"event": "launch", "agent": topology["agent"], "attempt": topology.get("attempt"),
        "session_id": flag("--session-id"), "argv": " ".join(argv),
-       "system_prompt": flag("--system-prompt")})
+       "system_prompt": flag("--system-prompt"), "mode": flag("--mode")})
+
+if flag("--mode") == "rpc":
+    def reply(command, **fields):
+        print(json.dumps({"id": command.get("id"), "type": "response",
+                          "command": command["type"], "success": True, **fields}), flush=True)
+    for command in map(json.loads, sys.stdin):
+        if command["type"] == "get_state":
+            reply(command, data={"model": {"provider": "fake", "id": "fake"},
+                                 "sessionId": session})
+        elif command["type"] == "prompt":
+            reply(command, data={"disposition": "started"})
+            answer(command["message"])
+            print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+    sys.exit(0)
 
 channel = socket.socket(socket.AF_UNIX)
 channel.bind(os.environ["OMAR_PI_SOCKET"])
@@ -652,9 +669,11 @@ def fresh_worker_per_invocation(backend='claude'):
         # What the worker reported is what it was handed the invocation in.
         assert [m['session_id'] for m in coder_messages] == opened, coder_messages
         if backend == 'pi':
-            # In memory: `--no-session` even where workers keep theirs.
+            # In memory: `--no-session` even where workers keep theirs; in
+            # RPC mode, under the protocol runner.
             for launch in coder:
                 assert f"--no-session --session-id {launch['session_id']}" in launch['argv'], launch
+            assert [l['mode'] for l in coder + keeper] == ['rpc'] * 3, launches
         if backend == 'opencode':
             assert all(c['session_id'].startswith('ses_') for c in coder), coder
             requests = [(e['pid'], e['method'], e['path']) for e in events
