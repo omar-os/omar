@@ -28,10 +28,10 @@ Checked, from what the fake logged and the run recorded:
   id; an opencode whose `/api/session` hands back an older session, one that
   already holds messages, or is missing, with no fallback to `/session`;
 - the same for fake `codex` (an app-server of its own per attempt, memories
-  off, and a TUI that attaches to it and starts one thread, whose id codex
-  mints), and it fails closed on a thread forked from another, one already
-  holding a message, one created before the attempt began, or one an earlier
-  attempt had;
+  off, on stdio under OMAR's protocol runner, which starts one ephemeral
+  thread whose id codex mints; no TUI), and it fails closed on a thread
+  forked from another, one already holding a message, one created before the
+  attempt began, or one an earlier attempt had;
 - a minted conversation an earlier run of the deployment recorded is refused
   in the next run, and so is every minted one while that record is unreadable;
 - what a worker leaves running, reparented out of its process tree, is
@@ -365,10 +365,13 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", int(flag("--port"))), Handler).serve_forever()
 '''
 
-# codex, as OMAR runs it: `codex app-server --listen unix://P` serving
-# JSON-RPC over a WebSocket, and a TUI `codex ... --remote unix://P` that
-# attaches and starts one thread, whose id the server mints. The calls and
-# fields are 0.154's (checked against the real one in codex_event_wake.py).
+# codex, as OMAR runs it: a workflow agent's `codex app-server` serving
+# JSON-RPC on stdio to OMAR's protocol runner, which starts one thread, whose
+# id the server mints, and a turn per message. The TUI fallback's
+# `codex app-server --listen unix://P` serves it over a WebSocket, and a TUI
+# `codex ... --remote unix://P` attaches and starts the thread. The calls and
+# fields are real codex's (checked in codex_event_wake.py and
+# codex_invocation_scope.py).
 FAKE_CODEX = COMMON + r"""
 import base64, hashlib, struct, time
 
@@ -482,6 +485,45 @@ if "app-server" in argv:
                 threading.Thread(target=answer, args=(said,), daemon=True).start()
             send(conn, {"jsonrpc": "2.0", "id": message["id"], "result": result})
 
+    if not flag("--listen"):
+        # OMAR's protocol runner, one JSON-RPC message a line.
+        lock = threading.Lock()
+        def reply(message):
+            with lock:
+                sys.stdout.write(json.dumps(message) + "\n")
+                sys.stdout.flush()
+        def turn(thread, said):
+            answer(said)
+            if "Hang" in said:
+                return
+            for method, params in [
+                ("item/completed", {"threadId": thread, "item": {
+                    "type": "agentMessage", "id": str(uuid.uuid4()), "text": "done"}}),
+                ("turn/completed", {"threadId": thread, "turn": {
+                    "id": str(uuid.uuid4()), "status": "completed", "error": None}}),
+            ]:
+                reply({"method": method, "params": params})
+        for line in sys.stdin:
+            message = json.loads(line)
+            method, params = message.get("method"), message.get("params") or {}
+            write({"event": "rpc", "agent": topology["agent"], "method": method,
+                   "params": params})
+            if "id" not in message:
+                continue
+            result = {}
+            if method == "initialize":
+                result = {"userAgent": "fake-codex/0.163.0"}
+            elif method == "account/read":
+                result = {"account": None, "requiresOpenaiAuth": False}
+            elif method == "thread/start":
+                result = {"thread": start_thread()}
+            reply({"id": message["id"], "result": result})
+            if method == "turn/start":
+                said = params["input"][0]["text"]
+                threads[params["threadId"]]["preview"] = said
+                threading.Thread(target=turn, args=(params["threadId"], said),
+                                 daemon=True).start()
+        sys.exit(0)
     listen = socket.socket(socket.AF_UNIX)
     listen.bind(flag("--listen").removeprefix("unix://"))
     listen.listen()
@@ -688,21 +730,20 @@ def fresh_worker_per_invocation(backend='claude'):
                     mine.index(('GET', f'/session/{session}/message')), mine
                 assert ('POST', '/session') not in mine, mine
         if backend == 'codex':
-            # Each attempt's own server, memories off, its thread proved new
-            # over thread/read without turns; the keeper's server as ever.
-            tuis = [e['argv'] for e in events if e['event'] == 'tui']
-            assert not any('resume' in line for line in tuis + [l['argv'] for l in launches])
+            # Each attempt's own server, memories off, on stdio under the
+            # protocol runner with no TUI; one ephemeral thread each, given
+            # the instructions; the keeper's server as ever.
+            assert not [e for e in events if e['event'] == 'tui'], events
+            assert not any('resume' in l['argv'] or '--listen' in l['argv'] for l in launches)
             for launch in coder:
                 for override in ['features.memories=false', 'memories.use_memories=false',
                                  'memories.generate_memories=false']:
                     assert f'-c {override}' in launch['argv'], launch
             assert 'memories' not in keeper[0]['argv'], keeper
-            sockets = {launch['argv'].split('--listen ')[1].split()[0] for launch in launches}
-            assert len(sockets) == 3, sockets
-            reads = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/read']
-            assert [(r['pid'], r['params']) for r in reads] == [
-                (launch['pid'], {'threadId': thread, 'includeTurns': False})
-                for launch, thread in zip(coder, opened)], reads
+            starts = [e for e in events if e['event'] == 'rpc' and e['method'] == 'thread/start']
+            assert sorted(s['pid'] for s in starts) == sorted(l['pid'] for l in launches), starts
+            assert all(s['params']['ephemeral'] is True and s['params']['developerInstructions']
+                       for s in starts), starts
         # Each attempt's calls carried a key of its own that no record
         # holds, from files of its own, gone once it stopped.
         keys = [launch['attempt']['key'] for launch in coder]
@@ -761,7 +802,8 @@ def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSI
             requests = [e for e in events if e['event'] == 'request' and e['agent'] == 'p.coder']
             assert not any(e['method'] == 'POST' and e['path'] == '/session'
                            for e in requests), requests
-        print(f'PASS: {SPELLED[backend]} ({fault or prepare.__doc__}): a worker that could not show a new '
+        print(f'PASS: {SPELLED[backend]}{" (TUI fallback)" if tui else ""} '
+              f'({fault or prepare.__doc__}): a worker that could not show a new '
               'conversation failed the run and was never handed the invocation')
 
 
@@ -1062,6 +1104,9 @@ if __name__ == '__main__':
                                        recorded=OTHER)
     a_reused_conversation_fails_closed('codex', 'FAKE_OLD_THREAD', says='before the attempt',
                                        recorded=OTHER)
+    # The TUI fallback proves its thread over its app-server's socket.
+    a_reused_conversation_fails_closed('codex', 'FAKE_FORKED', says='forked from',
+                                       recorded=OTHER, tui=True)
     a_conversation_seen_before_fails_closed()
     a_conversation_an_earlier_run_had_fails_closed()
     leftovers_are_stopped_before_release()

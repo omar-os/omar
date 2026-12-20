@@ -17,6 +17,7 @@ use std::sync::Arc;
 mod acp;
 mod agy;
 mod claude;
+mod codex;
 mod codex_exec;
 mod opencode;
 mod pi;
@@ -118,6 +119,40 @@ pub(crate) fn spawn(
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?)
+}
+
+/// How many times a runner starts a backend server that exits before it
+/// answers.
+const START_TRIES: u32 = 3;
+
+/// What one try of `start_server` got: the server, answering, or the reason
+/// it exited before it answered.
+pub(crate) enum Started<T> {
+    Up(T),
+    Exited(anyhow::Error),
+}
+
+/// Start a backend's server with `start`, and start it again when it exits
+/// before it answers, up to `START_TRIES` times: servers started together on
+/// a data directory no one has used yet race to set it up, and the losers
+/// exit at once (codex's state database, opencode's data dir). Any other
+/// error from `start` ends the launch.
+pub(crate) async fn start_server<T>(
+    name: &str,
+    mut start: impl AsyncFnMut() -> Result<Started<T>>,
+) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match start().await? {
+            Started::Up(server) => return Ok(server),
+            Started::Exited(error) if tries < START_TRIES => {
+                eprintln!("[{name}] {error:#}; starting it again");
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Started::Exited(error) => return Err(error),
+        }
+    }
 }
 
 fn protocol_line(mut line: &str) -> &str {
@@ -388,9 +423,15 @@ pub async fn run(path: &Path) -> Result<()> {
             let mut driver = pi::Pi::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
+        "codex" if codex::is_app_server(&config.command) => {
+            let mut driver = codex::Codex::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
         backend => {
-            // Claude, OpenCode, and Pi can show a `per` lifetime's attempt a
-            // new conversation. The other backends fail closed here.
+            // Claude, OpenCode, Pi and Codex's app-server can show a `per`
+            // lifetime's attempt a new conversation (Codex's launch never
+            // gives an attempt its exec runner). The other backends fail
+            // closed here.
             if sessions.attempt().is_some() {
                 fresh_start()?;
             }
