@@ -764,8 +764,19 @@ export async function startFakeServe({
   const signInActions = {};
   /** Each backend's status; a sign-in in its terminal connects it. */
   const backendStatus = {
-    claude: { status: "connected", via: "Claude Max" },
-    codex: { status: "connected", via: "ChatGPT" },
+    claude: {
+      status: "connected",
+      via: "Claude Max",
+      version: "9.9.9",
+      tested: { min: "2.1.274", max: "2.1.310" },
+      version_warning: { level: "warning", message: "claude 9.9.9 is newer than 2.1.310, the newest release OMAR is tested with; it may break, report issues at https://github.com/omar-os/omar/issues" },
+    },
+    codex: {
+      status: "connected",
+      via: "ChatGPT",
+      version: "0.160.0",
+      tested: { min: "0.154.0", max: "0.164.0" },
+    },
     cursor: { status: "signed_out" },
     opencode: { status: "unknown", reason: "no answer" },
     pi: { status: "not_installed" },

@@ -20,6 +20,13 @@ impl Backend for Cursor {
     fn executables(&self) -> &'static [&'static str] {
         &["cursor", "cursor-agent", "agent"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "2026.10.22-27dcf5f",
+            max: "2026.10.22-27dcf5f",
+        })
+    }
     fn default_command(&self) -> &'static str {
         command_for(on_path)
     }

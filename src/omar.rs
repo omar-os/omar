@@ -1698,7 +1698,8 @@ fn assistant_backend(name: &str) -> Result<&'static dyn crate::backend::Backend>
 /// Every assistant backend's sign-in, as a table or as JSON.
 fn backends_report(json: bool) -> String {
     let (statuses, sandboxes) = crate::backend::connection::assistants_and_sandboxes();
-    report_backends(&statuses, &sandboxes, &[], json, true)
+    let versions = installed_versions(&statuses);
+    report_backends(&statuses, &sandboxes, &versions, &[], json, true)
 }
 
 /// `omar backends`: the report for the named backends (all when none), and
@@ -1767,9 +1768,17 @@ fn check_backends(json: bool, check: bool, names: &[String]) -> Result<()> {
     } else {
         Vec::new()
     };
+    let versions = installed_versions(&statuses);
     print!(
         "{}",
-        report_backends(&statuses, &sandboxes, &checks, json, !names.is_empty())
+        report_backends(
+            &statuses,
+            &sandboxes,
+            &versions,
+            &checks,
+            json,
+            !names.is_empty()
+        )
     );
     let failed = checks
         .iter()
@@ -1780,12 +1789,26 @@ fn check_backends(json: bool, check: bool, names: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Each backend's installed release, as its status check just found it.
+fn installed_versions(
+    statuses: &[(
+        &'static dyn crate::backend::Backend,
+        crate::backend::Connection,
+    )],
+) -> Vec<Option<String>> {
+    statuses
+        .iter()
+        .map(|(backend, status)| crate::backend::connection::installed_version(*backend, status))
+        .collect()
+}
+
 fn report_backends(
     statuses: &[(
         &'static dyn crate::backend::Backend,
         crate::backend::Connection,
     )],
     sandboxes: &[crate::backend::Connection],
+    versions: &[Option<String>],
     checks: &[Option<Result<(), String>>],
     json: bool,
     all: bool,
@@ -1827,6 +1850,12 @@ fn report_backends(
     // sign-in. Without sbx, sandboxes are not mentioned at all.
     let sandboxed = sandboxes.iter().any(|s| *s != Connection::NotInstalled);
     let none = Connection::NotInstalled;
+    let version_of = |backend: &dyn crate::backend::Backend| {
+        statuses
+            .iter()
+            .position(|(b, _)| b.kind() == backend.kind())
+            .and_then(|index| versions.get(index).cloned().flatten())
+    };
     let shown: Vec<_> = statuses
         .iter()
         .enumerate()
@@ -1836,6 +1865,13 @@ fn report_backends(
                 || matches!(sandbox, Connection::Connected { .. })
         })
         .collect();
+    // A VERSION column only when some CLI said its release.
+    let version_width = shown
+        .iter()
+        .filter_map(|((backend, _), _)| version_of(*backend))
+        .map(|v| v.chars().count() + 2)
+        .max()
+        .map(|width| width.max(10));
     let next_of =
         |((backend, status), _): &(&(&dyn crate::backend::Backend, Connection), &Connection)| {
             match status {
@@ -1861,9 +1897,14 @@ fn report_backends(
             .max()
             .unwrap_or(0)
             .max(28);
+        let column = |text: &str| match version_width {
+            Some(width) => format!("{text:<width$}"),
+            None => String::new(),
+        };
         let header = format!(
-            "{:<10}{:<width$}{}",
+            "{:<10}{}{:<width$}{}",
             "BACKEND",
+            column("VERSION"),
             "STATUS",
             if next { "NEXT" } else { "" }
         );
@@ -1872,8 +1913,9 @@ fn report_backends(
         for row in &shown {
             let ((backend, _), _) = row;
             let line = format!(
-                "{:<10}{:<width$}{}",
+                "{:<10}{}{:<width$}{}",
                 backend.kind().name(),
+                column(&version_of(*backend).unwrap_or_else(|| "-".into())),
                 status_of(row),
                 next_of(row)
             );
@@ -1904,6 +1946,23 @@ fn report_backends(
             "Not connected for sandboxes: {}. Use `omar connect <backend> --sandbox`.\n",
             unsandboxed.join(", ")
         );
+    }
+    // A release outside the tested range, said once under the table.
+    let warnings: Vec<String> = shown
+        .iter()
+        .filter_map(|((backend, _), _)| {
+            let warning = crate::backend::version::warning(*backend, &version_of(*backend)?)?;
+            let mark = if warning["level"] == "error" {
+                "✗"
+            } else {
+                "!"
+            };
+            Some(format!("{mark} {}\n", warning["message"].as_str()?))
+        })
+        .collect();
+    if !warnings.is_empty() {
+        out.push('\n');
+        out += &warnings.concat();
     }
     if !lines.is_empty() {
         out.push('\n');
@@ -2624,7 +2683,7 @@ mod tests {
             Connection::SignedOut,
         ];
         assert_eq!(
-            report_backends(&statuses, &sandboxes, &[], false, false),
+            report_backends(&statuses, &sandboxes, &[], &[], false, false),
             "BACKEND   STATUS\n\
              claude    ✓ Claude Max\n\
              codex     ✓ ChatGPT · sandboxes: ChatGPT\n\
@@ -2634,9 +2693,36 @@ mod tests {
         // Without sbx, sandboxes are not mentioned at all.
         let none = [const { Connection::NotInstalled }; 3];
         assert_eq!(
-            report_backends(&statuses, &none, &[], false, false),
+            report_backends(&statuses, &none, &[], &[], false, false),
             "BACKEND   STATUS\nclaude    ✓ Claude Max\ncodex     ✓ ChatGPT\n\n\
              Use `omar connect` to add more backends.\n"
+        );
+    }
+
+    #[test]
+    fn the_backends_table_shows_each_release_and_warns_outside_the_tested_range() {
+        use crate::backend::{of, Connection, Kind};
+        let statuses = [
+            (of(Kind::Claude), Connection::connected("Claude Max")),
+            (of(Kind::Codex), Connection::connected("ChatGPT")),
+            (of(Kind::Pi), Connection::connected("groq")),
+        ];
+        let none = [const { Connection::NotInstalled }; 3];
+        let claude = of(Kind::Claude).tested().unwrap();
+        let codex = of(Kind::Codex).tested().unwrap();
+        let versions = [Some("999.0.0".to_string()), Some("0.1.0".into()), None];
+        assert_eq!(
+            report_backends(&statuses, &none, &versions, &[], false, true),
+            format!(
+                "BACKEND   VERSION   STATUS\n\
+                 claude    999.0.0   ✓ Claude Max\n\
+                 codex     0.1.0     ✓ ChatGPT\n\
+                 pi        -         ✓ groq\n\
+                 \n\
+                 ! claude 999.0.0 is newer than {}, the newest release OMAR is tested with; it may break, report issues at https://github.com/omar-os/omar/issues\n\
+                 ✗ codex 0.1.0 is older than {}, the oldest release OMAR supports; update codex\n",
+                claude.max, codex.min
+            )
         );
     }
 

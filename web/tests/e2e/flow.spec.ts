@@ -1731,8 +1731,8 @@ test("a backend is connected from the Backends page, in a terminal that closes o
   const backends = page.getByRole("dialog", { name: "Backends" });
   await expect(backends).toContainText("2 of 6 connected.");
   await expect(backends.getByRole("listitem")).toHaveText([
-    /Claude CodeConnected · Claude Max/,
-    /CodexConnected · ChatGPT/,
+    /Claude CodeConnected · Claude Max.*v9\.9\.9 · untested, may break; report issues/,
+    /CodexConnected · ChatGPT.*v0\.160\.0/,
     /CursorNot signed in.*Connect/,
     /opencodeUnknown · no answer.*Connect/,
     /piNot installed.*Connect/,

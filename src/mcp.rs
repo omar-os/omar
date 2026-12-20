@@ -1289,6 +1289,8 @@ impl OmarMcpServer {
         Ok(json!({
             "id": self.display_name(&session_name),
             "health": health_from_activity(activity, self.context.health_idle_warning),
+            "backend": client.session_backend(&session_name),
+            "backend_version": client.session_backend_version(&session_name),
             "last_output": last_output_line(&output_tail),
             "output_tail": output_tail,
         }))
@@ -1494,10 +1496,20 @@ impl OmarMcpServer {
             Some(&workdir),
             Some(&backend_name),
         )?;
+        // Read before a failed launch's session is gone, to tie it to the CLI.
+        let backend_version = client.session_backend_version(&session_name);
+        let launched_with = match &backend_version {
+            Some(version) => format!("{backend_name} {version}"),
+            None => backend_name.clone(),
+        };
+        append_debug_log(
+            &self.context,
+            &format!("spawn_agent {short_name}: launched {launched_with}"),
+        );
         // A backend that dies at startup fails the spawn with its error.
         if let Err(error) = client.wait_backend_ready(&session_name, SPAWN_READY_TIMEOUT) {
             let _ = client.kill_session(&session_name);
-            return Err(error);
+            return Err(anyhow!("{error:#} (launched {launched_with})"));
         }
         let task_id = if args.supervise.unwrap_or(supports_prompt_delivery) {
             Some(
@@ -2467,9 +2479,17 @@ fn format_get_agent_text(value: &Value) -> String {
         .get("output_tail")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let backend = match (
+        value.get("backend").and_then(Value::as_str),
+        value.get("backend_version").and_then(Value::as_str),
+    ) {
+        (Some(backend), Some(version)) => format!("Backend: {backend} {version}\n"),
+        (Some(backend), None) => format!("Backend: {backend}\n"),
+        _ => String::new(),
+    };
 
     format!(
-        "Agent: {id}\nHealth: {health}\nLast output: {last_output}\n\nOutput tail:\n{output_tail}"
+        "Agent: {id}\nHealth: {health}\n{backend}Last output: {last_output}\n\nOutput tail:\n{output_tail}"
     )
 }
 

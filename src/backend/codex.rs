@@ -50,6 +50,13 @@ impl Backend for Codex {
     fn executables(&self) -> &'static [&'static str] {
         &["codex"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "0.154.0",
+            max: "0.164.0",
+        })
+    }
     fn default_command(&self) -> &'static str {
         "codex --dangerously-bypass-approvals-and-sandbox"
     }

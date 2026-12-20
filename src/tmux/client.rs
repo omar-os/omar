@@ -51,6 +51,8 @@ fn agent_dimensions(terminal: Option<(u16, u16)>) -> (u16, u16) {
 
 /// Session-environment key holding the backend a session was launched with.
 const SESSION_BACKEND_VAR: &str = "OMAR_BACKEND";
+/// The backend CLI release a session launched with.
+const SESSION_BACKEND_VERSION_VAR: &str = "OMAR_BACKEND_VERSION";
 
 /// Session-environment key describing the backend's side channel, if it has one.
 const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
@@ -902,6 +904,14 @@ impl TmuxClient {
                 ..Default::default()
             },
         };
+        // Its CLI's release, asked beside the launch so a failure can be tied
+        // to it; a status check moments ago already knows it.
+        let version = backend
+            .filter(|backend| crate::backend::ASSISTANT.contains(&backend.kind()))
+            .map(|backend| {
+                let program = crate::backend::version::program(backend);
+                thread::spawn(move || crate::backend::version::launching(program))
+            });
         let env: Vec<String> = setup
             .env
             .iter()
@@ -993,6 +1003,16 @@ impl TmuxClient {
                     .context("record backend delivery channel")?;
             }
         }
+        if let Some(version) = version.and_then(|ask| ask.join().ok().flatten()) {
+            let target = exact_session_target(name);
+            let _ = self.run(&[
+                "set-environment",
+                "-t",
+                &target,
+                SESSION_BACKEND_VERSION_VAR,
+                &version,
+            ]);
+        }
         Ok(())
     }
 
@@ -1033,6 +1053,11 @@ impl TmuxClient {
 
     pub fn session_delivery(&self, name: &str) -> Option<String> {
         self.session_env(name, SESSION_DELIVERY_VAR)
+    }
+
+    /// The backend CLI release this session launched with, when known.
+    pub fn session_backend_version(&self, name: &str) -> Option<String> {
+        self.session_env(name, SESSION_BACKEND_VERSION_VAR)
     }
 
     /// Which backend is running in this session.

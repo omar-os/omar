@@ -28,6 +28,7 @@ pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod spool;
 pub(crate) mod stub;
+pub(crate) mod version;
 
 /// How long to wait on a socket that has accepted the connection but is not
 /// reading. A timeout reports failure; it never enables terminal-input delivery.
@@ -340,6 +341,10 @@ pub trait Backend: Send + Sync {
     fn executables(&self) -> &'static [&'static str];
     /// The command `omar -a <name>` runs.
     fn default_command(&self) -> &'static str;
+    /// The CLI releases OMAR supports and is tested with, which CI pins.
+    fn tested(&self) -> Option<version::Tested> {
+        None
+    }
     /// Startup banner text, for launch diagnostics only. Delivery waits for
     /// the backend's channel and never types into the widget these describe.
     fn readiness_markers(&self) -> &'static [&'static str] {
