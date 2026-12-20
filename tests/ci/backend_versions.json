@@ -6,15 +6,15 @@
         "version": "2.1.274",
         "result": "compatible",
         "date": "2026-12-20",
-        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
-        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+        "commit": "3cb07628cad726e7559d520bfe11aa031e9ebd87",
+        "run": "https://github.com/omar-os/omar/actions/runs/50597772092"
       },
       {
         "version": "2.1.353",
         "result": "compatible",
         "date": "2026-12-20",
-        "commit": "a4366cfc4695debf647826ab5c26eb06957ba1f4",
-        "run": "local: backend_versions.py install + test claude 2.1.353, see https://github.com/omar-os/omar/pull/584"
+        "commit": "3cb07628cad726e7559d520bfe11aa031e9ebd87",
+        "run": "https://github.com/omar-os/omar/actions/runs/50597772092"
       }
     ]
   },
