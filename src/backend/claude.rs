@@ -189,12 +189,7 @@ impl Backend for Claude {
     /// paints can hold it. Everyone else gets the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
         if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Claude) {
-            return protocol_launch(launch).unwrap_or_else(|error| {
-                format!(
-                    "printf '%s\n' {} >&2; exit 1",
-                    shell_single_quote(&format!("OMAR protocol launch failed: {error:#}"))
-                )
-            });
+            return protocol_launch(launch).unwrap_or_else(|error| super::launch_failed(&error));
         }
         tui_launch(launch)
     }

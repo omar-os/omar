@@ -343,6 +343,12 @@ jobs:
           npm install -g @anthropic-ai/claude-code@2.1.353
           cargo build --bin omar
           python3 tests/ci/claude_invocation_scope.py
+      # Real pinned OpenCode, with a local deterministic model: no credentials.
+      - name: Verify real OpenCode runs workflow agents under the protocol runner
+        run: |
+          npm install -g opencode-ai@1.19.5
+          cargo build --bin omar
+          python3 tests/ci/opencode_invocation_scope.py
       - name: Verify safety properties are proved through serve
         run: |
           cargo build --bin omar

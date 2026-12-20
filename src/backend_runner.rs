@@ -18,6 +18,7 @@ mod acp;
 mod agy;
 mod claude;
 mod codex_exec;
+mod opencode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
@@ -317,8 +318,8 @@ impl Sessions<'_> {
 /// started before the inbox opens, so a backend that cannot start (missing,
 /// signed out, refusing its flags) fails the launch with its own words.
 pub(crate) trait Driver {
-    /// Whether the agent's instructions reached the backend at launch (as a
-    /// system prompt), so a turn carries only its message.
+    /// Whether the agent's instructions reach the backend as a system prompt
+    /// (at launch, or with every message), so a turn carries only its message.
     fn instructions_at_launch(&self) -> bool {
         false
     }
@@ -339,7 +340,7 @@ pub async fn run(path: &Path) -> Result<()> {
     anyhow::ensure!(
         matches!(
             config.backend.as_str(),
-            "cursor" | "agy" | "codex" | "claude"
+            "cursor" | "agy" | "codex" | "claude" | "opencode"
         ),
         "unsupported protocol backend"
     );
@@ -378,11 +379,16 @@ pub async fn run(path: &Path) -> Result<()> {
             let mut driver = claude::Claude::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
+        "opencode" => {
+            let mut driver = opencode::Opencode::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
         backend => {
-            // Only Claude can show a `per` lifetime's attempt a new
-            // conversation (cursor-agent's chats find earlier transcripts;
-            // the others resume one conversation), so omarc and the VM refuse
-            // such a launch. This fails closed if one gets through.
+            // Only Claude and OpenCode can show a `per` lifetime's attempt a
+            // new conversation (cursor-agent's chats find earlier
+            // transcripts; the others resume one conversation), so omarc and
+            // the VM refuse such a launch. This fails closed if one gets
+            // through.
             if sessions.attempt().is_some() {
                 fresh_start()?;
             }
