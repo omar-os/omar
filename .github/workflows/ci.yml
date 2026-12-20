@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub's merge queue; CI Success is the required check.
+  merge_group:
+    types: [checks_requested]
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,7 +30,7 @@ jobs:
         run: python3 tests/ci/same_mechanism.py
       # CONTRIBUTING.md rules 1 and 2: no added docs, no binary files.
       - name: Check this change
-        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
+        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}"
 
   msrv:
     name: Minimum Rust 1.89
@@ -1018,7 +1021,8 @@ jobs:
     steps:
       - name: Check all jobs passed
         run: |
-          if [[ "${{ needs.msrv.result }}" != "success" ]] || \
+          if [[ "${{ needs.repo-rules.result }}" != "success" ]] || \
+             [[ "${{ needs.msrv.result }}" != "success" ]] || \
              [[ "${{ needs.pi-bridge.result }}" != "success" ]] || \
              [[ "${{ needs.check.result }}" != "success" ]] || \
              [[ "${{ needs.fmt.result }}" != "success" ]] || \
