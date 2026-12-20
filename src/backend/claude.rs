@@ -103,7 +103,7 @@ impl Backend for Claude {
     fn tested(&self) -> Option<super::version::Tested> {
         Some(super::version::Tested {
             min: "2.1.274",
-            max: "2.1.310",
+            max: "2.1.353",
         })
     }
     fn default_command(&self) -> &'static str {
