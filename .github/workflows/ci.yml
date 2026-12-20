@@ -20,8 +20,8 @@ jobs:
           fetch-depth: 0
       - name: Test the rules check
         run: python3 tests/ci/repo_rules.py
-      - name: Test the nightly failure report
-        run: python3 tests/ci/report_nightly_failure.py
+      - name: Test the nightly report
+        run: python3 tests/ci/report_nightly.py
       # Nightly/live tests start backends only through omar, as production does.
       - name: Check live tests use production's launch path
         run: python3 tests/ci/same_mechanism.py

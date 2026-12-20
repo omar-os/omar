@@ -8,7 +8,7 @@ name: Backend Sign-ins (Nightly)
 #     starts exiting 0 on a rejected key is caught too.
 # Runs on the self-hosted runner Live Topology uses, which is signed in to
 # every CLI (.github/scripts/setup-live-runner.sh); no keys pass through
-# GitHub. A scheduled failure opens an issue, or comments on the open one.
+# GitHub. A scheduled run is reported by .github/scripts/report-nightly.sh.
 on:
   schedule:
     # An hour before Live Topology, on the same runner.
@@ -106,28 +106,22 @@ jobs:
           echo "Refused: $(echo "$out" | jq -r '.[0].check.error')"
 
   report:
-    name: Report a failure
+    name: Report nightly run
+    # Scheduled runs belong to the merge-queue bot, so GitHub tells no one how
+    # they went. always(): also after a cancel or timeout, e.g. no runner.
     needs: sign-in
-    if: failure() && github.event_name == 'schedule'
+    if: always() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
       issues: write
     steps:
-      - name: Open or update the issue
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Report the run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          failed=$(gh run view "$RUN_ID" --json jobs \
-            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')
-          title="Nightly backend sign-in check failed"
-          body="Failed: ${failed:-see the run}. A backend CLI's latest release may have changed its status, headless mode or errors. Run: $RUN_URL"
-          issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$issue" ]; then
-            gh issue comment "$issue" --body "$body"
-          else
-            gh issue create --title "$title" --body "$body"
-          fi
+        run: .github/scripts/report-nightly.sh "Nightly backend sign-in check failed"
