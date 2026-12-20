@@ -2392,7 +2392,8 @@ fn handle_client(
             start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
-        ("GET", "/v1/agent/backends") => (200, backend_connections()),
+        ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
+        ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/connect") => {
             #[derive(Deserialize, Default)]
@@ -3068,19 +3069,80 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
     })
 }
 
-/// Whether each backend is installed and signed in. Asked on demand: the
-/// answer comes from each CLI and takes up to a few seconds.
-fn backend_connections() -> Value {
+/// Backend status as last asked of each CLI. Asking takes seconds (every
+/// CLI, some reaching their vendor), so the composer's menu reads this and
+/// opens at once; it is machine-wide, so one copy serves every chat.
+struct BackendStatus {
+    asked: Instant,
+    listing: Value,
+    connections: BTreeMap<&'static str, crate::backend::connection::Connection>,
+}
+
+static BACKEND_STATUS: Mutex<Option<BackendStatus>> = Mutex::new(None);
+static BACKEND_STATUS_REFRESHING: AtomicBool = AtomicBool::new(false);
+/// Past this a cached status is refreshed, and a switch asks again.
+const BACKEND_STATUS_FRESH: Duration = Duration::from_secs(30);
+
+/// Whether each backend is installed and signed in. Cached unless `fresh`:
+/// the menu gets the last answer at once, and a stale one is refreshed in
+/// the background for its next open. The Backends page asks `fresh`, to see
+/// a sign-in land.
+fn backend_connections(fresh: bool) -> Value {
+    if !fresh {
+        if let Some(cached) = &*BACKEND_STATUS.lock().expect("backend status poisoned") {
+            if cached.asked.elapsed() >= BACKEND_STATUS_FRESH {
+                refresh_backend_status_in_background();
+            }
+            return cached.listing.clone();
+        }
+    }
+    ask_backend_status()
+}
+
+/// Ask every backend now, and keep the answer.
+fn ask_backend_status() -> Value {
     use crate::backend::connection;
     let (statuses, sandboxes) = connection::assistants_and_sandboxes();
     let backends: Vec<Value> = statuses
-        .into_iter()
+        .iter()
         .zip(&sandboxes)
         .map(|((backend, status), sandbox)| {
-            connection::describe_with_sandbox(backend, &status, sandbox)
+            connection::describe_with_sandbox(*backend, status, sandbox)
         })
         .collect();
-    json!({ "backends": backends })
+    let listing = json!({ "backends": backends });
+    *BACKEND_STATUS.lock().expect("backend status poisoned") = Some(BackendStatus {
+        asked: Instant::now(),
+        listing: listing.clone(),
+        connections: statuses
+            .into_iter()
+            .map(|(backend, status)| (backend.kind().name(), status))
+            .collect(),
+    });
+    listing
+}
+
+/// One refresh at a time; a caller never waits for it.
+pub(crate) fn refresh_backend_status_in_background() {
+    if BACKEND_STATUS_REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(|| {
+        ask_backend_status();
+        BACKEND_STATUS_REFRESHING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// `backend`'s cached status, while still fresh.
+fn cached_connection(
+    backend: &dyn crate::backend::Backend,
+) -> Option<crate::backend::connection::Connection> {
+    BACKEND_STATUS
+        .lock()
+        .expect("backend status poisoned")
+        .as_ref()
+        .filter(|cached| cached.asked.elapsed() < BACKEND_STATUS_FRESH)
+        .and_then(|cached| cached.connections.get(backend.kind().name()).cloned())
 }
 
 /// Relaunch the assistant on a different backend.
@@ -3089,21 +3151,6 @@ fn backend_connections() -> Value {
 /// process. Each backend resumes its own saved conversation when available;
 /// the durable OMAR transcript supplies context across backend changes.
 fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let _operation = context
-        .chat_operation
-        .lock()
-        .expect("chat operation poisoned");
-    if context
-        .history
-        .lock()
-        .expect("history poisoned")
-        .is_removed(&context.conversation_id)
-    {
-        return (
-            409,
-            json!({"error": "Restore this workflow before continuing."}),
-        );
-    }
     #[derive(Deserialize)]
     struct Request {
         backend: String,
@@ -3123,15 +3170,36 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         );
     }
     // Asked before the running assistant is touched, and before the chat
-    // lock: a status check can take seconds.
-    let status = crate::backend::connection::connection(backend);
+    // lock: a status check can take seconds. A fresh "connected" from the
+    // cache is trusted; anything else is asked again.
+    let status = cached_connection(backend)
+        .filter(|status| {
+            matches!(
+                status,
+                crate::backend::connection::Connection::Connected { .. }
+            )
+        })
+        .unwrap_or_else(|| crate::backend::connection::connection(backend));
     if let Some(reason) = unusable(backend, &status) {
         return (409, json!({"error": reason, "status": status}));
     }
+    // Taken once: `chat_operation` is not reentrant, and taking it twice
+    // here hung every switch, and every chat send after it.
     let _operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    if context
+        .history
+        .lock()
+        .expect("history poisoned")
+        .is_removed(&context.conversation_id)
+    {
+        return (
+            409,
+            json!({"error": "Restore this workflow before continuing."}),
+        );
+    }
     let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
@@ -9056,6 +9124,61 @@ while True:
         );
         assert!(stub.starts_with("HTTP/1.1 400"), "{stub}");
         assert!(stub.contains("not an assistant backend"), "{stub}");
+    }
+
+    /// Codex as connected, asked just now. Every test seeds the same value,
+    /// so tests running at once cannot disagree about it.
+    fn seed_backend_status() {
+        use crate::backend::connection::Connection;
+        *BACKEND_STATUS.lock().unwrap() = Some(BackendStatus {
+            asked: Instant::now(),
+            listing: json!({"backends": [{"name": "codex", "status": "connected", "via": "seeded"}]}),
+            connections: BTreeMap::from([("codex", Connection::connected("seeded"))]),
+        });
+    }
+
+    #[test]
+    fn the_backend_menu_reads_status_from_the_cache_without_asking_each_cli() {
+        seed_backend_status();
+        let server = test_server();
+
+        let started = Instant::now();
+        let response = request(server.address(), "GET", "/v1/agent/backends", None);
+
+        // Asking every CLI takes seconds and would not say "seeded".
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"via\":\"seeded\""), "{response}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_backend_switch_answers_and_leaves_the_chat_free() {
+        // It took `chat_operation` twice, which is not reentrant: Restart
+        // hung for good, and every chat send after it.
+        seed_backend_status();
+        let server = test_server();
+        let context = server.context.clone();
+        // Stops the relaunch before it reaches tmux and the real assistant.
+        context.shutdown.store(true, Ordering::SeqCst);
+
+        let (answered, answer) = mpsc::channel();
+        let switching = context.clone();
+        thread::spawn(move || {
+            let body = json!({"backend": "codex"}).to_string();
+            let _ = answered.send(switch_backend(&switching, body.as_bytes()));
+        });
+        let (status, body) = answer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a switch answers rather than hanging");
+
+        // Past the status check and the chat lock, into the relaunch.
+        assert_eq!(status, 502, "{body}");
+        assert!(body.to_string().contains("shutting down"), "{body}");
+        assert!(context.chat_operation.try_lock().is_ok());
     }
 
     #[test]

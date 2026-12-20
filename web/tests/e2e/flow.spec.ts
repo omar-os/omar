@@ -1660,23 +1660,57 @@ test("the composer says which assistant is answering, and can change it", async 
 });
 
 test("no backend can be chosen before its status is known", async ({ page }) => {
-  await useFakeServe(page);
   let answer: () => void = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
+  // Held from load, when the menu first asks.
   await page.route("**/v1/agent/backends", async (route) => {
     await held;
     await route.continue();
   });
+  await useFakeServe(page);
 
   await page.getByRole("button", { name: /Codex/ }).click();
   const menu = page.getByRole("menu");
-  // Still asking: a signed-out one must not slip through.
-  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeDisabled();
-  await expect(menu.getByRole("menuitem", { name: /Cursor/ })).toBeDisabled();
+  // Still asking: only the current one, so a signed-out one cannot slip
+  // through and nothing is listed only to vanish.
+  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/]);
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   answer();
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();
   await expect(menu.getByRole("menuitem", { name: /Cursor/ })).toBeHidden();
+});
+
+test("the backend menu opens on the status asked at load, and a new ask changes nothing shown", async ({
+  page,
+}) => {
+  // Asked at load, by the menu and by the check for a first sign-in; once
+  // those have answered, every later ask hangs.
+  let answered = 0;
+  page.on("response", (response) => {
+    if (response.url().endsWith("/v1/agent/backends")) answered += 1;
+  });
+  await useFakeServe(page);
+  const trigger = page.getByRole("button", { name: /Codex/ });
+  await expect(trigger).toBeVisible();
+  await expect.poll(() => answered).toBeGreaterThanOrEqual(2);
+  let asks = 0;
+  await page.route("**/v1/agent/backends", async (route) => {
+    asks += 1;
+    await new Promise<void>(() => {});
+    await route.continue();
+  });
+
+  await trigger.click();
+  const menu = page.getByRole("menu");
+  // Open at once on what load asked, though the open's own ask hangs.
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Claude CodeClaude Max",
+    "CodexChatGPT✓",
+    "Connect more backends…",
+  ]);
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();
+  await expect.poll(() => asks).toBeGreaterThanOrEqual(1);
 });
 
 test("a backend the runtime finds signed out is refused with how to sign in", async ({
@@ -1703,16 +1737,17 @@ test("a backend the runtime finds signed out is refused with how to sign in", as
 test("a failed status check blocks switching until a retry answers", async ({
   page,
 }) => {
-  await useFakeServe(page);
+  // Failing from load, when the menu first asks.
   await page.route("**/v1/agent/backends", (route) =>
     route.fulfill({ status: 500, json: { error: "boom" } }),
   );
+  await useFakeServe(page);
 
   await page.getByRole("button", { name: /Codex/ }).click();
   const menu = page.getByRole("menu");
   // Only a missing endpoint means an older runtime; a failure is not one.
   await expect(menu.getByRole("alert")).toContainText("Couldn't check backends");
-  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeDisabled();
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   await page.unroute("**/v1/agent/backends");
   await menu.getByRole("button", { name: "Retry" }).click();

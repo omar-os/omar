@@ -1625,6 +1625,8 @@ async fn daemon(directory: &Path) -> Result<()> {
         directory,
         initial_ea,
     )?);
+    // Asked now, so the composer's backend menu opens on an answer.
+    crate::serve::refresh_backend_status_in_background();
     // Every public port binds before the EA starts: a busy one fails here
     // instead of launching an assistant only to tear it down.
     session.url = format!("http://{}", server.address());
