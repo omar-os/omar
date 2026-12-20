@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mission Control reaches the EA both on a fresh start and after a restart
+"""Mission Control reaches the OMAR agent both on a fresh start and after a restart
 resumes its Claude conversation.
 
 A resumed Claude repaints its history and never the "Claude Code" banner,
@@ -95,7 +95,7 @@ def main():
                 if any(text in entry.get("message", "") for entry in entries()):
                     return
                 time.sleep(0.2)
-            raise AssertionError(f"{text!r} never reached the EA: {entries()}")
+            raise AssertionError(f"{text!r} never reached the OMAR agent: {entries()}")
 
         try:
             session = json.loads(omar("-a", "claude", "up", "-s", "resumed", "--json"))
@@ -105,7 +105,7 @@ def main():
             launches = [entry["launch"] for entry in entries() if "launch" in entry]
             assert launches[0] == "fresh" and launches[-1] == "resume", launches
             delivered(session["url"], "after the restart")
-            print("PASS: Mission Control reaches a fresh EA and a resumed one without its banner")
+            print("PASS: Mission Control reaches a fresh OMAR agent and a resumed one without its banner")
         finally:
             subprocess.run([str(BIN), "rm", "-s", "resumed"], cwd=work, env=env, capture_output=True, timeout=120)
 

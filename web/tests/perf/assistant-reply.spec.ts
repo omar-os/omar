@@ -19,7 +19,7 @@ const PORT = Number(process.env.PERF_PORT ?? 7473);
 const REPS = Number(process.env.PERF_REPS ?? 3);
 const messageCount = (id: string) => history().conversations.find((chat) => chat.id === id)!.messages.length;
 
-/** The serve token handed to the assistant of EA `ea`. */
+/** The serve token handed to the assistant of OMAR agent `ea`. */
 function assistantToken(runtime: Runtime, ea: number): string | null {
   const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? walk(resolve(dir, entry.name)) : entry.name.endsWith(".json") ? [resolve(dir, entry.name)] : []);

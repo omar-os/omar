@@ -53,7 +53,7 @@ const INVALID_MARKER = "!!invalid!!";
  */
 const UNDELIVERABLE_MARKER = "!!undeliverable!!";
 
-/** What the stand-in EA proposes. Real source, verified against omarc. */
+/** What the stand-in OMAR agent proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
   new URL("./fixtures/review-flow.omar", import.meta.url),
   "utf8",
@@ -587,7 +587,7 @@ export async function startFakeServe({
         return json(response, 200, chat.workspace);
       }
     }
-    // Operator/EA conversation.
+    // Operator/OMAR agent conversation.
     if (request.method === "GET" && url.pathname === "/v1/chats") return json(response, 200, historyListing());
     if (request.method === "GET" && ["/v1/chats/removed", "/v1/chats/archived"].includes(url.pathname)) return json(response, 200, {conversations:[...chats.values()].filter(chat => chat.removed && !chat.deleted).map(chatSummary)});
     if (request.method === "POST" && /^\/v1\/chats\/[^/]+\/(remove|archive|restore|delete)$/.test(url.pathname)) {
@@ -897,7 +897,7 @@ export async function startFakeServe({
   }
 
   /**
-   * Stands in for the EA. Asks one clarifying question first, so the studio's
+   * Stands in for the OMAR agent. Asks one clarifying question first, so the studio's
    * multi-turn handling is exercised, then proposes on the next message.
    */
   function converse(body, response, chat) {
@@ -936,7 +936,7 @@ export async function startFakeServe({
     );
     setTimeout(() => {
       // Asked while the chat's run is live, it changes that run's program,
-      // as the envelope tells the real EA to: same main, edited in place.
+      // as the envelope tells the real OMAR agent to: same main, edited in place.
       const live = latest(chat);
       if (live && ["running", "paused"].includes(live.record.status)) {
         const preview = structuredClone(golden);
@@ -962,7 +962,7 @@ export async function startFakeServe({
       // the operator sees what they are approving before any run exists.
       const preview = structuredClone(golden);
       preview.status = "ready";
-      // Markdown, because that is what the EA actually writes.
+      // Markdown, because that is what the OMAR agent actually writes.
       publish(
         "assistant",
         "Drafted a **three-reaction** review loop.\n\n" +
@@ -973,7 +973,7 @@ export async function startFakeServe({
           program: PROPOSED_PROGRAM,
           inputs: { "flow.request": chat.messages[0]?.text ?? "" },
           preview,
-          // Asked for safety, the real EA proves properties of what it proposes.
+          // Asked for safety, the real OMAR agent proves properties of what it proposes.
           ...(chat.messages.some((m) => m.role === "operator" && /\bsafe|\bprove/i.test(m.text))
             ? { lemmas: "", properties: structuredClone(PROPERTY_VERDICTS) }
             : {}),

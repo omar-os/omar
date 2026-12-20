@@ -13,7 +13,7 @@ id differs. omar is "installed" in a directory of its own, as a user's would be.
   the new build, and resumes what was running, without repeating or skipping
   a tag. A workflow the operator paused stays paused; a session they stopped
   stays stopped.
-- Workflows in every EA resume, each in its own EA.
+- Workflows in every OMAR agent resume, each in its own OMAR agent.
 - `dev` builds main with make before stopping anything, then runs only
   make's install recipe while the sessions are down; the build already
   installed is a no-op, but a different build of the same version is not.
@@ -186,7 +186,7 @@ def main():
         try:
             alpha = json.loads(omar("up", "--no-ea", "-s", "alpha", "--json").stdout)
             omar("up", "--no-ea", "-s", "beta", "--json")
-            # The ticker runs in a second EA: its resume has to name that EA.
+            # The ticker runs in a second OMAR agent: its resume has to name that OMAR agent.
             second = str(json.loads(omar("-s", "alpha", "ea", "create", "--name", "second", "--json").stdout)["id"])
             for team, instance, ea in (("ticker", "w", second), ("sleeper", "s", "0")):
                 omar("-s", "alpha", "--ea", ea, "run", str(source / f"{team}.omar"), "--input", f"{instance}.go=1",

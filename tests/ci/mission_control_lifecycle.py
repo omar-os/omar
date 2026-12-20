@@ -142,7 +142,7 @@ while True: time.sleep(1)
         reloaded = window()
         assert api("GET", "/v1/chat")["id"] == before["id"]
         close(reloaded)
-        # Shutdown is explicit, and takes the EA and its child with it.
+        # Shutdown is explicit, and takes the OMAR agent and its child with it.
         down = subprocess.run([BINARY, "down", "-s", sessions[0]["name"], "--timeout", "30"], env=env, capture_output=True, text=True)
         assert down.returncode == 0, down.stderr
         assert first.wait(timeout=15) == 0
@@ -154,13 +154,13 @@ while True: time.sleep(1)
         after = api("GET", "/v1/chat")
         assert after["id"] != before["id"], "a new runtime is a new session with its own chat"
         time.sleep(1)
-        assert len(launches()) == 2, "opening the chat launched a second EA"
+        assert len(launches()) == 2, "opening the chat launched a second OMAR agent"
         close(reopened)
         down = subprocess.run([BINARY, "down", "-s", sessions[1]["name"], "--timeout", "30"], env=env, capture_output=True, text=True)
         assert down.returncode == 0, down.stderr
         assert second.wait(timeout=15) == 0
         eventually(lambda: all(dead(item["pid"]) and dead(item["child"]) for item in launches()))
-        print("PASS: multiple windows, runtime outlives its windows, explicit shutdown cleans EA + child, relaunch")
+        print("PASS: multiple windows, runtime outlives its windows, explicit shutdown cleans OMAR agent + child, relaunch")
     finally:
         for stream in streams:
             stream.close()

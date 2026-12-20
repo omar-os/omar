@@ -28,7 +28,7 @@ import { chromium } from "@playwright/test";
 const OMAR_BIN = process.env.OMAR_BIN ?? resolve("../target/debug/omar");
 const PORT = Number(process.env.SERVE_UI_PORT ?? 7356);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-// Serving owns durable chat/EA metadata: never write the operator's state.
+// Serving owns durable chat/OMAR agent metadata: never write the operator's state.
 const testHome = mkdtempSync(resolve(tmpdir(), "omar-serve-ui-"));
 const testEnv = { ...process.env, HOME: testHome };
 after(() => rmSync(testHome, { recursive: true, force: true }));

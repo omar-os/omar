@@ -334,7 +334,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
             base_command,
             launch.shell_expr,
             shell_single_quote(&mcp_config.display().to_string()),
-            // Only workers lose Workflow; the EA runs ultracode workflows.
+            // Only workers lose Workflow; the OMAR agent runs ultracode workflows.
             shell_single_quote(&format!(
                 "{},Workflow",
                 backend_native_disallowed_tools_csv()
@@ -415,7 +415,7 @@ pub fn ensure_claude_inbound_settings(command: &str) -> String {
 
 /// ` --agents '<json>'`: the `omar` agent a Workflow `agent()` is routed to. It
 /// holds its own `--hold` MCP server, named `omar-hold` so it cannot collide
-/// with the EA's `omar` server. `mcpServers` is set here because Claude Code
+/// with the OMAR agent's `omar` server. `mcpServers` is set here because Claude Code
 /// ignores it in plugin agents. The workflow guard hook (see
 /// `with_coordination_hooks`) denies scripts that skip this agent. Workers
 /// run ephemeral: Omar clears their session history at teardown.

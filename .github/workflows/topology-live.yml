@@ -136,7 +136,7 @@ jobs:
           done
           rm -rf "$OMAR_HOME"
 
-  # Omar-backed ultracode: a Claude EA's Workflow agents run as real Omar
+  # Omar-backed ultracode: a Claude OMAR agent's Workflow agents run as real Omar
   # workers, one on codex. Asserts from disk (see the script's docstring).
   ultracode-live:
     name: Live Ultracode

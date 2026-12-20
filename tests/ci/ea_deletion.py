@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daemon-owned EA deletion through the real TUI, MCP, scheduler and topology VM."""
+"""Daemon-owned OMAR agent deletion through the real TUI, MCP, scheduler and topology VM."""
 import concurrent.futures
 import fcntl
 import json
@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
     try:
         outer, inner = up("outer"), up("inner")
         state = Path(outer["directory"])
-        assert "only EA" in rpc(outer, op="delete_ea", ea="0")["error"]
+        assert "only OMAR agent" in rpc(outer, op="delete_ea", ea="0")["error"]
         assert "not found" in rpc(outer, op="delete_ea", ea="99")["error"]
         review = cli("-s", "outer", "ea", "create", "--name", "review")["id"]
         cli("-s", "outer", "ea", "start", "review")
@@ -142,17 +142,17 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
         for ea in (0, review):
             cli("-s", "outer", "--ea", str(ea), "ea", "event", "schedule", "--receiver", "ea", "--payload", "retained event", "--in-seconds", "3600")
         note = state / f"manager_notes_ea{review}.md"
-        note.write_text("remove selected EA notes")
+        note.write_text("remove selected OMAR agent notes")
         attach(outer, review)
         os.write(master, b"D")
-        expect("Delete this EA?")
+        expect("Delete this OMAR agent?")
         os.write(master, b"n")
         time.sleep(.2)
         assert len(cli("-s", "outer", "ea", "list")) == 2
         os.write(master, b"D")
-        expect("Delete this EA?")
+        expect("Delete this OMAR agent?")
         os.write(master, b"y")
-        expect("Deleted EA", timeout=35)
+        expect("Deleted OMAR agent", timeout=35)
         assert not (state / f"ea/{review}").exists()
         assert not (state / f"mcp/ea-{review}").exists()
         assert not note.exists()
@@ -164,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
         ready(inner)
         assert tmux(inner, "has-session", "-t", "=omar-agent-ea-0").returncode == 0
         os.write(master, b"D")
-        expect("Cannot delete the only EA")
+        expect("Cannot delete the only OMAR agent")
         detach()
         # Real active, paused and completed topologies are owned by the daemon.
         active = cli("-s", "outer", "ea", "create", "--name", "running")["id"]
@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
         run = cli("-s", "outer", "--ea", str(active), "start", str(program))
         assert run["status"] in ("starting", "running")
         # Hold a real cross-process admission while deletion begins. HTTP and
-        # MCP must reject the retiring EA before that request has drained.
+        # MCP must reject the retiring OMAR agent before that request has drained.
         chats = http(outer, "/v1/chats")[1]["conversations"]
         target_chat = next(chat["id"] for chat in chats if chat["ea_id"] == active)
         surviving_chat = next(chat["id"] for chat in chats if chat["ea_id"] == 0)
@@ -213,7 +213,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
             assert not (state / f"ea/{target}").exists()
             ready(outer)
         # Fail registry commit after resources are staged, crash the daemon,
-        # then verify startup completes the journal without losing other EAs.
+        # then verify startup completes the journal without losing other OMAR agents.
         fault = cli("-s", "outer", "ea", "create", "--name", "faulted")["id"]
         fault_state = state / f"ea/{fault}"
         fault_state.mkdir(exist_ok=True)
@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
         assert json.loads((state / f"ea-lifecycle/{fault}.json").read_text())["complete"]
         ready(outer)
         ready(inner)
-        # EA 0 deletion leaves the shared history and the other EA's endpoints.
+        # OMAR agent 0 deletion leaves the shared history and the other OMAR agent's endpoints.
         survivor = cli("-s", "outer", "ea", "create", "--name", "survivor")["id"]
         assert survivor > active
         cli("-s", "outer", "ea", "start", str(survivor))

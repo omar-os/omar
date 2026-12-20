@@ -169,7 +169,7 @@ impl Conversation {
 }
 
 impl History {
-    /// Shared archive belongs to the session, including conversations of EA 0.
+    /// Shared archive belongs to the session, including conversations of OMAR agent 0.
     pub(crate) fn load_session(root: &Path) -> Result<Self> {
         let path = root.join("chats.json");
         let legacy = root.join("ea/0/chats.json");
@@ -188,7 +188,7 @@ impl History {
         Self::load(path)
     }
 
-    /// EAs of archived (or deleted) chats, read without creating or migrating
+    /// OMAR agents of archived (or deleted) chats, read without creating or migrating
     /// the history. The TUI hides them; Restore makes them visible again.
     pub(crate) fn archived_ea_ids(root: &Path) -> BTreeSet<crate::ea::EaId> {
         let canonical = root.join("chats.json");
@@ -266,7 +266,7 @@ impl History {
     }
 
     /// One-time imports are backed up, deduplicated by stable chat ID, and
-    /// detach legacy EA handles. Source histories are never rewritten.
+    /// detach legacy OMAR agent handles. Source histories are never rewritten.
     pub fn import_histories(&mut self, paths: &[PathBuf]) -> Result<()> {
         let mut next = self.clone();
         let mut changed = false;
@@ -440,7 +440,7 @@ impl History {
         Ok(())
     }
 
-    /// Hide a workflow without discarding its transcript, draft, EA, or runs.
+    /// Hide a workflow without discarding its transcript, draft, OMAR agent, or runs.
     /// Persist the replacement selection in the same atomic write.
     pub fn set_removed(&mut self, id: &str, removed: bool) -> Result<()> {
         anyhow::ensure!(
@@ -497,7 +497,7 @@ impl History {
         chats
     }
 
-    /// Allocate an EA's chat without changing any client's selection.
+    /// Allocate an OMAR agent's chat without changing any client's selection.
     pub fn chat_for_ea(&mut self, ea_id: crate::ea::EaId) -> Result<String> {
         if let Some(chat) = self.conversations.iter().find(|c| c.ea_id == Some(ea_id)) {
             anyhow::ensure!(

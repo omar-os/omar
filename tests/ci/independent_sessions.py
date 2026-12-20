@@ -173,7 +173,7 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         assert migrated["https_url"] == secure["https_url"], migrated
         assert json.loads(launch_file.read_text())["url"] == secure["https_url"]
         cli("rm", "-s", "url")
-        # A busy HTTPS port: said in the terminal, and caught before the EA starts.
+        # A busy HTTPS port: said in the terminal, and caught before the OMAR agent starts.
         with socket.socket() as taken:
             taken.bind(("127.0.0.1", 0)); taken.listen()
             busy = taken.getsockname()[1]
@@ -323,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         cli("--session", "outer", "stop", run_a)
         wait_status("outer", run_a, "stopped")
         assert info("outer")["session"]["state"] == "ready"
-        # Assistants receive the owned HTTP/MCP context, including newly added EAs.
+        # Assistants receive the owned HTTP/MCP context, including newly added OMAR agents.
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
         fake = fake_bin / "claude"
@@ -345,8 +345,8 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         terminal, master = terminal_attach("assistants")
         try:
             terminal_expect(master, "OMAR assistants")
-            # A fresh dashboard opens EA 0, whatever other clients targeted before.
-            terminal_expect(master, "Executive Assistant (Default)")
+            # A fresh dashboard opens OMAR agent 0, whatever other clients targeted before.
+            terminal_expect(master, "OMAR Agent (Default)")
             os.write(master, b"z")
             assert terminal_exit(terminal, master) == 0
         finally:

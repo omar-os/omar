@@ -67,26 +67,26 @@ collide. `serve` returns 409 while a team already has an active run.
 
 Loopback only: the surface executes arbitrary programs.
 
-### Talking to the executive assistant
+### Talking to the OMAR agent
 
-`serve` also relays a conversation between the operator and the EA:
+`serve` also relays a conversation between the operator and the OMAR agent:
 
 ```
-POST /v1/chat          { text }        -> delivered into the EA's session
+POST /v1/chat          { text }        -> delivered into the OMAR agent's session
 GET  /v1/chat                          -> the conversation so far
 GET  /v1/chat/events                   -> SSE; replays history, then streams
 ```
 
-The EA gets two MCP tools, and only the EA: `omar_reply` to talk back, and
+The OMAR agent gets two MCP tools, and only the OMAR agent: `omar_reply` to talk back, and
 `omar_propose_design` to submit a program for approval. Both are gated on a
-serve context that is present only for an EA that `serve` launched. Workflow
+serve context that is present only for an OMAR agent that `serve` launched. Workflow
 agents are restricted to `omar_set_port`/`omar_complete`, plain spawned agents
 see neither, and calls are refused, not merely unlisted.
 
-The EA proposes; it never executes. A proposal lands in the conversation and
+The OMAR agent proposes; it never executes. A proposal lands in the conversation and
 stops there — only the operator can admit a run, via `POST /v1/runs`.
 
-That context is baked in when the EA launches, so an already running EA cannot
+That context is baked in when the OMAR agent launches, so an already running OMAR agent cannot
 gain the tools. `serve` says so and continues; `--restart-ea` relaunches it
 (discarding its session).
 

@@ -22,7 +22,7 @@ npx --yes --package=@earendil-works/pi-coding-agent@0.85.1 -- pi install ./src/b
 The extension starts one session-scoped `omar mcp-server` child on
 `session_start` and closes it on `session_shutdown`. `OMAR_BINARY` selects the
 binary when `omar` is not on `PATH`; `OMAR_MCP_CONTEXT_FILE` adds
-`--context-file <path>` for an exact per-EA/topology context. `OMAR_DIR` and
+`--context-file <path>` for an exact per-OMAR-agent/topology context. `OMAR_DIR` and
 `OMAR_EA_ID` are also passed through for the usual OMAR context selection.
 
 Shutdown sends SIGTERM, waits up to one second, then sends SIGKILL if necessary;

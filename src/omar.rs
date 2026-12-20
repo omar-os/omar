@@ -126,15 +126,15 @@ struct Cli {
     #[arg(short, long)]
     config: Option<String>,
 
-    /// Backend for the initial EA of a new session
+    /// Backend for the initial OMAR agent of a new session
     #[arg(short, long)]
     agent: Option<String>,
 
-    /// Target an EA within the selected runtime (default: 0)
+    /// Target an OMAR agent within the selected runtime (default: 0)
     #[arg(long, global = true)]
     ea: Option<String>,
 
-    // Preserve the allocated EA across our own cold dashboard exec in tmux.
+    // Preserve the allocated OMAR agent across our own cold dashboard exec in tmux.
     /// Enable global spawn metrics logging sink
     #[arg(long, global = true)]
     spawn_metrics: bool,
@@ -222,7 +222,7 @@ enum Commands {
         #[arg(long)]
         all_eas: bool,
     },
-    /// Manage EAs inside a runtime session
+    /// Manage OMAR agents inside a runtime session
     Ea {
         #[command(subcommand)]
         action: sessions::EaAction,
@@ -257,9 +257,9 @@ enum Commands {
         workdir: Option<String>,
     },
 
-    /// List agent sessions in the target EA
+    /// List agent sessions in the target OMAR agent
     List {
-        /// List sessions across all EAs
+        /// List sessions across all OMAR agents
         #[arg(long)]
         all_eas: bool,
     },
@@ -369,7 +369,7 @@ enum Commands {
     McpServer {
         /// Path to a serialized MCP server context JSON file. When omitted,
         /// the server builds a default context from the current config and
-        /// active EA — used by peer processes that aren't spawned by a
+        /// active OMAR agent — used by peer processes that aren't spawned by a
         /// specific backend launch.
         #[arg(long)]
         context_file: Option<String>,
@@ -506,7 +506,7 @@ enum CheckpointAction {
 
 #[derive(Subcommand)]
 enum WorkspaceAction {
-    /// List workspaces owned by the selected EA
+    /// List workspaces owned by the selected OMAR agent
     List,
     /// Show workspace paths and immutable file snapshots
     Show { id: String },
@@ -522,7 +522,7 @@ enum WorkspaceAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum EventAction {
-    /// Schedule an event for an agent or the EA
+    /// Schedule an event for an agent or the OMAR agent
     Schedule {
         /// Receiver name ("ea" for the manager)
         #[arg(long)]
@@ -557,7 +557,7 @@ pub(crate) enum EventAction {
         every_ns: Option<u64>,
     },
 
-    /// List scheduled events for the target EA
+    /// List scheduled events for the target OMAR agent
     List,
 
     /// Cancel a scheduled event by id
@@ -740,7 +740,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
                         WorkspaceAction::List => unreachable!(),
                     };
                     let ws = workspace::Workspace::load(&omar_dir, id)?;
-                    anyhow::ensure!(ws.ea_id == target.id, "workspace belongs to another EA");
+                    anyhow::ensure!(
+                        ws.ea_id == target.id,
+                        "workspace belongs to another OMAR agent"
+                    );
                     match action {
                         WorkspaceAction::Show { .. } => serde_json::json!({
                             "workspace": ws, "worktree": ws.worktree(&omar_dir),
@@ -963,7 +966,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Executive assistants and agents",
+        "OMAR agents and workers",
         &["ea", "memory", "spawn", "list", "kill"],
     ),
     ("Setup", &["setup-tmux", "help"]),
@@ -1068,13 +1071,13 @@ fn list_agents_for_ea(base_prefix: &str, ea_info: &ea::EaInfo) -> Result<()> {
 
     if sessions.is_empty() {
         println!(
-            "No agent sessions found for EA {} ({})",
+            "No agent sessions found for OMAR agent {} ({})",
             ea_info.id, ea_info.name
         );
         return Ok(());
     }
 
-    println!("EA {}: {}", ea_info.id, ea_info.name);
+    println!("OMAR agent {}: {}", ea_info.id, ea_info.name);
     println!("{:<20} {:<12} {:<10}", "NAME", "ATTACHED", "PID");
     println!("{}", "-".repeat(44));
 
@@ -1128,7 +1131,7 @@ fn sessions_for_ea(base_prefix: &str, ea_id: ea::EaId) -> Result<Vec<tmux::Sessi
     Ok(sessions)
 }
 
-/// What the CLI calls the EA's own pane.
+/// What the CLI calls the OMAR agent's own pane.
 ///
 /// Not the name of its session. A worker is `<prefix><ea>-<name>` and the
 /// manager is `<prefix>ea-<id>`, so the manager cannot be reached by the rule
@@ -1208,7 +1211,7 @@ fn now_ns() -> u64 {
 /// Where a team's deployment record and artifacts live.
 /// Checked, not trusted: the name comes off the command line, and
 /// `PathBuf::join` treats an absolute path as a replacement rather than a
-/// suffix -- so `/tmp/x` would name a directory outside the EA entirely, and
+/// suffix -- so `/tmp/x` would name a directory outside the OMAR agent entirely, and
 /// the record found there decides which pid gets killed.
 ///
 /// The rule is the compiler's own. `verify` refuses any bytecode whose team is
@@ -1561,7 +1564,7 @@ fn schedule_cli_event(
 fn list_cli_events(scheduler: &scheduler::Scheduler, ea_id: ea::EaId) -> Result<()> {
     let mut events = scheduler.list_by_ea(ea_id);
     if events.is_empty() {
-        println!("No scheduled events found for EA {}", ea_id);
+        println!("No scheduled events found for OMAR agent {}", ea_id);
         return Ok(());
     }
     events.sort_by_key(|event| (event.timestamp, event.created_at));
@@ -1593,7 +1596,7 @@ fn cancel_cli_event(
             println!("Cancelled event: {}", event.id);
             Ok(())
         }
-        Err(true) => anyhow::bail!("Event '{}' belongs to a different EA", event_id),
+        Err(true) => anyhow::bail!("Event '{}' belongs to a different OMAR agent", event_id),
         Err(false) => anyhow::bail!("Event '{}' not found", event_id),
     }
 }
@@ -2164,7 +2167,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         continue;
                     }
 
-                    // Handle EA name input mode (for spawning a new EA)
+                    // Handle OMAR agent name input mode (for spawning a new OMAR agent)
                     if app.ea_input_mode {
                         match key.code {
                             KeyCode::Esc => {
@@ -2192,7 +2195,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         continue;
                     }
 
-                    // Handle confirmation dialog (kill, quit, or delete EA)
+                    // Handle confirmation dialog (kill, quit, or delete OMAR agent)
                     if let Some(action) = app.pending_confirm {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') => match action {
@@ -2496,16 +2499,16 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             app.pending_confirm = Some(app::ConfirmAction::Kill);
                         }
                         KeyCode::Char('N') => {
-                            // Open EA name prompt to spawn a new EA
+                            // Open OMAR agent name prompt to spawn a new OMAR agent
                             app.ea_input_mode = true;
                         }
                         KeyCode::Char('D') => {
-                            // Delete the currently active EA (last EA is protected)
+                            // Delete the currently active OMAR agent (last OMAR agent is protected)
                             app.registered_eas = ea::load_registry(&app.omar_dir);
                             if app.registered_eas.len() > 1 {
                                 app.pending_confirm = Some(app::ConfirmAction::DeleteEa);
                             } else {
-                                app.set_status("Cannot delete the only EA");
+                                app.set_status("Cannot delete the only OMAR agent");
                             }
                         }
                         KeyCode::Char('p') => {
@@ -2519,7 +2522,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             }
                         }
                         KeyCode::Char('e') => {
-                            // Fix V2: EA-scoped events instead of global list
+                            // Fix V2: OMAR-agent-scoped events instead of global list
                             app.scheduled_events = scheduler.list_by_ea(app.active_ea);
                             app.scheduled_events.sort_by_key(|e| e.timestamp);
                             app.show_events = true;
@@ -2549,7 +2552,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         sync_tmux_setup_warning(&mut app);
                     }
 
-                    // Fix V2: EA-scoped events instead of global list
+                    // Fix V2: OMAR-agent-scoped events instead of global list
                     app.scheduled_events = scheduler.list_by_ea(app.active_ea);
                     app.scheduled_events.sort_by_key(|e| e.timestamp);
 
@@ -2776,7 +2779,7 @@ mod tests {
     ///
     /// `PathBuf::join` treats an absolute path as a replacement rather than a
     /// suffix, so without this `omar status /tmp/x` reads a record from outside
-    /// the EA directory -- and `omar kill` would take the pid it found there at
+    /// the OMAR agent directory -- and `omar kill` would take the pid it found there at
     /// its word.
     #[test]
     fn a_deployment_path_cannot_leave_the_ea_directory() {
@@ -2790,7 +2793,7 @@ mod tests {
             );
         }
 
-        // And a real team name still resolves, under the EA where it belongs.
+        // And a real team name still resolves, under the OMAR agent where it belongs.
         let dir = deployment_dir(omar_dir, ea_id, "Cadence").expect("a team name resolves");
         assert!(
             dir.starts_with(ea::ea_state_dir(ea_id, omar_dir)),

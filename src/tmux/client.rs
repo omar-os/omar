@@ -1283,9 +1283,9 @@ impl TmuxClient {
     /// Find a session by exact name.
     ///
     /// Unfiltered, unlike `list_sessions`: the caller has already named one
-    /// session, and the prefix is for enumerating an EA's agents rather than
+    /// session, and the prefix is for enumerating an OMAR agent's agents rather than
     /// for deciding whether a named one exists. Filtering here could not see
-    /// the EA's own pane at all -- the manager is `<prefix>ea-<id>` where a
+    /// the OMAR agent's own pane at all -- the manager is `<prefix>ea-<id>` where a
     /// worker is `<prefix><ea>-<name>` -- so `ensure_session_not_attached`
     /// called it missing while `has_session`, which asks tmux directly, found
     /// it.

@@ -485,7 +485,7 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// An executive assistant's launch line, when it differs from a worker's.
+    /// An OMAR agent's launch line, when it differs from a worker's.
     /// `prompt_file` holds the prompt with its placeholders intact and
     /// `prompt` is the same text with them resolved; a backend that takes the
     /// prompt by file writes the resolved text there. `None` means launch it
@@ -503,7 +503,7 @@ pub trait Backend: Send + Sync {
 
 /// A worker (or topology agent) leaves no native session behind, unless the
 /// operator sets `OMAR_PERSIST_WORKER_SESSIONS=1`. Backends with no
-/// `ea_launch_command` launch the EA through the worker path, so the EA is
+/// `ea_launch_command` launch the OMAR agent through the worker path, so the OMAR agent is
 /// excluded here.
 pub(crate) fn ephemeral_worker(context: &McpLaunchContext) -> bool {
     (context.agent_name.is_some() || context.topology.is_some()) && !persist_worker_sessions()
@@ -515,7 +515,7 @@ fn persist_worker_sessions() -> bool {
 
 /// Kill a worker's tmux session (and its process tree when `tree`), after
 /// deleting its native session. The one teardown for every worker; never call
-/// it for an EA's manager session.
+/// it for an OMAR agent's manager session.
 pub(crate) fn kill_worker(
     client: &crate::tmux::TmuxClient,
     session: &str,
@@ -570,7 +570,7 @@ pub(crate) fn launch_failed(error: &anyhow::Error) -> String {
     )
 }
 
-/// Native IDs are scoped to both the EA (one per chat) and backend. Never use
+/// Native IDs are scoped to both the OMAR agent (one per chat) and backend. Never use
 /// a backend's global "last session", which may belong to another window.
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {
     if context.serve.is_none() || context.agent_name.is_some() || context.topology.is_some() {
@@ -662,7 +662,7 @@ pub fn by_name(name: &str) -> Option<&'static dyn Backend> {
 /// Like [`by_name`], with the error an operator reads.
 pub fn resolve(name: &str) -> Result<&'static dyn Backend, String> {
     // Web has no launched process; direct topology backends are registered
-    // but cannot supply a command for an executive assistant or coding pane.
+    // but cannot supply a command for an OMAR agent or coding pane.
     let backend = by_name(name).ok_or_else(|| {
         format!(
             "Unknown backend '{}'. Supported: claude, codex, cursor, opencode, pi, agy, stub, web; topology-only: jev",

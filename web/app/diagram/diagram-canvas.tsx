@@ -1426,7 +1426,7 @@ function layoutKey(snapshot: DiagramSnapshot): string {
 }
 
 /**
- * The runtime's name for a node, which is what the operator and the EA both
+ * The runtime's name for a node, which is what the operator and the OMAR agent both
  * call it. Diagram ids carry a kind prefix that means nothing outside the
  * protocol, so `port::n1.out` selects as `n1.out`.
  */

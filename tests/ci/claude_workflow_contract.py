@@ -3,7 +3,7 @@
 
 Runs the real `claude -p` against a loopback mock Anthropic API (no credentials,
 no model calls) with the same `--agents` omar stand-in, PreToolUse guard and
-env Omar's EA launch uses. The mock plays the model: the main agent calls
+env Omar's OMAR agent launch uses. The mock plays the model: the main agent calls
 Workflow, the stand-in calls spawn_agent on a stub MCP server and then
 StructuredOutput. A topology agent's turn is not checked here: production runs
 it under OMAR's protocol runner, so claude_invocation_scope.py checks it
@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", ROOT / "target/debug/omar"))
 SPAWN = "mcp__omar-hold__spawn_agent"
 SCHEMA = '{type: "object", properties: {answer: {type: "integer"}}, required: ["answer"]}'
-# Routes the agent through the omar stand-in the way the EA prompt teaches.
+# Routes the agent through the omar stand-in the way the OMAR agent prompt teaches.
 ROUTED = ("export const meta = {name: 'contract', description: 'omar routing contract'}\n"
           "const omar = (name, prompt, opts = {}) => agent(`omar: name=${name} backend= model=\\n` + prompt,\n"
           "  {...opts, agentType: 'omar', label: name})\n"
