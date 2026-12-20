@@ -184,6 +184,11 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     readOnly={readOnly} onReadOnly={setReadOnly} account={account} />;
 }
 
+/** Where Esc already means something: closing a menu, popover or dialog. */
+const ESC_OWNERS = 'dialog, [role="dialog"], [role="menu"], [role="listbox"], .quote-popover, .quote-comment';
+/** Open overlays that take Esc wherever focus is; a native dialog closes on it. */
+const OPEN_OVERLAYS = 'dialog[open], [role="dialog"], [role="menu"], .quote-comment';
+
 function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, onReadOnly, account }: StudioProps & {
   historyUrl: string;
   selectedId: string | null;
@@ -751,6 +756,43 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  // One interrupt per wait: a second Esc before the notice lands sends nothing.
+  const interruptingRef = useRef(false);
+  async function interrupt() {
+    if (interruptingRef.current) return;
+    interruptingRef.current = true;
+    const scope = scopeRef.current;
+    try {
+      // The runtime interrupts the assistant; its "Interrupted" line, arriving
+      // on the stream, ends the wait.
+      await agent.stop?.();
+    } catch (cause) {
+      if (scope === scopeRef.current) setError(describeError(cause));
+    } finally {
+      interruptingRef.current = false;
+    }
+  }
+  const canInterrupt = assistantBusy && !readOnly && !!agent.stop;
+  const interruptRef = useRef(interrupt);
+  interruptRef.current = interrupt;
+
+  // Esc interrupts the waiting turn, as in Claude Code. Not while an IME
+  // composes, nor when something else took the key: a popover or menu closing
+  // on Esc, or the terminal, where Esc belongs to the agent.
+  useEffect(() => {
+    if (!canInterrupt) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(ESC_OWNERS) || document.querySelector(OPEN_OVERLAYS)) return;
+      void interruptRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canInterrupt]);
+
   /** What the run's web agents are waiting on, as of now. */
   const loadPanel = useCallback(
     async (runId: string, signal?: AbortSignal) => {
@@ -1006,7 +1048,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         if (message.role === "operator") {
           if (awaiting.awaiting) setQueued((current) => [...current, message.sequence]);
           awaiting.awaiting = true;
-        } else if (!message.progress && !message.runtime) {
+        } else if (message.ends_turn || !message.progress && !message.runtime) {
           // The turn they queued behind has ended; the assistant has them now.
           awaiting.awaiting = false;
           setQueued([]);
@@ -1022,13 +1064,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           : [...current, message],
       );
       if (message.role === "assistant" && !message.runtime) setAssistantBusy(message.progress);
+      // The runtime ended a turn the assistant cannot finish, e.g. signed out.
+      if (message.ends_turn) setAssistantBusy(false);
       if (!message.design) {
         // Only an assistant reply ends the wait — the operator's own message
         // echoes back off the same stream, and commentary while it works is
         // the opposite of finishing. And a reply must not withdraw a pending
         // proposal: assistants routinely comment straight after proposing
         // ("…is in your queue"), which was retracting the gate.
-        if (message.role === "assistant" && !message.progress && !message.runtime) {
+        if (message.ends_turn || message.role === "assistant" && !message.progress && !message.runtime) {
           setPhase((current) => (current === "drafting" ? "idle" : current));
         }
         return;
@@ -1970,7 +2014,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
-            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} /> : null}
+            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
           </div>
           <BlockedPrompts blocked={blocked} onAttach={readOnly ? undefined : setTerminalAgent} />

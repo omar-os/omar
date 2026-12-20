@@ -2632,7 +2632,7 @@ test("a drag resizes the view every frame and the session once", async ({
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Inspect terminal" }).click();
+  await page.locator(".composer-tools").getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("dialog")).toContainText("attached");
 
@@ -2679,7 +2679,7 @@ test("the terminal fits the panel and reflows to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Inspect terminal" }).click();
+  await page.locator(".composer-tools").getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 
   const inside = async () => {
@@ -2932,6 +2932,8 @@ test("chat history reports load failures and allows switching during a reply", a
   await page.keyboard.press("Escape");
   await expect(history).toBeHidden();
   await expect(page.getByRole("button", { name: "Open chat history" })).toBeFocused();
+  // Esc closed the drawer, and only that: the reply is still coming.
+  await expect(page.locator(".messages .turn-interrupted")).toHaveCount(0);
   await page.route("**/v1/chats", (route) => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Cannot read saved chats" }) }));
   await page.getByRole("button", { name: "Open chat history" }).click();
   await expect(history.getByRole("alert")).toContainText("Cannot read saved chats");

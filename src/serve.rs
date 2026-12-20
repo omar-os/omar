@@ -22,6 +22,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::backend::Interrupt;
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
 use crate::ea::EaId;
@@ -319,6 +320,16 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, type = "boolean")]
     pub runtime: bool,
+    /// A runtime notice that ends the assistant's turn: it cannot answer,
+    /// or the operator stopped waiting. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub ends_turn: bool,
+    /// The operator interrupted the turn (Esc). Shown as a red status line.
+    /// Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub interrupted: bool,
     /// The assistant asked the operator something and waits on the answer.
     /// Optional, like `runtime`, so older saved chats still load.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -428,6 +439,8 @@ struct Chat {
     owned: bool,
     pending_followup: Option<WorkflowFollowup>,
     announced: BTreeSet<String>,
+    /// A [`SignInWatch`] is reading the assistant's pane for this turn.
+    watching_sign_in: bool,
 }
 
 /// A chat owns one OMAR agent; only the durable archive is shared between workspaces.
@@ -589,6 +602,8 @@ impl Context_ {
             text,
             progress,
             runtime: false,
+            ends_turn: false,
+            interrupted: false,
             question: false,
             design,
             selection,
@@ -597,12 +612,37 @@ impl Context_ {
     }
 
     fn publish_runtime(&self, text: String) -> Result<ChatMessage> {
+        self.publish_notice(text, false)
+    }
+
+    /// Ends a turn the assistant will not finish, saying why. Says nothing
+    /// when no turn is waiting.
+    fn end_turn(&self, text: String) -> Result<bool> {
+        if !self.chat.lock().expect("serve chat poisoned").busy {
+            return Ok(false);
+        }
+        self.publish_notice(text, true)?;
+        Ok(true)
+    }
+
+    fn publish_notice(&self, text: String, ends_turn: bool) -> Result<ChatMessage> {
+        self.publish_status(text, ends_turn, false)
+    }
+
+    fn publish_status(
+        &self,
+        text: String,
+        ends_turn: bool,
+        interrupted: bool,
+    ) -> Result<ChatMessage> {
         self.publish_message(ChatMessage {
             sequence: 0,
             role: ChatRole::Assistant,
             text,
             progress: false,
             runtime: true,
+            ends_turn,
+            interrupted,
             question: false,
             design: None,
             selection: Vec::new(),
@@ -618,7 +658,9 @@ impl Context_ {
             .lock()
             .expect("history poisoned")
             .append_to(&self.conversation_id, draft)?;
-        if message.role == ChatRole::Assistant && !message.progress && !message.runtime {
+        if message.role == ChatRole::Assistant && !message.progress && !message.runtime
+            || message.ends_turn
+        {
             chat.busy = false;
         }
         chat.subscribers
@@ -1092,6 +1134,7 @@ impl Serve {
                 owned: false,
                 pending_followup: None,
                 announced: BTreeSet::new(),
+                watching_sign_in: false,
             })),
             agent_token: Mutex::new(agent_token.clone()),
             chat_operation: Mutex::new(()),
@@ -2329,6 +2372,7 @@ fn handle_client(
                 approve_chat_proposal(&context, &read_body(content_length)?)
             }
         }
+        ("POST", "/v1/chat/stop") => stop_waiting(&context),
         ("POST", ATTACHMENT_ROUTE) => {
             save_attachment(&context, &read_body(content_length)?, &attachment_extension)
         }
@@ -3565,6 +3609,7 @@ impl Workspaces {
                 owned: false,
                 pending_followup: None,
                 announced: BTreeSet::new(),
+                watching_sign_in: false,
             })),
             agent_token: Mutex::new(Uuid::new_v4().to_string()),
             chat_operation: Mutex::new(()),
@@ -4032,6 +4077,8 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             .needs_relaunch = false;
     }
     context.chat.lock().expect("serve chat poisoned").busy = true;
+    // Counted before delivery: the sign-in can fail as soon as it arrives.
+    let watch = SignInWatch::start(context);
     match deliver_to_ea(
         context,
         &format!("{resume}{}", request.text),
@@ -4043,6 +4090,9 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 .lock()
                 .expect("serve chat poisoned")
                 .needs_context = false;
+            if let Some(watch) = watch {
+                watch.spawn(context.clone());
+            }
             (202, json!(message))
         }
         Err(error) => {
@@ -4393,6 +4443,171 @@ fn live_run(context: &Context_) -> Option<LiveRun> {
     })
 }
 
+/// How much of the assistant's pane a [`SignInWatch`] reads.
+const SIGN_IN_SCROLLBACK: i32 = 500;
+/// How often a [`SignInWatch`] reads it.
+const SIGN_IN_POLL: Duration = Duration::from_secs(2);
+
+/// Watches a waiting turn for the assistant's CLI losing its sign-in. The
+/// CLI then sits on its login prompt, and the chat would wait forever on a
+/// reply that cannot come. Only lines that appear after delivery count:
+/// an old error still on screen says nothing about this turn.
+struct SignInWatch {
+    client: TmuxClient,
+    session: String,
+    backend: &'static dyn crate::backend::Backend,
+    /// How many signed-out lines the pane showed when last read.
+    seen: usize,
+}
+
+impl SignInWatch {
+    /// `None` when the assistant is not running, or its backend reports no
+    /// lost sign-in.
+    pub(super) fn start(context: &Context_) -> Option<Self> {
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        let command = context.command.lock().expect("command poisoned").clone();
+        let backend = client
+            .session_backend(&session)
+            .as_deref()
+            .and_then(crate::backend::by_name)
+            .or_else(|| crate::backend::detect(&command))
+            .filter(|backend| backend.reports_signed_out())?;
+        let mut watch = Self {
+            client,
+            session,
+            backend,
+            seen: 0,
+        };
+        watch.seen = watch.count()?;
+        Some(watch)
+    }
+
+    /// Signed-out lines on the pane now; `None` once the pane is gone.
+    fn count(&self) -> Option<usize> {
+        self.client
+            .capture_pane_plain(&self.session, SIGN_IN_SCROLLBACK)
+            .ok()
+            .map(|screen| {
+                screen
+                    .lines()
+                    .filter(|line| self.backend.signed_out_line(line))
+                    .count()
+            })
+    }
+
+    /// Whether a signed-out line appeared since the last read. Fewer than
+    /// before means old ones scrolled out of reach; the count restarts there.
+    fn signed_out(&mut self) -> Option<bool> {
+        let now = self.count()?;
+        let appeared = now > self.seen;
+        self.seen = now;
+        Some(appeared)
+    }
+
+    /// Reads the pane until the turn ends, ending it if the sign-in is lost.
+    /// One watch per chat: a message sent mid-turn joins the running one.
+    pub(super) fn spawn(mut self, context: Arc<Context_>) {
+        {
+            let mut chat = context.chat.lock().expect("chat poisoned");
+            if chat.watching_sign_in {
+                return;
+            }
+            chat.watching_sign_in = true;
+        }
+        thread::spawn(move || {
+            loop {
+                thread::sleep(SIGN_IN_POLL);
+                if context.shutdown.load(Ordering::SeqCst)
+                    || !context.chat.lock().expect("chat poisoned").busy
+                {
+                    break;
+                }
+                match self.signed_out() {
+                    Some(false) => continue,
+                    Some(true) => {
+                        if let Err(error) = context.end_turn(signed_out_notice(self.backend)) {
+                            eprintln!("Could not report the assistant signed out: {error:#}");
+                        }
+                    }
+                    None => {}
+                }
+                break;
+            }
+            context.chat.lock().expect("chat poisoned").watching_sign_in = false;
+        });
+    }
+}
+
+/// What the operator is told when the assistant's sign-in is lost mid-turn.
+fn signed_out_notice(backend: &dyn crate::backend::Backend) -> String {
+    let name = backend.kind().name();
+    format!(
+        "**The assistant is signed out of {name}**, so it cannot answer. \
+         Sign it in again: run `omar connect {name} --replace`, or open its \
+         terminal (Inspect terminal, beside the message box) and sign in there. Or choose another \
+         connected assistant from the backend menu. Then send your message again."
+    )
+}
+
+/// The operator pressed Esc on a waiting turn: interrupt the assistant, as
+/// Esc does in Claude Code, so it stops working instead of replying later,
+/// and end the turn with an "Interrupted" line. Quiet when no turn waits.
+fn stop_waiting(context: &Arc<Context_>) -> (u16, Value) {
+    let _operation = context
+        .chat_operation
+        .lock()
+        .expect("chat operation poisoned");
+    if !context.chat.lock().expect("serve chat poisoned").busy {
+        return (200, json!({"busy": false}));
+    }
+    let text = match interrupt_assistant(context) {
+        Ok((_, Interrupt::Stopped | Interrupt::Keys(_) | Interrupt::Idle)) => "Interrupted".into(),
+        Ok((name, Interrupt::Unsupported)) => {
+            format!("Interrupted · {name} has no interrupt OMAR can send, so it may still reply")
+        }
+        Err(error) => {
+            eprintln!("Could not interrupt the assistant: {error:#}");
+            format!("Interrupted · could not stop the assistant ({error:#}), so it may still reply")
+        }
+    };
+    match context.publish_status(text, true, true) {
+        Ok(_) => (200, json!({"busy": false})),
+        Err(error) => (500, json!({"error": format!("{error:#}")})),
+    }
+}
+
+/// Interrupt the assistant's running turn through its backend: a key its
+/// pane offers, or the backend's own channel. Says which backend it was.
+fn interrupt_assistant(context: &Context_) -> Result<(&'static str, Interrupt)> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    if !client.has_session(&session)? {
+        return Ok(("the assistant", Interrupt::Idle));
+    }
+    let command = context.command.lock().expect("command poisoned").clone();
+    let Some(backend) = client
+        .session_backend(&session)
+        .as_deref()
+        .and_then(crate::backend::by_name)
+        .or_else(|| crate::backend::detect(&command))
+    else {
+        return Ok(("the assistant", Interrupt::Unsupported));
+    };
+    let stamp = client.session_delivery(&session);
+    let target = crate::backend::Target {
+        name: &session,
+        pane_pid: client.get_pane_pid(&session)?,
+        stamp: stamp.as_deref(),
+    };
+    let screen = client.capture_viewport(&session).unwrap_or_default();
+    let interrupt = backend.interrupt(&target, &screen)?;
+    if let Interrupt::Keys(keys) = interrupt {
+        client.send_keys(&session, keys)?;
+    }
+    Ok((backend.kind().name(), interrupt))
+}
+
 fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> Result<()> {
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
@@ -4432,6 +4647,8 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         text: reply.text,
         progress: reply.progress,
         runtime: false,
+        ends_turn: false,
+        interrupted: false,
         question,
         design: None,
         selection: Vec::new(),
@@ -6875,6 +7092,8 @@ mod tests {
                     role: ChatRole::Operator,
                     text: "change the workflow".into(),
                     runtime: false,
+                    ends_turn: false,
+                    interrupted: false,
                     question: false,
                     progress: false,
                     design: None,
@@ -6930,6 +7149,8 @@ mod tests {
             role: ChatRole::Assistant,
             text: "draft".into(),
             runtime: false,
+            ends_turn: false,
+            interrupted: false,
             question: false,
             progress: false,
             design: None,
@@ -8027,6 +8248,8 @@ mod tests {
                 text: "Keep this across harnesses".into(),
                 progress: false,
                 runtime: false,
+                ends_turn: false,
+                interrupted: false,
                 question: false,
                 design: None,
                 selection: vec![],
@@ -9476,6 +9699,134 @@ while True:
     }
 
     #[test]
+    fn a_turn_ends_with_a_sign_in_notice_once_the_assistant_is_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("signedout-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        // A shell stands in for Claude Code; the command names the backend.
+        *context.command.lock().unwrap() = "claude".into();
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        client.new_session(&session, "sh", None).unwrap();
+        // Typed split, so only the output carries the line, not the command.
+        let print_error = || {
+            client
+                .send_keys_literal(
+                    &session,
+                    "printf '⏺ Login reached its time limit · Please run /%s\\n' login",
+                )
+                .unwrap();
+            client.send_keys(&session, "Enter").unwrap();
+        };
+        let shows = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let screen = client.capture_pane_plain(&session, 100).unwrap_or_default();
+                if screen.matches("⏺ Login reached").count() >= count {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the pane never showed the signed-out line {count} times");
+        };
+        // An error from before this turn is already on screen.
+        print_error();
+        shows(1);
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        context.chat.lock().unwrap().busy = true;
+        SignInWatch::start(&context)
+            .expect("Claude has a signed-out line")
+            .spawn(context.clone());
+        thread::sleep(SIGN_IN_POLL * 2);
+        assert!(
+            context.chat.lock().unwrap().busy,
+            "an old error does not end the turn"
+        );
+
+        print_error();
+        let notice = received
+            .recv_timeout(SIGN_IN_POLL * 5)
+            .expect("the turn ends with a notice");
+        let _ = client.kill_session(&session);
+        assert!(notice.runtime && notice.ends_turn, "{notice:?}");
+        assert!(
+            notice.text.contains("signed out of claude"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("omar connect claude --replace"),
+            "{}",
+            notice.text
+        );
+        assert!(!context.chat.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn stop_interrupts_the_assistant_and_ends_the_turn_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("interrupt-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        // A pane stands in for Claude Code mid-turn: its footer offers Esc,
+        // and `cat -v` shows the key that arrives as `^[`.
+        *context.command.lock().unwrap() = "claude".into();
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        client
+            .new_session(
+                &session,
+                "printf 'working\\n  esc to interrupt\\n'; exec cat -v",
+                None,
+            )
+            .unwrap();
+        let shows = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if client
+                    .capture_viewport(&session)
+                    .unwrap_or_default()
+                    .contains(text)
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(shows("esc to interrupt"));
+        let stop = || request(server.address(), "POST", "/v1/chat/stop", Some("{}"));
+        let interrupted = || {
+            context
+                .history
+                .lock()
+                .unwrap()
+                .active()
+                .messages
+                .iter()
+                .filter(|message| message.interrupted && message.ends_turn)
+                .map(|message| message.text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        context.chat.lock().unwrap().busy = true;
+        let stopped = stop();
+        let escaped = shows("^[");
+        let _ = client.kill_session(&session);
+        assert!(stopped.starts_with("HTTP/1.1 200 OK"), "{stopped}");
+        assert!(escaped, "Esc reached the assistant's pane");
+        assert!(!context.chat.lock().unwrap().busy);
+        assert_eq!(interrupted(), vec!["Interrupted".to_string()]);
+        // Nothing waits: nothing more is sent or said.
+        assert!(stop().starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(interrupted().len(), 1);
+    }
+
+    #[test]
     fn a_message_sent_mid_turn_is_delivered_not_refused() {
         let server = test_server();
         server.context.chat.lock().unwrap().busy = true;
@@ -10043,6 +10394,8 @@ while True:
                     text: "Here is a design".into(),
                     progress: false,
                     runtime: false,
+                    ends_turn: false,
+                    interrupted: false,
                     question: false,
                     design: Some(design),
                     selection: Vec::new(),

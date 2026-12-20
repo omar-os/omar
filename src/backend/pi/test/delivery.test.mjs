@@ -69,3 +69,18 @@ test("failed tool discovery never publishes delivery; retry and shutdown manage 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("abort stops a running turn and leaves an idle one alone", async () => {
+  const dir = await mkdtemp("/tmp/omar-pi-");
+  const path = `${dir}/in.sock`;
+  let idle = false;
+  let aborted = 0;
+  const stop = await startDelivery(path, { sendMessage() { throw new Error("abort is not a message"); } },
+    { isIdle: () => idle, abort: () => { aborted += 1; } });
+  try {
+    assert.deepEqual(await request(path, { abort: true }), { stopped: true });
+    idle = true;
+    assert.deepEqual(await request(path, { abort: true }), { stopped: false });
+    assert.equal(aborted, 1);
+  } finally { await stop(); await rm(dir, { recursive: true, force: true }); }
+});

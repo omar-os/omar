@@ -52,6 +52,10 @@ const INVALID_MARKER = "!!invalid!!";
  * message is still recorded, and the chat is no busier than before it.
  */
 const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+/** Delivered, but the assistant's sign-in has expired: it never replies. */
+const SIGNED_OUT_MARKER = "!!signed-out!!";
+/** Delivered, and the assistant never replies, for no reason the runtime sees. */
+const STALLED_MARKER = "!!stalled!!";
 
 /** What the stand-in OMAR agent proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
@@ -628,6 +632,11 @@ export async function startFakeServe({
     if (request.method === "POST" && url.pathname === "/v1/chat") {
       return readBody(request).then((body) => converse(body, response, chat));
     }
+    if (request.method === "POST" && url.pathname === "/v1/chat/stop") {
+      // As the daemon does once the assistant's backend took the interrupt.
+      if (chat.busy) publishChat("assistant", "Interrupted", null, false, [], chat, true, false, [], true, true);
+      return json(response, 200, { busy: false });
+    }
     // The real daemon saves the image under the chat's state directory and
     // answers with that path; the fake only needs to answer the same way.
     if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
@@ -848,7 +857,7 @@ export async function startFakeServe({
     return last?.role === "assistant" && last.question === true;
   }
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = []) {
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false, interrupted = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -856,6 +865,8 @@ export async function startFakeServe({
       text,
       progress,
       ...(runtime ? { runtime: true } : {}),
+      ...(endsTurn ? { ends_turn: true } : {}),
+      ...(interrupted ? { interrupted: true } : {}),
       ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
@@ -865,7 +876,7 @@ export async function startFakeServe({
     chat.messages.push(message);
     chat.updated_at = Date.now();
     if (role === "operator") chat.busy = true;
-    else if (!progress && !runtime) chat.busy = false;
+    else if (endsTurn || !progress && !runtime) chat.busy = false;
     const kind = design ? "design_proposed" : "message";
     const frame = `id: ${message.sequence}\nevent: ${kind}\ndata: ${JSON.stringify(message)}\n\n`;
     for (const subscriber of chat.subscribers) subscriber.write(frame);
@@ -925,6 +936,12 @@ export async function startFakeServe({
       return json(response, 502, { error: "the assistant is not running" });
     }
     json(response, 202, operator);
+    if (request.text.includes(STALLED_MARKER)) return;
+    if (request.text.includes(SIGNED_OUT_MARKER)) {
+      // As the daemon's sign-in watch reports a lost login.
+      setTimeout(() => publishChat("assistant", "**The assistant is signed out of claude**, so it cannot answer. Sign it in again: run `omar connect claude --replace`, or open its terminal (Inspect terminal, beside the message box) and sign in there. Or choose another connected assistant from the backend menu. Then send your message again.", null, false, [], chat, true, false, [], true), stepMs);
+      return;
+    }
 
     const asked = chat.messages.some(
       (message) => message.role === "assistant" && !message.progress,

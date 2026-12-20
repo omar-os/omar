@@ -64,6 +64,17 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   imageUrl?: (path: string) => string | null;
   fileUrl?: (id: string, download: boolean) => string;
 }) {
+  if (message.interrupted) {
+    // A status line under the turn, as Claude Code marks one it interrupted.
+    const detail = message.text.replace(/^Interrupted/, "");
+    return (
+      <p className="turn-interrupted">
+        <span aria-hidden="true">⎿</span>
+        <strong>Interrupted</strong>
+        {detail ? <span>{detail}</span> : null}
+      </p>
+    );
+  }
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
   const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];

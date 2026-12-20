@@ -141,6 +141,16 @@ impl Backend for Claude {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec!["-p", connection::CHECK_PROMPT])
     }
+    /// A status line (`⏺`) or a turn's result (`⎿`) ending in "Please run
+    /// /login", as every expired, revoked or missing sign-in does, e.g.
+    /// "⏺ Login reached its time limit · Please run /login".
+    fn signed_out_line(&self, line: &str) -> bool {
+        let line = line.trim();
+        (line.starts_with('⏺') || line.starts_with('⎿')) && line.ends_with("Please run /login")
+    }
+    fn reports_signed_out(&self) -> bool {
+        true
+    }
     /// Under the protocol runner, the conversation the runner opened; in a
     /// terminal UI, the one Claude Code registered for its process.
     fn conversation_id(&self, target: &Target<'_>) -> Option<String> {
@@ -276,6 +286,19 @@ impl Backend for Claude {
         };
         peer.deliver(text)
             .with_context(|| delivery_failed(target, "claude peer socket"))
+    }
+    /// Esc, as the operator would press it. A working turn's footer offers
+    /// "esc to interrupt"; an idle one does not, and Esc there could edit a draft.
+    fn discover_and_interrupt(
+        &self,
+        _target: &Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(
+            screen,
+            "esc to interrupt",
+            "Escape",
+        ))
     }
 }
 
@@ -751,6 +774,26 @@ mod tests {
             auth_status("error: unknown command 'auth'"),
             Connection::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn a_lost_sign_in_is_its_own_status_line_not_text_it_shows() {
+        use super::Backend;
+        let claude = super::Claude;
+        for line in [
+            "⏺ Login expired · Please run /login",
+            "⏺ Login reached its time limit · Please run /login",
+            "  ⎿  OAuth token has expired · Please run /login",
+        ] {
+            assert!(claude.signed_out_line(line), "{line}");
+        }
+        for line in [
+            "The log says Login expired · Please run /login",
+            "⏺ Users see \"Please run /login\" when the token expires.",
+            "❯ /login",
+        ] {
+            assert!(!claude.signed_out_line(line), "{line}");
+        }
     }
 
     #[test]

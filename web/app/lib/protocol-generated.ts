@@ -220,6 +220,16 @@ progress: boolean,
  */
 runtime?: boolean,
 /**
+ * A runtime notice that ends the assistant's turn: it cannot answer,
+ * or the operator stopped waiting. Optional, like `runtime`.
+ */
+ends_turn?: boolean,
+/**
+ * The operator interrupted the turn (Esc). Shown as a red status line.
+ * Optional, like `runtime`.
+ */
+interrupted?: boolean,
+/**
  * The assistant asked the operator something and waits on the answer.
  * Optional, like `runtime`, so older saved chats still load.
  */

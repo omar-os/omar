@@ -540,3 +540,109 @@ test("a quote's comment wraps, grows, takes Shift+Enter as a newline and Enter t
   await page.getByLabel("Describe a workflow").press("Enter");
   expect((await sent).postDataJSON().text).toBe(`> ${passages[0]}\n\nfirst\nsecond\nthird\n\nOver to you`);
 });
+
+test("a signed-out assistant ends the wait with how to sign it back in", async ({ page }) => {
+  await open(page);
+  const box = page.getByLabel("Describe a workflow");
+  await box.fill("Review the release plan !!signed-out!!");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".messages .waiting")).toBeVisible();
+
+  await expect(page.locator(".messages")).toContainText("signed out of claude");
+  await expect(page.locator(".messages")).toContainText("omar connect claude");
+  await expect(page.locator(".messages .waiting")).toHaveCount(0);
+  // The next message is a new turn, not one queued behind a dead one.
+  await box.fill("Try again");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".message.operator").filter({ hasText: "Try again" }).locator(".message-queued")).toHaveCount(0);
+});
+
+/** Counts the interrupts the page asks the runtime for. */
+function countInterrupts(page: import("@playwright/test").Page) {
+  const sent = { count: 0 };
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/v1/chat/stop")) sent.count += 1;
+  });
+  return sent;
+}
+
+test("Esc interrupts a waiting turn, which stays marked Interrupted in red", async ({ page }) => {
+  await open(page);
+  const interrupts = countInterrupts(page);
+  const box = page.getByLabel("Describe a workflow");
+  await box.fill("Review the release plan !!stalled!!");
+  await page.getByLabel("Draft workflow").click();
+  const waiting = page.locator(".messages .waiting");
+  await expect(waiting).toBeVisible();
+  await expect(waiting).toContainText("esc to interrupt");
+  // One way to interrupt, the indicator: no buttons beside it.
+  await expect(page.getByRole("button", { name: "Stop waiting" })).toHaveCount(0);
+  await expect(page.locator(".messages").getByRole("button", { name: "Inspect terminal" })).toHaveCount(0);
+
+  await page.keyboard.press("Escape");
+  const interrupted = page.locator(".messages .turn-interrupted");
+  await expect(interrupted).toHaveText(/Interrupted/);
+  await expect(waiting).toHaveCount(0);
+  const [red, green, blue] = (await interrupted.locator("strong").evaluate((element) => getComputedStyle(element).color))
+    .match(/\d+/g)!.map(Number);
+  expect(red).toBeGreaterThan(green + 80);
+  expect(red).toBeGreaterThan(blue + 80);
+
+  // Nothing waits now: Esc sends nothing more.
+  await page.keyboard.press("Escape");
+  expect(interrupts.count).toBe(1);
+  // The next message is a new turn, and the interrupted one stays marked.
+  await box.fill("Try again");
+  await page.getByLabel("Draft workflow").click();
+  await expect(page.locator(".message.operator").filter({ hasText: "Try again" }).locator(".message-queued")).toHaveCount(0);
+  await expect(interrupted).toHaveCount(1);
+});
+
+test("Esc closing a quote popover, or mid-IME composition, does not interrupt", async ({ page }) => {
+  await open(page);
+  const interrupts = countInterrupts(page);
+  const source = await sendPassages(page);
+  const box = page.getByLabel("Describe a workflow");
+  await box.fill("Keep going !!stalled!!");
+  await page.getByLabel("Draft workflow").click();
+  const waiting = page.locator(".messages .waiting");
+  await expect(waiting).toBeVisible();
+
+  // Esc cancels a quote's comment popover, and only that.
+  await selectParagraph(source.locator("p").first());
+  await page.getByRole("button", { name: "Chat about this" }).click();
+  await page.getByLabel("Comment on the quote").fill("Use the official protocol");
+  await page.getByLabel("Comment on the quote").press("Escape");
+  await expect(page.getByLabel("Comment on the quote")).toHaveCount(0);
+
+  // Esc closes a quote chip's editor, and only that.
+  await selectParagraph(source.locator("p").first());
+  await page.getByRole("button", { name: "Chat about this" }).click();
+  await page.getByLabel("Comment on the quote").press("Enter");
+  await page.getByRole("button", { name: "Quote 1", exact: true }).click();
+  await page.getByLabel("Comment on quote 1").press("Escape");
+  await expect(page.getByLabel("Comment on quote 1")).toBeHidden();
+
+  // Esc while an IME composes cancels the composition, not the turn.
+  await box.focus();
+  await box.dispatchEvent("keydown", { key: "Escape", code: "Escape", isComposing: true, bubbles: true });
+  await box.dispatchEvent("keydown", { key: "Escape", code: "Escape", keyCode: 229, bubbles: true });
+
+  await page.waitForTimeout(300);
+  await expect(waiting).toBeVisible();
+  expect(interrupts.count).toBe(0);
+
+  // Then a plain Esc does.
+  await box.press("Escape");
+  await expect(page.locator(".messages .turn-interrupted")).toBeVisible();
+  expect(interrupts.count).toBe(1);
+});
+
+test("without a keyboard, the indicator's hint interrupts", async ({ page }) => {
+  await open(page);
+  await page.getByLabel("Describe a workflow").fill("Review the release plan !!stalled!!");
+  await page.getByLabel("Draft workflow").click();
+  await page.getByRole("button", { name: "Interrupt (Esc)" }).click();
+  await expect(page.locator(".messages .turn-interrupted")).toHaveText(/Interrupted/);
+  await expect(page.locator(".messages .waiting")).toHaveCount(0);
+});

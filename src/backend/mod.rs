@@ -131,6 +131,58 @@ fn deliver_stamped(
     backend.discover_and_deliver(target, text)
 }
 
+/// What asking an agent to stop its current turn came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// The backend's own channel stopped the turn.
+    Stopped,
+    /// Press these keys in the pane: the backend's own interrupt key, which
+    /// its screen showed while the turn ran.
+    Keys(&'static str),
+    /// No turn was running, so nothing was sent.
+    Idle,
+    /// The backend has no interrupt OMAR can send safely.
+    Unsupported,
+}
+
+/// A terminal UI's interrupt key, only while its footer offers it, e.g.
+/// Claude Code's "esc to interrupt". Read from the last lines, below the
+/// transcript, where the same words in a message cannot reach.
+pub(crate) fn key_while_offered(screen: &str, hint: &str, key: &'static str) -> Interrupt {
+    let offered = screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(6)
+        .any(|line| line.contains(hint));
+    if offered {
+        Interrupt::Keys(key)
+    } else {
+        Interrupt::Idle
+    }
+}
+
+/// Interrupt through the channel a stamp names, as [`deliver_stamped`] does.
+fn interrupt_stamped(
+    backend: &(impl Backend + ?Sized),
+    target: &Target<'_>,
+    stamp: &str,
+    screen: &str,
+) -> Result<Interrupt> {
+    if let Some(socket) = codex::from_stamp(stamp) {
+        return codex::interrupt_via_app_server(&socket);
+    }
+    if let Some((port, session)) = opencode::from_stamp(stamp) {
+        return opencode::abort_over_http(port, &session);
+    }
+    // The protocol runner's inbox takes messages, never an interrupt.
+    if managed::from_stamp(stamp).is_some() {
+        return Ok(Interrupt::Unsupported);
+    }
+    // A hook spool only carries events in; the pane still runs the TUI.
+    backend.discover_and_interrupt(target, screen)
+}
+
 /// The context every final delivery error carries.
 pub(crate) fn delivery_failed(target: &Target<'_>, via: &str) -> String {
     format!(
@@ -318,6 +370,16 @@ pub trait Backend: Send + Sync {
     fn logout(&self) -> Option<Login> {
         None
     }
+    /// Whether a pane line is the session's own report that its sign-in
+    /// stopped working, so a turn waits on a login only the operator can
+    /// redo. Never text the agent merely shows, such as a log it reads.
+    fn signed_out_line(&self, _line: &str) -> bool {
+        false
+    }
+    /// Whether this backend reports a lost sign-in on its pane at all.
+    fn reports_signed_out(&self) -> bool {
+        false
+    }
     /// Set when the CLI's login signs it out before the new sign-in is made.
     fn sign_in_home(&self) -> Option<SignInHome> {
         None
@@ -411,6 +473,18 @@ pub trait Backend: Send + Sync {
     /// the process, or not at all.
     fn discover_and_deliver(&self, _target: &Target<'_>, _text: &str) -> Result<()> {
         Err(NotReady("no delivery channel").into())
+    }
+    /// Stop the agent's current turn, as Esc does in Claude Code. `screen` is
+    /// what its pane shows now. Never sends anything when no turn runs.
+    fn interrupt(&self, target: &Target<'_>, screen: &str) -> Result<Interrupt> {
+        match target.stamp {
+            Some(stamp) => interrupt_stamped(self, target, stamp, screen),
+            None => self.discover_and_interrupt(target, screen),
+        }
+    }
+    /// Interrupt a session whose stamp names no channel that can.
+    fn discover_and_interrupt(&self, _target: &Target<'_>, _screen: &str) -> Result<Interrupt> {
+        Ok(Interrupt::Unsupported)
     }
     /// Whether an event queued in a hook spool reaches an idle agent. A
     /// passive hook only runs once the agent is already working.
@@ -1184,5 +1258,92 @@ mod tests {
             let error = of(kind).deliver(&target, "event").unwrap_err();
             assert!(error.is::<NotReady>(), "{kind:?}: {error}");
         }
+    }
+
+    #[test]
+    fn each_backend_interrupts_its_own_way_and_only_a_running_turn() {
+        let unstamped = Target {
+            name: "pane",
+            pane_pid: std::process::id(),
+            stamp: None,
+        };
+        let footer = |hint: &str| {
+            format!("● reading files\n\n────\n❯ \n────\n  ⏵⏵ bypass permissions on · {hint}\n")
+        };
+        // Terminal UIs: their own key, only while their footer offers it.
+        for (kind, hint, key) in [
+            (Kind::Claude, "esc to interrupt", "Escape"),
+            (Kind::Antigravity, "esc to cancel", "Escape"),
+            (Kind::Cursor, "ctrl+c to stop", "C-c"),
+        ] {
+            let backend = of(kind);
+            assert_eq!(
+                backend.interrupt(&unstamped, &footer(hint)).unwrap(),
+                Interrupt::Keys(key),
+                "{kind:?}"
+            );
+            assert_eq!(
+                backend
+                    .interrupt(&unstamped, &footer("shift+tab to cycle"))
+                    .unwrap(),
+                Interrupt::Idle,
+                "{kind:?} idle"
+            );
+        }
+        // The same words in the transcript, above the footer, are not the footer.
+        let quoted = format!("● Press esc to interrupt it.\n{}", "line\n".repeat(8));
+        assert_eq!(
+            of(Kind::Claude).interrupt(&unstamped, &quoted).unwrap(),
+            Interrupt::Idle
+        );
+
+        // No channel, no keys: nothing is sent.
+        for kind in [Kind::Pi, Kind::Stub, Kind::Codex, Kind::Opencode] {
+            assert_eq!(
+                of(kind)
+                    .interrupt(&unstamped, &footer("esc to interrupt"))
+                    .unwrap(),
+                Interrupt::Unsupported,
+                "{kind:?}"
+            );
+        }
+        // The protocol runner's inbox has no interrupt, whatever the backend.
+        let managed = Target {
+            stamp: Some("managed:/nowhere.sock"),
+            ..unstamped
+        };
+        assert_eq!(
+            of(Kind::Claude)
+                .interrupt(&managed, &footer("esc to interrupt"))
+                .unwrap(),
+            Interrupt::Unsupported
+        );
+
+        // opencode: its session's abort, over the port its stamp names.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue")
+                .unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let stamp = format!("opencode:{port}:ses_abc");
+        let opencode = Target {
+            stamp: Some(&stamp),
+            ..unstamped
+        };
+        assert_eq!(
+            of(Kind::Opencode).interrupt(&opencode, "").unwrap(),
+            Interrupt::Stopped
+        );
+        assert!(server
+            .join()
+            .unwrap()
+            .starts_with("POST /session/ses_abc/abort HTTP/1.1"));
     }
 }

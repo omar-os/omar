@@ -291,6 +291,52 @@ button {
   color: var(--accent-text);
 }
 
+/* "esc to interrupt", as Claude Code's own wait says; a touch screen has no
+   Esc, so it reads "tap to interrupt" there. Either way the hint is a button. */
+.waiting-interrupt {
+  border: 0;
+  padding: 4px 6px;
+  background: transparent;
+  color: #6f6b78;
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.waiting-interrupt:hover,
+.waiting-interrupt:focus-visible {
+  color: var(--accent-text);
+}
+
+.waiting-interrupt-tap {
+  display: none;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .waiting-interrupt-key {
+    display: none;
+  }
+
+  .waiting-interrupt-tap {
+    display: inline;
+  }
+}
+
+/* The turn the operator interrupted, kept in the thread. */
+.turn-interrupted {
+  display: flex;
+  gap: 8px;
+  margin: -12px 0 22px;
+  padding-left: 38px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.turn-interrupted strong {
+  color: var(--danger);
+  font-weight: 500;
+}
+
 .waiting-verb {
   color: #b6b0c2;
 }
