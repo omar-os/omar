@@ -86,7 +86,7 @@ for (const { tabs, background } of SCENARIOS) {
           // Let polls and stream replays from getting here finish.
           await page.waitForTimeout(1500);
           runtime.takeWrites();
-          const held = runtime.openNow();
+          const held = await runtime.heldNow();
           runtime.takeConnections();
           const since = await page.evaluate(() => performance.now());
           probe.start();
