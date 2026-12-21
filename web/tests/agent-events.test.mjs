@@ -115,8 +115,11 @@ test("the main chat hides what it already shows, and its narration", () => {
     at({ kind: "tool_call", id: "c2", name: "mcp__omar__omar_reply", input: { text: "Done" } }),
     at({ kind: "tool_result", id: "c2", output: "ok", error: false, truncated: false }),
     at({ kind: "file_change", path: "a.txt", diff: "+x", truncated: false }),
+    // A reply that needs the operator's approval waits on it: that shows.
+    at({ kind: "tool_call", id: "c3", name: "mcp__omar__omar_reply", input: { text: "Later" } }),
+    at({ kind: "approval_request", id: "a1", tool: "mcp__omar__omar_reply", input: { text: "Later" } }),
   ]);
-  assert.deepEqual(items.filter(inMainChat).map((item) => item.type), ["thinking", "tool", "file_change"]);
+  assert.deepEqual(items.filter(inMainChat).map((item) => item.type), ["thinking", "tool", "file_change", "approval"]);
 });
 
 test("items go before the message whose agent_seq covers them, the rest after the last", () => {

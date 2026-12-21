@@ -345,7 +345,13 @@ impl Driver for Claude {
                 Ok(event) => event,
                 Err(_) => return Ok(self.engine.child.wait().await?),
             };
-            if !busy && event["type"] != "result" {
+            // Startup's `system` and hook events are no turn: output is.
+            if !busy
+                && matches!(
+                    event["type"].as_str(),
+                    Some("assistant" | "stream_event" | "user")
+                )
+            {
                 busy = true;
                 io.emit(Event::status("busy", Some("continuing on its own".into())));
             }
@@ -603,6 +609,7 @@ sleep 5
             &script,
             r#"read line
 printf '%s\n' '{"type":"result","subtype":"success"}'
+printf '%s\n' '{"type":"system","subtype":"hook_response"}'
 sleep 0.2
 printf '%s\n' '{"type":"assistant","message":{"id":"bg","content":[{"type":"text","text":"background done"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success"}'
@@ -662,6 +669,12 @@ sleep 5
             })
             .collect();
         assert_eq!(texts, ["background done", "second answer"]);
+        let busy = io
+            .recorded()
+            .into_iter()
+            .filter(|e| matches!(e, Event::Status { state, .. } if state == "busy"))
+            .count();
+        assert_eq!(busy, 1, "only the background turn's output says it is busy");
     }
 
     /// An attempt's Claude that reports some other conversation in its

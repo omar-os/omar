@@ -204,12 +204,12 @@ export function isReplyTool(name: string): boolean {
 /**
  * Whether the main chat shows an item of the assistant's: its actions, not
  * what the chat shows already (the operator's messages, its replies) nor its
- * terminal narration, which its own view keeps.
+ * terminal narration, which its own view keeps. An approval always shows,
+ * even for a reply: until answered, the reply waits on it.
  */
 export function inMainChat(item: AgentItem): boolean {
   if (item.type === "user" || item.type === "message") return false;
   if (item.type === "tool" && isReplyTool(item.name)) return false;
-  if (item.type === "approval" && isReplyTool(item.tool)) return false;
   return true;
 }
 
