@@ -18,6 +18,10 @@ operator's Claude credentials only (OMAR_LIVE_CLAUDE_CREDENTIALS, default
 ~/.claude/.credentials.json); the outputs are then checked for shape only.
 
 Checked:
+- the OMAR agent itself (`omar up` without --no-ea) runs under the same
+  protocol runner: its launch config names `claude`, and a chat message
+  reaches it and comes back as events in its log (what Mission Control's
+  chat shows);
 - each agent ran under the protocol runner (the keeper's launch config
   names `claude`; every model request says print mode, `sdk-cli`, in its
   User-Agent), never in Claude Code's terminal UI;
@@ -30,6 +34,8 @@ Checked:
 """
 import json
 import os
+import time
+import urllib.request
 from pathlib import Path
 import re
 import shutil
@@ -193,9 +199,10 @@ def execute():
                                ANTHROPIC_BASE_URL=f'http://127.0.0.1:{server.server_port}')
         session = ['-s', 'cl-scope-test']
         try:
-            up = subprocess.run([str(BIN), 'up', *session, '--no-ea'], env=environment,
+            up = subprocess.run([str(BIN), 'up', *session, '--json'], env=environment,
                                 capture_output=True, text=True, timeout=120)
             assert up.returncode == 0, up.stdout + up.stderr
+            assistant = ask_the_assistant(json.loads(up.stdout)['url'], home)
             result = subprocess.run(
                 [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
                  '--replace', '--fg'],
@@ -207,16 +214,37 @@ def execute():
                         if not path.name.endswith('.inbox.json')]
         finally:
             server.shutdown()
-    return result, attempts, launches
+    return result, attempts, launches, assistant
+
+
+def ask_the_assistant(url, home):
+    """Send the OMAR agent a chat message, as Mission Control does, and return
+    the kinds of the events its log then holds."""
+    request = urllib.request.Request(f'{url}/v1/chat', data=json.dumps({'text': 'Say OK.'}).encode(),
+                                     headers={'content-type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(request, timeout=30) as response:
+        assert response.status == 202, response.status
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        with urllib.request.urlopen(f'{url}/v1/agent/events?limit=50', timeout=10) as response:
+            kinds = [e['kind'] for e in json.loads(response.read())['events']]
+        if 'message' in kinds and kinds[-1] == 'status':
+            return kinds
+        time.sleep(1)
+    raise AssertionError(f'the OMAR agent never answered over the protocol runner: {kinds}')
 
 
 def main():
-    result, attempts, launches = execute()
+    result, attempts, launches, assistant = execute()
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    # The keeper ran under the protocol runner, from production's launch line.
-    assert [l['backend'] for l in launches] == ['claude'], launches
-    assert ' -p ' not in launches[0]['command'], launches
+    # The OMAR agent and the keeper ran under the protocol runner, from
+    # production's launch lines.
+    assert [l['backend'] for l in launches] == ['claude', 'claude'], launches
+    assert all(' -p ' not in l['command'] for l in launches), launches
+    # The OMAR agent took the chat message as a turn: the operator's
+    # message and its answer.
+    assert assistant[:2] == ['status', 'user'] and 'message' in assistant, assistant
     if LIVE:
         for port in ['result', 'kept']:
             line = re.search(rf'Output p\.{port} = "\w+"', output)

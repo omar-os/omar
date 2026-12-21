@@ -107,6 +107,14 @@ const TMUX_SETUP_WARNING: &str = "⚠ tmux not configured for omar — run 'omar
   omar attach -s dev --tui  Reopen it later (--web for the browser)
   omar down -s dev          Pause it; `omar up -s dev` resumes it
   omar rm -s dev            Delete it and all its state (cannot be undone)",
+    after_help = "Environment:
+  OMAR_TUI_AGENTS=<backends|all>
+      Every agent runs through its backend's machine protocol, so Mission
+      Control shows what it does and can steer it. List backends (e.g.
+      claude,codex) or `all` to keep the OMAR agent and the agents it spawns
+      in the backend's terminal UI instead, as before. Kept for one release.
+  OMAR_TUI_WORKFLOW_AGENTS=<backends>
+      The same, for workflow agents.",
     version,
     subcommand_required = true,
     arg_required_else_help = true
