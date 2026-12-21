@@ -155,6 +155,26 @@ function extensionHarness(tools, register = () => {}) {
   };
 }
 
+test("requests native constraints only for schema-bearing completion", async () => {
+  const schema = { type: "object", properties: { effects: { type: "object",
+    properties: { "r.report": { type: "array", maxItems: 5, items: { type: "string" } } } } } };
+  for (const tools of [
+    [{ name: "complete", inputSchema: schema }, { name: "set_port", inputSchema: schema }],
+    [{ name: "complete", inputSchema: { type: "object" } }],
+  ]) {
+    const harness = extensionHarness(tools);
+    await harness.start();
+    for (const tool of tools) {
+      const registered = harness.registered.get(piToolName(tool.name));
+      assert.equal(registered.parameters, tool.inputSchema);
+      assert.deepEqual(registered.constrainedSampling,
+        tool.name === "complete" && tool.inputSchema === schema
+          ? { type: "json_schema", strict: "prefer" } : undefined);
+    }
+    await harness.stop();
+  }
+});
+
 test("retries every tool after partial registration failure and session shutdown", async () => {
   let fail = true;
   const calls = [];
