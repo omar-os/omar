@@ -22,6 +22,7 @@ mod codex;
 mod codex_events;
 mod codex_exec;
 mod opencode;
+mod opencode_events;
 mod pi;
 mod pi_events;
 mod tool_line;

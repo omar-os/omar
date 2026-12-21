@@ -23,6 +23,10 @@ pub(crate) struct Opencode {
     session: String,
     /// The agent's instructions, sent as each message's system prompt.
     instructions: String,
+    /// Whether permission prompts go to Mission Control: only for agents
+    /// an operator chats with. A workflow agent's are refused, as always
+    /// (its config leaves none at `ask`).
+    host_approvals: bool,
 }
 
 /// The runner's whole command: the worker's `opencode serve` line, on a
@@ -157,6 +161,7 @@ impl Opencode {
             port,
             session,
             instructions: std::fs::read_to_string(&config.prompt_file)?,
+            host_approvals: context.topology.is_none(),
         })
     }
 }
@@ -323,25 +328,17 @@ pub(crate) fn failure(error: &Value) -> String {
     }
 }
 
-impl Driver for Opencode {
-    fn instructions_at_launch(&self) -> bool {
-        true
-    }
-    async fn turn(
-        &mut self,
-        prompt: &str,
-        _sessions: &Sessions<'_>,
-        mut trace: Option<&mut crate::trace::ProviderTurn>,
-        _io: &mut super::TurnIo,
-    ) -> Result<()> {
-        let mut events = Events::connect(self.port).await?;
+impl Opencode {
+    /// Post `text` to the session: a new turn when it is idle, joined to the
+    /// running turn at its next step when it is busy.
+    async fn post(&self, text: &str) -> Result<()> {
         let (status, said) = http(
             self.port,
             "POST",
             format!("/session/{}/prompt_async", self.session),
             Some(json!({
                 "system": self.instructions,
-                "parts": [{"type": "text", "text": prompt}],
+                "parts": [{"type": "text", "text": text}],
             })),
         )
         .await?;
@@ -349,14 +346,90 @@ impl Driver for Opencode {
             status == 204,
             "opencode refused the message (HTTP {status}): {said}"
         );
+        Ok(())
+    }
+
+    async fn reply(&self, id: &str, allow: bool) -> Result<()> {
+        let body = if allow {
+            json!({"reply": "once"})
+        } else {
+            // With a message the model is told and goes on; without one the
+            // rejection ends the turn.
+            json!({"reply": "reject", "message": "The operator denied this in Mission Control."})
+        };
+        http(
+            self.port,
+            "POST",
+            format!("/permission/{id}/reply"),
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl Driver for Opencode {
+    fn instructions_at_launch(&self) -> bool {
+        true
+    }
+    /// A message posted while the session is busy joins the running turn
+    /// at its next step (verified on opencode 1.19.5).
+    fn steers(&self) -> bool {
+        true
+    }
+    async fn turn(
+        &mut self,
+        prompt: &str,
+        _sessions: &Sessions<'_>,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut super::TurnIo,
+    ) -> Result<()> {
+        use crate::agent_events::Event;
+        let mut events = Events::connect(self.port).await?;
+        self.post(prompt).await?;
+        let mut mapper = super::opencode_events::Mapper::new(&self.session);
         let mut busy = false;
         let mut error = None;
+        let mut interrupted = false;
         let mut calls = Calls::default();
+        // Permissions waiting for the operator.
+        let mut asked: std::collections::HashSet<String> = Default::default();
         loop {
-            let event = events
-                .next()
-                .await
-                .context("opencode serve stopped mid-turn")?;
+            let event = tokio::select! {
+                event = events.next() => event.context("opencode serve stopped mid-turn")?,
+                control = io.control() => {
+                    match control {
+                        super::Control::Steer { id, text } => {
+                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
+                            self.post(&text).await?;
+                        }
+                        super::Control::Interrupt => {
+                            interrupted = true;
+                            for id in asked.drain() {
+                                self.reply(&id, false).await?;
+                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
+                            }
+                            http(self.port, "POST", format!("/session/{}/abort", self.session), Some(json!({}))).await?;
+                        }
+                        super::Control::Approve { id, allow } => {
+                            if asked.remove(&id) {
+                                self.reply(&id, allow).await?;
+                                io.emit(Event::ApprovalResolution {
+                                    id,
+                                    decision: if allow { "allow" } else { "deny" }.into(),
+                                    by: "operator".into(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            // An idle from before this message took is not its end, nor are
+            // its events this turn's.
+            if busy || event["type"] != "session.idle" {
+                io.emit_all(mapper.map(&event));
+            }
             for step in steps(&event, &self.session) {
                 match step {
                     Step::Busy => busy = true,
@@ -383,13 +456,26 @@ impl Driver for Opencode {
                             turn.usage(&usage);
                         }
                     }
-                    // OMAR leaves no permission at `ask`; one that comes
-                    // anyway is refused, so the model is told and the turn
-                    // goes on rather than waiting on nobody.
+                    Step::Ask {
+                        id,
+                        question: false,
+                    } if self.host_approvals && !interrupted => {
+                        println!("? opencode asks for permission; answer it in Mission Control");
+                        asked.insert(id);
+                    }
+                    // OMAR leaves no permission at `ask` for a workflow agent;
+                    // one that comes anyway is refused, so the model is told
+                    // and the turn goes on rather than waiting on nobody. A
+                    // question is not a yes or no, and is refused too.
                     Step::Ask { id, question } => {
                         let (path, body) = if question {
                             (format!("/question/{id}/reject"), json!({}))
                         } else {
+                            io.emit(Event::ApprovalResolution {
+                                id: id.clone(),
+                                decision: "deny".into(),
+                                by: "policy".into(),
+                            });
                             (
                                 format!("/permission/{id}/reply"),
                                 json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
@@ -403,10 +489,23 @@ impl Driver for Opencode {
                     }
                     // The first error is the cause; opencode may repeat it.
                     Step::Error(said) => {
-                        error.get_or_insert(said);
+                        if said["name"] != "MessageAbortedError" {
+                            error.get_or_insert(said);
+                        }
                     }
-                    // An idle from before this message took is not its end.
                     Step::Idle if busy || error.is_some() => {
+                        for id in asked.drain() {
+                            io.emit(Event::ApprovalResolution {
+                                id,
+                                decision: "deny".into(),
+                                by: "cancelled".into(),
+                            });
+                        }
+                        if interrupted {
+                            println!("[interrupted]");
+                            io.emit(Event::status("idle", Some("interrupted".into())));
+                            return Ok(());
+                        }
                         return match error {
                             Some(error) => bail!(failure(&error)),
                             None => Ok(()),
