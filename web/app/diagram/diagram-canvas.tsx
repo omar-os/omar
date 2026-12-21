@@ -25,7 +25,7 @@ import {
  * without changing the topology or its connections.
  */
 
-import { taskCopy, taskTitleLines } from "../lib/task-copy";
+import { charUnits, taskCopy, taskTitleLines } from "../lib/task-copy";
 
 type Point = { x: number; y: number };
 
@@ -66,6 +66,12 @@ type ElkNode = {
 type Box = { x: number; y: number; width: number; height: number };
 
 const REACTION_SIZE = { width: 300, height: 110 };
+/**
+ * How far a task card's chevron ends reach in: the left notch and the right
+ * point. Shallow, so the shape only says which way work flows and the text
+ * keeps nearly all the width.
+ */
+const CHEVRON_DEPTH = 12;
 /** Task text starts after the order badge and leaves room for the deadline. */
 const REACTION_TEXT_X = 48;
 /**
@@ -78,7 +84,8 @@ const REACTION_TEXT_X = 48;
  */
 const WITHIN_RADIUS = 7;
 const WITHIN_ROOM = 40;
-const REACTION_MAX_WIDTH = 380;
+/** Plus the chevron's point, which takes no room from the text. */
+const REACTION_MAX_WIDTH = 380 + CHEVRON_DEPTH;
 /** An action's triangle: wider than tall, so its letter has room. */
 const ACTION_SIZE = { width: 28, height: 24 };
 /** A timer's clock face. Larger than an action: it carries two hands. */
@@ -105,7 +112,7 @@ const CANVAS_MARGIN = 28;
 const TITLE_BAND = 34;
 /** Least vertical gap between two ports on the same side. */
 const PORT_GAP = 16;
-/** The same, for the triangles on a task card's sides. */
+/** The same, for where edges meet a task card's sides. */
 const CARD_PORT_GAP = 12;
 
 /** How long the view takes to settle when it is fitted. */
@@ -180,8 +187,6 @@ type ReactionView = {
   within: number | null;
   /** Whether a web client answers this reaction rather than a spawned agent. */
   web: boolean;
-  /** Its triangles, one per trigger (left side) and per effect (right side), as heights on the card. */
-  ports: { id: string; side: "in" | "out"; y: number }[];
 };
 
 type EdgeView = {
@@ -280,6 +285,22 @@ function breakForLabel(
 /** Right-pointing port triangle, centred on the container boundary. */
 function portTriangle({ x, y }: Point): string {
   return `${x - 5},${y - 6.5} ${x + 6.5},${y} ${x - 5},${y + 6.5}`;
+}
+
+/** A task card's outline: a right-pointing chevron, notched left, pointed right. */
+function chevronPath(width: number, height: number): string {
+  const d = CHEVRON_DEPTH;
+  return `M0 0 H${width - d} L${width} ${height / 2} L${width - d} ${height} H0 L${d} ${height / 2} Z`;
+}
+
+/**
+ * Where a task card's outline is at height `y` on the given side: on the
+ * notch's slope for a trigger arriving, on the point's for an effect leaving.
+ */
+function chevronX(width: number, height: number, y: number, side: "in" | "out"): number {
+  const half = height / 2;
+  const reach = CHEVRON_DEPTH * (1 - clamp(Math.abs(y - half) / half, 0, 1));
+  return side === "in" ? reach : width - CHEVRON_DEPTH + reach;
 }
 
 /**
@@ -487,9 +508,13 @@ function reactionLabels(snapshot: DiagramSnapshot): Map<string, ReactionLabels> 
   );
 }
 
+function charWidth(char: string, perChar: number): number {
+  return perChar * charUnits(char);
+}
+
 /** Rough advance width; contracts vary in length and must not overflow. */
 function textWidth(text: string, perChar: number): number {
-  return text.length * perChar;
+  return Array.from(text).reduce((sum, char) => sum + charWidth(char, perChar), 0);
 }
 
 /**
@@ -506,10 +531,20 @@ export function summarisePrompt(prompt: string): string {
   return sentence.replace(/[.!?:;,]+$/, "");
 }
 
-/** Cut to what a width holds at a per-character advance, ending in an ellipsis. */
+/**
+ * Cut to what a width holds at a per-character advance, ending in an ellipsis.
+ * A wide (CJK) character counts as wide, so Chinese stays inside too.
+ */
 export function fitText(text: string, width: number, perChar: number): string {
-  const room = Math.max(1, Math.floor(width / perChar));
-  return text.length <= room ? text : `${text.slice(0, Math.max(0, room - 1)).trimEnd()}…`;
+  if (textWidth(text, perChar) <= width) return text;
+  let kept = "";
+  let used = perChar; // the ellipsis
+  for (const char of Array.from(text)) {
+    used += charWidth(char, perChar);
+    if (used > width) break;
+    kept += char;
+  }
+  return `${kept.trimEnd()}…`;
 }
 
 /**
@@ -595,6 +630,17 @@ function BackendMark({ backend }: { backend: string }) {
   );
 }
 
+/** Width a task card's text may take: inside its chevron ends and deadline. */
+function textRoom(reaction: ReactionView): number {
+  return (
+    reaction.box.width -
+    REACTION_TEXT_X -
+    CHEVRON_DEPTH -
+    CARD_END_PADDING -
+    (reaction.within === null ? 0 : WITHIN_ROOM)
+  );
+}
+
 function reactionWidth(labels: ReactionLabels, within: number | null): number {
   const widest = Math.max(
     textWidth(labels.name, 8.1),
@@ -604,8 +650,8 @@ function reactionWidth(labels: ReactionLabels, within: number | null): number {
   // wider for it rather than the stopwatch sitting on top of the name.
   const deadline = within === null ? 0 : WITHIN_ROOM;
   return clamp(
-    Math.ceil(REACTION_TEXT_X + widest + deadline + CARD_END_PADDING + 10),
-    REACTION_SIZE.width + deadline,
+    Math.ceil(REACTION_TEXT_X + widest + deadline + CHEVRON_DEPTH + CARD_END_PADDING + 10),
+    REACTION_SIZE.width + CHEVRON_DEPTH + deadline,
     REACTION_MAX_WIDTH,
   );
 }
@@ -674,10 +720,10 @@ function shortSandbox(name: string): string {
 }
 
 /**
- * A task card's own port for one of its edges: the triangle a trigger arrives
- * at, or the one an effect leaves from. One per edge, so a task that reads
- * three ports shows three triangles and each line ends on its own, rather than
- * every line converging on one dot in the middle of the card.
+ * Where one of a task card's edges meets it, for ELK to route to: a trigger
+ * arriving or an effect leaving. One per edge, so a task that reads three
+ * ports gets three lines that each end on their own, rather than every line
+ * converging on one dot. Nothing is drawn there: a task has no ports.
  */
 function cardIn(edgeId: string): string {
   return `card-in::${edgeId}`;
@@ -881,8 +927,8 @@ async function runElk(
                 // ELK orders each side's ports to keep lines from crossing.
                 "elk.portConstraints": "FIXED_SIDE",
                 "elk.spacing.portPort": `${CARD_PORT_GAP}`,
-                // A task with many ports grows taller rather than stacking
-                // its triangles past the card's edge.
+                // A task with many edges grows taller rather than stacking
+                // them past the card's edge.
                 "elk.nodeSize.constraints": "[PORTS, MINIMUM_SIZE]",
                 "elk.nodeSize.minimum": `(${width},${REACTION_SIZE.height})`,
               },
@@ -987,10 +1033,9 @@ function buildLayout(
     };
   });
 
-  // A card's triangles sit on its border, the way a container's ports sit on
-  // the container's: x snapped onto the side, y where ELK routed the line to.
+  // An edge at a task card ends on the chevron's outline: y where ELK routed
+  // the line to, x on the notch (trigger) or the point (effect) at that y.
   const cardCenters = new Map<string, Point>();
-  const cardPorts = new Map<string, ReactionView["ports"]>();
   for (const edge of snapshot.edges) {
     for (const [id, reaction, side] of [
       [cardIn(edge.id), edge.target, "in"],
@@ -999,14 +1044,11 @@ function buildLayout(
       const port = portBoxes.get(id);
       const card = nodeBoxes.get(reaction);
       if (!port || !card) continue;
-      const center = {
-        x: side === "in" ? card.x : card.x + card.width,
-        y: port.y + port.height / 2,
-      };
-      cardCenters.set(id, center);
-      const list = cardPorts.get(reaction) ?? [];
-      list.push({ id, side, y: center.y - card.y });
-      cardPorts.set(reaction, list);
+      const y = port.y + port.height / 2;
+      cardCenters.set(id, {
+        x: card.x + chevronX(card.width, card.height, y - card.y, side),
+        y,
+      });
     }
   }
 
@@ -1038,7 +1080,6 @@ function buildLayout(
       agent: componentName(reaction.agent),
       within: reaction.within,
       web: web.has(reaction.agent),
-      ports: cardPorts.get(reaction.id) ?? [],
     };
   });
 
@@ -1138,7 +1179,7 @@ function buildLayout(
     const points = edgePoints.get(edge.id);
     if (!points || points.length < 2) return [];
     let routed = points.map((point) => ({ ...point }));
-    // Either end may be a container's port or a task card's triangle; both
+    // Either end may be a container's port or a task card's outline; both
     // are points the line has to reach exactly.
     const sourcePort = portCenters.get(edge.source) ?? cardCenters.get(cardOut(edge.id));
     const targetPort = portCenters.get(edge.target) ?? cardCenters.get(cardIn(edge.id));
@@ -1155,11 +1196,14 @@ function buildLayout(
     // second would be dragged under the whole team by it.
     const first = routed[0];
     const last = routed[routed.length - 1];
+    // A task card's edges meet its chevron, up to its depth inside the box.
+    const outSlack = cardCenters.has(cardOut(edge.id)) ? CHEVRON_DEPTH : 0;
+    const inSlack = cardCenters.has(cardIn(edge.id)) ? CHEVRON_DEPTH : 0;
     const backwards =
       from &&
       to &&
-      (first.x < from.x + from.width - AXIS_EPSILON ||
-        last.x > to.x + AXIS_EPSILON);
+      (first.x < from.x + from.width - outSlack - AXIS_EPSILON ||
+        last.x > to.x + inSlack + AXIS_EPSILON);
     if (from && to && to.x + to.width <= from.x + from.width && backwards) {
       // Stagger lanes so several feedback edges do not sit on top of each other.
       const span = {
@@ -1184,8 +1228,9 @@ function buildLayout(
       routed = wrapRoute(from, to, lane, sourcePort, targetPort);
     }
 
-    const start = sourcePort ? 8 : 0;
-    const end = targetPort ? 9 : 0;
+    // Stop short of a port's triangle; a task card's outline is met exactly.
+    const start = portCenters.has(edge.source) ? 8 : 0;
+    const end = portCenters.has(edge.target) ? 9 : 0;
     const fromAction = actionCenters.get(edge.source);
     const toAction = actionCenters.get(edge.target);
     if (fromAction) {
@@ -2041,19 +2086,8 @@ export function DiagramCanvas({
                   transform={`translate(${reaction.box.x},${reaction.box.y})`}
                 >
                   <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}${prompt === undefined ? "" : `\nWaiting on a prompt (double-click to answer):\n${prompt}`}`}</title>
-                  <rect className="omar-reaction-body" width={reaction.box.width} height={reaction.box.height} rx={9} />
-                  <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - 9}`} />
-                  {reaction.ports.map((port) => (
-                    <polygon
-                      key={port.id}
-                      className={`omar-port omar-card-port ${port.side}`}
-                      data-port={port.id}
-                      points={portTriangle({
-                        x: port.side === "in" ? 0 : reaction.box.width,
-                        y: port.y,
-                      })}
-                    />
-                  ))}
+                  <path className="omar-reaction-body" d={chevronPath(reaction.box.width, reaction.box.height)} />
+                  <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - CHEVRON_DEPTH - 2}`} />
                   <rect
                     className="omar-reaction-badge"
                     x={17}
@@ -2076,22 +2110,22 @@ export function DiagramCanvas({
                     x={REACTION_TEXT_X}
                     y={29}
                   >
-                    {taskTitleLines(reaction.name, reaction.box.width - REACTION_TEXT_X - CARD_END_PADDING - (reaction.within === null ? 0 : WITHIN_ROOM)).map((line, index, lines) => <tspan key={index} x={REACTION_TEXT_X} dy={index ? 18 : 0}>{line}{index < lines.length - 1 ? " " : ""}</tspan>)}
+                    {taskTitleLines(reaction.name, textRoom(reaction)).map((line, index, lines) => <tspan key={index} x={REACTION_TEXT_X} dy={index ? 18 : 0}>{line}{index < lines.length - 1 ? " " : ""}</tspan>)}
                   </text>
                   <text className="omar-reaction-description" x={REACTION_TEXT_X} y={68}>
-                    {fitText(reaction.summary, reaction.box.width - REACTION_TEXT_X - CARD_END_PADDING - (reaction.within === null ? 0 : WITHIN_ROOM), 6.7)}
+                    {fitText(reaction.summary, textRoom(reaction), 6.7)}
                   </text>
                   <rect className="omar-model-badge" x={REACTION_TEXT_X} y={80} width={16} height={16} rx={5} />
                   <g className="omar-model-mark" transform={`translate(${REACTION_TEXT_X + 2} 82) scale(0.5)`}>
                     <BackendMark backend={reaction.backend} />
                   </g>
-                  <text className="omar-reaction-meta" x={REACTION_TEXT_X + 22} y={91}>{reaction.meta}</text>
+                  <text className="omar-reaction-meta" x={REACTION_TEXT_X + 22} y={91}>{fitText(reaction.meta, textRoom(reaction) - 22, 6.4)}</text>
                   {/* An agent that resets its conversation says when, small and
                       apart from the backend and status it would crowd. */}
                   {reaction.lifetime ? (
                     <text
                       className="omar-reaction-lifetime"
-                      x={reaction.box.width - CARD_END_PADDING}
+                      x={reaction.box.width - CHEVRON_DEPTH - CARD_END_PADDING}
                       y={14}
                       textAnchor="end"
                     >
@@ -2105,7 +2139,7 @@ export function DiagramCanvas({
                     <g
                       className="omar-within"
                       transform={`translate(${
-                        reaction.box.width - CARD_END_PADDING - WITHIN_ROOM / 2
+                        reaction.box.width - CHEVRON_DEPTH - CARD_END_PADDING - WITHIN_ROOM / 2
                       },${reaction.box.height / 2})`}
                     >
                       <title>{`must answer within ${formatDuration(reaction.within)}`}</title>
@@ -2206,19 +2240,19 @@ export function DiagramCanvas({
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
-            <rect className="omar-reaction-body" x="1" y="1" width="16" height="10" rx="2" />
+            <path className="omar-reaction-body" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
           reaction
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
-            <rect className="omar-reaction-body running" x="1" y="1" width="16" height="10" rx="2" />
+            <path className="omar-reaction-body running" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
           running
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
-            <rect className="omar-reaction-body resets" x="1" y="1" width="16" height="10" rx="2" />
+            <path className="omar-reaction-body resets" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
           resets conversation
         </span>
