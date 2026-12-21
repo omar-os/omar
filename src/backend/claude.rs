@@ -210,10 +210,18 @@ impl Backend for Claude {
     /// runner in print mode's stream-json protocol: no dialog Claude Code
     /// paints can hold it. Everyone else gets the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
+        let command = match super::claude_pin::command(launch.base_command) {
+            Ok(command) => command,
+            Err(error) => return super::launch_failed(&error),
+        };
+        let launch = Launch {
+            base_command: &command,
+            ..*launch
+        };
         if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Claude) {
-            return protocol_launch(launch).unwrap_or_else(|error| super::launch_failed(&error));
+            return protocol_launch(&launch).unwrap_or_else(|error| super::launch_failed(&error));
         }
-        tui_launch(launch)
+        tui_launch(&launch)
     }
     /// The prompt goes in by file, so it never touches argv and is unbounded;
     /// the placeholders are resolved on disk since nothing pipes it through
@@ -226,7 +234,11 @@ impl Backend for Claude {
         context: &McpLaunchContext,
     ) -> Option<String> {
         std::fs::write(prompt_file, prompt).ok();
-        let base_command = with_coordination_hooks(base_command, context);
+        let base_command = match super::claude_pin::command(base_command) {
+            Ok(command) => command,
+            Err(error) => return Some(super::launch_failed(&error)),
+        };
+        let base_command = with_coordination_hooks(&base_command, context);
         // Use a known ID from the first launch, so even an interrupted first
         // turn can be resumed without guessing from the operator's global history.
         let saved = super::saved_conversation(context, "claude");

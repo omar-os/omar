@@ -330,6 +330,13 @@ enum Commands {
         /// than ChatGPT's cannot cross into a sandbox.
         #[arg(long, requires = "backend")]
         sandbox: bool,
+        /// Install and select an exact Claude Code release for new runtimes.
+        /// Existing runtimes keep their saved selection; no shared CLI is changed.
+        #[arg(long, requires = "backend", conflicts_with = "sandbox", value_parser = backend::claude_pin::parse_version)]
+        version: Option<String>,
+        /// Install/select the version without signing in (for fleet deployment)
+        #[arg(long, requires = "version", conflicts_with = "replace")]
+        install_only: bool,
     },
 
     /// Sign an agent backend out
@@ -795,8 +802,27 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             backend: Some(name),
             replace,
             sandbox,
+            version,
+            install_only,
         }) => {
             let backend = assistant_backend(&name)?;
+            if let Some(version) = version {
+                anyhow::ensure!(
+                    backend.kind() == crate::backend::Kind::Claude,
+                    "--version currently selects Claude Code only"
+                );
+                crate::backend::claude_pin::install(&version)?;
+                config.agent.claude_version = Some(version.clone());
+                let path = Config::resolve_path(cli.config.as_deref());
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                crate::backend::claude_pin::save_selection(&path, &config)?;
+                println!("Claude Code {version} selected for new runtimes. Existing runtimes keep their saved version.");
+                if install_only {
+                    return Ok(());
+                }
+            }
             if sandbox {
                 crate::sandbox::connect(backend, &config.sandbox, replace)
             } else {

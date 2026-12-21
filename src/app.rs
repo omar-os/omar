@@ -1978,6 +1978,7 @@ mod tests {
             },
             health: HealthConfig::default(),
             agent: AgentConfig {
+                claude_version: None,
                 default_command: "true".to_string(),
                 default_workdir: ".".to_string(),
             },

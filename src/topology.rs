@@ -4299,6 +4299,9 @@ pub fn sandbox_worker() -> Result<()> {
         init.protocol == crate::sandbox::PROTOCOL,
         "sandbox protocol mismatch"
     );
+    if let Some(version) = &init.claude_version {
+        crate::backend::claude_pin::prepare_sandbox(version)?;
+    }
     let local_root = dirs::home_dir()
         .context("sandbox home")?
         .join(".omar-sandbox");
@@ -5282,9 +5285,19 @@ fn launch(
                         .join("sandbox-logs")
                         .join(format!("{}.log", workspace.id)),
                 )?;
+                let instance_state = sandbox_state(&state, instance);
                 let init = crate::sandbox::Init {
                     protocol: crate::sandbox::PROTOCOL,
-                    state: sandbox_state(&state, instance),
+                    claude_version: if instance_state
+                        .agents
+                        .values()
+                        .any(|agent| canonical_backend(&agent.backend) == "claude")
+                    {
+                        crate::backend::claude_pin::selected()?
+                    } else {
+                        None
+                    },
+                    state: instance_state,
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
                     retry: config.retry,
@@ -11497,6 +11510,7 @@ mod tests {
             crate::workspace::for_topology(root.path(), 0, "test", &state).unwrap();
         let mut init = crate::sandbox::Init {
             protocol: crate::sandbox::PROTOCOL,
+            claude_version: None,
             state,
             workspace: workspaces.remove("a").unwrap(),
             root: root.path().into(),

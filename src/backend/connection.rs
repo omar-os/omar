@@ -74,7 +74,7 @@ pub(crate) fn run_until(program: &str, args: &[&str], deadline: Instant) -> Opti
     run_command(command, deadline)
 }
 
-fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
+pub(crate) fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -142,9 +142,11 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 /// OMAR never sees the credential; the CLI uses its own. `Err` carries the
 /// CLI's last words, which say why.
 pub fn check_sign_in(backend: &dyn Backend) -> Result<(), String> {
-    let command = backend.default_command();
-    let program = command.split_whitespace().next().unwrap_or(command);
-    let Some(args) = backend.sign_in_check(program) else {
+    if backend.kind() == super::Kind::Claude {
+        super::claude_pin::command(backend.default_command()).map_err(|error| error.to_string())?;
+    }
+    let program = super::version::program(backend);
+    let Some(args) = backend.sign_in_check(&program) else {
         return Ok(());
     };
     let dir = std::env::temp_dir().join(format!(
@@ -303,12 +305,27 @@ fn last_words(text: &str) -> String {
 
 /// Ask one backend, through the executable its default command runs.
 pub fn connection(backend: &dyn Backend) -> Connection {
+    let selected = if backend.kind() == super::Kind::Claude {
+        match super::claude_pin::selected() {
+            Ok(version) => version,
+            Err(error) => return Connection::unknown(error.to_string()),
+        }
+    } else {
+        None
+    };
     let program = super::version::program(backend);
     // Its release is kept for the report (`installed_version`).
-    if super::version::probe(program).is_none() {
+    let Some(actual) = super::version::probe(&program) else {
         return Connection::NotInstalled;
+    };
+    if let Some(selected) = selected {
+        if actual != selected {
+            return Connection::unknown(format!(
+                "selected Claude Code {selected} reports {actual}; run `omar connect claude --version {selected} --install-only`"
+            ));
+        }
     }
-    backend.connection(program)
+    backend.connection(&program)
 }
 
 /// Every assistant backend, asked at once so the slowest bounds the wait.
@@ -370,7 +387,7 @@ pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Opti
     if *connection == Connection::NotInstalled {
         return None;
     }
-    super::version::known(super::version::program(backend))
+    super::version::known(&super::version::program(backend))
 }
 
 /// One backend as the CLI, MCP and Mission Control report it: its sign-in,
@@ -381,6 +398,11 @@ pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::V
     value["name"] = name.into();
     value["login"] = format!("omar connect {name}").into();
     let version = installed_version(backend, connection);
+    if backend.kind() == super::Kind::Claude {
+        if let Ok(Some(selected)) = super::claude_pin::selected() {
+            value["selected_version"] = selected.into();
+        }
+    }
     super::version::annotate(&mut value, backend, version.as_deref());
     value
 }

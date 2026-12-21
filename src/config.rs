@@ -67,6 +67,14 @@ pub struct AgentConfig {
     #[serde(default = "default_command")]
     pub default_command: String,
 
+    /// Exact Claude Code release for this runtime. Install/select it with
+    /// `omar connect claude --version VERSION --install-only`.
+    #[serde(
+        default = "default_claude_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claude_version: Option<String>,
+
     /// Default working directory
     #[serde(default = "default_workdir")]
     pub default_workdir: String,
@@ -111,6 +119,11 @@ fn default_error_patterns() -> Vec<String> {
 /// Detect which agent command is available on the system.
 /// Checks PATH for the supported first-class backends, falling back to `claude`.
 fn detect_agent_command() -> String {
+    if matches!(crate::backend::claude_pin::selected(), Ok(Some(_))) {
+        return crate::backend::of(crate::backend::Kind::Claude)
+            .default_command()
+            .into();
+    }
     let candidates: Vec<(&str, &str)> = crate::backend::ASSISTANT
         .iter()
         .map(|kind| crate::backend::of(*kind))
@@ -138,6 +151,10 @@ fn detect_agent_command_from(candidates: &[(&str, &str)]) -> Option<String> {
 
 fn default_command() -> String {
     detect_agent_command()
+}
+
+fn default_claude_version() -> Option<String> {
+    std::env::var("OMAR_CLAUDE_VERSION").ok()
 }
 
 fn default_workdir() -> String {
@@ -170,6 +187,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             default_command: default_command(),
+            claude_version: default_claude_version(),
             default_workdir: default_workdir(),
         }
     }
@@ -195,6 +213,9 @@ impl Config {
 
         if !expanded_path.exists() {
             let config = Self::default();
+            if let Some(version) = &config.agent.claude_version {
+                crate::backend::claude_pin::parse_version(version).map_err(anyhow::Error::msg)?;
+            }
             config.save_to_path(&expanded_path);
             return Ok(config);
         }
@@ -203,6 +224,9 @@ impl Config {
             std::fs::read_to_string(&expanded_path).context("Failed to read config file")?;
 
         let mut config: Self = toml::from_str(&contents).context("Failed to parse config file")?;
+        if let Some(version) = &config.agent.claude_version {
+            crate::backend::claude_pin::parse_version(version).map_err(anyhow::Error::msg)?;
+        }
         config.dashboard.session_prefix =
             normalize_session_prefix(&config.dashboard.session_prefix);
         Ok(config)
@@ -288,6 +312,32 @@ fn normalize_session_prefix(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_deployment_version_is_not_saved_on_first_setup() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let previous = std::env::var_os("OMAR_CLAUDE_VERSION");
+        std::env::set_var("OMAR_CLAUDE_VERSION", "latest");
+        assert!(Config::load(path.to_str()).is_err());
+        assert!(!path.exists());
+        match previous {
+            Some(value) => std::env::set_var("OMAR_CLAUDE_VERSION", value),
+            None => std::env::remove_var("OMAR_CLAUDE_VERSION"),
+        }
+    }
+
+    #[test]
+    fn selected_claude_release_survives_a_runtime_config_snapshot() {
+        let text =
+            "[agent]\ndefault_command = 'claude --model haiku'\nclaude_version = '2.1.346'\n";
+        let config: Config = toml::from_str(text).unwrap();
+        let snapshot = toml::to_string(&config).unwrap();
+        let restored: Config = toml::from_str(&snapshot).unwrap();
+        assert_eq!(restored.agent.claude_version.as_deref(), Some("2.1.346"));
+        assert_eq!(restored.agent.default_command, "claude --model haiku");
+    }
 
     #[test]
     fn test_default_config() {

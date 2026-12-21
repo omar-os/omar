@@ -18,6 +18,7 @@ pub use connection::{Connection, KeyCheck};
 
 pub(crate) mod antigravity;
 pub(crate) mod claude;
+pub(crate) mod claude_pin;
 pub(crate) mod codex;
 pub(crate) mod connect;
 pub(crate) mod connection;

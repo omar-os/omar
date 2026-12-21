@@ -142,9 +142,20 @@ pub fn launching(program: &str) -> Option<String> {
 }
 
 /// The executable a backend's default command runs, as `--version` is asked.
-pub fn program(backend: &dyn Backend) -> &'static str {
+pub fn program(backend: &dyn Backend) -> String {
+    if backend.kind() == super::Kind::Claude {
+        if let Ok(Some(version)) = super::claude_pin::selected() {
+            return super::claude_pin::launcher(&version)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
     let command = backend.default_command();
-    command.split_whitespace().next().unwrap_or(command)
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or(command)
+        .to_string()
 }
 
 #[cfg(test)]

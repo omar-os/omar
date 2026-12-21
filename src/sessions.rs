@@ -703,12 +703,22 @@ pub fn prepare_process(cli: &Cli) -> Result<()> {
         std::env::set_var("OMAR_SESSION_ID", &launch.session.name);
         std::env::set_var("OMAR_TMUX_SERVER", &launch.session.tmux_server);
         std::env::set_var("OMARC_BIN", directory.join("bin/omarc"));
+        // The snapshot already contains any deployment default chosen at up.
+        // An unpinned runtime must also stay unpinned after a fleet default changes.
+        std::env::remove_var("OMAR_CLAUDE_VERSION");
         std::env::remove_var("TMUX");
         // Agents draw into tmux and Mission Control's xterm.js, never into the
         // terminal `omar up` ran in. A launcher's NO_COLOR (Codex's shell tool
         // sets NO_COLOR=1) would otherwise turn every agent monochrome.
         std::env::remove_var("NO_COLOR");
     }
+    // Chosen before threads start. A daemon reads its saved runtime config,
+    // not the operator's possibly newer fleet/default configuration.
+    let backend_config = match &cli.command {
+        Some(Commands::SessionDaemon { directory }) => directory.join("config.toml"),
+        _ => Config::resolve_path(cli.config.as_deref()),
+    };
+    std::env::set_var("OMAR_BACKEND_CONFIG", backend_config);
     if let Some(session) = dashboard_target(cli)? {
         prepare_dashboard(cli, session)?;
     }
@@ -743,6 +753,7 @@ fn prepare_dashboard(cli: &Cli, session: Session) -> Result<()> {
     std::env::set_var("OMAR_SESSION_ID", &session.name);
     std::env::set_var("OMAR_TMUX_SERVER", &session.tmux_server);
     std::env::set_var("OMARC_BIN", session.directory.join("bin/omarc"));
+    std::env::set_var("OMAR_BACKEND_CONFIG", session.directory.join("config.toml"));
     let running = dashboard_running(&session);
     if explicit || !running {
         ea::save_active_ea(&session.directory, ea.id)?;
@@ -2363,6 +2374,75 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarting_a_runtime_keeps_its_saved_pin_including_no_pin() {
+        use clap::Parser;
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = [
+            "OMAR_STATE_DIR",
+            "OMAR_SESSION_ID",
+            "OMAR_TMUX_SERVER",
+            "OMARC_BIN",
+            "OMAR_BACKEND_CONFIG",
+            "OMAR_CLAUDE_VERSION",
+            "TMUX",
+            "NO_COLOR",
+        ];
+        let previous: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let session = Session {
+            name: "version-test".into(),
+            protocol: PROTOCOL,
+            incarnation: "test".into(),
+            state: "stopped".into(),
+            pid: 0,
+            url: "http://127.0.0.1:1".into(),
+            view_url: None,
+            https_url: None,
+            socket: dir.path().join("socket"),
+            directory: dir.path().into(),
+            executable: dir.path().join("omar"),
+            source_executable: dir.path().join("omar"),
+            version: "test".into(),
+            build_id: "test".into(),
+            tmux_server: "version-test".into(),
+        };
+        let launch = Launch {
+            session,
+            address: "127.0.0.1:1".parse().unwrap(),
+            view_address: None,
+            url: None,
+            https: None,
+            no_ea: true,
+            json: false,
+        };
+        fs::write(
+            dir.path().join("launch.json"),
+            serde_json::to_vec(&launch).unwrap(),
+        )
+        .unwrap();
+        let cli =
+            Cli::try_parse_from(["omar", "session-daemon", dir.path().to_str().unwrap()]).unwrap();
+        for (text, expected) in [
+            ("[agent]\nclaude_version = '2.1.346'\n", Some("2.1.346")),
+            ("[agent]\ndefault_command = 'claude'\n", None),
+        ] {
+            fs::write(dir.path().join("config.toml"), text).unwrap();
+            std::env::set_var("OMAR_CLAUDE_VERSION", "2.1.353");
+            prepare_process(&cli).unwrap();
+            assert_eq!(
+                crate::backend::claude_pin::selected().unwrap().as_deref(),
+                expected
+            );
+        }
+        for (key, value) in keys.iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 
     #[test]
     fn a_failed_start_shows_this_attempts_last_error() {

@@ -45,6 +45,7 @@ BIN = Path(os.environ.get('OMAR_BIN', REPO / 'target/debug/omar')).resolve()
 OMARC = Path(os.environ.get('OMARC_BIN', REPO / 'lang/.lake/build/bin/omarc')).resolve()
 UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 LIVE = '--live' in sys.argv
+PIN = '--pin' in sys.argv
 SET, COMPLETE = 'mcp__omar__omar_set_port', 'mcp__omar__omar_complete'
 
 PROGRAM = '''team Pipe[coder : Claude per task, keeper : Claude] {
@@ -191,11 +192,32 @@ def execute():
             # The mock cannot search for tools, so OMAR's are offered outright.
             environment.update(ANTHROPIC_API_KEY='local-mock-only', ENABLE_TOOL_SEARCH='false',
                                ANTHROPIC_BASE_URL=f'http://127.0.0.1:{server.server_port}')
+        if PIN:
+            release = re.match(r"(\d+\.\d+\.\d+)", version.stdout).group(1)
+            installed = subprocess.run(
+                [str(BIN), 'connect', 'claude', '--version', release, '--install-only'],
+                env=environment, capture_output=True, text=True, timeout=300)
+            assert installed.returncode == 0, installed.stdout + installed.stderr
+            # A newer/missing vendor launcher must not change the runtime's CLI.
+            trap = root / 'shared-cli'
+            trap.mkdir()
+            fake = trap / 'claude'
+            fake.write_text('#!/bin/sh\necho unexpected-shared-claude >&2\nexit 99\n')
+            fake.chmod(0o700)
+            environment['PATH'] = str(trap) + os.pathsep + environment['PATH']
+            print(f'PIN: selected {release}; shared claude on PATH now exits 99', flush=True)
         session = ['-s', 'cl-scope-test']
         try:
             up = subprocess.run([str(BIN), 'up', *session, '--no-ea'], env=environment,
                                 capture_output=True, text=True, timeout=120)
             assert up.returncode == 0, up.stdout + up.stderr
+            if PIN:
+                # A fleet/default change must not repin an already-running runtime.
+                deployment = home / '.omar/config.toml'
+                text = deployment.read_text()
+                selected = f'claude_version = "{release}"'
+                assert selected in text, text
+                deployment.write_text(text.replace(selected, 'claude_version = "99.99.99"'))
             result = subprocess.run(
                 [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
                  '--replace', '--fg'],
@@ -217,6 +239,10 @@ def main():
     # The keeper ran under the protocol runner, from production's launch line.
     assert [l['backend'] for l in launches] == ['claude'], launches
     assert ' -p ' not in launches[0]['command'], launches
+    if PIN:
+        assert '/backends/claude/' in launches[0]['command'], launches
+        assert '/bin/claude' in launches[0]['command'], launches
+        print('PASS: selected OMAR-owned Claude ran despite an unusable shared launcher')
     if LIVE:
         for port in ['result', 'kept']:
             line = re.search(rf'Output p\.{port} = "\w+"', output)

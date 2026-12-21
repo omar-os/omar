@@ -1148,6 +1148,9 @@ impl Drop for Process {
 #[derive(Serialize, Deserialize)]
 pub struct Init {
     pub protocol: u32,
+    /// Host runtime's exact selection; the image must carry this release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_version: Option<String>,
     pub state: crate::topology::VmState,
     pub workspace: crate::workspace::Workspace,
     pub root: PathBuf,

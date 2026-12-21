@@ -1050,7 +1050,7 @@ impl TmuxClient {
             .filter(|backend| crate::backend::ASSISTANT.contains(&backend.kind()))
             .map(|backend| {
                 let program = crate::backend::version::program(backend);
-                thread::spawn(move || crate::backend::version::launching(program))
+                thread::spawn(move || crate::backend::version::launching(&program))
             });
         let env: Vec<String> = setup
             .env

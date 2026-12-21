@@ -91,6 +91,12 @@ if [ -d "$TMP/lib/lean/Omar" ]; then
   $LEAN_SUDO cp "$TMP/lib/lean/Omar/"* "$LEAN_DIR/"
 fi
 
+# Optional fleet selection. This installs an OMAR-owned Claude executable
+# and saves the version for new runtimes; it never rewrites the shared claude.
+if [ -n "${OMAR_CLAUDE_VERSION:-}" ]; then
+  "$INSTALL_DIR/omar" connect claude --version "$OMAR_CLAUDE_VERSION" --install-only
+fi
+
 echo ""
 echo "Done! Installed:"
 echo "  - omar"

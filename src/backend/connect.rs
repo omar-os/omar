@@ -309,6 +309,11 @@ fn shell_path() -> OsString {
 /// Install `backend` if needed and sign it in.
 fn connect(backend: &dyn Backend, replace: bool) -> Result<()> {
     let name = backend.kind().name();
+    if backend.kind() == super::Kind::Claude {
+        if let Some(version) = super::claude_pin::selected()? {
+            super::claude_pin::install(&version)?;
+        }
+    }
     let mut status = connection::connection(backend);
     if status == Connection::NotInstalled {
         install(backend)?;
@@ -346,7 +351,7 @@ fn connect(backend: &dyn Backend, replace: bool) -> Result<()> {
             println!("{note}");
         }
         // The CLI's own flow, on the operator's terminal.
-        let exit = Command::new(program)
+        let exit = Command::new(&program)
             .args(login.args)
             .status()
             .with_context(|| format!("starting `{program}`"))?;
@@ -378,8 +383,8 @@ fn connect(backend: &dyn Backend, replace: bool) -> Result<()> {
         }
         _ => bail!("{name} is still not signed in; run `omar connect {name}` again"),
     }
-    if let Some(dir) = found_in(program, &std::env::var_os("PATH").unwrap_or_default()) {
-        if found_in(program, &shell_path()).is_none() {
+    if let Some(dir) = found_in(&program, &std::env::var_os("PATH").unwrap_or_default()) {
+        if found_in(&program, &shell_path()).is_none() {
             add_to_shell_path(&dir, name);
         }
     }
@@ -526,7 +531,7 @@ pub fn disconnect(backend: &dyn Backend) -> Result<()> {
         println!("{note}");
     }
     let program = program(backend);
-    Command::new(program)
+    Command::new(&program)
         .args(logout.args)
         .status()
         .with_context(|| format!("starting `{program}`"))?;
@@ -600,12 +605,16 @@ fn add_to_shell_path(dir: &Path, name: &str) {
 }
 
 /// The executable the backend's default command runs.
-fn program(backend: &dyn Backend) -> &'static str {
-    let command = backend.default_command();
-    command.split_whitespace().next().unwrap_or(command)
+fn program(backend: &dyn Backend) -> String {
+    super::version::program(backend)
 }
 
 fn install(backend: &dyn Backend) -> Result<()> {
+    if backend.kind() == super::Kind::Claude {
+        if let Some(version) = super::claude_pin::selected()? {
+            return super::claude_pin::install(&version);
+        }
+    }
     let name = backend.kind().name();
     let script = backend
         .install_command()
