@@ -5,7 +5,7 @@ import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
 import { ComposerQuotes } from "./composer-quotes";
 import { attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
-import { ChatHistory, OmarLogo, SidebarIcon, useHistoryDrawer, useMediaQuery } from "./chat-history";
+import { ChatHistory, OmarLogo, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
@@ -2117,7 +2117,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         >
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
           <header className="conversation-header" inert={switchingChat}>
-            {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><SidebarIcon direction="open" /></button> : null}
+            {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><WorkflowIcon name="menu" size={21} /></button> : null}
             <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
             <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>

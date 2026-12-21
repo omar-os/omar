@@ -26,16 +26,6 @@ export function OmarLogo() {
   return <img className="brand-mark" src="/omar-logo.png" alt="Omar" width={40} height={40} />;
 }
 
-export function SidebarIcon({ direction }: { direction: "open" | "close" }) {
-  return (
-    <svg className="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M9 4v16" />
-      {direction === "open" ? <path d="m12 9 3 3-3 3" /> : <path d="m14 9-3 3 3 3" />}
-    </svg>
-  );
-}
-
 export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, readOnly = false, offline = false, onClose, onSelect, onSwitchingChange }: {
   serveUrl: string;
   activeId: string;
@@ -52,6 +42,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
   onSwitchingChange: (switching: boolean) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [chats, setChats] = useState<ConversationSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
@@ -94,6 +85,11 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     if (!mobile) return;
     const dialog = dialogRef.current;
     const opener = document.activeElement as HTMLElement | null;
+    // `showModal` focuses the first focusable control inside, unless one is
+    // marked `autofocus`: with New workflow disabled while the list loads,
+    // that was the search box, and on a phone its keyboard covered half the
+    // drawer. The drawer's content takes focus instead; Tab goes on from it.
+    if (contentRef.current) contentRef.current.autofocus = true;
     dialog?.showModal();
     return () => {
       dialog?.close();
@@ -250,7 +246,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
   </>;
   return mobile ? (
     <dialog id="chat-history" ref={dialogRef} className="chat-history history-drawer" aria-label="Chat history" onCancel={onClose} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="history-content">{content}</div>
+      <div ref={contentRef} className="history-content" tabIndex={-1}>{content}</div>
     </dialog>
   ) : (
     <aside id="chat-history" className="chat-history" aria-label="Chat history">{content}</aside>
