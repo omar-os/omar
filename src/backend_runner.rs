@@ -21,6 +21,7 @@ mod codex;
 mod codex_exec;
 mod opencode;
 mod pi;
+mod tool_line;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 

@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::tool_line::{first_line, summary, text_of, Calls};
 use super::{Config, Driver, Engine, Sessions};
 use crate::manager::McpLaunchContext;
 
@@ -136,10 +137,17 @@ pub(crate) enum Step {
         usage: Value,
         outcome: Result<(), String>,
     },
-    /// A tool call started.
-    Tool { id: String, name: String },
-    /// A tool call finished.
-    ToolDone { id: String, failed: bool },
+    /// A tool call started, with its input's summary.
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+    },
+    /// A tool call finished. `Err` holds its error's first line.
+    ToolDone {
+        id: String,
+        outcome: Result<(), String>,
+    },
     /// An extension's notification or error, for the transcript.
     Notice(String),
     /// An extension asked a question; it is answered `cancelled`.
@@ -184,13 +192,21 @@ pub(crate) fn step(event: &Value) -> Option<Step> {
                 },
             }
         }
-        "tool_execution_start" => Step::Tool {
-            id: text(&event["toolCallId"]),
-            name: event["toolName"].as_str().unwrap_or("tool").to_owned(),
-        },
+        "tool_execution_start" => {
+            let name = event["toolName"].as_str().unwrap_or("tool");
+            Step::Tool {
+                id: text(&event["toolCallId"]),
+                name: name.to_owned(),
+                input: summary(name, &event["args"]),
+            }
+        }
         "tool_execution_end" => Step::ToolDone {
             id: text(&event["toolCallId"]),
-            failed: event["isError"] == true,
+            outcome: if event["isError"] == true {
+                Err(first_line(&text_of(&event["result"]["content"])))
+            } else {
+                Ok(())
+            },
         },
         "extension_ui_request" => match event["method"].as_str()? {
             "notify" => Step::Notice(text(&event["message"])),
@@ -254,6 +270,7 @@ impl Driver for Pi {
             .await?;
         let mut error = None;
         let (mut input, mut cached, mut output, mut cost, mut model) = (0, 0, 0, 0.0, None);
+        let mut calls = Calls::default();
         loop {
             let event = self.engine.next().await.context("Pi exited mid-turn")?;
             let Some(step) = step(&event) else { continue };
@@ -280,21 +297,12 @@ impl Driver for Pi {
                     // A retry that succeeds clears an earlier error.
                     error = outcome.err();
                 }
-                Step::Tool { id, name } => {
-                    println!("› {name}");
-                    if let Some(turn) = trace.as_deref_mut() {
-                        turn.tool(&json!(id), &name, "in_progress");
-                    }
+                Step::Tool { id, name, input } => {
+                    calls.start(&id, &name, &input, trace.as_deref_mut());
                 }
-                Step::ToolDone { id, failed } => {
-                    if let Some(turn) = trace.as_deref_mut() {
-                        // The name was recorded when the call started.
-                        turn.tool(
-                            &json!(id),
-                            "tool",
-                            if failed { "failed" } else { "completed" },
-                        );
-                    }
+                // The name was recorded when the call started.
+                Step::ToolDone { id, outcome } => {
+                    calls.end(&id, "tool", outcome, trace.as_deref_mut());
                 }
                 Step::Settled { aborted } => {
                     if let Some(turn) = trace.as_deref_mut() {
@@ -374,14 +382,14 @@ mod tests {
         let tool = steps
             .iter()
             .find_map(|s| match s {
-                Step::Tool { id, name } => Some((id.clone(), name.clone())),
+                Step::Tool { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(tool.1, "bash");
+        assert_eq!((tool.1.as_str(), tool.2.as_str()), ("bash", "echo hi"));
         assert!(steps.contains(&Step::ToolDone {
             id: tool.0,
-            failed: false
+            outcome: Ok(())
         }));
         let said: Vec<_> = steps
             .iter()
@@ -394,6 +402,20 @@ mod tests {
         assert_eq!(said.len(), 3);
         assert!(said.iter().all(|(_, outcome)| outcome.is_ok()));
         assert_eq!(said[1].0, ["TWO"]);
+    }
+
+    /// A failed call ends with its result's first line.
+    #[test]
+    fn a_failed_tool_execution_carries_its_error_first_line() {
+        let end = json!({"type": "tool_execution_end", "toolCallId": "c", "toolName": "bash", "isError": true,
+            "result": {"content": [{"type": "text", "text": "Command exited with code 2\nls: nope"}]}});
+        assert_eq!(
+            step(&end),
+            Some(Step::ToolDone {
+                id: "c".into(),
+                outcome: Err("Command exited with code 2".into()),
+            })
+        );
     }
 
     /// Recorded from Pi 1.4.0 under an empty HOME: no model, and the prompt

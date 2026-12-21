@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::tool_line::{first_line, summary, text_of, Calls};
 use super::{Config, Driver, Engine, Sessions};
 use crate::manager::{shell_single_quote, McpLaunchContext};
 
@@ -96,10 +97,17 @@ pub(crate) enum Step {
     Session { id: String, model: Option<String> },
     /// Text the model wrote.
     Say(String),
-    /// A tool call started.
-    Tool { id: String, name: String },
-    /// A tool call finished.
-    ToolDone { id: String, failed: bool },
+    /// A tool call started, with its input's summary.
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+    },
+    /// A tool call finished. `Err` holds its error's first line.
+    ToolDone {
+        id: String,
+        outcome: Result<(), String>,
+    },
     /// Claude Code's own error on an assistant message, such as
     /// `authentication_failed`: the turn's `result` follows.
     Error(String),
@@ -134,10 +142,14 @@ pub(crate) fn steps(event: &Value) -> Vec<Step> {
                             .filter(|text| !text.is_empty())
                             .map(|text| Step::Say(text.to_owned())),
                     ),
-                    Some("tool_use") => steps.push(Step::Tool {
-                        id: block["id"].as_str().unwrap_or_default().to_owned(),
-                        name: block["name"].as_str().unwrap_or("tool").to_owned(),
-                    }),
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or("tool");
+                        steps.push(Step::Tool {
+                            id: block["id"].as_str().unwrap_or_default().to_owned(),
+                            name: name.to_owned(),
+                            input: summary(name, &block["input"]),
+                        })
+                    }
                     _ => {}
                 }
             }
@@ -147,7 +159,11 @@ pub(crate) fn steps(event: &Value) -> Vec<Step> {
             .filter(|block| block["type"] == "tool_result")
             .map(|block| Step::ToolDone {
                 id: block["tool_use_id"].as_str().unwrap_or_default().to_owned(),
-                failed: block["is_error"] == true,
+                outcome: if block["is_error"] == true {
+                    Err(first_line(&text_of(&block["content"])))
+                } else {
+                    Ok(())
+                },
             })
             .collect(),
         Some("result") => vec![Step::End(if event["is_error"] == true {
@@ -194,6 +210,7 @@ impl Driver for Claude {
             .write(json!({"type":"user","message":{"role":"user","content":prompt}}))
             .await?;
         let mut error = None;
+        let mut calls = Calls::default();
         loop {
             let event = self
                 .engine
@@ -217,21 +234,12 @@ impl Driver for Claude {
                         }
                     }
                     Step::Say(text) => println!("{text}"),
-                    Step::Tool { id, name } => {
-                        println!("› {name}");
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.tool(&json!(id), &name, "in_progress");
-                        }
+                    Step::Tool { id, name, input } => {
+                        calls.start(&id, &name, &input, trace.as_deref_mut());
                     }
-                    Step::ToolDone { id, failed } => {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            // The name was recorded when the call started.
-                            turn.tool(
-                                &json!(id),
-                                "tool",
-                                if failed { "failed" } else { "completed" },
-                            );
-                        }
+                    // The name was recorded when the call started.
+                    Step::ToolDone { id, outcome } => {
+                        calls.end(&id, "tool", outcome, trace.as_deref_mut());
                     }
                     Step::Error(kind) => error = Some(kind),
                     Step::End(outcome) => {
@@ -300,12 +308,36 @@ mod tests {
         assert_eq!(ends, [&Step::End(Ok(())), &Step::End(Ok(()))]);
         assert!(steps.contains(&Step::Tool {
             id: "toolu_01Hook".into(),
-            name: "Bash".into()
+            name: "Bash".into(),
+            input: "echo hi (Print hi)".into(),
         }));
         assert!(steps.contains(&Step::ToolDone {
             id: "toolu_01Hook".into(),
-            failed: false
+            outcome: Ok(())
         }));
+    }
+
+    /// A failed call ends with its error's first line, text or text blocks.
+    #[test]
+    fn a_failed_tool_result_carries_its_error_first_line() {
+        let result = |content: Value| {
+            steps(&json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": content}
+            ]}}))
+        };
+        let failed = Step::ToolDone {
+            id: "t".into(),
+            outcome: Err("Exit code 2".into()),
+        };
+        assert_eq!(result(json!("Exit code 2\nls: cannot access")), [failed]);
+        let blocks = json!([{"type": "text", "text": "\nExit code 2"}]);
+        assert_eq!(
+            result(blocks),
+            [Step::ToolDone {
+                id: "t".into(),
+                outcome: Err("Exit code 2".into()),
+            }]
+        );
     }
 
     /// Recorded from Claude Code 2.1.353 under an empty config directory: no
