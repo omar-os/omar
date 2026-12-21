@@ -19,6 +19,7 @@ mod agy;
 mod claude;
 mod claude_events;
 mod codex;
+mod codex_events;
 mod codex_exec;
 mod opencode;
 mod pi;
@@ -112,6 +113,11 @@ impl TurnIo {
             ]),
         };
         let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    pub(crate) fn emit_all(&mut self, events: Vec<crate::agent_events::Event>) {
+        for event in events {
+            self.emit(event);
+        }
     }
     /// A turn's io for a test: a log in its own directory, and the sender of
     /// its controls.
@@ -784,6 +790,37 @@ async fn serve(
         eprintln!("OMAR {} protocol session ended: {error:#}", config.backend);
     }
     result
+}
+
+/// Replays a recording through `map`: the types whose every line mapped to
+/// nothing and that `ignored` does not list (a mapper that drops them is a
+/// failure), and every event mapped.
+#[cfg(test)]
+pub(crate) fn unmapped(
+    fixture: &str,
+    kind: impl Fn(&Value) -> String,
+    ignored: &[(&str, &str)],
+    mut map: impl FnMut(&Value) -> Vec<crate::agent_events::Event>,
+) -> (Vec<String>, Vec<crate::agent_events::Event>) {
+    let mut events = Vec::new();
+    let mut silent = std::collections::BTreeSet::new();
+    let mut mapped = std::collections::BTreeSet::new();
+    for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line).unwrap();
+        let kind = kind(&value);
+        let out = map(&value);
+        if out.is_empty() {
+            silent.insert(kind);
+        } else {
+            mapped.insert(kind);
+        }
+        events.extend(out);
+    }
+    let unmapped = silent
+        .into_iter()
+        .filter(|kind| !mapped.contains(kind) && !ignored.iter().any(|(k, _)| k == kind))
+        .collect();
+    (unmapped, events)
 }
 
 #[cfg(test)]

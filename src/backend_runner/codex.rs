@@ -32,6 +32,11 @@ pub(crate) struct Codex {
     engine: Engine,
     /// The thread every turn runs in.
     thread: String,
+    mapper: super::codex_events::Mapper,
+    /// Whether approvals the server asks go to Mission Control: only for
+    /// agents an operator chats with. A workflow agent nobody watches is
+    /// refused, as it always was (its launch bypasses approvals anyway).
+    host_approvals: bool,
 }
 
 impl Codex {
@@ -64,6 +69,7 @@ impl Codex {
             bail!(error);
         }
         let saved = sessions.current().await;
+        let mut model = None;
         let resumed = match (sessions.attempt(), saved) {
             // A restarted attempt would resume what it already said.
             (Some(_), Some(_)) => bail!("an attempt's protocol runner cannot restart"),
@@ -75,7 +81,10 @@ impl Codex {
                     )
                     .await;
                 match reply {
-                    Ok(reply) => Some(thread_id(&reply)?),
+                    Ok(reply) => {
+                        model = reply["model"].as_str().map(str::to_owned);
+                        Some(thread_id(&reply)?)
+                    }
                     // An ephemeral worker's thread ends with its server.
                     Err(error) => {
                         eprintln!(
@@ -107,11 +116,17 @@ impl Codex {
                     &thread_file(&config.socket),
                     reply["thread"].to_string().as_bytes(),
                 )?;
+                model = reply["model"].as_str().map(str::to_owned);
                 thread_id(&reply)?
             }
         };
         sessions.record(&thread).await?;
-        Ok(Self { engine, thread })
+        Ok(Self {
+            engine,
+            mapper: super::codex_events::Mapper::new(&thread, model),
+            thread,
+            host_approvals: context.topology.is_none(),
+        })
     }
 }
 
@@ -245,8 +260,8 @@ pub(crate) fn steps(message: &Value, thread: &str) -> Vec<Step> {
         Some("turn/completed") => {
             let turn = &params["turn"];
             vec![Step::End(match turn["status"].as_str() {
-                Some("completed") => Ok(()),
-                Some("interrupted") => Err(json!({"message": "the turn was interrupted"})),
+                // Interrupted by the operator: the turn is over, not failed.
+                Some("completed" | "interrupted") => Ok(()),
                 _ => Err(turn["error"].clone()),
             })]
         }
@@ -274,55 +289,195 @@ pub(crate) fn failure(error: &Value) -> String {
     }
 }
 
+/// Approval requests the host can answer, by method: their answer is a
+/// `decision` of `accept` or `decline`.
+const APPROVALS: &[&str] = &[
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+];
+
+impl Codex {
+    /// Send a request whose answer the turn loop reads, by its id.
+    async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.engine.next_id += 1;
+        let id = self.engine.next_id;
+        self.engine
+            .write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        Ok(id)
+    }
+
+    async fn answer(&mut self, id: &Value, allow: bool) -> Result<()> {
+        let decision = if allow { "accept" } else { "decline" };
+        self.engine
+            .write(json!({"jsonrpc": "2.0", "id": id, "result": {"decision": decision}}))
+            .await
+    }
+
+    async fn steer(&mut self, turn: &str, text: &str) -> Result<u64> {
+        self.request(
+            "turn/steer",
+            json!({"threadId": self.thread, "expectedTurnId": turn, "input": [{"type": "text", "text": text}]}),
+        )
+        .await
+    }
+}
+
 impl Driver for Codex {
     fn instructions_at_launch(&self) -> bool {
+        true
+    }
+    /// `turn/steer` adds a message to the running turn, which the model
+    /// reads at its next step (verified on codex-cli 0.163.0).
+    fn steers(&self) -> bool {
         true
     }
     async fn turn(
         &mut self,
         prompt: &str,
-        _sessions: &Sessions<'_>,
+        sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        _io: &mut super::TurnIo,
+        io: &mut super::TurnIo,
     ) -> Result<()> {
-        self.engine.next_id += 1;
-        let request = self.engine.next_id;
-        self.engine
-            .write(json!({
-                "jsonrpc": "2.0",
-                "id": request,
-                "method": "turn/start",
-                "params": {"threadId": self.thread, "input": [{"type": "text", "text": prompt}]},
-            }))
+        use crate::agent_events::Event;
+        use std::collections::HashMap;
+        let request = self
+            .request(
+                "turn/start",
+                json!({"threadId": self.thread, "input": [{"type": "text", "text": prompt}]}),
+            )
             .await?;
         let mut used = [0u64; 3];
         let mut calls = Calls::default();
+        // The running turn's id, once the server gives it.
+        let mut turn: Option<String> = None;
+        // Asked before the turn had an id.
+        let mut early_steers: Vec<String> = Vec::new();
+        let mut early_interrupt = false;
+        let mut interrupted = false;
+        // Steers sent and not yet answered: request id → text.
+        let mut steering: HashMap<u64, String> = HashMap::new();
+        // Approvals asked and not yet answered: approval id → request id.
+        let mut asked: HashMap<String, Value> = HashMap::new();
         loop {
-            let message = self
-                .engine
-                .next()
-                .await
-                .context("Codex app-server exited mid-turn")?;
+            let message = tokio::select! {
+                message = self.engine.next() => message.context("Codex app-server exited mid-turn")?,
+                control = io.control() => {
+                    match control {
+                        super::Control::Steer { id, text } => {
+                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
+                            match turn.clone() {
+                                Some(turn) => {
+                                    let sent = self.steer(&turn, &text).await?;
+                                    steering.insert(sent, text);
+                                }
+                                None => early_steers.push(text),
+                            }
+                        }
+                        super::Control::Interrupt => {
+                            interrupted = true;
+                            for (id, request) in asked.drain() {
+                                self.answer(&request, false).await?;
+                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
+                            }
+                            match turn.clone() {
+                                Some(turn) => {
+                                    self.request("turn/interrupt", json!({"threadId": self.thread, "turnId": turn})).await?;
+                                }
+                                None => early_interrupt = true,
+                            }
+                        }
+                        super::Control::Approve { id, allow } => {
+                            if let Some(request) = asked.remove(&id) {
+                                self.answer(&request, allow).await?;
+                                io.emit(Event::ApprovalResolution {
+                                    id,
+                                    decision: if allow { "allow" } else { "deny" }.into(),
+                                    by: "operator".into(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             if message.get("method").is_none() {
-                if message["id"] == request {
+                let id = message["id"].as_u64();
+                if id == Some(request) {
                     if let Some(error) = message.get("error") {
                         bail!("Codex refused the turn: {error}");
+                    }
+                    if turn.is_none() {
+                        turn = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    }
+                } else if let Some(text) = id.and_then(|id| steering.remove(&id)) {
+                    // The turn ended before the steer reached it: it waits
+                    // for the next turn instead.
+                    if let Some(error) = message.get("error") {
+                        eprintln!(
+                            "[codex] steer not delivered ({error}); queued for the next turn"
+                        );
+                        sessions.queue.push(text, true).await?;
+                    }
+                }
+                if let Some(turn) = turn.clone() {
+                    for text in std::mem::take(&mut early_steers) {
+                        let sent = self.steer(&turn, &text).await?;
+                        steering.insert(sent, text);
+                    }
+                    if std::mem::take(&mut early_interrupt) {
+                        self.request(
+                            "turn/interrupt",
+                            json!({"threadId": self.thread, "turnId": turn}),
+                        )
+                        .await?;
                     }
                 }
                 continue;
             }
+            if message["method"] == "turn/started"
+                && message["params"]["threadId"] == self.thread.as_str()
+                && turn.is_none()
+            {
+                turn = message["params"]["turn"]["id"].as_str().map(str::to_owned);
+            }
+            let mapped = self.mapper.map(&message);
             if let Some(id) = message.get("id") {
-                // Approvals and questions are for a person. A workflow agent
-                // is launched not to need them; whatever asks is refused.
-                println!(
-                    "[OMAR refused Codex request {}]",
-                    message["method"].as_str().unwrap_or("?")
-                );
-                self.engine
-                    .write(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "OMAR workflow agents answer no requests"}}))
-                    .await?;
+                let method = message["method"].as_str().unwrap_or("?");
+                let approval = mapped.iter().find_map(|event| match event {
+                    Event::ApprovalRequest { id, tool, .. } => Some((id.clone(), tool.clone())),
+                    _ => None,
+                });
+                match approval {
+                    Some((key, tool))
+                        if self.host_approvals && APPROVALS.contains(&method) && !interrupted =>
+                    {
+                        println!("? {tool} asks for approval; answer it in Mission Control");
+                        io.emit_all(mapped);
+                        asked.insert(key, id.clone());
+                    }
+                    _ => {
+                        // Approvals and questions are for a person. A workflow agent
+                        // is launched not to need them; whatever asks is refused.
+                        println!("[OMAR refused Codex request {method}]");
+                        io.emit_all(mapped);
+                        if let Some((key, _)) = approval {
+                            self.answer(id, false).await?;
+                            io.emit(Event::ApprovalResolution {
+                                id: key,
+                                decision: "deny".into(),
+                                by: "policy".into(),
+                            });
+                        } else {
+                            self.engine
+                                .write(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "OMAR workflow agents answer no requests"}}))
+                                .await?;
+                        }
+                    }
+                }
                 continue;
             }
+            io.emit_all(mapped);
             for step in steps(&message, &self.thread) {
                 match step {
                     Step::Say(text) => println!("{text}"),
@@ -341,6 +496,18 @@ impl Driver for Codex {
                         if let Some(turn) = trace.as_deref_mut() {
                             let [input, cached, output] = used;
                             turn.usage(&json!({"usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output}}));
+                        }
+                        // Approvals the turn ended without: nobody can answer them now.
+                        for (id, _) in asked.drain() {
+                            io.emit(Event::ApprovalResolution {
+                                id,
+                                decision: "deny".into(),
+                                by: "cancelled".into(),
+                            });
+                        }
+                        if interrupted || message["params"]["turn"]["status"] == "interrupted" {
+                            println!("[interrupted]");
+                            io.emit(Event::status("idle", Some("interrupted".into())));
                         }
                         return outcome.map_err(|error| anyhow::anyhow!(failure(&error)));
                     }
@@ -565,6 +732,191 @@ cat >/dev/null
             std::fs::read_to_string(thread_file(&config.socket)).unwrap(),
             r#"{"id":"t-1"}"#
         );
+    }
+
+    /// A fake app-server running `script` (which logs what it reads to
+    /// `log`), and the turn's io: for the controls' tests.
+    fn fake(dir: &std::path::Path, script: &str, host_approvals: bool) -> (Codex, Config) {
+        let path = dir.join("codex.sh");
+        std::fs::write(&path, script).unwrap();
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir, "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir, "health_idle_warning": 0
+        }))
+        .unwrap();
+        let config = Config {
+            backend: "codex".into(),
+            command: format!(
+                "sh {}",
+                crate::manager::shell_single_quote(&path.to_string_lossy())
+            ),
+            context_file: dir.join("context"),
+            prompt_file: dir.join("prompt"),
+            socket: dir.join("socket"),
+            initial_session: None,
+            events: None,
+        };
+        let codex = Codex {
+            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            thread: "t-1".into(),
+            mapper: super::super::codex_events::Mapper::new("t-1", Some("gpt".into())),
+            host_approvals,
+        };
+        (codex, config)
+    }
+
+    fn lines(log: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The operator's steer goes out as `turn/steer` on the running turn,
+    /// an approval waits for the operator's answer, and an interrupt is
+    /// `turn/interrupt`, after which the turn ends cleanly.
+    #[tokio::test]
+    async fn steer_approval_and_interrupt_use_the_protocol() {
+        use crate::agent_events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"read l; echo "$l" >> '{log}'
+echo '{{"id":1,"result":{{"turn":{{"id":"T"}}}}}}'
+echo '{{"method":"turn/started","params":{{"threadId":"t-1","turn":{{"id":"T"}}}}}}'
+echo '{{"id":0,"method":"item/commandExecution/requestApproval","params":{{"threadId":"t-1","itemId":"c","command":"touch x","cwd":"/w","reason":"writes"}}}}'
+read l; echo "$l" >> '{log}'
+echo '{{"id":2,"result":{{"turnId":"T"}}}}'
+read l; echo "$l" >> '{log}'
+read l; echo "$l" >> '{log}'
+echo '{{"method":"turn/completed","params":{{"threadId":"t-1","turn":{{"id":"T","status":"interrupted"}}}}}}'
+cat >/dev/null
+"#,
+            log = log.display()
+        );
+        let (mut codex, _config) = fake(dir.path(), &script, true);
+        let queue = super::super::Queue {
+            path: dir.path().join("inbox"),
+            state: tokio::sync::Mutex::new(Default::default()),
+            changed: tokio::sync::Notify::new(),
+        };
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
+        }))
+        .unwrap();
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "codex",
+            file: dir.path().join("session"),
+        };
+        let (mut io, controls, _events) = super::super::TurnIo::test();
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
+        let (result, ()) = tokio::join!(codex.turn("go", &sessions, None, &mut io), async {
+            pause().await;
+            controls
+                .send(super::super::Control::Steer {
+                    id: "s1".into(),
+                    text: "also X".into(),
+                })
+                .unwrap();
+            pause().await;
+            controls
+                .send(super::super::Control::Approve {
+                    id: "0".into(),
+                    allow: true,
+                })
+                .unwrap();
+            pause().await;
+            controls.send(super::super::Control::Interrupt).unwrap();
+        });
+        let _ = codex.engine.child.kill().await;
+        result.unwrap();
+        let sent = lines(&log);
+        assert_eq!(sent[0]["method"], "turn/start");
+        assert_eq!(sent[1]["method"], "turn/steer");
+        assert_eq!(sent[1]["params"]["expectedTurnId"], "T");
+        assert_eq!(sent[1]["params"]["input"][0]["text"], "also X");
+        assert_eq!(
+            sent[2],
+            json!({"jsonrpc":"2.0","id":0,"result":{"decision":"accept"}})
+        );
+        assert_eq!(sent[3]["method"], "turn/interrupt");
+        assert_eq!(sent[3]["params"], json!({"threadId":"t-1","turnId":"T"}));
+        let events = io.recorded();
+        let position = |wanted: &Event| events.iter().position(|e| e == wanted);
+        let steer = position(&Event::User {
+            id: "s1".into(),
+            text: "also X".into(),
+            origin: "steer".into(),
+        });
+        let asked = position(&Event::ApprovalRequest {
+            id: "0".into(),
+            tool: "commandExecution".into(),
+            input: json!({"command":"touch x","cwd":"/w","commandActions":null}),
+            reason: Some("writes".into()),
+        });
+        let answered = position(&Event::ApprovalResolution {
+            id: "0".into(),
+            decision: "allow".into(),
+            by: "operator".into(),
+        });
+        let idle = position(&Event::status("idle", Some("interrupted".into())));
+        assert!(asked.is_some(), "{events:?}");
+        assert!(
+            asked < steer && steer < answered && answered < idle,
+            "{events:?}"
+        );
+    }
+
+    /// A workflow agent's server that asks anyway is refused, and the log
+    /// says so.
+    #[tokio::test]
+    async fn a_workflow_agents_approval_is_declined_by_policy() {
+        use crate::agent_events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"read l
+echo '{{"id":1,"result":{{"turn":{{"id":"T"}}}}}}'
+echo '{{"id":7,"method":"item/commandExecution/requestApproval","params":{{"threadId":"t-1","itemId":"c","command":"rm x"}}}}'
+read l; echo "$l" >> '{log}'
+echo '{{"method":"turn/completed","params":{{"threadId":"t-1","turn":{{"id":"T","status":"completed"}}}}}}'
+cat >/dev/null
+"#,
+            log = log.display()
+        );
+        let (mut codex, _config) = fake(dir.path(), &script, false);
+        let queue = super::super::Queue {
+            path: dir.path().join("inbox"),
+            state: tokio::sync::Mutex::new(Default::default()),
+            changed: tokio::sync::Notify::new(),
+        };
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
+        }))
+        .unwrap();
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "codex",
+            file: dir.path().join("session"),
+        };
+        let (mut io, _controls, _events) = super::super::TurnIo::test();
+        codex.turn("go", &sessions, None, &mut io).await.unwrap();
+        let _ = codex.engine.child.kill().await;
+        assert_eq!(
+            lines(&log),
+            [json!({"jsonrpc":"2.0","id":7,"result":{"decision":"decline"}})]
+        );
+        assert!(io.recorded().contains(&Event::ApprovalResolution {
+            id: "7".into(),
+            decision: "deny".into(),
+            by: "policy".into(),
+        }));
     }
 
     #[test]

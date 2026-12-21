@@ -160,6 +160,46 @@ impl Event {
     }
 }
 
+/// A unified diff that creates `path` with `content`.
+pub fn added_diff(path: &str, content: &str) -> String {
+    whole_file_diff("/dev/null", &format!("b/{path}"), '+', content)
+}
+
+/// A unified diff that deletes `path`, whose content was `content`.
+pub fn deleted_diff(path: &str, content: &str) -> String {
+    whole_file_diff(&format!("a/{path}"), "/dev/null", '-', content)
+}
+
+fn whole_file_diff(old: &str, new: &str, sign: char, content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let range = format!("{},{}", usize::from(!lines.is_empty()), lines.len());
+    let (from, to) = if sign == '+' {
+        ("0,0".to_owned(), range)
+    } else {
+        (range, "0,0".to_owned())
+    };
+    let mut diff = format!("--- {old}\n+++ {new}\n@@ -{from} +{to} @@\n");
+    for line in lines {
+        diff.push(sign);
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    diff
+}
+
+/// `hunks` (a diff body that starts at its first `@@`) under the headers of
+/// a change from `path` to `new_path`.
+pub fn hunks_diff(path: &str, new_path: &str, hunks: &str) -> String {
+    if hunks.starts_with("--- ") || hunks.starts_with("diff ") || hunks.starts_with("Index:") {
+        return hunks.to_owned();
+    }
+    let mut diff = format!("--- a/{path}\n+++ b/{new_path}\n{hunks}");
+    if !diff.ends_with('\n') {
+        diff.push('\n');
+    }
+    diff
+}
+
 /// `text` within `MAX_TEXT`, its middle cut out when it is longer.
 pub fn bounded(text: &str) -> (String, bool) {
     if text.len() <= MAX_TEXT {
@@ -494,6 +534,24 @@ mod tests {
         assert!(output.starts_with('a') && output.ends_with('z'));
         assert!(output.len() < text.len());
         assert!(output.contains("bytes cut"));
+    }
+
+    #[test]
+    fn whole_file_and_hunk_diffs_have_unified_headers() {
+        assert_eq!(
+            added_diff("a.txt", "x\ny\n"),
+            "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+x\n+y\n"
+        );
+        assert_eq!(
+            deleted_diff("a.txt", "x"),
+            "--- a/a.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n"
+        );
+        assert_eq!(
+            hunks_diff("a", "b", "@@ -1 +1 @@\n-x\n+y"),
+            "--- a/a\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n"
+        );
+        let whole = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(hunks_diff("a", "a", whole), whole);
     }
 
     #[test]
