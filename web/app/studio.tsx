@@ -44,6 +44,7 @@ import {
   formatDuration,
   isRunFinished,
   openInputs,
+  type ChatFile,
   type ChatMessage,
   type ConversationSummary,
   type DiagramEvent,
@@ -63,6 +64,7 @@ import {
   chatFileUrl,
   checkServeHealth,
   diagramUrlFor,
+  fetchChatFiles,
   fetchDiagram,
   fetchRunSnapshot,
   fetchPanel,
@@ -111,6 +113,8 @@ type Daemon =
   | { state: "offline"; reason: string };
 
 const HEALTH_POLL_MS = 5000;
+/** Scrolled this close to the top of the thread, older messages are paged in. */
+const NEAR_TOP = 600;
 /** How often the runtime is asked which agents wait on a terminal prompt. */
 const BLOCKED_POLL_MS = 3000;
 /** How often a live run's snapshot and panel are refetched, at most. */
@@ -530,6 +534,23 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Read by the stream and the pager, which outlive a render.
+  const messagesRef = useRef(messages);
+  useLayoutEffect(() => { messagesRef.current = messages; }, [messages]);
+  /** Whether the runtime holds messages older than the first shown. */
+  const [older, setOlder] = useState<"more" | "loading" | "done">("done");
+  const olderRef = useRef(older);
+  /** Bumped when the transcript is replaced, so a page fetched for it is dropped. */
+  const pageTokenRef = useRef(0);
+  /** Following the newest message, as until the operator scrolls up. */
+  const pinnedRef = useRef(true);
+  /** A message on screen before older ones were added, and where it was. */
+  const anchorRef = useRef<{ element: Element; top: number } | null>(null);
+  const [awayFromLatest, setAwayFromLatest] = useState(false);
+  /** The newest proposal, which may be older than the messages loaded. */
+  const latestDesignRef = useRef<ProposedDesign | null>(null);
+  /** Files shared in this chat, including in messages not loaded. */
+  const [sharedFiles, setSharedFiles] = useState<ChatFile[]>([]);
   const [events, setEvents] = useState<DiagramEvent[]>([]);
   const disconnectRef = useRef<null | (() => void)>(null);
   /** The last picture of each chat's live or paused run, by chat. */
@@ -616,6 +637,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     checkTokenRef.current += 1;
     runRef.current = null;
     setMessages([]);
+    pageTokenRef.current += 1;
+    olderRef.current = "done";
+    setOlder("done");
+    pinnedRef.current = true;
+    setAwayFromLatest(false);
+    latestDesignRef.current = null;
+    setSharedFiles([]);
     setQueued([]);
     awaitingRef.current = { awaiting: false, sequence: 0 };
     setRun(null);
@@ -656,10 +684,71 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setSelection([]);
   }
 
-  useEffect(() => {
+  /** Pages in the messages before the first shown, once at a time. */
+  const loadOlder = useCallback(async () => {
+    const first = messagesRef.current[0];
+    if (olderRef.current !== "more" || !agent.page || !first) return;
+    const token = pageTokenRef.current;
+    const id = conversationIdRef.current;
+    olderRef.current = "loading";
+    setOlder("loading");
+    let next: "more" | "done" = "more";
+    try {
+      const page = await agent.page(first.sequence);
+      if (token !== pageTokenRef.current) return;
+      if (page.conversation_id === id) {
+        // Keep what is on screen where it is as the page goes in above it.
+        const thread = threadRef.current;
+        const top = thread?.getBoundingClientRect().top ?? 0;
+        const element = [...thread?.children ?? []].find((child) => !child.classList.contains("history-older") && child.getBoundingClientRect().bottom > top);
+        anchorRef.current = element ? { element, top: element.getBoundingClientRect().top } : null;
+        setMessages((current) => {
+          const oldest = current[0]?.sequence ?? Infinity;
+          return [...page.messages.filter((message) => message.sequence < oldest), ...current];
+        });
+        next = page.more ? "more" : "done";
+      } else {
+        // Another chat became active under this stream; its own replay follows.
+        next = "done";
+      }
+    } catch {
+      // Tried again on a later scroll, not at once in a loop.
+      await new Promise((done) => setTimeout(done, 2000));
+      if (token !== pageTokenRef.current) return;
+    }
+    olderRef.current = next;
+    setOlder(next);
+  }, [agent]);
+
+  useLayoutEffect(() => {
     const thread = threadRef.current;
-    if (thread) thread.scrollTop = thread.scrollHeight;
-  }, [messages, phase]);
+    if (!thread) return;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (anchor?.element.isConnected) thread.scrollTop += anchor.element.getBoundingClientRect().top - anchor.top;
+    // New messages do not pull an operator reading further up back down.
+    else if (pinnedRef.current) thread.scrollTop = thread.scrollHeight;
+    // A transcript too short to scroll would never ask for more.
+    if (thread.scrollTop < NEAR_TOP) void loadOlder();
+  }, [messages, phase, older, loadOlder]);
+
+  function followThread() {
+    const thread = threadRef.current;
+    if (!thread) return;
+    const below = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+    pinnedRef.current = below < 80;
+    setAwayFromLatest(below > thread.clientHeight);
+    if (thread.scrollTop < NEAR_TOP) void loadOlder();
+  }
+
+  // The files panel lists every file shared in the chat, not only those in
+  // the messages loaded so far.
+  useEffect(() => {
+    if (!filesOpen || isDemo || readOnly) return;
+    const abort = new AbortController();
+    fetchChatFiles(serveUrl, abort.signal).then(setSharedFiles, () => {});
+    return () => abort.abort();
+  }, [filesOpen, isDemo, readOnly, serveUrl, historyRevision]);
 
   // Grow with the draft up to the stylesheet's max-height, then scroll; shrink
   // back as it empties. Clearing the inline height first lets the CSS height
@@ -735,6 +824,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     // Sent mid-turn, the message queues behind the reply in progress, which
     // a failed send must not appear to end.
     const wasBusy = assistantBusy;
+    // Sending brings the thread back to the newest message.
+    pinnedRef.current = true;
     setPrompt("");
     setQuotes([]);
     clearAttachments();
@@ -1041,6 +1132,25 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     let shownId: string | undefined;
     let shownRun: string | undefined;
     let latest = 0;
+    /** The newest proposal, sent apart when it is older than the replay:
+        it restores the proposal shown, but is not placed in the thread. */
+    const offPage = new WeakSet<ChatMessage>();
+    /** The replay does not follow on from the thread shown: more than a page
+        arrived while away. It then replaces the thread, as on opening. */
+    const leavesGap = (replay: ChatMessage[]) => {
+      const first = replay.find((message) => !offPage.has(message));
+      const shown = messagesRef.current;
+      return !!first && shown.length > 0 && first.sequence > shown[shown.length - 1].sequence + 1;
+    };
+    const startThread = (replay: ChatMessage[]) => {
+      const first = replay.find((message) => !offPage.has(message));
+      pageTokenRef.current += 1;
+      pinnedRef.current = true;
+      // Sequences start at 1: a later first message has older ones before it.
+      const next = agent.page && first && first.sequence > 1 ? "more" : "done";
+      olderRef.current = next;
+      setOlder(next);
+    };
     const applyMessage = (message: ChatMessage) => {
       latest = Math.max(latest, message.sequence);
       // Replays repeat what was already seen; only a new message moves the wait.
@@ -1060,11 +1170,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         setAssistantBusy(true);
         setConversationTitle((title) => title === "What should the team do?" ? message.text.replace(/\s+/g, " ").slice(0, 80) : title);
       }
-      setMessages((current) =>
-        current.some((seen) => seen.sequence === message.sequence)
-          ? current
-          : [...current, message],
-      );
+      if (!offPage.has(message)) {
+        setMessages((current) =>
+          current.some((seen) => seen.sequence === message.sequence)
+            ? current
+            : [...current, message],
+        );
+      }
       if (message.role === "assistant" && !message.runtime) setAssistantBusy(message.progress);
       // The runtime ended a turn the assistant cannot finish, e.g. signed out.
       if (message.ends_turn) setAssistantBusy(false);
@@ -1080,6 +1192,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         return;
       }
       proposalSequenceRef.current = message.sequence;
+      latestDesignRef.current = message.design;
       if (message.sequence <= discardedProposalRef.current) return;
       if (replaying) replayedProposal = true;
       // A fresh proposal remains in the transcript while this chat's
@@ -1149,6 +1262,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           // phase stay as they are.
           const seen = latest;
           restoring = false;
+          if (leavesGap(replay)) {
+            setMessages([]);
+            startThread(replay);
+          }
           for (const message of replay) if (message.sequence > seen) applyMessage(message);
           restoreConversation(conversation);
           setAssistantBusy(conversation.busy);
@@ -1193,6 +1310,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           setRun(conversation.run ?? null);
           replaying = true;
           replayedProposal = false;
+          if (!restoringChat && leavesGap(replay)) setMessages([]);
+          if (restoringChat || leavesGap(replay)) startThread(replay);
           for (const message of replay) applyMessage(message);
           replaying = false;
           if (savedWorkflow?.draft && savedWorkflow.draft.proposal_sequence >= proposalSequenceRef.current) {
@@ -1249,6 +1368,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           shownRun = conversation.run?.run_id;
         };
         void restore();
+      },
+      (message) => {
+        if (!connected) return;
+        offPage.add(message);
+        if (restoring) buffered.push(message);
       },
     );
     return () => {
@@ -1354,8 +1478,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   async function restoreSavedDraft() {
     try {
       const saved = await draftStore.useSaved();
-      const latest = [...messages].reverse().find(message => message.design);
-      const next = saved.draft?.design ?? latest?.design;
+      const next = saved.draft?.design ?? latestDesignRef.current;
       if (next) { setDesign(next); setSource(next.program); setFilename(saved.draft?.filename ?? `${next.preview.team}.omar`); }
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   }
@@ -1929,7 +2052,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             readOnly={readOnly}
             offline={daemon.state === "offline"}
             mobile={historyDrawer}
-            revision={`${historyRevision}:${messages.length}`}
+            revision={`${historyRevision}:${messages[messages.length - 1]?.sequence ?? 0}`}
             collapsed={!historyDrawer && !historyOpen}
             onClose={closeHistory}
             onSelect={(conversation) => {
@@ -2009,8 +2132,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>Retry now</button>
             </div>
           ) : null}
-          <div className="messages" ref={threadRef} inert={switchingChat}>
-            {messages.length > 0 ? <div className="date-divider">Conversation</div> : null}
+          <div className="messages" ref={threadRef} inert={switchingChat} onScroll={followThread}>
+            {older !== "done" ? (
+              <div className="history-older" role="status">{older === "loading" ? "Loading earlier messages…" : null}</div>
+            ) : messages.length > 0 ? <div className="date-divider">Conversation</div> : null}
             {messages.length === 0 && snapshot ? (
               <p className="builder-status">
                 Describe a workflow you want to automate — from development to
@@ -2029,6 +2154,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             ))}
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
+            {awayFromLatest ? (
+              <button type="button" className="jump-latest" onClick={() => { const thread = threadRef.current; if (thread) thread.scrollTop = thread.scrollHeight; }}>
+                Jump to latest ↓
+              </button>
+            ) : null}
           </div>
           <BlockedPrompts
             blocked={blocked}
@@ -2505,7 +2635,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         />
       ) : null}
 
-      {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} chatFiles={messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : [])} chatFileUrl={(id, download) => chatFileUrl(serveUrl, id, download)} /> : null}
+      {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} chatFiles={[...new Map([...sharedFiles, ...messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : [])].map((file) => [file.id, file])).values()]} chatFileUrl={(id, download) => chatFileUrl(serveUrl, id, download)} /> : null}
       {backendsOpen && !readOnly ? (
         <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setBackendsOpen(false)} />
       ) : null}

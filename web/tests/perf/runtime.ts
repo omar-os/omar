@@ -8,7 +8,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -131,4 +131,17 @@ export async function startRuntime(port: number): Promise<Runtime> {
       if (!process.env.PERF_KEEP_HOME) rmSync(home, { recursive: true, force: true });
     },
   };
+}
+
+/** The serve token handed to the assistant of OMAR agent `ea`. */
+export function assistantToken(runtime: Runtime, ea: number): string | null {
+  const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? walk(resolve(dir, entry.name)) : entry.name.endsWith(".json") ? [resolve(dir, entry.name)] : []);
+  for (const file of walk(resolve(runtime.state, "mcp"))) {
+    try {
+      const context = JSON.parse(readFileSync(file, "utf8"));
+      if (context.ea_id === ea && context.serve?.token) return context.serve.token;
+    } catch { /* not a context file */ }
+  }
+  return null;
 }

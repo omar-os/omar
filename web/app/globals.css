@@ -621,6 +621,16 @@ h2 {
   padding: 22px 20px;
 }
 
+/* Where older messages page in; holds its height so the thread stays put. */
+.history-older {
+  height: 1.2em;
+  line-height: 1.2em;
+  margin-bottom: 30px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
 .message {
   display: grid;
   grid-template-columns: 28px 1fr;
@@ -1949,6 +1959,24 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
+}
+
+/* Floats over the thread's bottom edge while the operator reads further up.
+   As specific as the column rule above, so it keeps its own width. */
+.builder-panel .messages > .jump-latest {
+  position: sticky;
+  bottom: 0;
+  display: block;
+  width: auto;
+  margin: 0 auto;
+  padding: 6px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--bubble);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
 }
 
 /* Opening screen: nothing said yet and no topology, so the prompt is the whole

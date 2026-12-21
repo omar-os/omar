@@ -75,6 +75,8 @@ Loopback only: the surface executes arbitrary programs.
 POST /v1/chat          { text }        -> delivered into the OMAR agent's session
 GET  /v1/chat                          -> the conversation so far
 GET  /v1/chat/events                   -> SSE; replays history, then streams
+GET  /v1/chat/events?tail=N            -> same, replaying only the newest N
+GET  /v1/chat/messages?before=S&limit=N -> the N messages before sequence S, and whether more remain
 ```
 
 The OMAR agent gets two MCP tools, and only the OMAR agent: `omar_reply` to talk back, and

@@ -2207,11 +2207,15 @@ fn handle_client(
 
     // A viewer watches without counting as an operator window, and without
     // waking the assistant the way an operator's arrival does.
-    if access == Access::View && method == "GET" && path == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission);
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    // `?tail=N` replays only the newest N messages; older ones are paged in
+    // from `/v1/chat/messages` as the operator scrolls up.
+    let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    if access == Access::View && method == "GET" && route == "/v1/chat/events" {
+        return stream_chat(stream, &context, None, admission, tail);
     }
     // Streams for as long as the operator keeps Mission Control open.
-    if method == "GET" && path == "/v1/chat/events" {
+    if method == "GET" && route == "/v1/chat/events" {
         {
             workspaces
                 .presence
@@ -2241,7 +2245,7 @@ fn handle_client(
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission);
+        return stream_chat(stream, &context, origin, admission, tail);
     }
 
     if method == "GET" {
@@ -2363,6 +2367,21 @@ fn handle_client(
         ("GET", "/v1/chat") => {
             let history = context.history.lock().expect("history poisoned");
             (200, json!(history.conversation(&context.conversation_id)))
+        }
+        ("GET", route) if route.split('?').next() == Some("/v1/chat/messages") => chat_page(
+            &context,
+            route.split_once('?').map_or("", |(_, query)| query),
+        ),
+        ("GET", "/v1/chat/files") => {
+            let history = context.history.lock().expect("history poisoned");
+            let files: Vec<_> = history
+                .conversation(&context.conversation_id)
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Assistant)
+                .flat_map(|message| &message.files)
+                .collect();
+            (200, json!({ "files": files }))
         }
         ("POST", "/v1/chat/approve") => {
             let presence = workspaces.presence.lock().expect("presence poisoned");
@@ -4871,6 +4890,7 @@ fn stream_chat(
     context: &Arc<Context_>,
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
+    tail: Option<usize>,
 ) -> Result<()> {
     write!(
         stream,
@@ -4883,8 +4903,14 @@ fn stream_chat(
         chat.subscribers.push(sender);
         let history = context.history.lock().expect("history poisoned");
         let saved = history.conversation(&context.conversation_id);
-        (saved.summary(), saved.messages.clone())
+        let tail = tail.unwrap_or(usize::MAX);
+        let proposal = saved.proposal_before_tail(tail).cloned();
+        (
+            saved.summary(),
+            (proposal, saved.page(None, tail).0.to_vec()),
+        )
     };
+    let (proposal, backlog) = backlog;
     context.live_summary(&mut conversation);
     drop(admission);
     writeln!(
@@ -4894,6 +4920,15 @@ fn stream_chat(
     )?;
     // Replay so a reload does not lose the conversation.
     stream.write_all(b": connected\n\n")?;
+    // Restores the proposal on screen without its place in the transcript,
+    // which the client pages in like any other message.
+    if let Some(message) = proposal {
+        writeln!(
+            stream,
+            "event: latest_proposal\ndata: {}\n",
+            crate::redact::text(&serde_json::to_string(&message)?)
+        )?;
+    }
     for message in backlog {
         write_chat_event(&mut stream, &message)?;
     }
@@ -4944,6 +4979,37 @@ fn stream_chat(
         }
     }
     Ok(())
+}
+
+/// Messages a client pages in as the operator scrolls up the transcript.
+const CHAT_PAGE: usize = 50;
+const CHAT_PAGE_MAX: usize = 500;
+
+/// `GET /v1/chat/messages?before=<sequence>&limit=<n>`: the newest `limit`
+/// messages before `before`, oldest first, redacted as the stream is.
+fn chat_page(context: &Context_, query: &str) -> (u16, Value) {
+    let number = |key| {
+        query_value(query, key)
+            .map(|v| v.parse::<u64>())
+            .transpose()
+    };
+    let (Ok(before), Ok(limit)) = (number("before"), number("limit")) else {
+        return (400, json!({"error": "before and limit must be numbers"}));
+    };
+    let limit = limit.map_or(CHAT_PAGE, |limit| (limit as usize).clamp(1, CHAT_PAGE_MAX));
+    let history = context.history.lock().expect("history poisoned");
+    let (messages, more) = history
+        .conversation(&context.conversation_id)
+        .page(before, limit);
+    let body = json!({
+        "conversation_id": context.conversation_id,
+        "messages": messages,
+        "more": more,
+    });
+    match serde_json::from_str(&crate::redact::text(&body.to_string())) {
+        Ok(body) => (200, body),
+        Err(_) => (500, json!({"error": "could not redact the page"})),
+    }
 }
 
 fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()> {
@@ -7927,6 +7993,154 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!is_running(server.address()));
+    }
+
+    fn page_message(text: &str, design: Option<ProposedDesign>) -> ChatMessage {
+        ChatMessage {
+            sequence: 0,
+            role: ChatRole::Assistant,
+            text: text.into(),
+            progress: false,
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            question: false,
+            design,
+            selection: vec![],
+            files: Vec::new(),
+        }
+    }
+
+    fn page_sequences(server: &Serve, query: &str) -> (Vec<u64>, bool) {
+        let response = request(
+            server.address(),
+            "GET",
+            &format!("/v1/chat/messages{query}"),
+            None,
+        );
+        assert!(response.contains(" 200 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["conversation_id"],
+            json!(server.context.conversation_id)
+        );
+        let sequences = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["sequence"].as_u64().unwrap())
+            .collect();
+        (sequences, body["more"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn chat_history_pages_back_by_sequence_while_new_messages_arrive() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let append = |text: &str| {
+            server
+                .context
+                .history
+                .lock()
+                .unwrap()
+                .append_to(&id, page_message(text, None))
+                .unwrap();
+        };
+        // Empty history: one empty page, nothing older.
+        assert_eq!(page_sequences(&server, ""), (vec![], false));
+        for n in 1..=120 {
+            append(&format!("message {n}"));
+        }
+        // The newest page, oldest first.
+        let (newest, more) = page_sequences(&server, "");
+        assert_eq!(newest, (71..=120).collect::<Vec<_>>());
+        assert!(more);
+        // Messages sent between page fetches do not shift the older pages.
+        for n in 121..=130 {
+            append(&format!("message {n}"));
+        }
+        let (older, more) = page_sequences(&server, "?before=71");
+        assert_eq!(older, (21..=70).collect::<Vec<_>>());
+        assert!(more);
+        // The start of history: a short last page, then nothing.
+        let (oldest, more) = page_sequences(&server, "?before=21&limit=50");
+        assert_eq!(oldest, (1..=20).collect::<Vec<_>>());
+        assert!(!more);
+        assert_eq!(page_sequences(&server, "?before=1"), (vec![], false));
+        // Limits are bounded either way; a bad cursor is refused.
+        assert_eq!(page_sequences(&server, "?before=11&limit=0").0, vec![10]);
+        assert_eq!(page_sequences(&server, "?limit=100000").0.len(), 130);
+        assert!(
+            request(server.address(), "GET", "/v1/chat/messages?before=x", None).contains(" 400 ")
+        );
+        // The full history stays available to existing clients.
+        let full = request(server.address(), "GET", "/v1/chat", None);
+        assert!(full.contains("message 1\"") && full.contains("message 130\""));
+    }
+
+    #[test]
+    fn chat_stream_tail_replays_the_newest_messages_and_the_latest_proposal() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let proposal = ProposedDesign {
+            files: BTreeMap::new(),
+            program: include_str!("../web/tests/fixtures/review-flow.omar").into(),
+            inputs: BTreeMap::new(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-snapshot.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        {
+            let mut history = server.context.history.lock().unwrap();
+            history
+                .append_to(&id, page_message("old proposal", Some(proposal)))
+                .unwrap();
+            for n in 2..=10 {
+                history
+                    .append_to(&id, page_message(&format!("message {n}"), None))
+                    .unwrap();
+            }
+        }
+        let replay = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains("event: chat_state") {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        let tail = replay("?tail=3");
+        let ids: Vec<&str> = tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .collect();
+        assert_eq!(ids, ["8", "9", "10"], "{tail}");
+        assert!(tail.contains("event: latest_proposal") && tail.contains("old proposal"));
+        // Once the proposal is in the tail, it is replayed in place only.
+        let within = replay("?tail=10");
+        assert!(!within.contains("event: latest_proposal"));
+        assert!(within.contains("event: design_proposed") && within.contains("id: 1\n"));
+        // Without `tail`, the whole history, as before.
+        let all = replay("");
+        assert_eq!(
+            all.matches("\nid: ").count() + usize::from(all.starts_with("id: ")),
+            10
+        );
+        assert!(!all.contains("event: latest_proposal"));
     }
 
     #[test]
