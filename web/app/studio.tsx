@@ -1135,8 +1135,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     /** The newest proposal, sent apart when it is older than the replay:
         it restores the proposal shown, but is not placed in the thread. */
     const offPage = new WeakSet<ChatMessage>();
-    /** The replay does not follow on from the thread shown: more than a page
-        arrived while away. It then replaces the thread, as on opening. */
+    /** The replay does not follow on from the thread shown: more than the
+        `CHAT_OPEN` messages it holds arrived while away. It then replaces
+        the thread, as on opening. */
     const leavesGap = (replay: ChatMessage[]) => {
       const first = replay.find((message) => !offPage.has(message));
       const shown = messagesRef.current;

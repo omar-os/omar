@@ -1,27 +1,28 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { HUGE, OPEN_PAGE as PAGE, SHORT, history } from "./chat-fixtures.mjs";
+import { DESIGN, HUGE, OLDER_PAGE as OLDER, OPEN_PAGE as OPEN, SHORT, history } from "./chat-fixtures.mjs";
 import { openTabs, settleOn, switchTo } from "./mission-control";
 import { setVisibility } from "./probe";
 import { record } from "./results";
 import { assistantToken, startRuntime, type Runtime } from "./runtime";
 
 /**
- * A long chat opens on its newest page and pages older messages in as the
- * operator scrolls up, as a Slack channel does: switching to it costs one
- * page, not the whole history. Before paging, switching to this 1,200-message
- * chat replayed ~870 KB and rendered ~19,700 DOM nodes in 0.8-1.3 s.
+ * A long chat opens on its newest 7 messages and pages older ones in, 50 at
+ * a time, as the operator scrolls up, as a Slack channel does: switching to
+ * it costs a screen, not the whole history. Before paging, switching to this
+ * 1,200-message chat replayed ~870 KB and rendered ~19,700 DOM nodes in
+ * 0.8-1.3 s; opening on 50 messages, ~37 KB and ~1,200 nodes.
  */
 
 const PORT = Number(process.env.PERF_PAGING_PORT ?? 7474);
 const TOTAL = history().conversations.find((chat) => chat.id === HUGE.id)!.messages.length;
 /**
- * Exact on any machine: rendering every message was ~19,700 nodes and a page
- * is ~1,100; the replay of a page is ~38 KB and the whole chat ~870 KB. Wall
- * time (~0.3 s, was 0.8-1.3 s) only gets the suite's generous limit.
+ * Exact on any machine: rendering every message was ~19,700 nodes, 50 ~1,200
+ * and 7 ~460; the replay of 7 is ~4 KB, of 50 ~37 KB, of the whole chat
+ * ~870 KB. Wall time (~0.35 s) only gets the suite's generous limit.
  */
-const DOM_BUDGET = 3000;
-const REPLAY_BUDGET = 100_000;
+const DOM_BUDGET = 1000;
+const REPLAY_BUDGET = 10_000;
 const SWITCH_BUDGET_MS = 2000;
 
 const shown = (page: Page) => page.locator(".messages article.message");
@@ -50,7 +51,7 @@ test.afterAll(async () => {
   await runtime?.close();
 });
 
-test("a long chat opens on its newest page and pages older messages in on scroll", async ({ browser }) => {
+test("a long chat opens on its newest 7 messages and pages older ones in on scroll", async ({ browser }) => {
   test.setTimeout(180_000);
   const { context, pages } = await openTabs(browser, runtime.origin, 1, "visible", SHORT.title);
   const page = pages[0];
@@ -73,19 +74,20 @@ test("a long chat opens on its newest page and pages older messages in on scroll
     if (url.pathname.endsWith("/v1/chat/messages")) pageRequests.push(url.search);
   });
   try {
-    // Opening: the newest page only, scrolled to the newest message.
+    // Opening: the newest 7 only, scrolled to the newest message, and no
+    // older page asked for until the operator scrolls up.
     const samples = { ms: [] as number[], dom: [] as number[], bytes: [] as number[] };
     for (let rep = 0; rep < 3; rep += 1) {
       await settleOn(page, SHORT.title, 3);
       await page.waitForTimeout(500);
       await takeStreamBytes(page);
-      const { ms, settled } = await switchTo(page, HUGE.title, PAGE);
+      const { ms, settled } = await switchTo(page, HUGE.title, OPEN);
       expect(settled).toBe(true);
       await page.waitForTimeout(300);
       samples.ms.push(ms);
       samples.dom.push(await page.evaluate(() => document.querySelectorAll("*").length));
       samples.bytes.push(await takeStreamBytes(page));
-      await expect(shown(page)).toHaveCount(PAGE);
+      await expect(shown(page)).toHaveCount(OPEN);
     }
     const scenario = `switch ${SHORT.title} -> ${HUGE.title} (${TOTAL} messages)`;
     const rows = [
@@ -102,17 +104,17 @@ test("a long chat opens on its newest page and pages older messages in on scroll
 
     // Scrolling to the top pages in the next older 50; what was on screen
     // stays where it was.
-    const anchored = await thread.evaluate(async (box, page) => {
+    const anchored = await thread.evaluate(async (box, count) => {
       const first = box.querySelector("article.message")!;
       box.scrollTop = 0;
       const before = first.getBoundingClientRect().top;
       const start = performance.now();
-      while (box.querySelectorAll("article.message").length < page * 2 && performance.now() - start < 10_000) {
+      while (box.querySelectorAll("article.message").length < count && performance.now() - start < 10_000) {
         await new Promise((done) => requestAnimationFrame(done));
       }
       return { moved: first.getBoundingClientRect().top - before, count: box.querySelectorAll("article.message").length, scrollTop: box.scrollTop };
-    }, PAGE);
-    expect(anchored.count).toBe(PAGE * 2);
+    }, OPEN + OLDER);
+    expect(anchored.count).toBe(OPEN + OLDER);
     expect(Math.abs(anchored.moved)).toBeLessThanOrEqual(1);
     expect(anchored.scrollTop).toBeGreaterThan(0);
     expect(pageRequests).toHaveLength(1);
@@ -124,11 +126,12 @@ test("a long chat opens on its newest page and pages older messages in on scroll
       await expect(page.locator(".messages .date-divider")).toBeVisible({ timeout: 200 });
     }).toPass({ timeout: 60_000 });
     await expect(shown(page)).toHaveCount(TOTAL);
-    expect(pageRequests).toHaveLength(Math.ceil(TOTAL / PAGE) - 1);
+    // 24 requests for 1,193 older messages, each asked for once.
+    expect(pageRequests).toHaveLength(Math.ceil((TOTAL - OPEN) / OLDER));
     expect(new Set(pageRequests).size).toBe(pageRequests.length);
     await thread.evaluate((box) => { box.scrollTop = 0; box.dispatchEvent(new Event("scroll")); });
     await page.waitForTimeout(300);
-    expect(pageRequests).toHaveLength(Math.ceil(TOTAL / PAGE) - 1);
+    expect(pageRequests).toHaveLength(Math.ceil((TOTAL - OPEN) / OLDER));
 
     // Reading old messages: a new one arrives without pulling the view down,
     // and "Jump to latest" goes to it.
@@ -153,19 +156,58 @@ test("a long chat opens on its newest page and pages older messages in on scroll
     await expect(shown(page).last()).toBeInViewport();
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeHidden();
 
-    // A hidden tab gives its stream back; more than a page sent meanwhile
-    // leaves a gap, so showing it again opens on the newest page, and
+    // A hidden tab gives its stream back; more than the 7 it opens with sent
+    // meanwhile leaves a gap, so showing it again opens on the newest 7, and
     // scrolling up reaches what was sent while hidden.
     await setVisibility(page, "hidden");
     await page.waitForTimeout(500);
-    for (let n = 1; n <= PAGE + 10; n += 1) await reply(`Sent while hidden ${n}.`);
+    for (let n = 1; n <= OPEN + 10; n += 1) await reply(`Sent while hidden ${n}.`);
     await setVisibility(page, "visible");
-    await expect(shown(page).last()).toContainText(`Sent while hidden ${PAGE + 10}.`);
-    await expect(shown(page)).toHaveCount(PAGE);
+    await expect(shown(page).last()).toContainText(`Sent while hidden ${OPEN + 10}.`);
+    await expect(shown(page)).toHaveCount(OPEN);
     await expect(shown(page).last()).toBeInViewport();
     await thread.evaluate((box) => { box.scrollTop = 0; });
-    await expect(shown(page)).toHaveCount(PAGE * 2);
+    await expect(shown(page)).toHaveCount(OPEN + OLDER);
     await expect(page.locator(".messages")).toContainText("Sent while hidden 1.");
+  } finally {
+    await context.close();
+  }
+});
+
+test("on a screen taller than 7 messages, a chat pages in one older page and stops", async ({ browser }) => {
+  const { context, pages } = await openTabs(browser, runtime.origin, 1, "visible", SHORT.title);
+  const page = pages[0];
+  await page.setViewportSize({ width: 1280, height: 2400 });
+  const pageRequests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/v1/chat/messages")) pageRequests.push(request.url());
+  });
+  try {
+    await settleOn(page, SHORT.title, 3);
+    const { settled } = await switchTo(page, HUGE.title, OPEN);
+    expect(settled).toBe(true);
+    // 7 messages do not reach 600px from the top, so the next 50 come in at
+    // once; then the thread is long enough, and nothing more is asked for.
+    await expect(shown(page)).toHaveCount(OPEN + OLDER);
+    await page.waitForTimeout(1500);
+    expect(pageRequests).toHaveLength(1);
+    await expect(shown(page)).toHaveCount(OPEN + OLDER);
+    await expect(shown(page).last()).toBeInViewport();
+  } finally {
+    await context.close();
+  }
+});
+
+test("a chat whose proposal is older than the 7 shown still restores it", async ({ browser }) => {
+  const { context, pages } = await openTabs(browser, runtime.origin, 1, "visible", SHORT.title);
+  const page = pages[0];
+  try {
+    await settleOn(page, SHORT.title, 3);
+    // The design is message 2 of 70: sent apart as `latest_proposal`.
+    const { settled } = await switchTo(page, DESIGN.title, OPEN);
+    expect(settled).toBe(true);
+    await expect(shown(page)).toHaveCount(OPEN);
+    await expect(page.locator('[aria-label="Deploy design"]')).toBeAttached();
   } finally {
     await context.close();
   }

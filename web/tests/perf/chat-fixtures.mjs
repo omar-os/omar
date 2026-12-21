@@ -24,8 +24,10 @@ export const LONG = { id: "00000000-0000-4000-8000-000000000003", title: "Five h
 /** A year of use: long replies and pasted screenshots among 1,200 messages. */
 export const HUGE = { id: "00000000-0000-4000-8000-000000000004", title: "Twelve hundred messages" };
 export const LARGE_CHATS = [DESIGN, LONG];
-/** Messages a chat opens with in Mission Control; older ones page in on scroll. */
-export const OPEN_PAGE = 50;
+/** Messages a chat opens with in Mission Control (`CHAT_OPEN`). */
+export const OPEN_PAGE = 7;
+/** Messages each older page adds on scroll (`CHAT_PAGE`). */
+export const OLDER_PAGE = 50;
 
 function random(seed) {
   let state = seed >>> 0;
