@@ -30,8 +30,8 @@ lifetime    = "task" | "tag" | natural, ( "task" | "tasks" | "tag" | "tags" ) ;
 main        = "main", [ identifier ], "{", { instance | wiring }, "}" ;
 wiring      = qualified, "->", qualified, [ "after", delay ] ;
 
-declaration = input | output | action | timer | state | context | instance
-            | connection | task | reaction | setup | ";" ;
+declaration = input | output | action | timer | state | context | env
+            | instance | connection | task | reaction | setup | ";" ;
 input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
 action      = "action", identifier, [ "(", "delay", "=", delay, ")" ],
@@ -40,6 +40,8 @@ timer       = "timer", identifier, "(", delay, ",", delay, ")" ;
 state       = "state", identifier, ":", type, "=", literal ;
 context     = "context", identifier, "(", identifier, { ",", identifier }, ")",
               [ string ] ;
+env         = "env", identifier, "(", identifier, { ",", identifier }, ")",
+              "=", ( string | "vault", "(", string, ")" ) ;
 instance    = identifier, "=", identifier, "(", [ args ], ")" ;
 args        = literal, { ",", literal } ;
 literal     = natural | string | boolean ;
@@ -66,7 +68,7 @@ triggers    = endpoint, { ",", endpoint } ;
 effects     = effect, { ",", effect } ;
 effect      = atom, [ "?" ]
             | "(", atom, { "|", atom }, ")", [ "?" ] ;
-atom        = identifier, [ "=", literal ] ;
+atom        = endpoint, [ "=", literal ] ;
 
 type        = "bool" | "int" | "float" | "string" | "path" | "bytes"
             | "list", "<", type, ">"
@@ -330,7 +332,8 @@ Inside a team, what it instantiated is reached as `instance.port` — the same
 spelling `main` uses. A reaction may trigger on a contained instance's
 *output* (`reporter(refine.out)`), which is how a team observes what it
 contains; to send data the other way, connect to the contained input
-(`brief -> draft.inp`). A bare name is this team's own port. From outside,
+(`brief -> draft.inp`) or write it in an effect (`task a(x) -> draft.inp`).
+A bare name is this team's own port. From outside,
 reach a nested port by its full path: `run.draft.out`.
 
 A `;` may separate declarations in a team body and means nothing else. It is
@@ -347,6 +350,11 @@ not accepted in `main`.
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
+- A connection from an action goes to another action, never to an input or
+  output: the reaction that sets the action writes the port itself
+  (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
+  `relay -> inner.brief`). The compiler refuses `relay -> inner.brief` and
+  says so.
 - `a -> b after 0` copies it one microstep later. No time passes, but the tag
   moves, which is what lets a cycle close.
 - `a -> b after 3s` copies it three seconds later.
@@ -451,6 +459,63 @@ invocation, its interpolation expands to `<absent>`.
   `$(notes)` and set it, and a body reads `self.notes`. Changing its
   declaration in a mutation (§5.1) declares it again, empty.
 
+- `env STRIPE_KEY(coder) = vault("stripe/api_key")` sets the environment
+  variable `STRIPE_KEY` of the listed agents to the vault entry
+  `stripe/api_key` (`omar secret set stripe/api_key` stores it);
+  `env MODE(coder, reviewer) = "test"` sets `MODE` to a literal. OMAR sets
+  them when it starts the agent's process, as environment variables only:
+  never on a command line, never in a file.
+
+  ```omar
+  team Payments[coder : Claude, reviewer : Codex] {
+      input request : string
+      action change : string
+      output verdict : string
+      env STRIPE_KEY(coder) = vault("stripe/api_key")
+      env STRIPE_MODE(coder, reviewer) = "test"
+      task coder(request) -> change "Implement $(request) against Stripe's test mode."
+      task reviewer(change) -> verdict "Review $(change)."
+  }
+
+  main { pay = Payments() }
+  ```
+
+  An agent gets only what its own team's `env` lines list it for: by default
+  nothing, and a nested or sibling team's grants never reach it. The listed
+  names must be agents of the team, each once and none a `Web` agent (it has
+  no process), and one agent gets a name once. The name is an environment variable name (letters, digits, `_`, not
+  starting with a digit), and not one that steers the process rather than
+  hands it data: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`,
+  `TERM`, `TMPDIR`, `IFS`, `ENV`, `BASH_ENV`, `CDPATH`, `PROMPT_COMMAND`,
+  `SHELLOPTS`, `BASHOPTS`, `PS4`, `NODE_OPTIONS`, `NODE_PATH`, `SSH_AUTH_SOCK`,
+  or a name starting `LD_`, `DYLD_`, `OMAR_`, `TMUX`, `BASH_FUNC_` or `XDG_`.
+  A vault name is one the vault takes, and not OMAR's own: `omar/…`,
+  `slack/…` and `backends/…` are never granted. A literal that starts like a
+  well-known credential (`sk_live_`, `sk-ant-`, `ghp_`, `github_pat_`,
+  `xoxb-`, `AKIA`, …) compiles with a warning to keep it in the vault: a
+  literal is part of the source, which anyone who reads the program sees.
+
+  Bytecode carries the vault entry's name, never its value. A run whose
+  program reads the vault needs it unlocked: signing in to Mission Control
+  unlocks it, and `omar run` from a terminal asks for the password if it is
+  locked (without a terminal it refuses: run `omar unlock` first). A missing
+  entry, or no password set at all, refuses the run before any agent starts,
+  naming each entry and `omar secret set NAME`. A value read from the vault
+  is shown as `[secret NAME]` in terminal captures, the run's logs and trace,
+  and everything Mission Control shows; a literal is not.
+
+  Each agent also gets its own backend's sign-in, with no `env` line: the
+  backend's API key when the vault holds one (`backends/<backend>`, set as
+  the backend's usual variable, e.g. `ANTHROPIC_API_KEY` for Claude), else
+  the CLI's own login as before. On the host OMAR removes the other backends'
+  key variables from an agent's environment unless a grant names one. In a
+  sandbox the backend's key goes through sbx's proxy as before, and the
+  agent's environment is the sandbox's own plus its grants.
+
+  On the host a grant controls only what OMAR injects into an agent. Agents
+  run as one Unix user, so one can still read another process's environment
+  or a CLI's login files; isolation holds only in the sandbox.
+
 ### 2.3 Effect contracts
 
 The expression after `->` declares the ports a reaction may set:
@@ -459,6 +524,7 @@ The expression after `->` declares the ports a reaction may set:
 -> result
 -> result, log?
 -> (continue_work | accepted = false)
+-> inner.brief
 ```
 
 - `a, b` requires both effects.
@@ -468,9 +534,15 @@ The expression after `->` declares the ports a reaction may set:
 - A bare typed effect requires the agent to set a value.
 - A bare untyped action emits a signal.
 
-Every trigger must be an input, action, timer or `shutdown`. Every effect must be an output or
-action. A connection target must be an output or action, and its source and
-target types must match. A port takes at most one incoming connection: it holds
+Every trigger must be an input, action, timer or `shutdown`. Every effect must be
+an output or action of the team, or `inner.port`, an input of an instance the
+team contains directly. The latter lands on that input at the tag the reaction
+fired, as a plain connection would, and the operator supplies no value for it;
+it is how Lingua Franca's `reaction(t) -> inner.in` writes a contained
+reactor's input. A contained instance's outputs, and the ports of instances
+nested deeper, are not effects. A connection target must be an output or action,
+or an input of a contained instance or, in `main`, of an instance; a connection
+from an action must target an action; its source and target types must match. A port takes at most one incoming connection: it holds
 one value per tag, so two would drop one. Give each source its own input and
 merge them in a reaction. Values must match their port types.
 
@@ -881,7 +953,7 @@ BEGIN_PLAN team
 
 DEFINE_TYPE name type [title] [description]
 DECLARE_INSTANCE name team parent [setup]
-SPAWN_AGENT name backend [lifetime] [model]
+SPAWN_AGENT name backend [lifetime] [model] [env]
 DEFINE_PORT kind name type [delay]
 DECLARE_TIMER name offset period
 DECLARE_STATE name type initial [agents] [directive]
@@ -939,10 +1011,13 @@ op, source, target, delay
 The port `delay` field is omitted when no fixed delay is declared. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
-`model` when none is named.
+`model` when none is named. `env` lists what the agent's team grants it, in
+declaration order, each `{"name": N, "vault": ID}` or `{"name": N, "value": V}`,
+and is omitted when it has none.
 
-A program with a deadline handler is bytecode version 3, for the same reason
-as below: an older runtime would drop the handler and fail or skip a tag the
+A program with an `env` grant is bytecode version 4: an older runtime would
+start its agents without what the program grants them. Otherwise, a program
+with a deadline handler is bytecode version 3, for the same reason as below: an older runtime would drop the handler and fail or skip a tag the
 program said to handle. Otherwise, a program with an agent lifetime is
 bytecode version 2; every other program, and every plan that produces one,
 stays version 1, byte for byte. A version 1
@@ -1000,8 +1075,12 @@ Important verification targets are:
 
 A property is a Lean theorem about every run of a program. `Omar/Reactor.lean`
 states, as axioms, what every run satisfies: §4's tags and delays, triggers,
-timers and `shutdown`, and effect contracts, which the runtime enforces before
-an invocation completes. Prompts, agents' answers and code bodies are opaque: a
+timers and `shutdown`, effect contracts, which the runtime enforces before
+an invocation completes, and `env` grants: `e.injected a n = some s` only if
+the program grants `n` to agent `a` with value `s`, so "OMAR injects
+`stripe/api_key` only into `pay.coder`" is a property
+(`tests/verification/payments-properties.json`). It speaks of what OMAR
+injects, not of what an agent on the host can read (§2.2). Prompts, agents' answers and code bodies are opaque: a
 reaction may write anything its contract allows. Axioms that something *must*
 happen hold only at tags a run completes; a failure or an operator's stop cuts
 the tag it happens at. `valid_exists` proves the axioms consistent.

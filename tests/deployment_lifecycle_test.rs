@@ -189,7 +189,7 @@ impl Harness {
     }
 
     fn deployment_dir(&self) -> PathBuf {
-        // The default EA is created on first use with id 0.
+        // The default OMAR agent is created on first use with id 0.
         PathBuf::from(self.session["directory"].as_str().expect("directory"))
             .join("ea")
             .join("0")

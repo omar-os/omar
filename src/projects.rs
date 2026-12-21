@@ -1,4 +1,4 @@
-//! Project management — CRUD on per-EA tasks.md
+//! Project management — CRUD on per-OMAR-agent tasks.md
 //!
 //! File format: numbered lines like `1. Project name`
 //! IDs are stable: deletion does NOT renumber remaining items.
@@ -21,13 +21,13 @@ pub struct Project {
     pub name: String,
 }
 
-/// Path to the projects file for an EA
+/// Path to the projects file for an OMAR agent
 pub fn projects_path_in(state_dir: &Path) -> PathBuf {
     fs::create_dir_all(state_dir).ok();
     state_dir.join("tasks.md")
 }
 
-/// Load projects from an EA's state directory
+/// Load projects from an OMAR agent's state directory
 pub fn load_projects_from(state_dir: &Path) -> Vec<Project> {
     let path = projects_path_in(state_dir);
     let content = match fs::read_to_string(&path) {
@@ -61,7 +61,7 @@ fn parse_projects(content: &str) -> Vec<Project> {
     projects
 }
 
-/// Save projects to an EA's state directory (IDs are preserved, not renumbered)
+/// Save projects to an OMAR agent's state directory (IDs are preserved, not renumbered)
 pub fn save_projects_to(state_dir: &Path, projects: &[Project]) -> Result<()> {
     let path = projects_path_in(state_dir);
     let content: String = projects
@@ -92,7 +92,7 @@ pub fn save_projects_to(state_dir: &Path, projects: &[Project]) -> Result<()> {
     Ok(())
 }
 
-/// Add a project to an EA, returns new id
+/// Add a project to an OMAR agent, returns new id
 pub fn add_project_in(state_dir: &Path, name: &str) -> Result<usize> {
     let _guard = PROJECTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut projects = load_projects_from(state_dir);
@@ -112,7 +112,7 @@ pub fn find_project_in(state_dir: &Path, id: usize) -> Option<Project> {
         .find(|p| p.id == id)
 }
 
-/// Remove a project by id from an EA, returns whether it was found
+/// Remove a project by id from an OMAR agent, returns whether it was found
 pub fn remove_project_in(state_dir: &Path, id: usize) -> Result<bool> {
     let _guard = PROJECTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut projects = load_projects_from(state_dir);

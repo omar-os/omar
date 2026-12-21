@@ -2,13 +2,13 @@ import type { ProposedDesign } from "./protocol";
 import { normalizeRuntimeUrl } from "./runtime-client";
 
 export type WorkflowDraft = { design: ProposedDesign; filename: string; proposal_sequence: number };
-export type WorkflowState = { revision: number; name: string | null; draft: WorkflowDraft | null };
+export type WorkflowState = { revision: number; name: string | null; draft: WorkflowDraft | null; discarded_proposal?: number };
 export async function fetchWorkflow(base: string): Promise<WorkflowState> {
   const response = await fetch(`${normalizeRuntimeUrl(base)}/v1/workflow`);
   if (!response.ok) throw new Error("Could not load your saved workflow. Reconnect and retry.");
   return response.json();
 }
-export async function updateWorkflow(base: string, update: { revision: number; name?: string; draft?: WorkflowDraft; clear_draft?: boolean }): Promise<WorkflowState> {
+export async function updateWorkflow(base: string, update: { revision: number; name?: string; draft?: WorkflowDraft; clear_draft?: boolean; discard_proposal?: number }): Promise<WorkflowState> {
   const response = await fetch(`${normalizeRuntimeUrl(base)}/v1/workflow`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(update),
   });
@@ -91,6 +91,16 @@ export class WorkflowDraftStore {
     this.inflight = operation();
     await this.inflight;
     if (this.pending) await this.flush();
+  }
+  /** Discard proposal `sequence` and any edits staged from it. */
+  async discard(sequence: number): Promise<void> {
+    if (this.inflight) await this.inflight.catch(() => {});
+    clearTimeout(this.timer);
+    this.pending = null; this.blocked = false;
+    try { localStorage.removeItem(this.key); } catch { /* Nothing left to recover. */ }
+    const saved = await updateWorkflow(this.base, { revision: this.revision, discard_proposal: sequence });
+    this.revision = saved.revision;
+    this.publish("Saved");
   }
   async useSaved(): Promise<WorkflowState> {
     if (this.inflight) await this.inflight.catch(() => {});

@@ -54,10 +54,12 @@ impl Journal {
         if self.size >= LIMIT {
             return Ok(());
         }
-        let mut line = serde_json::to_vec(&json!({
+        // A run's vault values are kept as `[secret NAME]`.
+        let mut line = crate::redact::bytes(&serde_json::to_vec(&json!({
             "segment": self.segment, "elapsed_us": self.origin.elapsed().as_micros() as u64,
             "event": event,
-        }))?;
+        }))?)
+        .into_owned();
         line.push(b'\n');
         if self.size + line.len() as u64 >= LIMIT {
             // Persist a marker: the reader can distinguish a capped trace from a quiet run.
@@ -202,7 +204,8 @@ pub fn runtime_call(directory: Option<&Path>, id: u64, tool: &str, port: Option<
 }
 
 /// Record only structured provider telemetry associated with an OMAR dispatch.
-/// Prompts, reasoning, terminal output and raw tool arguments are never copied here.
+/// Prompts, reasoning, terminal output and raw tool arguments are never copied
+/// here; a tool's input only as its redacted one-line summary.
 pub struct ProviderTurn {
     path: std::path::PathBuf,
     data: Value,
@@ -275,12 +278,28 @@ impl ProviderTurn {
         if let Some(item) = tools.iter_mut().find(|t| t["id"] == id) {
             item["status"] = json!(status);
             item["last_seen_ms"] = json!(elapsed);
+            if matches!(status, "completed" | "failed") {
+                let first = item["first_seen_ms"].as_u64().unwrap_or(elapsed);
+                item["duration_ms"] = json!(elapsed.saturating_sub(first));
+            }
         } else if tools.len() < 128 {
             tools.push(json!({"id":id,"name":name.chars().take(160).collect::<String>(),"status":status,"first_seen_ms":elapsed,"last_seen_ms":elapsed}));
         } else {
             self.data["tools_truncated"] = json!(true);
         }
         self.save();
+    }
+
+    /// A traced tool's input, as `backend_runner::tool_line::summary` shows it.
+    pub fn tool_input(&mut self, id: &Value, input: &str) {
+        if input.is_empty() {
+            return;
+        }
+        let tools = self.data["tools"].as_array_mut().expect("tool list");
+        if let Some(item) = tools.iter_mut().find(|t| t["id"] == *id) {
+            item["input"] = json!(input);
+            self.save();
+        }
     }
 
     pub fn usage(&mut self, event: &Value) {
@@ -364,6 +383,21 @@ mod tests {
         assert_eq!(data["calls"][0]["port"], "quote.total");
         assert!(!data.to_string().contains("never log this"));
         assert_eq!(details(root.path(), id + 1).unwrap()["turns"], json!([]));
+    }
+
+    #[test]
+    fn a_tool_is_traced_with_its_input_summary_and_duration() {
+        let root = tempfile::tempdir().unwrap();
+        let dispatch = "OMAR INVOCATION\ntask_id: 5\ntriggers: {}";
+        let mut turn = ProviderTurn::begin(Some(root.path()), dispatch, "claude").unwrap();
+        turn.tool(&json!("t1"), "Bash", "in_progress");
+        turn.tool_input(&json!("t1"), "echo hi (Print hi)");
+        turn.tool(&json!("t1"), "Bash", "failed");
+        turn.finish(false);
+        let tool = &details(root.path(), 5).unwrap()["turns"][0]["tools"][0];
+        assert_eq!(tool["input"], "echo hi (Print hi)");
+        assert_eq!(tool["status"], "failed");
+        assert!(tool["duration_ms"].is_u64(), "{tool}");
     }
 
     #[test]

@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="omar-memory-") as folder:
         assert memory(peer, "recall")["records"][0]["id"] == record["id"]
         assert memory(outsider, "recall")["records"] == []
         assert memory(0, "recall", runtime="unrelated")["records"] == []
-        print("PASS: a project preference reaches a linked EA, not an unlinked EA or another runtime")
+        print("PASS: a project preference reaches a linked OMAR agent, not an unlinked OMAR agent or another runtime")
 
         changed = memory(peer, "edit", id=record["id"], revision=1,
                          text="Use three sections", source="Operator correction")
@@ -141,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="omar-memory-") as folder:
         assert "Use five sections" not in serialized and "Use three sections" not in serialized
         print("PASS: forgetting removes old/current text and blocks retry resurrection")
 
-        # A surviving EA requests daemon-owned deletion of the original chat.
+        # A surviving OMAR agent requests daemon-owned deletion of the original chat.
         survivor_context = json.loads(context.read_text())
         survivor_context["ea_id"] = peer
         context.write_text(json.dumps(survivor_context))
@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="omar-memory-") as folder:
         assert "0" not in stored["links"]
         assert all(item["scope"] != dict(kind="ea", id=0) for item in stored["records"].values())
         assert len(stored["records"]) == 1, "only the shared tombstone survives"
-        print("PASS: daemon-owned EA deletion removes private memories and project membership")
+        print("PASS: daemon-owned OMAR agent deletion removes private memories and project membership")
     finally:
         for session in reversed(sessions):
             subprocess.run([str(BIN), "rm", "-s", session["name"]], cwd=root, env=env,

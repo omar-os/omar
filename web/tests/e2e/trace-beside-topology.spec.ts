@@ -57,3 +57,28 @@ test("side by side, a picked trace event lights its reaction and arrows step thr
     await fake.close();
   }
 });
+
+test("Trace lives in the diagram's view switch, not the chat bar", async ({ page }) => {
+  const fake = await startFakeServe({ port: FAKE_SERVE_PORT });
+  try {
+    await page.setViewportSize({ width: 1512, height: 900 });
+    await page.goto("/");
+    const chatBar = page.locator(".conversation-header");
+    await expect(chatBar.getByRole("button", { name: "Settings" })).toBeVisible();
+    await expect(chatBar.getByRole("button", { name: "Trace" })).toHaveCount(0);
+
+    await page.getByLabel("Describe a workflow").fill("Review the release plan");
+    await page.getByLabel("Draft workflow").click();
+    await expect(page.locator(".messages")).toContainText("Which agent should own");
+    await page.getByLabel("Describe a workflow").fill("The planner");
+    await page.getByLabel("Draft workflow").click();
+    await page.getByRole("button", { name: "Deploy", exact: true }).click();
+    await page.getByRole("button", { name: "Confirm deploy" }).click();
+
+    await expect(chatBar.getByRole("button", { name: "Trace" })).toHaveCount(0);
+    await page.getByRole("group", { name: "Workflow view" }).getByRole("button", { name: "Trace" }).click();
+    await expect(page).toHaveURL(/view=traces/);
+  } finally {
+    await fake.close();
+  }
+});

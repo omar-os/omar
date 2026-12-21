@@ -112,6 +112,14 @@ impl Backend for Antigravity {
     fn spool_wakes_idle(&self) -> bool {
         false
     }
+    /// Esc, while a working turn's footer offers "esc to cancel".
+    fn discover_and_interrupt(
+        &self,
+        _target: &super::Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(screen, "esc to cancel", "Escape"))
+    }
     fn hook_reply(&self, events: &[String]) -> Option<String> {
         Some(if events.is_empty() {
             "{}".to_string()
@@ -124,7 +132,7 @@ impl Backend for Antigravity {
 
 pub(crate) fn ensure_antigravity_mcp_config(context: &McpLaunchContext) -> Option<()> {
     // Antigravity CLI loads MCP servers from native plugin bundles. Keep OMAR's
-    // plugin EA-scoped so lifecycle and cleanup do not touch user plugins.
+    // plugin OMAR-agent-scoped so lifecycle and cleanup do not touch user plugins.
     // `agy plugin install` stages active plugins under ~/.gemini/config/plugins
     // and records them in ~/.gemini/config/import_manifest.json.
     let server_exe = omar_server_exe()?;
@@ -171,7 +179,7 @@ pub(crate) fn ensure_antigravity_mcp_config(context: &McpLaunchContext) -> Optio
     let plugin = serde_json::json!({
         "name": key.clone(),
         "version": "0.0.0",
-        "description": "OMAR MCP server registration for this Executive Assistant"
+        "description": "OMAR MCP server registration for this OMAR agent"
     });
     let mut servers = serde_json::Map::new();
     servers.insert(

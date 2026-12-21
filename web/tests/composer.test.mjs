@@ -79,15 +79,15 @@ test("only names the runtime gives saved images are served", () => {
   assert.equal(attachmentName(`/home/u/.omar/ea/1/attachments/${id}.png`), `${id}.png`);
   assert.equal(attachmentName(`C:\\omar\\attachments\\${id}.webp`), `${id}.webp`);
   assert.equal(attachmentName("/etc/passwd"), null);
-  assert.equal(attachmentName(`/x/${id}.svg`), null);
+  assert.equal(attachmentName(`/x/${id}.bad.ext`), null);
   assert.equal(attachmentName(`/x/${id}.png/..`), null);
 });
 
-test("only images the runtime accepts, under its size cap, can be attached", () => {
+test("all file types share the runtime size cap", () => {
   assert.equal(attachmentRefusal({ name: "a.png", type: "image/png", size: 1024 }), null);
-  assert.match(attachmentRefusal({ name: "a.svg", type: "image/svg+xml", size: 10 }), /not a PNG/);
+  assert.equal(attachmentRefusal({ name: "a.svg", type: "image/svg+xml", size: 10 }), null);
   assert.match(attachmentRefusal({ name: "big.png", type: "image/png", size: 11 * 1024 * 1024 }), /larger than 10 MB/);
   // A desktop drag may carry no type; the name decides.
   assert.equal(attachmentRefusal({ name: "Shot.JPG", type: "", size: 10 }), null);
-  assert.match(attachmentRefusal({ name: "notes", type: "", size: 10 }), /not a PNG/);
+  assert.equal(attachmentRefusal({ name: "notes", type: "", size: 10 }), null);
 });

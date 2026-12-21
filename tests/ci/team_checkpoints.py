@@ -73,7 +73,7 @@ total = Some(self.count);
         server = runtime["tmux_server"]
         state_root = Path(runtime["directory"])
 
-        # The EA id is whatever a fresh session allocates; find the record by name.
+        # The OMAR agent id is whatever a fresh session allocates; find the record by name.
         class Deployment:
             def __truediv__(self, name):
                 found = list(state_root.glob("ea/*/topologies/Ticker"))

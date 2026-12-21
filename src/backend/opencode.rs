@@ -5,8 +5,9 @@ use super::managed;
 use super::{connection, Connection, Login};
 use super::{Backend, Kind, Launch};
 use crate::manager::{
-    actor_file, materialize_mcp_context_file, mcp_ea_dir, omar_server_exe, shell_single_quote,
-    write_private_file, McpLaunchContext, BACKEND_NATIVE_AGENT_TOOLS, BACKEND_NATIVE_WAKE_TOOLS,
+    actor_file, managed_agent_command, materialize_mcp_context_file, materialize_prompt_file,
+    mcp_ea_dir, omar_server_exe, shell_single_quote, write_private_file, McpLaunchContext,
+    BACKEND_NATIVE_AGENT_TOOLS, BACKEND_NATIVE_WAKE_TOOLS,
 };
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -23,6 +24,14 @@ impl Backend for Opencode {
     }
     fn executables(&self) -> &'static [&'static str] {
         &["opencode"]
+    }
+    /// CI pins and tests these; `max` is tests/ci/backend_versions.json's newest
+    /// compatible (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "1.18.31",
+            max: "1.19.5",
+        })
     }
     fn default_command(&self) -> &'static str {
         // opencode has no permission-skip flag.
@@ -66,8 +75,14 @@ impl Backend for Opencode {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         Some(vec!["run", connection::CHECK_PROMPT])
     }
+    /// Under the protocol runner, the session the runner opened; in a
+    /// terminal UI, the one launch provisioned.
     fn conversation_id(&self, target: &super::Target<'_>) -> Option<String> {
-        from_stamp(target.stamp?).map(|(_, session)| session)
+        let stamp = target.stamp?;
+        if managed::from_stamp(stamp).is_some() {
+            return managed::conversation_id(stamp);
+        }
+        from_stamp(stamp).map(|(_, session)| session)
     }
     /// The attempt's id is created over `/api/session`, which takes the id
     /// it is given, only once the server says it has no such session, and
@@ -81,12 +96,17 @@ impl Backend for Opencode {
     }
     /// Asked of the live server just before delivery, not only the stamp:
     /// it is this worker's own, and the conversation is there, still empty.
+    /// The protocol runner asks the same of its own server before it records
+    /// the session (`backend_runner::opencode`).
     fn prove_fresh(
         &self,
         target: &super::Target<'_>,
         id: &str,
         _since: std::time::SystemTime,
     ) -> Result<()> {
+        if target.stamp.and_then(managed::from_stamp).is_some() {
+            return Ok(());
+        }
         let (port, _) = target
             .stamp
             .and_then(from_stamp)
@@ -118,44 +138,15 @@ impl Backend for Opencode {
             crate::manager::shell_single_quote(model)
         ))
     }
-    /// Spawned bare, with a port so OMAR can reach it without the input box;
-    /// the prompt arrives through that channel as synthetic context.
+    /// A workflow agent, which nobody types into, runs under OMAR's protocol
+    /// runner on `opencode serve`: no banner to wait for. Everyone else gets
+    /// the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let resumed = super::saved_conversation(launch.context, "opencode").map(|id| {
-            format!(
-                "{} --session {}",
-                launch.base_command,
-                shell_single_quote(&id)
-            )
-        });
-        let base_command = with_opencode_port(resumed.as_deref().unwrap_or(launch.base_command));
-        // Prompts OMAR posts over HTTP name no model, so they get the server's
-        // default: `--model` alone would change only the TUI's picker.
-        let model = command_model(&base_command);
-        let base_command = match opencode_config_env(launch.context, model.as_deref()) {
-            Some(config) => format!(
-                "OPENCODE_CONFIG_CONTENT={} {}",
-                shell_single_quote(&config),
-                base_command
-            ),
-            None => base_command,
-        };
-        // An attempt's conversation is the one `provision` creates with this
-        // id; opencode has no flag that opens a new one by id.
-        match launch
-            .context
-            .topology
-            .as_ref()
-            .and_then(|t| t.attempt.as_ref())
-        {
-            Some(attempt) => format!(
-                "{ATTEMPT_SESSION}={} {base_command}",
-                shell_single_quote(&attempt.native_session)
-            ),
-            None => base_command,
+        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Opencode) {
+            return protocol_launch(launch).unwrap_or_else(|error| super::launch_failed(&error));
         }
+        tui_launch(launch)
     }
-
     /// The HTTP server needs a session created and selected in the TUI before
     /// an event can be addressed to it. Waited for here, so the launcher
     /// cannot return with a pane nothing can reach.
@@ -188,6 +179,84 @@ impl Backend for Opencode {
             None => Ok(None),
         }
     }
+}
+
+/// Spawned bare, with a port so OMAR can reach it without the input box;
+/// the prompt arrives through that channel as synthetic context.
+fn tui_launch(launch: &Launch<'_>) -> String {
+    let resumed = super::saved_conversation(launch.context, "opencode").map(|id| {
+        format!(
+            "{} --session {}",
+            launch.base_command,
+            shell_single_quote(&id)
+        )
+    });
+    let base_command = with_opencode_port(resumed.as_deref().unwrap_or(launch.base_command));
+    // Prompts OMAR posts over HTTP name no model, so they get the server's
+    // default: `--model` alone would change only the TUI's picker.
+    let model = command_model(&base_command);
+    let base_command = match opencode_config_env(launch.context, model.as_deref()) {
+        Some(config) => format!(
+            "OPENCODE_CONFIG_CONTENT={} {}",
+            shell_single_quote(&config),
+            base_command
+        ),
+        None => base_command,
+    };
+    // An attempt's conversation is the one `provision` creates with this
+    // id; opencode has no flag that opens a new one by id.
+    match launch
+        .context
+        .topology
+        .as_ref()
+        .and_then(|t| t.attempt.as_ref())
+    {
+        Some(attempt) => format!(
+            "{ATTEMPT_SESSION}={} {base_command}",
+            shell_single_quote(&attempt.native_session)
+        ),
+        None => base_command,
+    }
+}
+
+/// A workflow agent's launch: `opencode serve`, configured as the TUI is, on
+/// a port and session the runner chooses (see `backend_runner::opencode`).
+/// The instructions go in by file, as each message's system prompt.
+fn protocol_launch(launch: &Launch<'_>) -> Result<String> {
+    let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
+    // `serve` takes no `--model`: the config's `model` key is what it uses.
+    let model = command_model(launch.base_command);
+    let config = opencode_config_env(launch.context, model.as_deref())
+        .context("cannot write OpenCode's MCP config")?;
+    let command = format!(
+        "OPENCODE_CONFIG_CONTENT={} {}",
+        shell_single_quote(&config),
+        serve_command(launch.base_command)?
+    );
+    managed_agent_command("opencode", &command, &rendered, launch.context, None)
+}
+
+/// The worker's opencode line as `opencode serve`: the subcommand right after
+/// the program, and no `--model`, which `serve` refuses.
+fn serve_command(base_command: &str) -> Result<String> {
+    let words = shlex::split(base_command).context("cannot read the opencode command")?;
+    let program = words
+        .iter()
+        .position(|word| super::detect_token(word).is_some_and(|b| b.kind() == Kind::Opencode))
+        .context("no opencode program in the command")?;
+    let mut serve: Vec<&str> = words[..=program].iter().map(String::as_str).collect();
+    serve.push("serve");
+    let mut rest = words[program + 1..].iter();
+    while let Some(word) = rest.next() {
+        match word.as_str() {
+            "--model" | "-m" => {
+                rest.next();
+            }
+            word if word.starts_with("--model=") => {}
+            word => serve.push(word),
+        }
+    }
+    shlex::try_join(serve).context("cannot quote the opencode command")
 }
 
 /// Give opencode a port so OMAR can reach it without the input box.
@@ -335,12 +404,21 @@ pub(crate) fn deliver_over_http(port: u16, session: &str, text: &str) -> Result<
     Ok(())
 }
 
+/// Stop the session's running turn, as the TUI's interrupt does; the TUI
+/// marks it "interrupted". An idle session answers `true` and is unchanged.
+pub(crate) fn abort_over_http(port: u16, session: &str) -> Result<super::Interrupt> {
+    let (status, _) = http_json(port, "POST", &format!("/session/{}/abort", session), None)
+        .context("abort the opencode session")?;
+    anyhow::ensure!(status == 200, "opencode answered {}", status);
+    Ok(super::Interrupt::Stopped)
+}
+
 /// Loopback HTTP is either immediate or wedged; nothing in between.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to keep waiting for a freshly launched backend to open its port.
 /// opencode takes several seconds to boot; past this it is not coming up.
-const PROVISION_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const PROVISION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Claim a free loopback port for a backend that must be told one at launch.
 ///
@@ -418,11 +496,29 @@ fn provision_opencode_session(port: u16, previous: Option<String>) -> Option<Str
 const ATTEMPT_SESSION: &str = "OMAR_OPENCODE_SESSION";
 
 /// Create the attempt's session `id` on a newly started server and point its
-/// TUI at it. `/api/session` hands back an existing session of that id rather
-/// than refuse, so the id must be unknown before and the session empty after.
-/// Nothing falls back to `/session`, where opencode picks the id: an opencode
-/// without `/api/session` cannot run an attempt.
+/// TUI at it.
 fn provision_fresh_session(port: u16, id: &str, timeout: Duration) -> Result<String> {
+    let deadline = create_session(port, id, timeout)?;
+    let select = serde_json::json!({ "sessionID": id }).to_string();
+    while !matches!(
+        http_json(port, "POST", "/tui/select-session", Some(&select)),
+        Ok((200, _))
+    ) {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "opencode on port {port} did not answer within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(format!("opencode:{port}:{id}"))
+}
+
+/// Create session `id`, new and empty, on a newly started server, and return
+/// the deadline `timeout` set. `/api/session` hands back an existing session
+/// of that id rather than refuse, so the id must be unknown before and the
+/// session empty after. Nothing falls back to `/session`, where opencode picks
+/// the id: an opencode without `/api/session` cannot run an attempt.
+pub(crate) fn create_session(port: u16, id: &str, timeout: Duration) -> Result<std::time::Instant> {
     let deadline = std::time::Instant::now() + timeout;
     let wait = || {
         anyhow::ensure!(
@@ -450,21 +546,14 @@ fn provision_fresh_session(port: u16, id: &str, timeout: Duration) -> Result<Str
          a `per` lifetime needs an opencode that has it"
     );
     empty_session(port, id)?;
-    let select = serde_json::json!({ "sessionID": id }).to_string();
-    while !matches!(
-        http_json(port, "POST", "/tui/select-session", Some(&select)),
-        Ok((200, _))
-    ) {
-        wait()?;
-    }
-    Ok(format!("opencode:{port}:{id}"))
+    Ok(deadline)
 }
 
 /// Only processes of the worker in pane `pane_pid` listen on `port`: the
 /// port was free when it was picked, not held, so another server may have
 /// taken it first, and that one's session is neither new nor stopped with
 /// the worker.
-fn served_by_worker(port: u16, pane_pid: u32) -> Result<()> {
+pub(crate) fn served_by_worker(port: u16, pane_pid: u32) -> Result<()> {
     let listeners = crate::process::tcp_listeners(port)?;
     let worker: std::collections::BTreeSet<u32> = crate::process::process_tree(pane_pid)
         .into_iter()
@@ -867,8 +956,9 @@ mod tests {
         assert_eq!(config["mcp"]["omar"]["timeout"], 86_400_000);
     }
 
-    /// An attempt's launch names its session only to `provision`, which
-    /// creates it; it never resumes one.
+    /// On the terminal path (`OMAR_TUI_WORKFLOW_AGENTS=opencode`), an
+    /// attempt's launch names its session only to `provision`, which creates
+    /// it; it never resumes one.
     #[test]
     fn an_attempt_launch_names_the_session_to_create() {
         let dir = tempfile::tempdir().unwrap();
@@ -884,7 +974,7 @@ mod tests {
                 native_session: "ses_abc".into(),
             }),
         });
-        let line = Opencode.launch_command(&Launch {
+        let line = tui_launch(&Launch {
             base_command: "opencode",
             prompt_file: std::path::Path::new("/tmp/system.md"),
             substitutions: &[],
@@ -899,7 +989,7 @@ mod tests {
         assert!(opencode_port(&line).is_some(), "{line}");
         assert!(Opencode.new_conversation_id().starts_with("ses_"));
         context.topology.as_mut().unwrap().attempt = None;
-        let line = Opencode.launch_command(&Launch {
+        let line = tui_launch(&Launch {
             base_command: "opencode",
             prompt_file: std::path::Path::new("/tmp/system.md"),
             substitutions: &[],
@@ -907,6 +997,96 @@ mod tests {
             context: &context,
         });
         assert!(!line.contains("OMAR_OPENCODE_SESSION"), "{line}");
+    }
+
+    /// A workflow agent's pane runs `omar backend-runner`, whose config
+    /// carries `opencode serve` configured as the TUI would be, with the
+    /// model moved into the config; the runner picks the port and session.
+    #[test]
+    fn a_workflow_agent_launches_under_the_protocol_runner() {
+        use super::super::{managed, Readiness, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::manager::tests::test_mcp_context(dir.path());
+        let prompt = dir.path().join("system.md");
+        std::fs::write(&prompt, "instructions").unwrap();
+        let launch = |context: &McpLaunchContext| {
+            Opencode.launch_command(&Launch {
+                base_command: "opencode --model 'omar_mock/mock' --print-logs",
+                prompt_file: &prompt,
+                substitutions: &[],
+                shell_expr: "$(cat system.md)",
+                context,
+            })
+        };
+        // An agent a person may chat with keeps the terminal UI.
+        assert!(!launch(&context).contains("backend-runner"));
+        context.topology = Some(crate::manager::TopologyMcpContext {
+            team: "Scoped".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            attempt: Some(crate::manager::TopologyAttempt {
+                id: "attempt".into(),
+                key: "key".into(),
+                native_session: "ses_abc".into(),
+            }),
+        });
+        let line = launch(&context);
+        assert!(line.contains("backend-runner --backend opencode"), "{line}");
+        assert_eq!(Opencode.readiness(&line), Readiness::Channel);
+        let socket = managed::managed_launch_socket(&line).expect("a runner socket");
+        let config = line.rsplit_once("--config-file ").unwrap().1;
+        let config: crate::backend_runner::Config = serde_json::from_slice(
+            &std::fs::read(managed::unquote_single(config).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (config.backend.as_str(), &config.socket),
+            ("opencode", &socket)
+        );
+        assert_eq!(config.prompt_file, prompt);
+        let words = shlex::split(&config.command).unwrap();
+        let settings = words[0].strip_prefix("OPENCODE_CONFIG_CONTENT=").unwrap();
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(settings["model"], "omar_mock/mock");
+        assert!(settings["mcp"]["omar"]["command"].is_array());
+        assert_eq!(words[1..], ["opencode", "serve", "--print-logs"]);
+        // Nothing of the TUI path: no port, session or attempt word.
+        assert!(
+            !config.command.contains("OMAR_OPENCODE_SESSION"),
+            "{}",
+            config.command
+        );
+        assert!(opencode_port(&config.command).is_none());
+        // OMAR reads the session back from the runner, and the runner proved
+        // it new on its own server.
+        let stamp = managed::stamp(&line).unwrap();
+        let target = Target {
+            name: "t",
+            pane_pid: std::process::id(),
+            stamp: Some(&stamp),
+        };
+        assert_eq!(Opencode.conversation_id(&target), None);
+        std::fs::write(crate::backend_runner::session_file(&socket), "ses_abc").unwrap();
+        assert_eq!(
+            Opencode.conversation_id(&target).as_deref(),
+            Some("ses_abc")
+        );
+        assert!(Opencode
+            .prove_fresh(&target, "ses_abc", std::time::SystemTime::now())
+            .is_ok());
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn serve_takes_the_words_of_the_line_but_the_model() {
+        assert_eq!(serve_command("opencode").unwrap(), "opencode serve");
+        assert_eq!(
+            serve_command("X=1 /opt/bin/opencode -m a/b --model=c/d --log-level DEBUG").unwrap(),
+            // Quoted, still an assignment: the runner starts it through `env`.
+            "'X=1' /opt/bin/opencode serve --log-level DEBUG"
+        );
+        assert!(serve_command("claude").is_err());
     }
 
     #[test]

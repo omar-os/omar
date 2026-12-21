@@ -14,6 +14,8 @@ import {
   type RunRequest,
 } from "./protocol.ts";
 import { attachmentName } from "./composer.ts";
+import { whileVisible } from "./while-visible.ts";
+import { parseChatAgents, type ChatAgent } from "./agents.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -135,6 +137,12 @@ export type BackendStatus = Connection & {
    * store. `not_installed` means sbx is not. Absent from older runtimes.
    */
   sandbox?: Connection;
+  /** Its CLI's release, when installed. Absent from older runtimes. */
+  version?: string;
+  /** The releases OMAR supports (`min`) and is tested with (`max`). */
+  tested?: { min: string; max: string };
+  /** Set when `version` is older than supported (error) or newer than tested. */
+  version_warning?: { level: "error" | "warning"; message: string };
 };
 
 type Connection = {
@@ -150,9 +158,13 @@ type Connection = {
 /** Each backend's status; `null` from a runtime that predates the endpoint. */
 export async function fetchBackendStatus(
   serveUrl: string,
+  /** Ask each CLI now rather than take the runtime's cached answer. */
+  fresh = false,
 ): Promise<BackendStatus[] | null> {
   const base = normalizeRuntimeUrl(serveUrl);
-  const response = await fetch(`${base}/v1/agent/backends`);
+  const response = await fetch(
+    `${base}/v1/agent/backends${fresh ? "?fresh=1" : ""}`,
+  );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
   const body = (await response.json()) as { backends?: unknown };
@@ -204,7 +216,7 @@ async function readError(response: Response): Promise<string> {
   return `Runtime returned HTTP ${response.status}.`;
 }
 
-/** Send an operator message to the EA. Replies arrive on the chat stream. */
+/** Send an operator message to the OMAR agent. Replies arrive on the chat stream. */
 export async function sendChat(
   serveUrl: string,
   text: string,
@@ -224,15 +236,25 @@ export async function sendChat(
   }
 }
 
+/** Stop waiting on the assistant's turn. Its terminal is left as it is. */
+export async function stopChat(serveUrl: string): Promise<void> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/stop`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
 /**
- * Save an image for the assistant to read. A browser never reveals a picked
+ * Save a file for the assistant to read. A browser never reveals a picked
  * file's real path, so the runtime keeps a copy and answers with its path.
  */
-export async function uploadAttachment(serveUrl: string, file: Blob): Promise<string> {
+export async function uploadAttachment(serveUrl: string, file: File): Promise<string> {
   const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/attachments`, {
     method: "POST",
-    // Some desktop drags give no type; the runtime reads the bytes anyway.
-    headers: { "content-type": file.type || "application/octet-stream" },
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-attachment-extension": /\.([a-z0-9]{1,20})$/i.exec(file.name)?.[1].toLowerCase() ?? "bin",
+    },
     body: file,
   });
   if (!response.ok) {
@@ -243,7 +265,7 @@ export async function uploadAttachment(serveUrl: string, file: Blob): Promise<st
 }
 
 /**
- * Where the runtime serves an image attached to a message, given the path the
+ * Where the runtime serves a file attached to a message, given the path the
  * message carries; null for a path it did not save.
  */
 export function attachmentUrl(serveUrl: string, path: string): string | null {
@@ -252,7 +274,34 @@ export function attachmentUrl(serveUrl: string, path: string): string | null {
 }
 
 /**
- * Subscribe to the operator/EA conversation. The stream replays history on
+ * Where the runtime serves a file the assistant attached to a reply: opened in
+ * the browser, or saved with `download`.
+ */
+export function chatFileUrl(serveUrl: string, id: string, download = false): string {
+  return `${normalizeRuntimeUrl(serveUrl)}/v1/chat/files/${encodeURIComponent(id)}${download ? "?download=1" : ""}`;
+}
+
+/**
+ * Where the runtime serves a whole artifact from a workspace, at `snapshot`
+ * or (empty) the current worktree: opened in the browser, or saved with
+ * `download`.
+ */
+export function workspaceFileUrl(serveUrl: string, workspace: string, path: string, snapshot: string, download = false): string {
+  const query = new URLSearchParams({ path });
+  if (snapshot) query.set("snapshot", snapshot);
+  if (download) query.set("download", "1");
+  return `${normalizeRuntimeUrl(serveUrl)}/v1/workspaces/${encodeURIComponent(workspace)}/raw?${query}`;
+}
+
+/** A file's size as people read it: bytes, KB or MB. */
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Subscribe to the operator/OMAR agent conversation. The stream replays history on
  * connect, so a reload does not lose the thread.
  */
 export function subscribeToChat(
@@ -262,29 +311,32 @@ export function subscribeToChat(
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
 ): () => void {
-  const stream = new EventSource(
-    `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
-  );
-  stream.addEventListener("conversation", (raw) => {
-    onConversation?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+  // Every tab holds this stream; a hidden one gives its connection back.
+  return whileVisible(() => {
+    const stream = new EventSource(
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
     );
-  });
-  stream.addEventListener("chat_state", (raw) => {
-    onState?.(
-      JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
-    );
-  });
-  stream.onopen = () => onConnectionChange(true);
-  stream.onerror = () => onConnectionChange(false);
-  for (const kind of ["message", "design_proposed"]) {
-    stream.addEventListener(kind, (raw) => {
-      onMessage(
-        assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+    stream.addEventListener("conversation", (raw) => {
+      onConversation?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
       );
     });
-  }
-  return () => stream.close();
+    stream.addEventListener("chat_state", (raw) => {
+      onState?.(
+        JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
+      );
+    });
+    stream.onopen = () => onConnectionChange(true);
+    stream.onerror = () => onConnectionChange(false);
+    for (const kind of ["message", "design_proposed"]) {
+      stream.addEventListener(kind, (raw) => {
+        onMessage(
+          assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)),
+        );
+      });
+    }
+    return () => stream.close();
+  }, () => onConnectionChange(false));
 }
 
 /** A view port serves the same pages but refuses every write. */
@@ -920,4 +972,57 @@ export async function deleteConversation(serveUrl: string, id: string): Promise<
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ confirm: true }),
   });
   if (!response.ok) throw new Error(await readError(response));
+}
+
+/** An agent waiting on a prompt in its terminal that only the operator can answer. */
+export type BlockedAgent = {
+  /** `ASSISTANT`, or the agent's name as its tmux session spells it. */
+  agent: string;
+  /** The bottom of its screen: what the prompt asks. */
+  prompt: string;
+};
+
+/** Who waits on a prompt; `null` from a runtime that predates the endpoint. */
+export async function fetchBlockedAgents(serveUrl: string): Promise<BlockedAgent[] | null> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(`${base}/v1/agents/blocked`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { assistant?: unknown; agents?: unknown };
+  const agents = Array.isArray(body.agents)
+    ? body.agents.filter(
+        (item): item is BlockedAgent =>
+          typeof item?.agent === "string" && typeof item?.prompt === "string",
+      )
+    : [];
+  return typeof body.assistant === "string"
+    ? [{ agent: ASSISTANT, prompt: body.assistant }, ...agents]
+    : agents;
+}
+
+/**
+ * The operator dismissed an agent's notice (`ASSISTANT` for the assistant's):
+ * the runtime clears it for every viewer and for the OMAR agent, until the
+ * agent waits on a prompt again.
+ */
+export async function dismissBlocked(serveUrl: string, agent: string): Promise<void> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agents/blocked/dismiss`, {
+    method: "POST",
+    body: JSON.stringify({ agent: agent === ASSISTANT ? null : agent }),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+}
+
+/** The worker agents this chat's OMAR agent spawned; `null` from a runtime
+ * that predates the endpoint. */
+export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | null> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agents`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  return parseChatAgents(await response.json());
+}
+
+/** How an agent's name is spelled in its tmux session, as serve flattens it. */
+export function sessionAgentName(agent: string): string {
+  return agent.replaceAll(".", "_");
 }

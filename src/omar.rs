@@ -12,7 +12,9 @@ mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
+mod grants;
 mod knowledge;
+mod login;
 mod manager;
 mod mcp;
 mod memory;
@@ -31,6 +33,7 @@ mod properties;
 #[cfg(test)]
 mod protocol;
 mod reaction;
+mod redact;
 mod sandbox;
 mod scheduler;
 mod serve;
@@ -41,11 +44,13 @@ mod supervision;
 mod terminal;
 #[cfg(test)]
 mod test_tmux;
+mod tls;
 mod tmux;
 mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod vault;
 mod web_assets;
 mod workspace;
 
@@ -108,8 +113,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Target a runtime session by id or name; for up and serve, the name of
-    /// the session to start, or of a stopped one to restart
+    /// Target a runtime session by id or name; for up, the name of the
+    /// session to start, or of a stopped one to restart
     #[arg(short = 's', long, global = true)]
     session: Option<String>,
 
@@ -121,15 +126,15 @@ struct Cli {
     #[arg(short, long)]
     config: Option<String>,
 
-    /// Backend for the initial EA of a new session
+    /// Backend for the initial OMAR agent of a new session
     #[arg(short, long)]
     agent: Option<String>,
 
-    /// Target an EA within the selected runtime (default: 0)
+    /// Target an OMAR agent within the selected runtime (default: 0)
     #[arg(long, global = true)]
     ea: Option<String>,
 
-    // Preserve the allocated EA across our own cold dashboard exec in tmux.
+    // Preserve the allocated OMAR agent across our own cold dashboard exec in tmux.
     /// Enable global spawn metrics logging sink
     #[arg(long, global = true)]
     spawn_metrics: bool,
@@ -144,6 +149,18 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
+    /// Set root's password. The first time, this makes the encrypted vault
+    /// (~/.omar/vault) it unlocks; after that it changes the password
+    Passwd,
+    /// Unlock the vault in a running session (`-s NAME`). Every session
+    /// starts locked, after any restart, so this asks each time
+    Unlock,
+    /// Keep secrets in the encrypted vault, through a running, unlocked
+    /// session (`-s NAME`). Values are never shown again, only their last 4
+    Secret {
+        #[command(subcommand)]
+        action: vault::cli::SecretAction,
+    },
     /// Reopen the default workspace, starting its runtime only when needed
     Open {
         #[arg(long)]
@@ -205,7 +222,7 @@ enum Commands {
         #[arg(long)]
         all_eas: bool,
     },
-    /// Manage EAs inside a runtime session
+    /// Manage OMAR agents inside a runtime session
     Ea {
         #[command(subcommand)]
         action: sessions::EaAction,
@@ -240,9 +257,9 @@ enum Commands {
         workdir: Option<String>,
     },
 
-    /// List agent sessions in the target EA
+    /// List agent sessions in the target OMAR agent
     List {
-        /// List sessions across all EAs
+        /// List sessions across all OMAR agents
         #[arg(long)]
         all_eas: bool,
     },
@@ -332,6 +349,10 @@ enum Commands {
         format: String,
         #[arg(long)]
         event: Option<String>,
+        /// Only tell OMAR what the event says about a dialog the agent waits
+        /// on; answer nothing.
+        #[arg(long, hide = true)]
+        prompt_only: bool,
     },
 
     /// Claude Code hooks, wired into Claude launch settings by Omar.
@@ -352,7 +373,7 @@ enum Commands {
     McpServer {
         /// Path to a serialized MCP server context JSON file. When omitted,
         /// the server builds a default context from the current config and
-        /// active EA — used by peer processes that aren't spawned by a
+        /// active OMAR agent — used by peer processes that aren't spawned by a
         /// specific backend launch.
         #[arg(long)]
         context_file: Option<String>,
@@ -427,23 +448,26 @@ enum Commands {
         context_file: PathBuf,
     },
 
-    /// Accept OMAR programs over HTTP and supervise their runs
+    /// Removed: `omar up --fg`, with `--url URL` for an address. Its old
+    /// flags still parse, so the error can name the equivalent.
+    #[command(hide = true)]
     Serve {
-        /// Deprecated: use -s NAME
         #[arg(long, hide = true)]
         name: Option<String>,
-        /// Port for the admission API, on 127.0.0.1
-        #[arg(long)]
+        #[arg(long, hide = true)]
         port: Option<u16>,
-
-        /// Serve the API without starting an executive assistant. The agent
-        /// context is still written, so a test harness can stand in for one.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_ea: bool,
-
-        /// Insist on the bundled Mission Control, served from this same address
-        #[arg(long)]
+        #[arg(long, hide = true)]
         ui: bool,
+        #[arg(long, hide = true)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long, hide = true)]
+        domain: Option<String>,
+        #[arg(long, hide = true)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        tls_key: Option<PathBuf>,
     },
 }
 
@@ -486,7 +510,7 @@ enum CheckpointAction {
 
 #[derive(Subcommand)]
 enum WorkspaceAction {
-    /// List workspaces owned by the selected EA
+    /// List workspaces owned by the selected OMAR agent
     List,
     /// Show workspace paths and immutable file snapshots
     Show { id: String },
@@ -502,7 +526,7 @@ enum WorkspaceAction {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum EventAction {
-    /// Schedule an event for an agent or the EA
+    /// Schedule an event for an agent or the OMAR agent
     Schedule {
         /// Receiver name ("ea" for the manager)
         #[arg(long)]
@@ -537,7 +561,7 @@ pub(crate) enum EventAction {
         every_ns: Option<u64>,
     },
 
-    /// List scheduled events for the target EA
+    /// List scheduled events for the target OMAR agent
     List,
 
     /// Cancel a scheduled event by id
@@ -661,7 +685,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Rollback { .. }
             | Commands::SessionDaemon { .. }
             | Commands::SessionExec { .. }
-            | Commands::Serve { .. },
+            | Commands::Serve { .. }
+            | Commands::Passwd
+            | Commands::Unlock
+            | Commands::Secret { .. },
         ) => unreachable!(),
         Some(Commands::Spawn {
             name,
@@ -717,7 +744,10 @@ async fn async_main(mut cli: Cli) -> Result<()> {
                         WorkspaceAction::List => unreachable!(),
                     };
                     let ws = workspace::Workspace::load(&omar_dir, id)?;
-                    anyhow::ensure!(ws.ea_id == target.id, "workspace belongs to another EA");
+                    anyhow::ensure!(
+                        ws.ea_id == target.id,
+                        "workspace belongs to another OMAR agent"
+                    );
                     match action {
                         WorkspaceAction::Show { .. } => serde_json::json!({
                             "workspace": ws, "worktree": ws.worktree(&omar_dir),
@@ -822,7 +852,8 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             context_file,
             format,
             event,
-        }) => supervision::run_hook(&context_file, &format, event.as_deref()),
+            prompt_only,
+        }) => supervision::run_hook(&context_file, &format, event.as_deref(), prompt_only),
         Some(Commands::ClaudeHook {
             hook: ClaudeHookKind::WorkflowGuard,
         }) => {
@@ -922,7 +953,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     ("Backends", &["connect", "disconnect", "backends"]),
     (
         "Sessions",
-        &["up", "ls", "info", "attach", "logs", "down", "rm", "serve"],
+        &["up", "ls", "info", "attach", "logs", "down", "rm"],
     ),
     (
         "Topologies",
@@ -940,7 +971,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Executive assistants and agents",
+        "OMAR agents and workers",
         &["ea", "memory", "spawn", "list", "kill"],
     ),
     ("Setup", &["setup-tmux", "help"]),
@@ -1045,13 +1076,13 @@ fn list_agents_for_ea(base_prefix: &str, ea_info: &ea::EaInfo) -> Result<()> {
 
     if sessions.is_empty() {
         println!(
-            "No agent sessions found for EA {} ({})",
+            "No agent sessions found for OMAR agent {} ({})",
             ea_info.id, ea_info.name
         );
         return Ok(());
     }
 
-    println!("EA {}: {}", ea_info.id, ea_info.name);
+    println!("OMAR agent {}: {}", ea_info.id, ea_info.name);
     println!("{:<20} {:<12} {:<10}", "NAME", "ATTACHED", "PID");
     println!("{}", "-".repeat(44));
 
@@ -1105,7 +1136,7 @@ fn sessions_for_ea(base_prefix: &str, ea_id: ea::EaId) -> Result<Vec<tmux::Sessi
     Ok(sessions)
 }
 
-/// What the CLI calls the EA's own pane.
+/// What the CLI calls the OMAR agent's own pane.
 ///
 /// Not the name of its session. A worker is `<prefix><ea>-<name>` and the
 /// manager is `<prefix>ea-<id>`, so the manager cannot be reached by the rule
@@ -1185,7 +1216,7 @@ fn now_ns() -> u64 {
 /// Where a team's deployment record and artifacts live.
 /// Checked, not trusted: the name comes off the command line, and
 /// `PathBuf::join` treats an absolute path as a replacement rather than a
-/// suffix -- so `/tmp/x` would name a directory outside the EA entirely, and
+/// suffix -- so `/tmp/x` would name a directory outside the OMAR agent entirely, and
 /// the record found there decides which pid gets killed.
 ///
 /// The rule is the compiler's own. `verify` refuses any bytecode whose team is
@@ -1538,7 +1569,7 @@ fn schedule_cli_event(
 fn list_cli_events(scheduler: &scheduler::Scheduler, ea_id: ea::EaId) -> Result<()> {
     let mut events = scheduler.list_by_ea(ea_id);
     if events.is_empty() {
-        println!("No scheduled events found for EA {}", ea_id);
+        println!("No scheduled events found for OMAR agent {}", ea_id);
         return Ok(());
     }
     events.sort_by_key(|event| (event.timestamp, event.created_at));
@@ -1570,7 +1601,7 @@ fn cancel_cli_event(
             println!("Cancelled event: {}", event.id);
             Ok(())
         }
-        Err(true) => anyhow::bail!("Event '{}' belongs to a different EA", event_id),
+        Err(true) => anyhow::bail!("Event '{}' belongs to a different OMAR agent", event_id),
         Err(false) => anyhow::bail!("Event '{}' not found", event_id),
     }
 }
@@ -1675,7 +1706,8 @@ fn assistant_backend(name: &str) -> Result<&'static dyn crate::backend::Backend>
 /// Every assistant backend's sign-in, as a table or as JSON.
 fn backends_report(json: bool) -> String {
     let (statuses, sandboxes) = crate::backend::connection::assistants_and_sandboxes();
-    report_backends(&statuses, &sandboxes, &[], json, true)
+    let versions = installed_versions(&statuses);
+    report_backends(&statuses, &sandboxes, &versions, &[], json, true)
 }
 
 /// `omar backends`: the report for the named backends (all when none), and
@@ -1744,9 +1776,17 @@ fn check_backends(json: bool, check: bool, names: &[String]) -> Result<()> {
     } else {
         Vec::new()
     };
+    let versions = installed_versions(&statuses);
     print!(
         "{}",
-        report_backends(&statuses, &sandboxes, &checks, json, !names.is_empty())
+        report_backends(
+            &statuses,
+            &sandboxes,
+            &versions,
+            &checks,
+            json,
+            !names.is_empty()
+        )
     );
     let failed = checks
         .iter()
@@ -1757,12 +1797,26 @@ fn check_backends(json: bool, check: bool, names: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Each backend's installed release, as its status check just found it.
+fn installed_versions(
+    statuses: &[(
+        &'static dyn crate::backend::Backend,
+        crate::backend::Connection,
+    )],
+) -> Vec<Option<String>> {
+    statuses
+        .iter()
+        .map(|(backend, status)| crate::backend::connection::installed_version(*backend, status))
+        .collect()
+}
+
 fn report_backends(
     statuses: &[(
         &'static dyn crate::backend::Backend,
         crate::backend::Connection,
     )],
     sandboxes: &[crate::backend::Connection],
+    versions: &[Option<String>],
     checks: &[Option<Result<(), String>>],
     json: bool,
     all: bool,
@@ -1804,6 +1858,12 @@ fn report_backends(
     // sign-in. Without sbx, sandboxes are not mentioned at all.
     let sandboxed = sandboxes.iter().any(|s| *s != Connection::NotInstalled);
     let none = Connection::NotInstalled;
+    let version_of = |backend: &dyn crate::backend::Backend| {
+        statuses
+            .iter()
+            .position(|(b, _)| b.kind() == backend.kind())
+            .and_then(|index| versions.get(index).cloned().flatten())
+    };
     let shown: Vec<_> = statuses
         .iter()
         .enumerate()
@@ -1813,6 +1873,13 @@ fn report_backends(
                 || matches!(sandbox, Connection::Connected { .. })
         })
         .collect();
+    // A VERSION column only when some CLI said its release.
+    let version_width = shown
+        .iter()
+        .filter_map(|((backend, _), _)| version_of(*backend))
+        .map(|v| v.chars().count() + 2)
+        .max()
+        .map(|width| width.max(10));
     let next_of =
         |((backend, status), _): &(&(&dyn crate::backend::Backend, Connection), &Connection)| {
             match status {
@@ -1838,9 +1905,14 @@ fn report_backends(
             .max()
             .unwrap_or(0)
             .max(28);
+        let column = |text: &str| match version_width {
+            Some(width) => format!("{text:<width$}"),
+            None => String::new(),
+        };
         let header = format!(
-            "{:<10}{:<width$}{}",
+            "{:<10}{}{:<width$}{}",
             "BACKEND",
+            column("VERSION"),
             "STATUS",
             if next { "NEXT" } else { "" }
         );
@@ -1849,8 +1921,9 @@ fn report_backends(
         for row in &shown {
             let ((backend, _), _) = row;
             let line = format!(
-                "{:<10}{:<width$}{}",
+                "{:<10}{}{:<width$}{}",
                 backend.kind().name(),
+                column(&version_of(*backend).unwrap_or_else(|| "-".into())),
                 status_of(row),
                 next_of(row)
             );
@@ -1881,6 +1954,23 @@ fn report_backends(
             "Not connected for sandboxes: {}. Use `omar connect <backend> --sandbox`.\n",
             unsandboxed.join(", ")
         );
+    }
+    // A release outside the tested range, said once under the table.
+    let warnings: Vec<String> = shown
+        .iter()
+        .filter_map(|((backend, _), _)| {
+            let warning = crate::backend::version::warning(*backend, &version_of(*backend)?)?;
+            let mark = if warning["level"] == "error" {
+                "✗"
+            } else {
+                "!"
+            };
+            Some(format!("{mark} {}\n", warning["message"].as_str()?))
+        })
+        .collect();
+    if !warnings.is_empty() {
+        out.push('\n');
+        out += &warnings.concat();
     }
     if !lines.is_empty() {
         out.push('\n');
@@ -2082,7 +2172,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         continue;
                     }
 
-                    // Handle EA name input mode (for spawning a new EA)
+                    // Handle OMAR agent name input mode (for spawning a new OMAR agent)
                     if app.ea_input_mode {
                         match key.code {
                             KeyCode::Esc => {
@@ -2110,7 +2200,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         continue;
                     }
 
-                    // Handle confirmation dialog (kill, quit, or delete EA)
+                    // Handle confirmation dialog (kill, quit, or delete OMAR agent)
                     if let Some(action) = app.pending_confirm {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') => match action {
@@ -2414,16 +2504,16 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             app.pending_confirm = Some(app::ConfirmAction::Kill);
                         }
                         KeyCode::Char('N') => {
-                            // Open EA name prompt to spawn a new EA
+                            // Open OMAR agent name prompt to spawn a new OMAR agent
                             app.ea_input_mode = true;
                         }
                         KeyCode::Char('D') => {
-                            // Delete the currently active EA (last EA is protected)
+                            // Delete the currently active OMAR agent (last OMAR agent is protected)
                             app.registered_eas = ea::load_registry(&app.omar_dir);
                             if app.registered_eas.len() > 1 {
                                 app.pending_confirm = Some(app::ConfirmAction::DeleteEa);
                             } else {
-                                app.set_status("Cannot delete the only EA");
+                                app.set_status("Cannot delete the only OMAR agent");
                             }
                         }
                         KeyCode::Char('p') => {
@@ -2437,7 +2527,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                             }
                         }
                         KeyCode::Char('e') => {
-                            // Fix V2: EA-scoped events instead of global list
+                            // Fix V2: OMAR-agent-scoped events instead of global list
                             app.scheduled_events = scheduler.list_by_ea(app.active_ea);
                             app.scheduled_events.sort_by_key(|e| e.timestamp);
                             app.show_events = true;
@@ -2467,7 +2557,7 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                         sync_tmux_setup_warning(&mut app);
                     }
 
-                    // Fix V2: EA-scoped events instead of global list
+                    // Fix V2: OMAR-agent-scoped events instead of global list
                     app.scheduled_events = scheduler.list_by_ea(app.active_ea);
                     app.scheduled_events.sort_by_key(|e| e.timestamp);
 
@@ -2565,6 +2655,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn up_help_shows_each_kind_of_url() {
+        let help = Cli::command()
+            .find_subcommand_mut("up")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for line in [
+            "https://omar.example.com        listen 0.0.0.0:443, Let's Encrypt certificate, renewed automatically",
+            "https://omar.example.com:8443   listen 0.0.0.0:8443, Let's Encrypt; it validates on port 443 only,",
+            "https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)",
+            "http://localhost:8080           listen 127.0.0.1:8080, plain HTTP",
+        ] {
+            assert!(help.contains(line), "{line}\n{help}");
+        }
+        // `serve` is gone from help, and so are the certificate flags.
+        let cli = Cli::command();
+        assert!(cli.find_subcommand("serve").unwrap().is_hide_set());
+        for flag in ["--domain", "--tls-cert", "--listen"] {
+            assert!(!help.contains(flag), "{flag}");
+        }
+    }
+
+    #[test]
     fn a_sandbox_sign_in_is_a_note_on_the_backends_status() {
         use crate::backend::{of, Connection, Kind};
         let statuses = [
@@ -2578,7 +2691,7 @@ mod tests {
             Connection::SignedOut,
         ];
         assert_eq!(
-            report_backends(&statuses, &sandboxes, &[], false, false),
+            report_backends(&statuses, &sandboxes, &[], &[], false, false),
             "BACKEND   STATUS\n\
              claude    ✓ Claude Max\n\
              codex     ✓ ChatGPT · sandboxes: ChatGPT\n\
@@ -2588,9 +2701,36 @@ mod tests {
         // Without sbx, sandboxes are not mentioned at all.
         let none = [const { Connection::NotInstalled }; 3];
         assert_eq!(
-            report_backends(&statuses, &none, &[], false, false),
+            report_backends(&statuses, &none, &[], &[], false, false),
             "BACKEND   STATUS\nclaude    ✓ Claude Max\ncodex     ✓ ChatGPT\n\n\
              Use `omar connect` to add more backends.\n"
+        );
+    }
+
+    #[test]
+    fn the_backends_table_shows_each_release_and_warns_outside_the_tested_range() {
+        use crate::backend::{of, Connection, Kind};
+        let statuses = [
+            (of(Kind::Claude), Connection::connected("Claude Max")),
+            (of(Kind::Codex), Connection::connected("ChatGPT")),
+            (of(Kind::Pi), Connection::connected("groq")),
+        ];
+        let none = [const { Connection::NotInstalled }; 3];
+        let claude = of(Kind::Claude).tested().unwrap();
+        let codex = of(Kind::Codex).tested().unwrap();
+        let versions = [Some("999.0.0".to_string()), Some("0.1.0".into()), None];
+        assert_eq!(
+            report_backends(&statuses, &none, &versions, &[], false, true),
+            format!(
+                "BACKEND   VERSION   STATUS\n\
+                 claude    999.0.0   ✓ Claude Max\n\
+                 codex     0.1.0     ✓ ChatGPT\n\
+                 pi        -         ✓ groq\n\
+                 \n\
+                 ! claude 999.0.0 is newer than {}, the newest release OMAR is tested with; it may break, report issues at https://github.com/omar-os/omar/issues\n\
+                 ✗ codex 0.1.0 is older than {}, the oldest release OMAR supports; update codex\n",
+                claude.max, codex.min
+            )
         );
     }
 
@@ -2644,7 +2784,7 @@ mod tests {
     ///
     /// `PathBuf::join` treats an absolute path as a replacement rather than a
     /// suffix, so without this `omar status /tmp/x` reads a record from outside
-    /// the EA directory -- and `omar kill` would take the pid it found there at
+    /// the OMAR agent directory -- and `omar kill` would take the pid it found there at
     /// its word.
     #[test]
     fn a_deployment_path_cannot_leave_the_ea_directory() {
@@ -2658,7 +2798,7 @@ mod tests {
             );
         }
 
-        // And a real team name still resolves, under the EA where it belongs.
+        // And a real team name still resolves, under the OMAR agent where it belongs.
         let dir = deployment_dir(omar_dir, ea_id, "Cadence").expect("a team name resolves");
         assert!(
             dir.starts_with(ea::ea_state_dir(ea_id, omar_dir)),
@@ -2708,5 +2848,69 @@ mod tests {
             value, "pbcopy",
             "tmux copy-command should pipe native tmux selections into the macOS clipboard"
         );
+    }
+
+    #[test]
+    fn a_hard_stop_confirms_cleanup_of_sessions_already_gone() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        // Short path: a socket path is limited to ~100 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("tmux.sock").display().to_string();
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-S", &socket])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        };
+        struct Server<'a>(&'a dyn Fn(&[&str]) -> bool);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                (self.0)(&["kill-server"]);
+            }
+        }
+        let _server = Server(&tmux);
+        let (team, session) = ("gone", "omar-agent-1-gone");
+        // Another session keeps the server up, so tmux says "can't find session".
+        assert!(tmux(&["new-session", "-d", "-s", "keeper", "sleep 60"]));
+        assert!(tmux(&["new-session", "-d", "-s", session, "sleep 60"]));
+        let run = deployment_dir(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::create(
+            team,
+            std::collections::BTreeMap::from([("t.a".to_string(), session.to_string())]),
+        );
+        record.tmux_server = Some(None);
+        record.tmux_socket = Some(socket.clone());
+        record
+            .advance(deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        record
+            .advance(deploy::DeploymentState::Running, None)
+            .unwrap();
+        record.save(&run).unwrap();
+
+        // The agent's session is killed outside OMAR, then the run is hard stopped.
+        assert!(tmux(&["kill-session", "-t", session]));
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
+        assert_eq!(record.state, deploy::DeploymentState::Cancelled);
+
+        // With no server left at all, cleanup is confirmed too.
+        assert!(tmux(&["kill-server"]));
+        record.sessions_cleaned = false;
+        record.save(&run).unwrap();
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
     }
 }

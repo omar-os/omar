@@ -25,6 +25,7 @@ export const reviewWorkflow: DiagramSnapshot = {
       instance: "flow",
       lifetime: null,
       model: null,
+      env: [],
       attempts: [],
     },
     {
@@ -34,6 +35,7 @@ export const reviewWorkflow: DiagramSnapshot = {
       instance: "flow",
       lifetime: null,
       model: null,
+      env: [],
       attempts: [],
     },
   ],

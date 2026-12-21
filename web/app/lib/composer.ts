@@ -1,6 +1,6 @@
 /**
  * What the composer adds to the operator's words before sending: quotes from
- * the thread ahead of them, attached images' paths after them. Kept as plain
+ * the thread ahead of them, attached files' paths after them. Kept as plain
  * text, so every assistant backend reads the same message.
  */
 
@@ -49,40 +49,30 @@ export function splitQuotes(text: string): MessagePart[] {
     .filter((part) => part.text !== "");
 }
 
-/** Image types the runtime accepts, which are those the backends can read. */
-export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-/** Matches the runtime's own cap. */
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-
-/**
- * An image's type, from its name when the browser gave none, as some file
- * managers' drags do. The runtime judges the bytes anyway.
- */
-function imageType(file: { name: string; type: string }): string {
-  if (file.type) return file.type;
-  const extension = /\.(png|jpe?g|gif|webp)$/i.exec(file.name)?.[1].toLowerCase();
-  return extension ? `image/${extension === "jpg" ? "jpeg" : extension}` : "";
+export function isImageAttachment(path: string): boolean {
+  return /\.(png|jpg|gif|webp)$/.test(path);
 }
 
-/** Why an image cannot be attached, if it cannot. */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+/** Why a file cannot be attached, if it cannot. */
 export function attachmentRefusal(file: { name: string; type: string; size: number }): string | null {
-  if (!IMAGE_TYPES.includes(imageType(file))) return `${file.name} is not a PNG, JPEG, GIF or WebP image.`;
-  if (file.size > MAX_IMAGE_BYTES) return `${file.name} is larger than 10 MB.`;
+  if (file.size > MAX_ATTACHMENT_BYTES) return `${file.name} is larger than 10 MB.`;
   return null;
 }
 
 /**
- * The saved images' paths, after the message. The assistant runs on this
+ * The saved files' paths, after the message. The assistant runs on this
  * machine, so a path is all it needs to open one.
  */
 export function withAttachments(text: string, paths: string[]): string {
   if (paths.length === 0) return text;
-  return [text, paths.map((path) => `[Attached image: ${path}]`).join("\n")].filter(Boolean).join("\n\n");
+  return [text, paths.map((path) => `[Attached ${isImageAttachment(path) ? "image" : "file"}: ${path}]`).join("\n")].filter(Boolean).join("\n\n");
 }
 
-const ATTACHED = /^\[Attached image: (.+)\]$/;
+const ATTACHED = /^\[Attached (?:image|file): (.+)\]$/;
 
-/** Splits the attached images' paths off the end of a user message, for display. */
+/** Splits the attached files' paths off the end of a user message, for display. */
 export function splitAttachments(text: string): { body: string; paths: string[] } {
   const lines = text.split("\n");
   const paths: string[] = [];
@@ -95,10 +85,10 @@ export function splitAttachments(text: string): { body: string; paths: string[] 
 }
 
 /**
- * The file name the runtime serves a saved image under, if `path` is one it
+ * The file name the runtime serves a saved file under, if `path` is one it
  * saved: `<uuid>.<extension>`, as `POST /v1/chat/attachments` names them.
  */
 export function attachmentName(path: string): string | null {
   const name = path.split(/[\\/]/).pop() ?? "";
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|gif|webp)$/.test(name) ? name : null;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,20}$/.test(name) ? name : null;
 }

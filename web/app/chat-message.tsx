@@ -1,9 +1,43 @@
 "use client";
 
-import Markdown from "react-markdown";
+import { useLayoutEffect, useRef, useState } from "react";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
-import { splitAttachments, splitQuotes } from "./lib/composer";
+import { isImageAttachment, splitAttachments, splitQuotes } from "./lib/composer";
+import { FILE_TAG, placeFiles } from "./lib/files";
+import { FileWidget } from "./file-widget";
+
+/**
+ * A quote in a sent message, cut to a few lines so a message quoting several
+ * long passages does not fill the thread. "Show more" opens it in place.
+ */
+function MessageQuote({ text }: { text: string }) {
+  const ref = useRef<HTMLQuoteElement>(null);
+  const [long, setLong] = useState(false);
+  const [open, setOpen] = useState(false);
+  // Whether the clamp hides anything, measured again whenever the thread's
+  // width changes, as when a side pane opens.
+  useLayoutEffect(() => {
+    const quote = ref.current;
+    if (!quote || open) return;
+    const measure = () => setLong(quote.scrollHeight > quote.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(quote);
+    return () => observer.disconnect();
+  }, [text, open]);
+  return (
+    <>
+      <blockquote ref={ref} className={`message-quote${open ? " open" : ""}`}>{text}</blockquote>
+      {long ? (
+        <button type="button" className="message-quote-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show more"}
+        </button>
+      ) : null}
+    </>
+  );
+}
 
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
@@ -16,18 +50,37 @@ import { splitAttachments, splitQuotes } from "./lib/composer";
  * `queued`: the operator sent this while the assistant was still answering an
  * earlier message, so it waits behind that turn.
  *
- * `imageUrl`: where to show an attached image from, given the path the
+ * `imageUrl`: where to show an attachment from, given the path the
  * message carries for the assistant; null leaves the path as text.
+ *
+ * `fileUrl`: where to open, or with `download` save, a file the assistant
+ * attached; without it the file is listed but offers no actions. A file shows
+ * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
+ * place follows the text.
  */
-export function ChatMessage({ message, queued = false, imageUrl }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
+  fileUrl?: (id: string, download: boolean) => string;
 }) {
+  if (message.interrupted) {
+    // A status line under the turn, as Claude Code marks one it interrupted.
+    const detail = message.text.replace(/^Interrupted/, "");
+    return (
+      <p className="turn-interrupted">
+        <span aria-hidden="true">⎿</span>
+        <strong>Interrupted</strong>
+        {detail ? <span>{detail}</span> : null}
+      </p>
+    );
+  }
   const operator = message.role === "operator";
   const { body, paths } = operator ? splitAttachments(message.text) : { body: message.text, paths: [] };
   const parts = operator ? splitQuotes(body) : [{ kind: "text" as const, text: body }];
-  const images = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
+  // Reply files have separate metadata.
+  const files = operator ? [] : message.files ?? [];
+  const attachments = paths.map((path) => ({ path, url: imageUrl?.(path) ?? null }));
   return (
     <article
       className={`message ${message.role === "operator" ? "operator" : "assistant"}${message.progress ? " progress" : ""}`}
@@ -46,25 +99,32 @@ export function ChatMessage({ message, queued = false, imageUrl }: {
           <p className="message-selection">[{message.selection.join(", ")}]</p>
         ) : null}
         {parts.map((part, index) => part.kind === "quote"
-          ? <blockquote key={index} className="message-quote">{part.text}</blockquote>
+          ? <MessageQuote key={index} text={part.text} />
           : (
             <div key={index} className="message-body">
-              <Markdown remarkPlugins={[remarkGfm]}>{part.text}</Markdown>
+              <Markdown
+                remarkPlugins={[remarkGfm]}
+                rehypePlugins={[placeFiles(files)]}
+                components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
+                  const file = files.find((f) => f.id === node?.properties?.dataFileId);
+                  return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
+                } } as Components}
+              >{part.text}</Markdown>
             </div>
           ))}
-        {images.some((image) => image.url) ? (
+        {attachments.some((image) => image.url) ? (
           <div className="message-images">
-            {images.map(({ path, url }) => url ? (
-              // Opens full size in a new tab.
-              <a key={path} href={url} target="_blank" rel="noreferrer" title={path}>
+            {attachments.map(({ path, url }) => url ? (
+              // Images open full size. Other files download.
+              <a key={path} href={url} download={isImageAttachment(path) ? undefined : true} target="_blank" rel="noreferrer" title={path}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={url} alt="Attached image" loading="lazy" />
+                {isImageAttachment(path) ? <img src={url} alt="Attached image" loading="lazy" /> : <span>{path.split(/[\\/]/).pop()}</span>}
               </a>
             ) : null)}
           </div>
         ) : null}
-        {images.filter((image) => !image.url).map(({ path }) => (
-          <p key={path} className="message-selection">[Attached image: {path}]</p>
+        {attachments.filter((image) => !image.url).map(({ path }) => (
+          <p key={path} className="message-selection">[Attached file: {path}]</p>
         ))}
       </div>
     </article>

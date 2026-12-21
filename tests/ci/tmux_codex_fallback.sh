@@ -188,11 +188,15 @@ fi
 # --search explicitly selects the native exec protocol runner, independent of
 # the host's temporary-directory path length. The real shared-home/socket path
 # is checked separately by codex_shared_home.py.
-for setting in 'mcp_servers\.omar\.command' 'mcp_servers\.omar\.args' 'features.scheduled_tasks=false'; do
+for setting in 'mcp_servers\.omar\.command' 'mcp_servers\.omar\.args'; do
   if ! grep -q "$setting" "$state_file"; then
     fail "codex was not configured with $setting"
   fi
 done
+# No codex has this flag, and 0.178+ exits on a -c key it does not know.
+if grep -q 'features\.scheduled_tasks' "$state_file"; then
+  fail "codex was passed features.scheduled_tasks"
+fi
 
 if grep -q "^attempt 2$" "$state_file"; then
   fail "unexpected retry attempt"

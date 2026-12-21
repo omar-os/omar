@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { QuoteItem } from "./lib/composer";
 
 /** Text the operator highlighted in a message, and the range it spans. */
@@ -44,6 +44,7 @@ export function QuoteSelection({ threadRef, onQuote }: {
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState("");
   const popoverRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   // Read by the listeners below without re-subscribing them.
   const commentingRef = useRef(false);
   useEffect(() => {
@@ -104,19 +105,31 @@ export function QuoteSelection({ threadRef, onQuote }: {
 
   useEffect(() => () => mark(null), []);
 
+  // Grows with the comment, wrapping long lines, up to the stylesheet's
+  // max-height; then it scrolls.
+  useLayoutEffect(() => {
+    const box = inputRef.current;
+    if (!box) return;
+    box.style.height = "";
+    if (box.scrollHeight > box.clientHeight) box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
+  }, [comment, commenting]);
+
   if (!highlight) return null;
   if (commenting) {
     return (
       <div ref={popoverRef} className="quote-comment" style={{ top: highlight.top, left: highlight.left }}>
-        <input
+        <textarea
+          ref={inputRef}
           autoFocus
+          rows={1}
           value={comment}
           onChange={(event) => setComment(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.preventDefault();
               close();
-            } else if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+              // Enter adds it, as Enter sends from the composer; Shift+Enter is a newline.
               event.preventDefault();
               onQuote({ quote: highlight.text, comment: comment.trim() });
               close();
@@ -124,7 +137,7 @@ export function QuoteSelection({ threadRef, onQuote }: {
           }}
           placeholder="Comment on this…"
           aria-label="Comment on the quote"
-          title="Enter to add to your message, Escape to cancel"
+          title="Enter to add to your message, Shift+Enter for a new line, Escape to cancel"
         />
       </div>
     );

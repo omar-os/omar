@@ -180,10 +180,15 @@ fn drain_with(
     context: &Arc<Context_>,
     deliver: impl FnOnce(&Arc<Context_>, &str, &[String]) -> Result<()>,
 ) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    // Relaunches and delivers, and a send still delivering is not yet `busy`:
+    // queued behind earlier sends, without holding up the next publish.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
     if context.shutdown.load(Ordering::SeqCst) {
         return;
     }
@@ -228,8 +233,9 @@ fn drain_with(
             String::new()
         };
         context.chat.lock().expect("chat poisoned").busy = true;
-        let started = context.publish(ChatRole::Assistant, followup.opening.clone(), true, None)?;
+        context.publish(ChatRole::Assistant, followup.opening.clone(), true, None)?;
         eprintln!("OMAR: {}", followup.opening);
+        let watch = SignInWatch::start(context);
         deliver(context, &format!("{history}{}", followup.prompt), &[])?;
         context.chat.lock().expect("chat poisoned").needs_context = false;
         let marker = followup_marker(context, &followup.run_id);
@@ -238,7 +244,9 @@ fn drain_with(
         {
             eprintln!("Could not save follow-up delivery: {error}");
         }
-        watch_delivery(context.clone(), followup.run_id.clone(), started.sequence);
+        if let Some(watch) = watch {
+            watch.spawn(context.clone());
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -251,68 +259,6 @@ fn drain_with(
             "I couldn't start automatic investigation: {error:#}. Resume the assistant with a message in this chat; the failed run and its logs are saved."
         ), false, None);
     }
-}
-
-/// A successful transport delivery is not proof the provider accepted a turn.
-/// Match only an explicit, latest Claude status, never mere terminal inactivity.
-fn terminal_blocker(screen: &str) -> Option<&'static str> {
-    let latest = screen
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix("⏺ "))?;
-    if latest.starts_with("Login expired") && latest.contains("/login") {
-        Some("Automatic investigation is blocked because the Claude login has expired. Open Inspect terminal and run /login, then send a message here to continue. You can also choose another connected assistant from the backend menu.")
-    } else {
-        None
-    }
-}
-
-fn followup_still_active(context: &Context_, run_id: &str, sequence: u64) -> bool {
-    let chat = context.chat.lock().expect("chat poisoned");
-    let history = context.history.lock().expect("history poisoned");
-    chat.busy
-        && chat.latest_run.as_deref() == Some(run_id)
-        && !history
-            .conversation(&context.conversation_id)
-            .messages
-            .iter()
-            .any(|message| {
-                message.sequence > sequence
-                    && !message.runtime
-                    && (message.role == ChatRole::Operator
-                        || (message.role == ChatRole::Assistant && !message.progress))
-            })
-}
-
-fn watch_delivery(context: Arc<Context_>, run_id: String, sequence: u64) {
-    thread::spawn(move || {
-        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
-        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
-        for _ in 0..60 {
-            thread::sleep(Duration::from_secs(2));
-            if context.shutdown.load(Ordering::SeqCst)
-                || !followup_still_active(&context, &run_id, sequence)
-            {
-                return;
-            }
-            let Ok(screen) = client.capture_pane_plain(&session, 35) else {
-                continue;
-            };
-            let Some(reason) = terminal_blocker(&screen) else {
-                continue;
-            };
-            let _operation = context
-                .chat_operation
-                .lock()
-                .expect("chat operation poisoned");
-            if followup_still_active(&context, &run_id, sequence) {
-                eprintln!("OMAR: {reason}");
-                let _ = context.publish(ChatRole::Assistant, reason.into(), false, None);
-            }
-            return;
-        }
-    });
 }
 
 pub(super) fn manual_steps(context: &Arc<Context_>, run_id: &str, pending: &[Value]) {
@@ -405,17 +351,6 @@ mod tests {
         assert!(
             failure_guidance("'prepare.chatgpt' did not answer within 3600s").contains("manual")
         );
-    }
-
-    #[test]
-    fn expired_login_is_actionable_but_old_or_quoted_errors_are_not() {
-        let blocked = "⏺ Login expired · Please run /login\n❯";
-        assert!(terminal_blocker(blocked)
-            .unwrap()
-            .contains("Inspect terminal"));
-        assert!(terminal_blocker("The log says Login expired · Please run /login").is_none());
-        assert!(terminal_blocker(&format!("{blocked}\n⏺ I'm investigating now")).is_none());
-        assert!(terminal_blocker("Working for 60s without output").is_none());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1154,6 +1155,10 @@ pub struct Init {
     pub retry: Duration,
     /// Set when the run resumed, so agents are told their conversation is new.
     pub resumed_from: Option<crate::checkpoint::Manifest>,
+    /// The vault values this instance's agents' `env` grants name, by entry
+    /// name, read by the host. Sent over the worker's stdin, never argv.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
 }
 
 fn default_retry() -> Duration {

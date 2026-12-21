@@ -63,6 +63,8 @@ sandbox?: string, };
 
 export type Lifetime = { unit: LifetimeUnit, count: number, };
 
+export type EnvVar = { name: string, vault?: string | null, value?: string | null, };
+
 export type DiagramAgent = { id: string, name: string, backend: string,
 /**
  * The container it is drawn inside.
@@ -77,6 +79,12 @@ lifetime: Lifetime | null,
  * The model it was told to run, when the program named one.
  */
 model: string | null,
+/**
+ * What its team's `env` lines grant it, by name: a literal's value, or
+ * the vault entry's name, never a vault value. Its own backend's
+ * sign-in it gets without a line, and no other backend's.
+ */
+env: Array<EnvVar>,
 /**
  * A `per` agent's conversation windows, oldest first, each as of its
  * latest change: `invocations` (each with its `reaction`), `attempt_id`,
@@ -199,6 +207,8 @@ lemmas?: string,
  */
 properties?: Array<PropertyVerdict>, };
 
+export type ChatFile = { id: string, name: string, size: number, };
+
 export type ChatMessage = { sequence: number, role: ChatRole, text: string,
 /**
  * Commentary while working, rather than something awaiting an answer.
@@ -208,12 +218,32 @@ progress: boolean,
  * Runtime guidance does not finish or interrupt an assistant turn.
  * An optional field keeps saved chats readable by older runtimes.
  */
-runtime?: boolean, design: ProposedDesign | null,
+runtime?: boolean,
+/**
+ * A runtime notice that ends the assistant's turn: it cannot answer,
+ * or the operator stopped waiting. Optional, like `runtime`.
+ */
+ends_turn?: boolean,
+/**
+ * The operator interrupted the turn (Esc). Shown as a red status line.
+ * Optional, like `runtime`.
+ */
+interrupted?: boolean,
+/**
+ * The assistant asked the operator something and waits on the answer.
+ * Optional, like `runtime`, so older saved chats still load.
+ */
+question?: boolean, design: ProposedDesign | null,
 /**
  * Diagram components the operator had selected when they sent this.
  * "this one" is unresolvable in text; a selection says which.
  */
-selection: Array<string>, };
+selection: Array<string>,
+/**
+ * Files the assistant attached to this reply, for the operator to download.
+ * Optional, like `runtime`, so older saved chats still load.
+ */
+files?: Array<ChatFile>, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**
@@ -221,11 +251,20 @@ export type WorkflowDraft = { design: ProposedDesign, filename: string,
  */
 proposal_sequence: number, };
 
-export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null, };
+export type WorkflowState = { revision: number, name: string | null, draft: WorkflowDraft | null,
+/**
+ * Sequence of the last proposal the operator discarded; 0 when none. The
+ * transcript keeps the message, so a reload must not show it again.
+ */
+discarded_proposal: number, };
 
 export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
 
-export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean, run: RunRecord | null, };
+export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
+/**
+ * The assistant's last word was a question the operator has not answered.
+ */
+awaiting_input: boolean, run: RunRecord | null, };
 
 export type MutationRecord = { status: MutationStatus,
 /**

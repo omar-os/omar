@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub's merge queue; CI Success is the required check.
+  merge_group:
+    types: [checks_requested]
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,11 +23,14 @@ jobs:
           fetch-depth: 0
       - name: Test the rules check
         run: python3 tests/ci/repo_rules.py
-      - name: Test the nightly failure report
-        run: python3 tests/ci/report_nightly_failure.py
+      - name: Test the nightly report
+        run: python3 tests/ci/report_nightly.py
+      # Nightly/live tests start backends only through omar, as production does.
+      - name: Check live tests use production's launch path
+        run: python3 tests/ci/same_mechanism.py
       # CONTRIBUTING.md rules 1 and 2: no added docs, no binary files.
       - name: Check this change
-        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
+        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}"
 
   msrv:
     name: Minimum Rust 1.89
@@ -158,6 +164,7 @@ jobs:
           python3 tests/ci/protocol_runner.py
           python3 tests/ci/mission_control_lifecycle.py
           python3 tests/ci/backend_status.py
+          python3 tests/ci/claude_live_trust_dialog.py
 
       - name: Run tests that shell out to cargo
         run: cargo test --bin omar -- --ignored --test-threads=1
@@ -324,16 +331,28 @@ jobs:
         with:
           node-version: 22
       # Real pinned Pi, with a local deterministic provider: no credentials.
-      - name: Verify real Pi runs a per-task agent in a new conversation each time
+      - name: Verify real Pi runs workflow agents under the protocol runner, a per-task agent in a new conversation each time
         run: |
           cargo build --bin omar
           python3 tests/ci/pi_invocation_scope.py
       # Real pinned Codex, with a local deterministic provider: no credentials.
-      - name: Verify real Codex runs a per-task agent in a new thread each time
+      - name: Verify real Codex runs workflow agents headless, a new thread per task
         run: |
           npm install -g @openai/codex@0.154.0
           cargo build --bin omar
           python3 tests/ci/codex_invocation_scope.py
+      # Real pinned Claude Code, with a local deterministic model: no credentials.
+      - name: Verify real Claude runs workflow agents under the protocol runner
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.353
+          cargo build --bin omar
+          python3 tests/ci/claude_invocation_scope.py
+      # Real pinned OpenCode, with a local deterministic model: no credentials.
+      - name: Verify real OpenCode runs workflow agents under the protocol runner
+        run: |
+          npm install -g opencode-ai@1.19.5
+          cargo build --bin omar
+          python3 tests/ci/opencode_invocation_scope.py
       - name: Verify safety properties are proved through serve
         run: |
           cargo build --bin omar
@@ -375,6 +394,32 @@ jobs:
             lake exe omarc "$source" "${source%.omar}.json"
           done
 
+      - name: Compile the OMAR agent prompt's example programs
+        working-directory: lang
+        run: |
+          mkdir -p /tmp/omar-ea-examples
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          # A fenced block with a `main` line is a whole program; the rest
+          # (a lone timer, a task with annotations) are fragments.
+          text = pathlib.Path("../prompts/executive-assistant.md").read_text(encoding="utf-8")
+          programs = [
+              block
+              for block in re.findall(r"```\n(.*?)```", text, re.S)
+              if re.search(r"^main\b", block, re.M)
+          ]
+          assert len(programs) >= 3, "the OMAR agent prompt lost its example programs"
+          out = pathlib.Path("/tmp/omar-ea-examples")
+          for index, program in enumerate(programs):
+              (out / f"ea{index}.omar").write_text(program, encoding="utf-8")
+          PY
+          for source in /tmp/omar-ea-examples/*.omar; do
+            echo "--- $source"
+            lake exe omarc "$source" "${source%.omar}.json"
+          done
+
       - name: Verify top-level OMAR source execution
         env:
           OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
@@ -403,6 +448,18 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/ci/completion_check_stub.omar --input run.request=go \
+            --replace --fg)
+          echo "$output"
+          grep -Fq 'Output run.result = "stub"' <<<"$output"
+
+      # A task and a code reaction write contained inputs directly; the stub
+      # answers, so no model call.
+      - name: Verify effects write a contained instance's input
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/ci/contained_input_stub.omar --input run.request=go \
             --replace --fg)
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
@@ -930,7 +987,9 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       script: head
+      os: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel"]'
 
+  # macOS arm64 legs of install-script and build live in macos.yml.
   build:
     name: Build
     runs-on: ${{ matrix.os }}
@@ -938,45 +997,6 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Build release
-        run: cargo build --release
-
-      - name: Upload binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: omar-${{ matrix.os }}
-          path: |
-            target/release/omar
-
-  # Optional: hosted macOS arm64 runners are sometimes never acquired and
-  # GitHub cancels the job. Not in ci-success, so it doesn't block merges;
-  # continue-on-error keeps a failure from turning the whole run red.
-  # Keep steps in sync with build.
-  build-macos:
-    name: Build
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    continue-on-error: true
-    strategy:
-      matrix:
-        os: [macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -1014,7 +1034,8 @@ jobs:
     steps:
       - name: Check all jobs passed
         run: |
-          if [[ "${{ needs.msrv.result }}" != "success" ]] || \
+          if [[ "${{ needs.repo-rules.result }}" != "success" ]] || \
+             [[ "${{ needs.msrv.result }}" != "success" ]] || \
              [[ "${{ needs.pi-bridge.result }}" != "success" ]] || \
              [[ "${{ needs.check.result }}" != "success" ]] || \
              [[ "${{ needs.fmt.result }}" != "success" ]] || \

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
+import { APP_URL, FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
 
 type FakeServe = { url: string; viewUrl: string; viewKeystrokes: number; close(): Promise<void> };
@@ -84,7 +84,7 @@ test("a view port watches conversations and runs without offering a write", asyn
 
   // Every request went to the view port, read only, and the run's loopback
   // diagram server was never asked directly.
-  const daemon = requests.filter((request) => request.url.startsWith("http") && !request.url.startsWith("http://127.0.0.1:3100"));
+  const daemon = requests.filter((request) => request.url.startsWith("http") && !request.url.startsWith(APP_URL));
   expect(daemon.length).toBeGreaterThan(0);
   for (const request of daemon) {
     expect(request.url.startsWith(FAKE_SERVE_URL), request.url).toBe(true);
