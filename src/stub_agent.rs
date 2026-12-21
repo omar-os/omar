@@ -81,12 +81,9 @@ pub fn run(context_file: &Path) -> Result<()> {
                         fields.insert(key.trim().to_string(), value.trim().to_string());
                     }
                 }
+                // A stalled agent shows nothing: output in its pane would
+                // read as work in progress, and it would not be retried.
                 if stalls(&message, &fields) {
-                    println!(
-                        "stub agent ignored {}",
-                        fields.get("task_id").map_or("?", String::as_str)
-                    );
-                    std::io::stdout().flush().ok();
                     break;
                 }
                 if let Err(error) = answer(&topology, &fields) {
