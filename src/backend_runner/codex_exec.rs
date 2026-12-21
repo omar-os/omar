@@ -2,7 +2,7 @@
 //! `codex exec --json` process per turn, resuming the thread the first opened.
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::{spawn, Config, Driver, Sessions};
@@ -25,7 +25,7 @@ impl Driver for CodexExec<'_> {
         prompt: &str,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        _io: &mut super::TurnIo,
+        io: &mut super::TurnIo,
     ) -> Result<()> {
         let resume = sessions
             .current()
@@ -42,6 +42,7 @@ impl Driver for CodexExec<'_> {
         let mut completed = false;
         while let Some(line) = output.next_line().await? {
             let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
+            io.emit_all(map(&event));
             if let Some(turn) = trace.as_deref_mut() {
                 turn.codex_event(&event);
             }
@@ -70,5 +71,207 @@ impl Driver for CodexExec<'_> {
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         std::future::pending().await
+    }
+}
+
+/// `codex exec --json` events deliberately not mapped.
+#[cfg(test)]
+const IGNORED: &[(&str, &str)] = &[
+    ("thread.started", "the runner records the thread"),
+    ("turn.started", "the runner reports the turn busy"),
+    (
+        "item.started/agent_message",
+        "exec sends no deltas: the completed item carries the text",
+    ),
+    (
+        "item.started/reasoning",
+        "the completed item carries the text",
+    ),
+    ("item.updated/todo_list", "the completed list is reported"),
+];
+
+/// One `codex exec --json` event as OMAR [`Event`]s. Exec streams no deltas
+/// and reports a file change by path and kind only (no content), so a
+/// change's diff is its headers.
+///
+/// [`Event`]: crate::agent_events::Event
+fn map(event: &Value) -> Vec<crate::agent_events::Event> {
+    use crate::agent_events::Event;
+    let item = &event["item"];
+    let id = item["id"].as_str().unwrap_or_default();
+    let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+    match (
+        event["type"].as_str().unwrap_or_default(),
+        item["type"].as_str(),
+    ) {
+        ("item.completed", Some("agent_message")) => vec![Event::Message {
+            id: id.into(),
+            text: text("text"),
+            delta: false,
+        }],
+        ("item.completed", Some("reasoning")) => vec![Event::Thinking {
+            id: id.into(),
+            text: text("text"),
+            delta: false,
+        }],
+        ("item.started", Some("command_execution")) => vec![Event::ToolCall {
+            id: id.into(),
+            name: "commandExecution".into(),
+            input: json!({"command": item["command"]}),
+        }],
+        ("item.completed", Some("command_execution")) => {
+            let exit = item["exit_code"].as_i64();
+            vec![Event::tool_result(
+                id,
+                &text("aggregated_output"),
+                exit,
+                item["status"] != "completed" || exit.is_some_and(|code| code != 0),
+            )]
+        }
+        ("item.started", Some("file_change")) => vec![Event::ToolCall {
+            id: id.into(),
+            name: "fileChange".into(),
+            input: json!({"changes": item["changes"]}),
+        }],
+        ("item.completed", Some("file_change")) => {
+            let failed = item["status"] != "completed";
+            let mut events = vec![Event::tool_result(id, &text("status"), None, failed)];
+            if !failed {
+                for change in item["changes"].as_array().into_iter().flatten() {
+                    let path = change["path"].as_str().unwrap_or_default();
+                    let diff = match change["kind"].as_str() {
+                        Some("add") => format!("--- /dev/null\n+++ b/{path}\n"),
+                        Some("delete") => format!("--- a/{path}\n+++ /dev/null\n"),
+                        _ => format!("--- a/{path}\n+++ b/{path}\n"),
+                    };
+                    events.push(Event::file_change(Some(id), path, &diff));
+                }
+            }
+            events
+        }
+        ("item.started", Some("mcp_tool_call")) => vec![Event::ToolCall {
+            id: id.into(),
+            name: format!(
+                "mcp__{}__{}",
+                item["server"].as_str().unwrap_or_default(),
+                item["tool"].as_str().unwrap_or_default()
+            ),
+            input: item["arguments"].clone(),
+        }],
+        ("item.completed", Some("mcp_tool_call")) => {
+            let output = match item["error"]["message"].as_str() {
+                Some(error) => error.to_owned(),
+                None => item["result"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            vec![Event::tool_result(
+                id,
+                &output,
+                None,
+                item["status"] != "completed",
+            )]
+        }
+        ("item.started", Some("web_search")) => vec![Event::ToolCall {
+            id: id.into(),
+            name: "webSearch".into(),
+            input: json!({"query": item["query"]}),
+        }],
+        ("item.completed", Some("web_search")) => {
+            vec![Event::tool_result(id, &text("query"), None, false)]
+        }
+        ("item.started" | "item.completed", Some("todo_list")) => {
+            let plan: Vec<String> = item["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let mark = if t["completed"] == true { "[x]" } else { "[ ]" };
+                    format!("{mark} {}", t["text"].as_str().unwrap_or_default())
+                })
+                .collect();
+            vec![Event::status("busy", Some(plan.join("\n")))]
+        }
+        ("item.completed", Some("error")) => vec![Event::Error {
+            message: text("message"),
+        }],
+        ("turn.completed", _) => {
+            let usage = &event["usage"];
+            vec![Event::Usage {
+                model: None,
+                input_tokens: usage["input_tokens"].as_u64(),
+                output_tokens: usage["output_tokens"].as_u64(),
+                cost_usd: None,
+            }]
+        }
+        ("turn.failed", _) => vec![Event::Error {
+            message: event["error"]["message"]
+                .as_str()
+                .map_or_else(|| event["error"].to_string(), str::to_owned),
+        }],
+        ("error", _) => vec![Event::Error {
+            message: event["message"].as_str().unwrap_or_default().to_owned(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_events::Event;
+
+    fn kind(event: &Value) -> String {
+        match event["item"]["type"].as_str() {
+            Some(item) => format!("{}/{item}", event["type"].as_str().unwrap_or("?")),
+            None => event["type"].as_str().unwrap_or("?").to_owned(),
+        }
+    }
+
+    /// Recorded from `codex exec --json` (codex-cli 0.163.0): a message, a
+    /// command, a file added with apply_patch, the answer and usage.
+    #[test]
+    fn a_recorded_exec_turn_loses_nothing() {
+        let (unmapped, events) = super::super::unmapped(
+            include_str!("../../tests/fixtures/protocol/codex/exec_full_detail.jsonl"),
+            kind,
+            IGNORED,
+            map,
+        );
+        assert!(unmapped.is_empty(), "unmapped: {unmapped:?}");
+        assert!(events.iter().any(|e| matches!(e,
+            Event::ToolCall { name, input, .. } if name == "commandExecution" && input["command"].as_str().is_some_and(|c| c.contains("echo hi")))));
+        assert!(events.iter().any(|e| matches!(e,
+            Event::ToolResult { output, exit_code: Some(0), error: false, .. } if output == "hi\n")));
+        assert!(events.iter().any(|e| matches!(e,
+            Event::FileChange { path, diff, .. } if path.ends_with("note.txt") && diff.starts_with("--- /dev/null"))));
+        assert!(events.iter().any(|e| matches!(e,
+            Event::Message { text, delta: false, .. } if text == "done")));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Usage {
+                input_tokens: Some(47705),
+                output_tokens: Some(83),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_failed_mcp_call_and_turn_are_errors() {
+        let call = json!({"type":"item.completed","item":{"id":"i","type":"mcp_tool_call","server":"s","tool":"t",
+            "arguments":{},"error":{"message":"boom"},"status":"failed"}});
+        assert_eq!(map(&call), [Event::tool_result("i", "boom", None, true)]);
+        let failed = json!({"type":"turn.failed","error":{"message":"quota"}});
+        assert_eq!(
+            map(&failed),
+            [Event::Error {
+                message: "quota".into()
+            }]
+        );
     }
 }
