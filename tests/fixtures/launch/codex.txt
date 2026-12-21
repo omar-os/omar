@@ -1,2 +1,2 @@
 export OMAR_AGENT_SOCKET='/tmp/omar-protocol-<HEX32>/agent.sock'; '<EXE>' backend-runner --backend codex --config-file '<DIR>/mcp/ea-0/protocol-<HEX32>.json'
-# runner: 'codex' app-server -c 'approval_policy="never"' -c 'sandbox_mode="danger-full-access"' -c 'mcp_servers.omar.command="<EXE>"' -c 'mcp_servers.omar.args=["mcp-server","--context-file","<DIR>/mcp/ea-0/context.json"]' -c mcp_servers.omar.tool_timeout_sec=86400
+# runner: 'codex' app-server -c 'approval_policy="never"' -c 'sandbox_mode="danger-full-access"' -c 'mcp_servers.omar.command="<EXE>"' -c 'mcp_servers.omar.args=["mcp-server","--context-file","<DIR>/mcp/ea-0/context.json"]' -c mcp_servers.omar.tool_timeout_sec=86400 -c 'mcp_servers.omar.default_tools_approval_mode="approve"'
