@@ -382,6 +382,13 @@ def contextTeam (decl : String) : String :=
      task a(go) -> out \"Do $(go)\" }
    main { t = T() }"
 
+/-- `Outer` contains `ci = Inner()`; `decl` goes in `Outer`'s body. -/
+def containedTeam (decl : String) : String :=
+  "team Inner[worker : Codex] { input brief : string output done : string
+     task worker(brief) -> done \"Do $(brief)\" }
+   team Outer[lead : Codex] { input start : string ci = Inner() " ++ decl ++ " }
+   main { o = Outer() }"
+
 def rejectionCases : Array (String × String × String) := #[
   -- Only zero may be unitless; every other delay says what it means.
   ("connection delay without a unit",
@@ -533,7 +540,23 @@ def rejectionCases : Array (String × String × String) := #[
        task a(go) -> out \"Do $(go)\" }
      main { t = T() }", "context 'constraints' lists 'panel', a Web agent; Mission Control can't keep a context yet"),
   ("an unterminated block string",
-    contextTeam "context ops(a) \"\"\"never closed", "unterminated")
+    contextTeam "context ops(a) \"\"\"never closed", "unterminated"),
+  -- An action relaying to a port is a hop with nothing in it: the reaction
+  -- that sets the action writes the port itself.
+  ("an action relayed to a contained input",
+    containedTeam "action relay : string relay -> ci.brief task lead(start) -> relay \"go\"",
+    "relays action 'o.relay' to input 'o.ci.brief'; write the port directly in the effects \
+      of the task or reaction that sets the action (`-> ci.brief`)"),
+  ("an action relayed to an output",
+    wireTeam "action mid : int mid -> dst", "relays action 'w.mid' to output 'w.dst'"),
+  -- Only a contained instance's input: its outputs are its own to write.
+  ("an effect on a contained output",
+    containedTeam "task lead(start) -> ci.done \"go\"", "unknown output/action production 'o.ci.done'"),
+  ("an effect on a nested instance's input",
+    "team Leaf { input brief : string }
+     team Mid { input brief : string leaf = Leaf() }
+     team Top[a : Codex] { input go : string mid = Mid() task a(go) -> mid.leaf.brief \"go\" }
+     main { t = Top() }", "unknown output/action production 't.mid.leaf'")
 ]
 
 /-- A task reads its team's state as `$(notes)`, which the runtime looks up
@@ -688,6 +711,30 @@ def testCodeTerminator : IO Unit :=
           IO.println "code terminator test passed"
       | none => throw (IO.userError "code terminator: the reaction has no body")
   | .error message => throw (IO.userError s!"code terminator: {message}")
+
+/-- A task or a reaction writes a contained instance's input directly, as a
+    Lingua Franca reaction writes `inner.in`, and the value lands there at the
+    same tag. -/
+def testContainedInput : IO Unit := do
+  let source := containedTeam "second = Inner() output ok : bool output note : string
+    task lead(start) -> ci.brief \"Brief $(start)\"
+    reaction(ci.done) -> second.brief, (ok = true | note)? {= brief = done; =}"
+  let program ← match lex source >>= parse "Contained" with
+    | .ok program => pure program
+    | .error message => throw (IO.userError s!"contained input: {message}")
+  let effects := program.reactions.filter (·.instance_ == "o") |>.map (·.effects)
+  assertEqual "effects name the contained inputs" (reprStr effects)
+    (reprStr #[#["o.ci.brief"], #["o.second.brief", "o.ok", "o.note"]])
+  let contracts := program.reactions.filter (·.instance_ == "o") |>.map (·.contract)
+  assertEqual "contracts are qualified" (reprStr contracts)
+    (reprStr #["o.ci.brief", "o.second.brief , ( o.ok = true | o.note ) ?"])
+  -- What a proof sees: the parent's reaction is the input's writer, and the
+  -- value lands at the tag it was written.
+  let model := Omar.Model.ofProgram program
+  assertEqual "writers of a contained input" (model.writers "o.ci.brief") ["o.reaction.0"]
+  assertEqual "a contained input lands at once" (reprStr (model.land "o.ci.brief" ⟨5, 1⟩))
+    (reprStr (⟨5, 1⟩ : Omar.Reactor.Tag))
+  IO.println "contained input test passed"
 
 def testRejection (label : String) (source : String) (expected : String) : IO Unit :=
   match lex source >>= parse "check" with
@@ -1488,6 +1535,7 @@ def main : IO UInt32 := do
     testCheck
     testRustTag
     testDelayUnits
+    testContainedInput
     testStateLiterals
     testPromptReads
     testContexts

@@ -761,6 +761,9 @@ private partial def takeContract (acc : List Token) : List Token -> Except Strin
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s) {= ... =}`"
+  -- `inner.brief`, a contained instance's input, is one effect name.
+  | Token.word head :: Token.sym "." :: Token.word member :: rest =>
+      takeContract (Token.word s!"{head}.{member}" :: acc) rest
   | token :: rest => takeContract (token :: acc) rest
 
 /-- `within(30s) {= ... =}` after a task's prompt or a reaction's body. The
@@ -1368,8 +1371,14 @@ private def validate (program : Program) : Except String Program := do
     for effect in reaction.effects do
       if containsName timerNames effect then
         throw s!"timer '{effect}' cannot be written to; a timer is a trigger"
+      -- Its own outputs and actions, or the input of an instance its team
+      -- contains directly, as a Lingua Franca reaction writes `inner.in`.
+      let contained (inst : String) := program.instances.any fun decl =>
+        decl.name == inst && decl.parent == reaction.instance_
       let valid := program.ports.any fun port =>
-        port.name == effect && port.kind != .input
+        port.name == effect &&
+          if port.kind == .input then contained port.instance_
+          else port.instance_ == reaction.instance_
       if !valid then throw s!"unknown output/action production '{effect}'"
   for connection in program.connections do
     let source ← match program.ports.find? (·.name == connection.source) with
@@ -1380,6 +1389,16 @@ private def validate (program : Program) : Except String Program := do
       | none => throw s!"connection names unknown target port '{connection.target}'"
     if source.type != target.type then
       throw s!"connection type mismatch from '{connection.source}' to '{connection.target}'"
+    -- An action relaying to a port is a hop with nothing in it: the reaction
+    -- that sets the action can write the port itself.
+    if source.kind == .action && target.kind != .action then
+      let local_ := if connection.target.startsWith s!"{source.instance_}." then
+          (connection.target.drop (source.instance_.length + 1)).toString
+        else connection.target
+      throw s!"connection '{connection.source} -> {connection.target}' relays action \
+        '{connection.source}' to {kindName target.kind} '{connection.target}'; \
+        write the port directly in the effects of the task or reaction that sets the action \
+        (`-> {local_}`) and drop the connection"
     -- A port holds one value per tag. Two connections into it would leave
     -- only the last value carried, and drop the other without a word.
     let sources := program.connections.filter (·.target == connection.target) |>.map (·.source)
@@ -1401,10 +1420,15 @@ private def substitute (bindings : Array (String × String)) (text : String) : S
 /-- The runtime matches contract names against the effects a reaction writes,
     and those are qualified, so the contract has to be too. Only declared port
     names are rewritten; `( | ) , ? =` and constants are left alone. -/
-private def qualifyContract (inst : String) (ports : Array Port) (contract : String) : String :=
+private def qualifyContract
+    (inst : String) (ports : Array Port) (instances : Array Instance) (contract : String) : String :=
   let portNames := ports.map (·.name)
+  -- `inner.brief` names a contained instance's port.
+  let contained piece := match piece.splitOn "." with
+    | [head, _] => instances.any (·.name == head)
+    | _ => false
   String.intercalate " " ((contract.splitOn " ").map fun piece =>
-    if portNames.any (· == piece) then qualify inst piece else piece)
+    if portNames.any (· == piece) || contained piece then qualify inst piece else piece)
 
 /-- Likewise for `$(port)` and `$(state)` in a prompt: the runtime looks the
     name up among the trigger values and the instance's state, which are
@@ -1508,7 +1532,7 @@ private partial def elaborateInstance
         triggers := reaction.triggers.map (qualify path)
         effects := reaction.effects.map (qualify path)
         instance_ := path
-        contract := qualifyContract path decl.ports reaction.contract
+        contract := qualifyContract path decl.ports decl.instances reaction.contract
         prompt := substitute bindings prompt
         -- A body names both ports and parameters by their local names, and
         -- the generated Rust binds each. Only a prompt is text to substitute
