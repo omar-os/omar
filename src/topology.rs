@@ -5050,7 +5050,7 @@ fn launch(
             let failures = if existing.sandboxes.is_empty() {
                 let old_client = existing.session_client()?;
                 for session in existing.sessions.values() {
-                    if old_client.has_session_for_cleanup(session)? {
+                    if old_client.has_session(session)? {
                         old_client.ensure_session_not_attached(session)?;
                     }
                 }
