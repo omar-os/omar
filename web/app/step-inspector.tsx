@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { locateStep, replacePrompt, replaceStep, type StepSource } from "./lib/step-source";
+import { insertStep, locateStep, replacePrompt, replaceStep, type StepSource } from "./lib/step-source";
 import type { DiagramSnapshot } from "./lib/protocol";
 import { environmentLines, formatDuration, lifetimeLabel } from "./lib/protocol";
 import { componentName } from "./diagram/diagram-canvas";
@@ -9,12 +9,13 @@ import { taskCopy } from "./lib/task-copy";
 import { WorkflowIcon } from "./workflow-icon";
 
 /** Details come from the compiled topology, never from prototype sample data. */
-export function StepInspector({ component, snapshot, source, editable, readOnly = false, onApply, onClose, onEdit, onAsk }: {
+export function StepInspector({ component, snapshot, source, editable, readOnly = false, onApply, onInsert, onClose, onEdit, onAsk }: {
   source: string;
   editable: boolean;
   /** Details only: nothing here may lead to a change. */
   readOnly?: boolean;
   onApply: (source: string) => Promise<void>;
+  onInsert?: (source: string) => Promise<void>;
   component: string;
   snapshot: DiagramSnapshot;
   onClose: () => void;
@@ -26,6 +27,7 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
   const timer = (snapshot.timers ?? []).find((item) => componentName(item.id) === component);
   const agent = snapshot.agents.find((item) => item.id === reaction?.agent);
   const configuration = useMemo(() => reaction ? locateStep(source, snapshot, reaction) : null, [source, snapshot, reaction]);
+  const input = snapshot.ports.find(item => item.id === reaction?.triggers[0]);
   const copy = reaction ? taskCopy(reaction, agent, snapshot) : null;
   const name = copy?.title ?? port?.name ?? timer?.name ?? component;
   const label = (id: string) => snapshot.ports.find((item) => item.id === id)?.name ?? (snapshot.timers ?? []).find((item) => item.id === id)?.name ?? componentName(id);
@@ -38,6 +40,9 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
       <p className="inspector-description">{copy?.description ?? component}</p>
       {reaction ? <>
         {configuration && !readOnly ? <PromptEditor step={configuration} source={source} enabled={editable} onApply={onApply} /> : null}
+        {onInsert && editable && !readOnly && configuration && configuration.triggers.length === 1 &&
+          input?.type === "string" && input.instance === reaction.instance && input.name.split(".").at(-1) === configuration.triggers[0] ?
+          <InsertStep key={source} step={configuration} source={source} onInsert={onInsert} /> : null}
         {readOnly ? null : <button type="button" className="step-edit" onClick={onEdit}>Open source <WorkflowIcon name="arrow" size={14} /></button>}
         {!configuration ? <>
         <div className="inspector-field"><span>Execution backend</span><div className="step-model"><i>{(agent?.backend ?? "?").slice(0, 1)}</i>{agent?.backend ?? "Not specified"}<span className={`step-status ${reaction.status}`}>{reaction.status}</span></div></div>
@@ -63,6 +68,31 @@ export function StepInspector({ component, snapshot, source, editable, readOnly 
       {timer ? <><div className="inspector-field"><span>Starts after</span><strong>{formatDuration(timer.offset)}</strong></div><div className="inspector-field"><span>Repeats</span><strong>{timer.period ? `Every ${formatDuration(timer.period)}` : "Once"}</strong></div></> : null}
     </aside>
   );
+}
+
+function InsertStep({ source, step, onInsert }: {
+  source: string; step: StepSource; onInsert: (source: string) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [output, setOutput] = useState("");
+  const [instructions, setInstructions] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    setBusy(true);
+    try { await onInsert(insertStep(source, step, output.trim(), instructions)); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setBusy(false); }
+  }
+  if (!open) return <button type="button" className="step-edit" onClick={() => setOpen(true)}>Insert step before</button>;
+  return <div className="step-editor" role="group" aria-label="Insert step before">
+    <p className="step-edit-note">{step.owner} will process {step.triggers[0]} first in every instance of {step.team}. This task will receive the new text output.</p>
+    <label className="inspector-field"><span>New output</span><input value={output} disabled={busy} onChange={e => { setOutput(e.target.value); setError(""); }} /></label>
+    <label className="inspector-field"><span>Instructions</span><textarea value={instructions} disabled={busy} onChange={e => setInstructions(e.target.value)} /></label>
+    {error && <p role="alert">{error}</p>}
+    <button type="button" className="step-save" disabled={busy || !output.trim() || !instructions.trim()} onClick={() => void save()}>Insert step</button>
+    <button type="button" className="step-ask" disabled={busy} onClick={() => { setOpen(false); setError(""); setOutput(""); setInstructions(""); }}>Cancel</button>
+  </div>;
 }
 
 function PromptEditor({ source, step, enabled, onApply }: {

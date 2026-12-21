@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { locateStep, replacePrompt, replaceStep } from '../app/lib/step-source.ts';
+import { insertStep, locateStep, replacePrompt, replaceStep } from '../app/lib/step-source.ts';
 import { applyDiagramEvent } from '../app/lib/protocol.ts';
 import { taskCopy, shortTaskText } from '../app/lib/task-copy.ts';
 const snapshot = JSON.parse(readFileSync(new URL('./fixtures/diagram-snapshot.v1.json', import.meta.url)));
@@ -31,6 +31,16 @@ test('step spans distinguish repeated agents, deadlines, comments and escaped qu
  assert.match(changed, /within\(30s\)/);
  assert.equal(locateStep(changed, snapshot, snapshot.reactions[0]).prompt, steps[0].prompt);
  assert.equal(locateStep(changed, snapshot, snapshot.reactions[2]).prompt, steps[2].prompt);
+});
+
+test('inserting before a task rewires only its prompt and keeps its metadata and deadline', () => {
+ const annotated = program.replace('task reviewer', '// @title Inspect\n task reviewer');
+ const step = locateStep(annotated, snapshot, snapshot.reactions[1]);
+ const result = insertStep(annotated, step, 'checked', 'Verify "facts".');
+ assert.ok(result.includes('action checked:string\n task reviewer(plan) -> checked "Verify \\"facts\\".\n$(plan)"'));
+ assert.ok(result.includes('// @title Inspect\n task reviewer(checked) -> critique "Inspect $(checked)." within(30s)'));
+ assert.ok(result.endsWith(annotated.slice(step.promptSpan.end)));
+ assert.throws(() => insertStep(program, step, 'bad name', 'Check'), /Use a name/);
 });
 
 test('qualified reaction names select the correct team definition', () => {

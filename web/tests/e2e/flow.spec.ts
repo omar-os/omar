@@ -3364,6 +3364,34 @@ test("splitter hover collapse and double-click reset keep the composer reachable
   await expect(page.getByLabel("Describe a workflow")).toBeVisible();
 });
 
+test("insert a step before a task and undo without deploying", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  const checked: string[] = [];
+  let runs = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/v1/programs/check")) checked.push(request.postDataJSON().program);
+    if (request.method() === "POST" && request.url().endsWith("/v1/runs")) runs++;
+  });
+  await page.locator(".omar-reaction").nth(1).press("Enter");
+  await page.getByRole("button", { name: "Insert step before" }).click();
+  const editor = page.getByRole("group", { name: "Insert step before" });
+  await editor.getByLabel("New output").fill("bad name");
+  await editor.getByLabel("Instructions").fill("Check facts.");
+  await editor.getByRole("button", { name: "Insert step" }).click();
+  await expect(editor.getByRole("alert")).toContainText("Use a name");
+  await editor.getByLabel("New output").fill("checked");
+  await editor.getByRole("button", { name: "Insert step" }).click();
+  const undo = page.getByRole("button", { name: "Undo insertion" });
+  await expect(undo).toBeVisible();
+  expect(checked.at(-1)).toContain("task reviewer(checked)");
+  await undo.click();
+  await expect(undo).toHaveCount(0);
+  expect(checked.at(-1)).toContain("task reviewer(plan)");
+  expect(checked.at(-1)).not.toContain("action checked");
+  expect(runs).toBe(0);
+});
+
 test("step configuration validates real source edits and never starts a run", async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 900 });
   await useFakeServe(page);
