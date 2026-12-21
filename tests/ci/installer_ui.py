@@ -41,8 +41,10 @@ def run_case(name, *, args=("--dir", "{dir}"), pinned=None, terminal=False, over
         temp = root / "tmp"
         temp.mkdir()
         destination = root / "installed binaries"
-        if not sudo:
-            destination.mkdir()
+        destination.mkdir()
+        if sudo:
+            # Read-only, as /usr/local/bin is to a user; the fixture sudo unlocks it.
+            destination.chmod(0o555)
         archive = root / "release.tar.gz"
         members = ["omar", "omar-slack", "omar-computer"] + (["omarc"] if compiler else [])
         with tarfile.open(archive, "w:gz") as tar:
@@ -126,6 +128,7 @@ if [ "$1" = -v ]; then
   printf 'fixture sudo authentication\\n'
   exit 0
 fi
+chmod u+w "$FIXTURE_LOCKED"
 exec "$@"
 """)
         env = dict(os.environ, PATH=f"{binaries}:{path}", FIXTURE_LOGS=str(logs),
@@ -133,9 +136,12 @@ exec "$@"
                    TMPDIR=str(temp), TERM="xterm-256color",
                    LC_ALL="C.UTF-8", COLUMNS="80", FIXTURE_ARCHIVE=str(archive),
                    FIXTURE_REQUESTS=str(root / "requests"), FIXTURE_PID=str(root / "child.pid"),
-                   FIXTURE_SUDO_LOG=str(root / "sudo.log"))
+                   FIXTURE_SUDO_LOG=str(root / "sudo.log"), FIXTURE_LOCKED=str(destination))
         env.pop("NO_COLOR", None)
         env.pop("CARGO_TARGET_DIR", None)
+        if args == "new dir":
+            destination = destination / "new" / "bin"
+            args = ("--dir", "{dir}")
         args = [arg.replace("{dir}", str(destination)).replace("{archive}", str(archive))
                 for arg in args]
         if dev:
@@ -263,6 +269,8 @@ exec "$@"
                 assert not (root / "decoy").exists(), name
             if sudo:
                 assert (root / "sudo.log").read_text().startswith("-v\n")
+            else:
+                assert not (root / "sudo.log").exists(), (name, "asked for sudo")
         assert not list(temp.iterdir()), (name, "temporary files leaked")
         styled = terminal and env.get("TERM") != "dumb" and "NO_COLOR" not in env
         animated = styled and int(env["COLUMNS"]) >= 60
@@ -288,6 +296,7 @@ if __name__ == "__main__":
     run_case("OMAR_* environment ignored", env_ignored=True)
     run_case("omar upgrade's tarball", pinned="1.2.3",
              args=("--tarball", "{archive}", "--version", "1.2.3", "--dir", "{dir}"))
+    run_case("--dir not created yet, writable parent", args="new dir")
     run_case("--help", help=True, args=("--help",))
     run_case("-h", help=True, args=("--dir", "{dir}", "-h"))
     run_case("unknown flag", args=("--dir", "{dir}", "--prefix", "/opt"),
@@ -307,7 +316,8 @@ if __name__ == "__main__":
     run_case("narrow terminal", terminal=True, overrides={"COLUMNS": "35"})
     run_case("download failure", terminal=True, failure=True)
     run_case("interrupted download", terminal=True, interrupt=True)
-    run_case("foreground sudo", terminal=True, sudo=True)
+    if os.geteuid() != 0:  # root can write anywhere, so never needs sudo
+        run_case("foreground sudo", terminal=True, sudo=True)
     run_case("macOS ARM", overrides={"FIXTURE_OS": "Darwin", "FIXTURE_ARCH": "arm64"})
     run_case("main from source", terminal=True, dev=True)
     run_case("main from source, piped", dev=True)

@@ -274,8 +274,11 @@ fi
 
 # Authentication stays in the foreground with a visible cursor, so sudo can
 # use /dev/tty when the installer itself is being piped into sh.
+# A --dir that doesn't exist yet needs sudo only if its parent isn't writable.
 SUDO=""
-if [ ! -w "$INSTALL_DIR" ]; then
+existing="$INSTALL_DIR"
+while [ ! -d "$existing" ]; do existing="$(dirname "$existing")"; done
+if [ ! -w "$existing" ]; then
   SUDO="sudo"
   printf '\n  Administrator access is needed for %s.\n' "$INSTALL_DIR"
   sudo -v
