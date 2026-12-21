@@ -3607,6 +3607,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .history-drawer:not([open]) { display: none; }
 .history-drawer::backdrop { background: rgba(0, 0, 0, 0.65); }
 .history-content { display: flex; flex-direction: column; height: 100%; padding: 18px 12px 12px; }
+/* Focused on opening, so no field is and no keyboard pops up; not a control. */
+.history-content:focus { outline: none; }
 
 @media (max-width: 900px) {
   .chat-history:not(.history-drawer) { display: none; }
@@ -3635,7 +3637,6 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-.sidebar-icon { width: 21px; height: 21px; }
 .history-rail button:hover,
 .chat-history header .history-fold:hover {
   border-color: var(--purple);

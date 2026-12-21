@@ -112,6 +112,29 @@ test.describe("phone", () => {
     expect(await page.evaluate(() => (window as unknown as { blurOnSend?: boolean }).blurOnSend)).toBe(true);
   });
 
+  test("opening the workflow drawer leaves the search box alone, so no keyboard pops up", async ({ page }) => {
+    await page.goto("/");
+    const toggle = page.getByRole("button", { name: "Open chat history" });
+    const box = (await toggle.boundingBox())!;
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    await toggle.tap();
+    const drawer = page.getByRole("dialog", { name: "Chat history" });
+    await expect(drawer.getByRole("list", { name: "Saved chats" })).toBeVisible();
+    // Focus is in the drawer, as a modal needs, but on no field.
+    await expect.poll(() => page.evaluate(() => document.activeElement?.className)).toBe("history-content");
+    await expect(drawer.getByLabel("Search workflows")).not.toBeFocused();
+    // Searching is a tap away, and Tab still walks the drawer's controls.
+    await expect(drawer.getByRole("button", { name: "New workflow", exact: true })).toBeEnabled();
+    await page.keyboard.press("Tab");
+    await expect(drawer.getByRole("button", { name: "New workflow", exact: true })).toBeFocused();
+    await drawer.getByLabel("Search workflows").tap();
+    await expect(drawer.getByLabel("Search workflows")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+    await expect(toggle).toBeFocused();
+  });
+
   test("two fingers pinch the diagram", async ({ page }) => {
     await propose(page);
     await panes(page).getByRole("button", { name: /^Workflow/ }).click();
@@ -157,4 +180,19 @@ test("desktop keeps its resizable columns and no tab bar", async ({ page }) => {
   await expect(panes(page)).toHaveCount(0);
   await expect(page.locator(".workspace")).toHaveAttribute("style", /grid-template-columns/);
   await expect(page.locator(".diagram-panel")).toBeVisible();
+});
+
+test("showing the desktop workflow list does not focus its search box", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  const history = page.getByRole("complementary", { name: "Chat history" });
+  await expect(history.getByRole("list", { name: "Saved chats" })).toBeVisible();
+  await expect(history.getByLabel("Search workflows")).not.toBeFocused();
+  const divider = page.getByRole("separator", { name: "the workflow list" });
+  await divider.hover();
+  await divider.getByRole("button", { name: "Hide the workflow list" }).click();
+  await expect(history).toHaveCount(0);
+  await page.getByRole("button", { name: "Show the workflow list" }).click();
+  await expect(history.getByRole("list", { name: "Saved chats" })).toBeVisible();
+  await expect(history.getByLabel("Search workflows")).not.toBeFocused();
 });
