@@ -20,6 +20,11 @@ pub(crate) struct Pi {
     next_id: u64,
     /// Why no turn may run: an attempt's Pi opened some other conversation.
     refused: Option<String>,
+    mapper: super::pi_events::Mapper,
+    /// Whether an extension's confirm dialog goes to Mission Control: only
+    /// for agents an operator chats with. A workflow agent's is cancelled,
+    /// as it always was.
+    host_approvals: bool,
 }
 
 /// The runner's whole command: the worker's line, in RPC mode.
@@ -41,10 +46,25 @@ impl Pi {
         if sessions.attempt().is_some() && sessions.current().await.is_some() {
             bail!("an attempt's protocol runner cannot restart");
         }
+        // A restarted runner reopens the conversation it held, when its line
+        // names none (OMAR adds `--session` only to the line it launched).
+        let mut line = launch_line(&config.command);
+        if sessions.attempt().is_none() && !opens_a_session(&config.command) {
+            let saved = sessions.current().await.or(config.initial_session.clone());
+            if let Some(file) = saved.filter(|file| std::path::Path::new(file).is_file()) {
+                eprintln!("[pi] resuming conversation {file}");
+                line = format!(
+                    "{line} --session {}",
+                    crate::manager::shell_single_quote(&file)
+                );
+            }
+        }
         let mut pi = Self {
-            engine: Engine::start(&launch_line(&config.command), config, context)?,
+            engine: Engine::start(&line, config, context)?,
             next_id: 0,
             refused: None,
+            mapper: Default::default(),
+            host_approvals: context.topology.is_none(),
         };
         let state = pi.command(json!({"type":"get_state"})).await?;
         let (conversation, model) = conversation(&state)?;
@@ -104,6 +124,26 @@ impl Pi {
         }
         Ok(())
     }
+}
+
+/// Whether a Pi line already opens a conversation of its own.
+fn opens_a_session(command: &str) -> bool {
+    shlex::split(command)
+        .unwrap_or_default()
+        .iter()
+        .any(|word| {
+            matches!(
+                word.as_str(),
+                "--session"
+                    | "--resume"
+                    | "-r"
+                    | "--continue"
+                    | "-c"
+                    | "--no-session"
+                    | "--session-id"
+            ) || word.starts_with("--session=")
+                || word.starts_with("--session-id=")
+        })
 }
 
 /// The conversation `get_state` reports: its file, which `--session` reopens,
@@ -254,13 +294,20 @@ impl Driver for Pi {
     fn instructions_at_launch(&self) -> bool {
         true
     }
+    /// `steer` reaches the running turn after its current tool calls, before
+    /// the model's next call (verified on pi 1.4.0; a `prompt` while busy is
+    /// refused).
+    fn steers(&self) -> bool {
+        true
+    }
     async fn turn(
         &mut self,
         prompt: &str,
-        _sessions: &Sessions<'_>,
+        sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        _io: &mut super::TurnIo,
+        io: &mut super::TurnIo,
     ) -> Result<()> {
+        use crate::agent_events::Event;
         if let Some(refused) = &self.refused {
             bail!("{refused}");
         }
@@ -272,8 +319,63 @@ impl Driver for Pi {
         let mut error = None;
         let (mut input, mut cached, mut output, mut cost, mut model) = (0, 0, 0, 0.0, None);
         let mut calls = Calls::default();
+        let mut interrupted = false;
+        // Steers sent and not yet acknowledged: command id → text.
+        let mut steering: std::collections::HashMap<String, String> = Default::default();
+        // Confirm dialogs waiting for the operator.
+        let mut asked: std::collections::HashSet<String> = Default::default();
         loop {
-            let event = self.engine.next().await.context("Pi exited mid-turn")?;
+            let event = tokio::select! {
+                event = self.engine.next() => event.context("Pi exited mid-turn")?,
+                control = io.control() => {
+                    match control {
+                        super::Control::Steer { id, text } => {
+                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
+                            let sent = self.send(&mut json!({"type":"steer","message":text})).await?;
+                            steering.insert(sent, text);
+                        }
+                        super::Control::Interrupt => {
+                            interrupted = true;
+                            for id in asked.drain() {
+                                self.engine.write(json!({"type":"extension_ui_response","id":id,"cancelled":true})).await?;
+                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
+                            }
+                            self.send(&mut json!({"type":"abort"})).await?;
+                        }
+                        super::Control::Approve { id, allow } => {
+                            if asked.remove(&id) {
+                                self.engine.write(json!({"type":"extension_ui_response","id":id,"confirmed":allow})).await?;
+                                io.emit(Event::ApprovalResolution {
+                                    id,
+                                    decision: if allow { "allow" } else { "deny" }.into(),
+                                    by: "operator".into(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            let mapped = self.mapper.map(&event);
+            let confirm = (event["type"] == "extension_ui_request" && event["method"] == "confirm")
+                .then(|| event["id"].as_str().unwrap_or_default().to_owned());
+            io.emit_all(mapped);
+            if let Some(dialog) = confirm {
+                if self.host_approvals && !interrupted {
+                    println!("? an extension asks for confirmation; answer it in Mission Control");
+                    asked.insert(dialog);
+                } else {
+                    self.engine
+                        .write(json!({"type":"extension_ui_response","id":dialog,"cancelled":true}))
+                        .await?;
+                    io.emit(Event::ApprovalResolution {
+                        id: dialog,
+                        decision: "deny".into(),
+                        by: "policy".into(),
+                    });
+                }
+                continue;
+            }
             let Some(step) = step(&event) else { continue };
             match step {
                 Step::Response { id: of, outcome } if of == id => match outcome {
@@ -281,6 +383,13 @@ impl Driver for Pi {
                     Ok(data) if data["disposition"] == "handled" => return Ok(()),
                     Ok(_) => {}
                 },
+                Step::Response { id: of, outcome } => {
+                    // A steer Pi would not take waits for the next turn.
+                    if let (Some(text), Err(said)) = (steering.remove(&of), outcome) {
+                        eprintln!("[pi] steer not delivered ({said}); queued for the next turn");
+                        sessions.queue.push(text, true).await?;
+                    }
+                }
                 Step::Said {
                     text,
                     model: by,
@@ -312,6 +421,18 @@ impl Driver for Pi {
                             "usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output},
                             "cost_usd": cost,
                         }));
+                    }
+                    for id in asked.drain() {
+                        io.emit(Event::ApprovalResolution {
+                            id,
+                            decision: "deny".into(),
+                            by: "cancelled".into(),
+                        });
+                    }
+                    if interrupted {
+                        println!("[interrupted]");
+                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        return Ok(());
                     }
                     return match error {
                         Some(said) => Err(anyhow::anyhow!(failure(&said))),
@@ -599,6 +720,110 @@ mod tests {
             .unwrap_err();
         let _ = pi.engine.child.kill().await;
         assert!(error.to_string().contains("omar connect pi"), "{error:#}");
+    }
+
+    /// A steer goes out as `steer`, an extension's confirm waits for the
+    /// operator's answer, and an interrupt is `abort`, after which the
+    /// settled turn ends cleanly.
+    #[tokio::test]
+    async fn steer_confirm_and_abort_use_the_protocol() {
+        use crate::agent_events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let log = shell_single_quote(&log.to_string_lossy());
+        let script = format!(
+            r#"read l; echo "$l" >> {log}
+echo '{{"id":"omar-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+echo '{{"type":"extension_ui_request","id":"u1","method":"confirm","title":"Allow bash?","message":"rm x"}}'
+read l; echo "$l" >> {log}
+echo '{{"id":"omar-2","type":"response","command":"steer","success":true}}'
+read l; echo "$l" >> {log}
+read l; echo "$l" >> {log}
+echo '{{"type":"agent_settled","aborted":true}}'
+cat >/dev/null
+"#
+        );
+        let (config, context) = fake(dir.path(), &script);
+        let queue = queue(dir.path());
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "pi",
+            file: dir.path().join("session"),
+        };
+        let mut pi = Pi {
+            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            next_id: 0,
+            refused: None,
+            mapper: Default::default(),
+            host_approvals: true,
+        };
+        let (mut io, controls, _events) = crate::backend_runner::TurnIo::test();
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
+        let (result, ()) = tokio::join!(pi.turn("go", &sessions, None, &mut io), async {
+            pause().await;
+            controls
+                .send(super::super::Control::Steer {
+                    id: "s1".into(),
+                    text: "also X".into(),
+                })
+                .unwrap();
+            pause().await;
+            controls
+                .send(super::super::Control::Approve {
+                    id: "u1".into(),
+                    allow: true,
+                })
+                .unwrap();
+            pause().await;
+            controls.send(super::super::Control::Interrupt).unwrap();
+        });
+        let _ = pi.engine.child.kill().await;
+        result.unwrap();
+        let sent: Vec<Value> = std::fs::read_to_string(dir.path().join("log"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(sent[0]["type"], "prompt");
+        assert_eq!(
+            sent[1],
+            json!({"type":"steer","message":"also X","id":"omar-2"})
+        );
+        assert_eq!(
+            sent[2],
+            json!({"type":"extension_ui_response","id":"u1","confirmed":true})
+        );
+        assert_eq!(sent[3], json!({"type":"abort","id":"omar-3"}));
+        let events = io.recorded();
+        for wanted in [
+            Event::User {
+                id: "s1".into(),
+                text: "also X".into(),
+                origin: "steer".into(),
+            },
+            Event::ApprovalResolution {
+                id: "u1".into(),
+                decision: "allow".into(),
+                by: "operator".into(),
+            },
+            Event::status("idle", Some("interrupted".into())),
+        ] {
+            assert!(events.contains(&wanted), "{wanted:?} not in {events:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_names_no_conversation_may_resume_the_saved_one() {
+        assert!(!opens_a_session("pi --approve --session-dir /s -e x"));
+        for line in [
+            "pi --session /s/a.jsonl",
+            "pi --session=/s/a.jsonl",
+            "pi --no-session --session-id abc",
+            "pi -c",
+        ] {
+            assert!(opens_a_session(line), "{line}");
+        }
     }
 
     #[test]
