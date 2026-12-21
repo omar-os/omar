@@ -123,6 +123,26 @@ impl Conversation {
         }
     }
 
+    /// Up to `limit` of the newest messages sent before sequence `before`
+    /// (before none: the newest), oldest first, and whether older ones remain.
+    /// Sequences only grow, so the cursor stays put as new messages arrive.
+    pub fn page(&self, before: Option<u64>, limit: usize) -> (&[ChatMessage], bool) {
+        let end = before.map_or(self.messages.len(), |before| {
+            self.messages
+                .partition_point(|message| message.sequence < before)
+        });
+        let start = end.saturating_sub(limit);
+        (&self.messages[start..end], start > 0)
+    }
+
+    /// The newest proposal when it is older than the last `tail` messages:
+    /// the client restores the proposal it shows from it.
+    pub fn proposal_before_tail(&self, tail: usize) -> Option<&ChatMessage> {
+        let start = self.messages.len().saturating_sub(tail);
+        let newest = self.messages.iter().rposition(|m| m.design.is_some())?;
+        (newest < start).then(|| &self.messages[newest])
+    }
+
     pub fn summary(&self) -> ConversationSummary {
         ConversationSummary {
             id: self.id.clone(),

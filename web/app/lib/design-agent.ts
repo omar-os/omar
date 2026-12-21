@@ -1,6 +1,6 @@
 import { reviewProgram, reviewWorkflow } from "./fixtures";
 import type { ChatMessage, ConversationSummary } from "./protocol";
-import { sendChat, stopChat, subscribeToChat } from "./runtime-client";
+import { fetchChatPage, sendChat, stopChat, subscribeToChat, type ChatPage } from "./runtime-client";
 
 /**
  * The workflow builder the operator talks to.
@@ -18,7 +18,11 @@ export type DesignAgent = {
     onConnectionChange: (connected: boolean) => void,
     onConversation?: (conversation: ConversationSummary) => void,
     onState?: (conversation: ConversationSummary) => void,
+    onProposal?: (message: ChatMessage) => void,
   ): () => void;
+  /** Older messages, before sequence `before`. Absent offline, where the
+      whole conversation is replayed. */
+  page?(before: number, signal?: AbortSignal): Promise<ChatPage>;
 };
 
 /** Backed by the real OMAR agent through `omar serve`. */
@@ -27,11 +31,12 @@ export function eaDesignAgent(serveUrl: string): DesignAgent {
   return {
     send: (text, selection) => sendChat(serveUrl, text, selection ?? [], undefined, conversationId),
     stop: () => stopChat(serveUrl),
-    subscribe: (onMessage, onConnectionChange, onConversation, onState) =>
+    subscribe: (onMessage, onConnectionChange, onConversation, onState, onProposal) =>
       subscribeToChat(serveUrl, onMessage, onConnectionChange, (conversation) => {
         conversationId = conversation.id;
         onConversation?.(conversation);
-      }, onState),
+      }, onState, onProposal),
+    page: (before, signal) => fetchChatPage(serveUrl, before, signal),
   };
 }
 

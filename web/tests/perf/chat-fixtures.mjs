@@ -21,7 +21,11 @@ export const SHORT = { id: "00000000-0000-4000-8000-000000000001", title: "Short
 export const DESIGN = { id: "00000000-0000-4000-8000-000000000002", title: "Design heavy chat" };
 /** Many ordinary messages: what replaying and rendering a long backlog costs. */
 export const LONG = { id: "00000000-0000-4000-8000-000000000003", title: "Five hundred messages" };
+/** A year of use: long replies and pasted screenshots among 1,200 messages. */
+export const HUGE = { id: "00000000-0000-4000-8000-000000000004", title: "Twelve hundred messages" };
 export const LARGE_CHATS = [DESIGN, LONG];
+/** Messages a chat opens with in Mission Control; older ones page in on scroll. */
+export const OPEN_PAGE = 50;
 
 function random(seed) {
   let state = seed >>> 0;
@@ -118,7 +122,7 @@ function message(sequence, role, text, extra = {}) {
 }
 
 /** Alternating operator/assistant turns, `progress` notes, and optional designs. */
-function conversation(seed, { id, title, messages, bytesPerMessage, designs = [] }) {
+function conversation(seed, { id, title, messages, bytesPerMessage, designs = [], longEvery = 0, imageEvery = 0 }) {
   const next = random(seed);
   const list = [];
   for (let sequence = 1; sequence <= messages; sequence += 1) {
@@ -127,10 +131,14 @@ function conversation(seed, { id, title, messages, bytesPerMessage, designs = []
     if (spec) {
       list.push(message(sequence, "assistant", sentence(next) + " " + sentence(next), { design: design(next, spec) }));
     } else if (operator) {
-      list.push(message(sequence, "operator", Array.from({ length: 1 + Math.floor(next() * 3) }, () => sentence(next)).join(" ")));
+      const text = Array.from({ length: 1 + Math.floor(next() * 3) }, () => sentence(next)).join(" ");
+      // As the composer sends a pasted image: a line naming the saved file.
+      const image = imageEvery && sequence % imageEvery === 1 ? `\n[Attached image: /attachments/${id.slice(0, 24)}${String(sequence).padStart(12, "0")}.png]` : "";
+      list.push(message(sequence, "operator", text + image));
     } else {
       const progress = sequence % 6 === 0;
-      const size = progress ? 120 : Math.round(bytesPerMessage * (0.4 + next() * 1.2));
+      const long = longEvery && sequence % longEvery === 0;
+      const size = progress ? 120 : long ? 12_000 : Math.round(bytesPerMessage * (0.4 + next() * 1.2));
       list.push(message(sequence, "assistant", progress ? sentence(next) : markdown(next, size), { progress }));
     }
   }
@@ -149,6 +157,7 @@ export function history() {
       designs: [{ at: 2, agents: 10, ports: 47, reactions: 27, edges: 84, properties: 6, team: "KeyRotation", sourceLines: 205 }],
     }),
     conversation(3, { ...LONG, messages: 500, bytesPerMessage: 650 }),
+    conversation(4, { ...HUGE, messages: 1200, bytesPerMessage: 650, longEvery: 40, imageEvery: 25 }),
   ];
   for (let i = 0; i < 10; i += 1) {
     const withDesign = i < 2;
@@ -162,6 +171,11 @@ export function history() {
   }
   // Short chat is where every switch starts, so start there.
   return { version: 1, active_id: SHORT.id, conversations, imported_histories: [], removed_ids: [], deleted_ids: [] };
+}
+
+/** Messages a chat shows once open: its newest page. */
+export function shownOnOpen(id) {
+  return Math.min(history().conversations.find((chat) => chat.id === id).messages.length, OPEN_PAGE);
 }
 
 /** Writes `<dir>/chats.json` and returns its size in bytes. */

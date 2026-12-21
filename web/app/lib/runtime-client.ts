@@ -3,6 +3,7 @@ import {
   assertChatMessage,
   assertDiagramSnapshot,
   assertRunRecord,
+  type ChatFile,
   type ChatMessage,
   type ConversationSummary,
   type DiagramEvent,
@@ -301,8 +302,17 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Subscribe to the operator/OMAR agent conversation. The stream replays history on
- * connect, so a reload does not lose the thread.
+ * Messages a chat opens with, and each older page adds as the operator
+ * scrolls up: a few screens of an ordinary chat, so scrolling rarely waits,
+ * and about 35 KB, against ~870 KB and ~1 s to render a 1,200-message one.
+ */
+export const CHAT_PAGE = 50;
+
+/**
+ * Subscribe to the operator/OMAR agent conversation. The stream replays the
+ * newest `CHAT_PAGE` messages on connect, so a reload does not lose the
+ * thread; `fetchChatPage` pages in older ones. `onProposal` gets the newest
+ * proposal when it is older than that replay, to restore without showing.
  */
 export function subscribeToChat(
   serveUrl: string,
@@ -310,12 +320,16 @@ export function subscribeToChat(
   onConnectionChange: (connected: boolean) => void,
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
+  onProposal?: (message: ChatMessage) => void,
 ): () => void {
   // Every tab holds this stream; a hidden one gives its connection back.
   return whileVisible(() => {
     const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_PAGE}`,
     );
+    stream.addEventListener("latest_proposal", (raw) => {
+      onProposal?.(assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)));
+    });
     stream.addEventListener("conversation", (raw) => {
       onConversation?.(
         JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
@@ -337,6 +351,24 @@ export function subscribeToChat(
     }
     return () => stream.close();
   }, () => onConnectionChange(false));
+}
+
+/** Older messages of a chat, oldest first, and whether there are more. */
+export type ChatPage = { conversation_id: string; messages: ChatMessage[]; more: boolean };
+
+/** Up to `CHAT_PAGE` messages sent before sequence `before`. */
+export async function fetchChatPage(serveUrl: string, before: number, signal?: AbortSignal): Promise<ChatPage> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/messages?before=${before}&limit=${CHAT_PAGE}`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const body = (await response.json()) as { conversation_id: string; messages: unknown[]; more: boolean };
+  return { conversation_id: body.conversation_id, messages: body.messages.map(assertChatMessage), more: body.more };
+}
+
+/** Every file the assistant attached in this chat, including pages not loaded. */
+export async function fetchChatFiles(serveUrl: string, signal?: AbortSignal): Promise<ChatFile[]> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/files`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return ((await response.json()) as { files: ChatFile[] }).files;
 }
 
 /** A view port serves the same pages but refuses every write. */

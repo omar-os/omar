@@ -672,6 +672,17 @@ export async function startFakeServe({
       response.writeHead(200, { "content-type": attached[1].endsWith(".png") ? "image/png" : "application/octet-stream", "content-length": bytes.length, "x-content-type-options": "nosniff" });
       return response.end(bytes);
     }
+    if (request.method === "GET" && url.pathname === "/v1/chat/files") {
+      return json(response, 200, { files: chat.messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : []) });
+    }
+    // Older messages; the fake's stream replays everything, so the studio
+    // only asks after a reconnect that skipped some.
+    if (request.method === "GET" && url.pathname === "/v1/chat/messages") {
+      const before = Number(url.searchParams.get("before") ?? Infinity);
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      const older = chat.messages.filter((message) => message.sequence < before);
+      return json(response, 200, { conversation_id: chat.id, messages: older.slice(-limit), more: older.length > limit });
+    }
     const kept = /^\/v1\/chat\/files\/([^/]+)$/.exec(url.pathname);
     if (request.method === "GET" && kept) {
       const file = chatFiles.get(kept[1]);
