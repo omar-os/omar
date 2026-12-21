@@ -532,7 +532,9 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     // The events that say only whether a dialog waits on the user: see
     // `tmux::prompt`. SessionStart, UserPromptSubmit and Stop say it too.
     let signal = serde_json::json!({"hooks":[{"type":"command","command":format!("{hook} --prompt-only"),"timeout":5}]});
-    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+    // Thinking summaries make Claude Code put its thinking's text in the
+    // stream (and the TUI), where Mission Control shows it collapsed.
+    let settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
         "PreToolUse":[signal,{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}],
         "Notification":[signal],"PostToolUse":[signal],"PostToolUseFailure":[signal],
@@ -556,7 +558,7 @@ fn with_completion_hook(command: &str) -> String {
         "{} claude-hook task-complete",
         shell_single_quote(&exe.display().to_string())
     );
-    let settings = serde_json::json!({"crossSessionInbound":"accept","hooks":{
+    let settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
         "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
     }});
     format!(
