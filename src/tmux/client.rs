@@ -1259,7 +1259,7 @@ impl TmuxClient {
     /// Stop the assistant and its sidecars, including background children
     /// which may ignore the terminal hangup sent by `kill-session` alone.
     pub fn kill_session_tree(&self, name: &str) -> Result<()> {
-        self.has_session_for_cleanup(name)?;
+        self.has_session(name)?;
         let tree = crate::process::process_tree(self.get_pane_pid(name)?);
         // Capture ownership before closing tmux. Always signal the captured
         // descendants, including when kill-session itself fails.
@@ -1331,14 +1331,6 @@ impl TmuxClient {
 
     /// Check if a session exists
     pub fn has_session(&self, name: &str) -> Result<bool> {
-        self.check_session(name, false)
-    }
-
-    pub fn has_session_for_cleanup(&self, name: &str) -> Result<bool> {
-        self.check_session(name, true)
-    }
-
-    fn check_session(&self, name: &str, require_server: bool) -> Result<bool> {
         let target = exact_session_target(name);
         let result = self
             .command()
@@ -1350,15 +1342,14 @@ impl TmuxClient {
             return Ok(true);
         }
         let error = String::from_utf8_lossy(&result.stderr);
-        if !require_server
-            && (error.contains("can't find session")
-                || error.contains("no server running")
-                || error.contains("no sessions")
-                // Asked while it shut down after its last session: none left.
-                || error.contains("server exited unexpectedly")
-                || (error.contains("error connecting to")
-                    && (error.contains("No such file or directory")
-                        || error.contains("Connection refused"))))
+        if error.contains("can't find session")
+            || error.contains("no server running")
+            || error.contains("no sessions")
+            // Asked while it shut down after its last session: none left.
+            || error.contains("server exited unexpectedly")
+            || (error.contains("error connecting to")
+                && (error.contains("No such file or directory")
+                    || error.contains("Connection refused")))
         {
             return Ok(false);
         }
@@ -1497,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_requires_reachable_server_and_propagates_unexpected_errors() {
+    fn a_gone_session_or_server_is_missing_and_other_errors_propagate() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("tmux");
@@ -1510,21 +1501,17 @@ mod tests {
         let _reset = Reset;
         TEST_TMUX.with(|p| *p.borrow_mut() = Some(script.clone()));
         let client = TmuxClient::new("");
-        for (message, ordinary_missing, cleanup_missing) in [
-            ("can't find session: example", true, false),
-            ("no server running on /tmp/test", true, false),
-            ("server exited unexpectedly", true, false),
+        // Gone is what cleanup wants: a hard stop or replace confirms it.
+        for (message, missing) in [
+            ("can't find session: example", true),
+            ("no server running on /tmp/test", true),
+            ("server exited unexpectedly", true),
             (
                 "error connecting to /tmp/test (No such file or directory)",
                 true,
-                false,
             ),
-            (
-                "error connecting to /tmp/test (Permission denied)",
-                false,
-                false,
-            ),
-            ("unexpected failure", false, false),
+            ("error connecting to /tmp/test (Permission denied)", false),
+            ("unexpected failure", false),
         ] {
             std::fs::write(
                 &script,
@@ -1532,16 +1519,10 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(
-                client.has_session("example").is_ok(),
-                ordinary_missing,
-                "{message}"
-            );
-            assert_eq!(
-                client.has_session_for_cleanup("example").is_ok(),
-                cleanup_missing,
-                "{message}"
-            );
+            match client.has_session("example") {
+                Ok(exists) => assert!(missing && !exists, "{message}"),
+                Err(error) => assert!(!missing, "{message}: {error:#}"),
+            }
         }
     }
 
