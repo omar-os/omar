@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 mod acp;
-mod agy;
+mod acp_events;
 mod claude;
 mod claude_events;
 mod codex;
@@ -324,10 +324,7 @@ impl Engine {
             output: BufReader::new(child.stdout.take().context("backend stdout")?).lines(),
             child,
             next_id: 0,
-            allow_permissions: config
-                .command
-                .split_whitespace()
-                .any(|v| matches!(v, "--yolo" | "--force" | "-f")),
+            allow_permissions: acp::allows_everything(&config.command),
         })
     }
     async fn write(&mut self, value: Value) -> Result<()> {
@@ -633,8 +630,9 @@ pub async fn run(path: &Path) -> Result<()> {
                     let mut driver = acp::Acp::start(&config, &context, &sessions).await?;
                     serve(&mut driver, &config, &context, &queue, &sessions).await
                 }
+                // Antigravity speaks ACP too (`agy acp`).
                 "agy" => {
-                    let mut driver = agy::Agy::start(&config, &context, &sessions).await?;
+                    let mut driver = acp::Acp::start(&config, &context, &sessions).await?;
                     serve(&mut driver, &config, &context, &queue, &sessions).await
                 }
                 _ => {

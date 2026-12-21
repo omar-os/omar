@@ -187,6 +187,52 @@ fn whole_file_diff(old: &str, new: &str, sign: char, content: &str) -> String {
     diff
 }
 
+/// A unified diff of `path` from `old` (none: a new file) to `new`: one hunk
+/// around the lines between their common head and tail, with 3 lines of
+/// context.
+pub fn text_diff(path: &str, old: Option<&str>, new: &str) -> String {
+    let Some(old) = old else {
+        return added_diff(path, new);
+    };
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mut diff = format!("--- a/{path}\n+++ b/{path}\n");
+    if head == a.len() && head == b.len() {
+        return diff;
+    }
+    let start = head.saturating_sub(3);
+    let after = tail.min(3);
+    let (a_end, b_end) = (a.len() - tail + after, b.len() - tail + after);
+    let range = |len: usize| match len {
+        0 => format!("{start},0"),
+        len => format!("{},{len}", start + 1),
+    };
+    diff.push_str(&format!(
+        "@@ -{} +{} @@\n",
+        range(a_end - start),
+        range(b_end - start)
+    ));
+    let mut push = |sign: char, lines: &[&str]| {
+        for line in lines {
+            diff.push(sign);
+            diff.push_str(line);
+            diff.push('\n');
+        }
+    };
+    push(' ', &a[start..head]);
+    push('-', &a[head..a.len() - tail]);
+    push('+', &b[head..b.len() - tail]);
+    push(' ', &a[a.len() - tail..a_end]);
+    diff
+}
+
 /// `hunks` (a diff body that starts at its first `@@`) under the headers of
 /// a change from `path` to `new_path`.
 pub fn hunks_diff(path: &str, new_path: &str, hunks: &str) -> String {
@@ -550,6 +596,15 @@ mod tests {
             hunks_diff("a", "b", "@@ -1 +1 @@\n-x\n+y"),
             "--- a/a\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n"
         );
+        assert_eq!(
+            text_diff("f", Some("1\n2\n3\n4\n5\nx\n6\n"), "1\n2\n3\n4\n5\ny\n6\n"),
+            "--- a/f\n+++ b/f\n@@ -3,5 +3,5 @@\n 3\n 4\n 5\n-x\n+y\n 6\n"
+        );
+        assert_eq!(
+            text_diff("f", Some("a\n"), "a\nb\n"),
+            "--- a/f\n+++ b/f\n@@ -1,1 +1,2 @@\n a\n+b\n"
+        );
+        assert_eq!(text_diff("f", None, "n"), added_diff("f", "n"));
         let whole = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
         assert_eq!(hunks_diff("a", "a", whole), whole);
     }
