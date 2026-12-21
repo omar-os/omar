@@ -286,18 +286,15 @@ test("a web component's panel opens from the diagram, and answers it", async ({
   await waiting.getByRole("button", { name: "Submit response & continue" }).click();
   await expect(waiting.getByRole("alert")).toContainText("Test rejection");
   await expect(waiting.getByRole("textbox")).toHaveValue("looks fine");
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
   await page.unroute("**/v1/runs/*/panel");
   await waiting.getByRole("button", { name: "Submit response & continue" }).click();
 
-  // Answered, so it leaves the queue; the panel stays open on the component.
-  await expect(panel.locator(".port-waiting")).toHaveCount(0);
-  await expect(panel).toContainText("This step is not waiting for a response");
-  // Handled, so the notice on top goes too.
-  await expect(notice).toHaveCount(0);
-
-  // And it closes, rather than living beside the events forever.
-  await panel.getByRole("button", { name: "Close" }).click();
   await expect(panel).toBeHidden();
+  await expect(notice).toHaveCount(0);
+  await expect(page.locator(".response-receipt")).toContainText("Response received");
+  await page.getByRole("button", { name: "Dismiss confirmation" }).click();
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
 });
 
 test("every waiting step stays listed on top until answered, with a next response", async ({ page }) => {
@@ -328,8 +325,8 @@ test("every waiting step stays listed on top until answered, with a next respons
   await expect(notice.locator("li")).toHaveCount(2);
   await expect(notice).not.toContainText("flow.reviewer");
 
-  // The answered panel offers the next waiting step instead of a dead end.
-  await panel.getByRole("button", { name: "Next response: Provide plan · flow.planner" }).click();
+  // The next question opens without a second click or a premature confirmation.
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
   await expect(panel.getByRole("heading")).toHaveText("Provide plan");
   const forms = panel.locator(".port-waiting");
   await expect(forms).toHaveCount(2);
@@ -338,6 +335,8 @@ test("every waiting step stays listed on top until answered, with a next respons
     await forms.first().getByRole("button", { name: "Submit response & continue" }).click();
     await expect(forms).toHaveCount(1 - i);
   }
+  await expect(panel).toBeHidden();
+  await expect(page.locator(".response-receipt")).toBeVisible();
   await expect(notice).toHaveCount(0);
 });
 

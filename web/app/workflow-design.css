@@ -552,3 +552,12 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .backend-trigger svg { flex-shrink: 0; }
 @media (pointer: coarse) { .composer-tools .terminal-button { min-width: 44px; } }
 @media (pointer: coarse) { .composer-actions { gap: 14px; } }
+
+.response-receipt {
+  position: fixed; z-index: 100; right: 16px; bottom: max(16px, env(safe-area-inset-bottom));
+  display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 32px);
+  padding: 8px 10px 8px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel); color: var(--text); box-shadow: 0 6px 24px #0002;
+}
+.response-receipt span { color: #15985b; font-size: 1.4rem; font-weight: 700; }
+.response-receipt button { flex: none; width: 36px; height: 36px; color: inherit; background: none; border: 0; font-size: 1.25rem; }

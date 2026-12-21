@@ -265,6 +265,29 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   /** Ports the operator has set on the live run. */
   // can flip back and forth once there is.
   const [tab, setTab] = useState<"source" | "events" | "properties">("source");
+  // Only advance a panel after this client has successfully submitted its task.
+  // A stream update can arrive before the POST returns or while a refresh is in flight.
+  const panelVersion = useRef(0);
+  const accepted = useRef<{ runId: string; task: PendingInvocation } | null>(null);
+  const [receipt, setReceipt] = useState<string | null>(null);
+  useEffect(() => {
+    if (!receipt) return;
+    const timer = setTimeout(() => setReceipt(null), 5000);
+    return () => clearTimeout(timer);
+  }, [receipt]);
+
+  const refreshResponses = useCallback((runId: string, next: PendingInvocation[]) => {
+    setPending(next);
+    if (next.length) setReceipt(null);
+    const submitted = accepted.current;
+    if (!submitted || submitted.runId !== runId || next.some(item => item.task_id === submitted.task.task_id)) return;
+    accepted.current = null;
+    const agent = submitted.task.agent;
+    const following = next.find(item => item.agent === agent) ?? next[0];
+    setPanelAgent(open => open === agent ? following?.agent ?? null : open);
+    if (!following) setReceipt(runId);
+  }, []);
+
   /** What the run's web agents are waiting to be given. */
   const [pending, setPending] = useState<PendingInvocation[]>([]);
   const [answering, setAnswering] = useState(false);
@@ -615,6 +638,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     disconnectRef.current = null;
     checkTokenRef.current += 1;
     runRef.current = null;
+    accepted.current = null;
+    setReceipt(null);
     setMessages([]);
     setQueued([]);
     awaitingRef.current = { awaiting: false, sequence: 0 };
@@ -800,15 +825,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     async (runId: string, signal?: AbortSignal) => {
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
+      const version = ++panelVersion.current;
       try {
         const next = await fetchPanel(serveUrl, runId, signal);
-        if (runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) setPending(next);
+        if (version === panelVersion.current && runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) refreshResponses(runId, next);
       } catch {
         // A panel that cannot be read is not a run that has failed. The next
         // event asks again.
       }
     },
-    [serveUrl, readOnly],
+    [serveUrl, readOnly, refreshResponses],
   );
 
   /** Answer one invocation, as one completion. */
@@ -827,8 +853,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         agent: invocation.agent,
         values,
       });
-      if (scope !== scopeRef.current) return;
-      await loadPanel(run.run_id);
+      const current = runRef.current;
+      if (scope !== scopeRef.current || current?.run_id !== run.run_id) return;
+      if (isRunFinished(current.status) && current.status !== "completed") return;
+      accepted.current = { runId: run.run_id, task: invocation };
+      if (current.status === "completed") refreshResponses(run.run_id, []);
+      else await loadPanel(run.run_id);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -878,7 +908,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // must not undo a terminal event while persistence catches up.
             setPhase(latest.status === "failed" ? "failed" : "finished");
             setPending([]);
-            if (latest.status === "failed") setPanelAgent(null);
+            if (latest.status === "completed") refreshResponses(latest.run_id, []);
+            else setPanelAgent(null);
             if (latest.error) setError(latest.error);
             return;
           }
@@ -896,7 +927,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           setPhase("finished");
           // The run's invocation service goes with it, so nothing is owed
           // any more whatever the last fetch saw.
-          setPending([]);
+          refreshResponses(record.run_id, []);
           void settle();
         }
         if (event.kind === "run_hard_stopped") {
@@ -1000,7 +1031,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         unsubscribe();
       };
     },
-    [serveUrl, loadPanel, readOnly],
+    [serveUrl, loadPanel, readOnly, refreshResponses],
   );
 
   // A chat can be reopened during admission, before its diagram binds.
@@ -2492,6 +2523,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         </aside>
       ) : null}
 
+      {receipt && receipt === run?.run_id && !pending.length ? (
+        <div className="response-receipt" role="status">
+          <span aria-hidden="true">✓</span> Response received. No more input needed right now.
+          <button type="button" aria-label="Dismiss confirmation" onClick={() => setReceipt(null)}>×</button>
+        </div>
+      ) : null}
       {panelAgent && snapshot ? (
         <PortPanel
           agent={panelAgent}
