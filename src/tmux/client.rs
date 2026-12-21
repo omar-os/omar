@@ -58,7 +58,7 @@ const SESSION_BACKEND_VERSION_VAR: &str = "OMAR_BACKEND_VERSION";
 const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
 /// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
-const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
+pub(crate) const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
 /// When a launch began, in Unix seconds, until its backend confirms it has
 /// started; see `tmux::prompt`. Apart from `SESSION_STARTUP_VAR`, which a
 /// banner on screen clears.

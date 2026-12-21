@@ -206,11 +206,12 @@ impl Backend for Claude {
             crate::manager::shell_single_quote(model)
         ))
     }
-    /// A workflow agent, which nobody types into, runs under OMAR's protocol
-    /// runner in print mode's stream-json protocol: no dialog Claude Code
-    /// paints can hold it. Everyone else gets the terminal UI.
+    /// Every agent runs under OMAR's protocol runner in print mode's
+    /// stream-json protocol: no dialog Claude Code paints can hold it, and
+    /// Mission Control sees everything it does. The terminal UI is the
+    /// fallback (`protocol_agents`).
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Claude) {
+        if super::protocol_agents(Kind::Claude, launch.context) {
             return protocol_launch(launch).unwrap_or_else(|error| super::launch_failed(&error));
         }
         tui_launch(launch)
@@ -226,6 +227,12 @@ impl Backend for Claude {
         context: &McpLaunchContext,
     ) -> Option<String> {
         std::fs::write(prompt_file, prompt).ok();
+        if super::protocol_agents(Kind::Claude, context) {
+            return Some(
+                ea_protocol_launch(base_command, prompt_file, context)
+                    .unwrap_or_else(|error| super::launch_failed(&error)),
+            );
+        }
         let base_command = with_coordination_hooks(base_command, context);
         // Use a known ID from the first launch, so even an interrupted first
         // turn can be resumed without guessing from the operator's global history.
@@ -383,7 +390,28 @@ fn tui_launch(launch: &Launch<'_>) -> String {
     format!("{}{command}", worker_env(launch.context))
 }
 
-/// A workflow agent's launch: the worker's line, which the runner puts in
+/// The OMAR agent's launch under the protocol runner: its line as the
+/// terminal UI would take it, minus the conversation flags, which the runner
+/// chooses (resuming the chat's saved conversation when it still exists).
+fn ea_protocol_launch(
+    base_command: &str,
+    prompt_file: &Path,
+    context: &McpLaunchContext,
+) -> Result<String> {
+    let mcp_config =
+        materialize_claude_mcp_config(context).context("cannot write Claude's MCP config")?;
+    let command = format!(
+        "{} --append-system-prompt-file {} --mcp-config {} --disallowedTools {}{}",
+        with_coordination_hooks(base_command, context),
+        shell_single_quote(&prompt_file.display().to_string()),
+        shell_single_quote(&mcp_config.display().to_string()),
+        shell_single_quote(&backend_native_disallowed_tools_csv()),
+        omar_agent_flag(context).unwrap_or_default(),
+    );
+    managed_agent_command("claude", &command, prompt_file, context, None)
+}
+
+/// A worker's or workflow agent's launch: the worker's line, which the runner puts in
 /// print mode on the conversation it chooses (see `backend_runner::claude`).
 /// The instructions go in by file, as the system prompt; each turn carries
 /// only its message.
@@ -969,6 +997,9 @@ mod tests {
         let ea = Claude
             .ea_launch_command("claude", &prompt, "hi", &context)
             .unwrap();
+        // The OMAR agent runs under the runner; its backend line is the
+        // runner's.
+        let ea = super::managed::runner_command(&ea);
         let denied = |line: &str| {
             line.split("--disallowedTools '")
                 .nth(1)
@@ -1132,8 +1163,13 @@ mod tests {
                 context,
             })
         };
-        // An agent a person may chat with keeps the terminal UI.
-        assert!(!launch(&context).contains("backend-runner"));
+        // An agent a person may chat with runs under the runner too; only
+        // the fallback keeps the terminal UI.
+        assert!(launch(&context).contains("backend-runner"));
+        {
+            let _tui = crate::backend::TuiForTest::new();
+            assert!(!launch(&context).contains("backend-runner"));
+        }
         context.topology = Some(TopologyMcpContext {
             team: "Scoped".into(),
             agent: "t.coder".into(),

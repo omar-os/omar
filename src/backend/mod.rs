@@ -175,9 +175,9 @@ fn interrupt_stamped(
     if let Some((port, session)) = opencode::from_stamp(stamp) {
         return opencode::abort_over_http(port, &session);
     }
-    // The protocol runner's inbox takes messages, never an interrupt.
-    if managed::from_stamp(stamp).is_some() {
-        return Ok(Interrupt::Unsupported);
+    // The protocol runner stops the turn through the backend's protocol.
+    if let Some(socket) = managed::from_stamp(stamp) {
+        return managed::interrupt(&socket);
     }
     // A hook spool only carries events in; the pane still runs the TUI.
     backend.discover_and_interrupt(target, screen)
@@ -637,9 +637,68 @@ fn forget_worker(client: &crate::tmux::TmuxClient, session: &str) {
 /// terminal UI. `OMAR_TUI_WORKFLOW_AGENTS` names backends (comma-separated)
 /// kept on the terminal path, the fallback until a driver has proven itself.
 pub(crate) fn protocol_workflow_agents(kind: Kind) -> bool {
-    !std::env::var("OMAR_TUI_WORKFLOW_AGENTS").is_ok_and(|kept| {
-        kept.split(',')
-            .any(|name| by_name(name.trim()).is_some_and(|b| b.kind() == kind))
+    !kept_on_tui("OMAR_TUI_WORKFLOW_AGENTS", kind)
+}
+
+/// Whether an agent with `context` on `kind` runs under OMAR's protocol
+/// runner: every agent does (the OMAR agent, the agents it spawns, workflow
+/// agents), unless a fallback keeps its backend in the terminal UI.
+/// `OMAR_TUI_AGENTS` (comma-separated backends, or `all`) is that fallback
+/// for the OMAR agent and the agents it spawns, kept for one release;
+/// workflow agents keep `OMAR_TUI_WORKFLOW_AGENTS`.
+pub(crate) fn protocol_agents(kind: Kind, context: &McpLaunchContext) -> bool {
+    if context.topology.is_some() {
+        return protocol_workflow_agents(kind);
+    }
+    #[cfg(test)]
+    if TUI_FOR_TEST.get()
+        || TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .contains(&context.omar_dir)
+    {
+        return false;
+    }
+    !kept_on_tui("OMAR_TUI_AGENTS", kind)
+}
+
+/// State directories whose agents launch with the fallback, for a test
+/// whose launches happen on threads it does not own.
+#[cfg(test)]
+pub(crate) static TUI_DIRS_FOR_TEST: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    static TUI_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, this thread launches as with `OMAR_TUI_AGENTS=all`: for
+/// tests of the terminal-UI fallback.
+#[cfg(test)]
+pub(crate) struct TuiForTest;
+
+#[cfg(test)]
+impl TuiForTest {
+    pub(crate) fn new() -> Self {
+        TUI_FOR_TEST.set(true);
+        TuiForTest
+    }
+}
+
+#[cfg(test)]
+impl Drop for TuiForTest {
+    fn drop(&mut self) {
+        TUI_FOR_TEST.set(false);
+    }
+}
+
+fn kept_on_tui(variable: &str, kind: Kind) -> bool {
+    std::env::var(variable).is_ok_and(|kept| {
+        kept.split(',').any(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("all") || by_name(name).is_some_and(|b| b.kind() == kind)
+        })
     })
 }
 
@@ -1011,6 +1070,26 @@ mod tests {
         std::fs::create_dir_all(crate::ea::ea_state_dir(0, dir.path())).unwrap();
         remember_conversation(&context, "claude", "11111111-1111-4111-8111-111111111111").unwrap();
         remember_conversation(&context, "codex", "saved-codex").unwrap();
+        // Under the runner, the saved conversation is the one it opens.
+        for backend in ["claude", "codex"] {
+            let (line, _) =
+                crate::manager::build_ea_command(backend, 0, "test", dir.path(), &context);
+            let config = line
+                .split("--config-file ")
+                .nth(1)
+                .and_then(managed::unquote_single)
+                .unwrap();
+            let config: crate::backend_runner::Config =
+                serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+            let saved = if backend == "claude" {
+                "11111111-1111-4111-8111-111111111111"
+            } else {
+                "saved-codex"
+            };
+            assert_eq!(config.initial_session.as_deref(), Some(saved), "{backend}");
+        }
+        // The terminal-UI fallback resumes it on the line.
+        let _tui = TuiForTest::new();
         let (claude, _) =
             crate::manager::build_ea_command("claude", 0, "test", dir.path(), &context);
         assert!(claude.contains("--resume '11111111-1111-4111-8111-111111111111'"));
@@ -1315,17 +1394,42 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // The protocol runner's inbox has no interrupt, whatever the backend.
+        // The protocol runner stops the turn through the backend's protocol,
+        // whatever the backend: its inbox says whether a turn was running.
+        let runner = tempfile::tempdir().unwrap();
+        let socket = runner.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let answering = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            for reply in [
+                r#"{"interrupted":true}"#,
+                r#"{"error":"the agent is idle"}"#,
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(line.trim(), r#"{"interrupt":true}"#);
+                writeln!(&stream, "{reply}").unwrap();
+            }
+        });
+        let stamp = format!("managed:{}", socket.display());
         let managed = Target {
-            stamp: Some("managed:/nowhere.sock"),
+            stamp: Some(&stamp),
             ..unstamped
         };
         assert_eq!(
             of(Kind::Claude)
                 .interrupt(&managed, &footer("esc to interrupt"))
                 .unwrap(),
-            Interrupt::Unsupported
+            Interrupt::Stopped
         );
+        assert_eq!(
+            of(Kind::Codex).interrupt(&managed, "").unwrap(),
+            Interrupt::Idle
+        );
+        answering.join().unwrap();
 
         // opencode: its session's abort, over the port its stamp names.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

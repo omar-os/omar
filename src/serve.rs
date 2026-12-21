@@ -345,6 +345,12 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, type = "Array<ChatFile>")]
     pub files: Vec<ChatFile>,
+    /// The assistant's last event (`agent_events`) when this message was
+    /// added, so Mission Control can show the assistant's own actions
+    /// between the messages they came between. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub agent_seq: Option<u64>,
 }
 
 /// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
@@ -608,6 +614,7 @@ impl Context_ {
             design,
             selection,
             files: Vec::new(),
+            agent_seq: None,
         })
     }
 
@@ -647,11 +654,16 @@ impl Context_ {
             design: None,
             selection: Vec::new(),
             files: Vec::new(),
+            agent_seq: None,
         })
     }
 
-    fn publish_message(&self, draft: ChatMessage) -> Result<ChatMessage> {
+    fn publish_message(&self, mut draft: ChatMessage) -> Result<ChatMessage> {
         let _admission = self.admit()?;
+        draft.agent_seq = crate::agent_events::last(&crate::agent_events::log_path(
+            &self.omar_dir,
+            &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
+        ));
         let mut chat = self.chat.lock().expect("serve chat poisoned");
         let message = self
             .history
@@ -2812,10 +2824,7 @@ fn agent_session(context: &Context_, agent: Option<&str>) -> String {
 /// The inbox socket of the protocol runner in `session`, from the delivery
 /// stamp its launch left.
 fn agent_socket(context: &Context_, session: &str) -> Option<std::path::PathBuf> {
-    let client = TmuxClient::new(&crate::ea::ea_prefix(
-        context.ea_id,
-        &context.session_prefix,
-    ));
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     crate::backend::managed::from_stamp(&client.session_delivery(session)?)
 }
 
@@ -4826,11 +4835,17 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         client.has_session(&session)?,
         "the OMAR agent is not running; start it with `omar` first"
     );
-    client.deliver_prompt(
-        &session,
-        &mission_control_envelope(text, selection, live_run(context).as_ref()),
-        &DeliveryOptions::default(),
-    )?;
+    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    // Under the protocol runner the operator's message is marked as theirs,
+    // and joins a running turn when the backend can take it mid-turn.
+    if let Some(socket) = client
+        .session_delivery(&session)
+        .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
+        .filter(|socket| socket.exists())
+    {
+        return crate::backend::managed::deliver_operator(&socket, &envelope);
+    }
+    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
 }
 
@@ -4864,6 +4879,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         design: None,
         selection: Vec::new(),
         files,
+        agent_seq: None,
     }) {
         Ok(_) => {
             if !reply.progress {
@@ -7357,6 +7373,7 @@ mod tests {
                     design: None,
                     selection: vec![],
                     files: Vec::new(),
+                    agent_seq: None,
                 },
             )
             .unwrap();
@@ -7414,6 +7431,7 @@ mod tests {
             design: None,
             selection: vec![],
             files: Vec::new(),
+            agent_seq: None,
         };
         // Ordinary assistant text and unapproved designs are not registrations.
         server
@@ -8100,6 +8118,7 @@ mod tests {
             design,
             selection: vec![],
             files: Vec::new(),
+            agent_seq: None,
         }
     }
 
@@ -8660,6 +8679,7 @@ mod tests {
                 design: None,
                 selection: vec![],
                 files: Vec::new(),
+                agent_seq: None,
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -8953,6 +8973,11 @@ mod tests {
         config.agent.default_workdir = dir.path().display().to_string();
         // A recording backend drains its side-channel queue. No TTY input,
         // real Claude installation, or model credentials are involved.
+        // The recorder stands in for Claude Code's terminal UI, the fallback.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
         let recorder = dir.path().join("claude");
         fs::write(
             &recorder,
@@ -10806,6 +10831,7 @@ while True:
                     design: Some(design),
                     selection: Vec::new(),
                     files: Vec::new(),
+                    agent_seq: None,
                 },
             )
             .unwrap()

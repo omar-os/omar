@@ -16,6 +16,7 @@ use super::tool_line::text_of;
 use crate::agent_events::Event;
 
 /// Stream event types (`type` or `type/subtype`) deliberately not mapped.
+#[cfg(test)]
 pub(crate) const IGNORED: &[(&str, &str)] = &[
     (
         "system/init",
@@ -323,8 +324,9 @@ fn file_change(id: &str, detail: &Value) -> Option<Event> {
                 diff.push('\n');
             }
         }
-    } else if let Some(content) = detail["content"].as_str() {
+    } else {
         // A new file: every line added.
+        let content = detail["content"].as_str()?;
         diff = format!("--- /dev/null\n+++ b/{path}\n");
         let lines: Vec<&str> = content.lines().collect();
         diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
@@ -333,8 +335,6 @@ fn file_change(id: &str, detail: &Value) -> Option<Event> {
             diff.push_str(line);
             diff.push('\n');
         }
-    } else {
-        return None;
     }
     Some(Event::file_change(Some(id), path, &diff))
 }

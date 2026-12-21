@@ -30,19 +30,58 @@ pub(crate) fn conversation_id(stamp: &str) -> Option<String> {
 /// Hand a message to the runner's inbox. A reply names the accepted message;
 /// anything else is a rejection, and nothing was queued.
 pub(crate) fn deliver(socket: &std::path::Path, text: &str) -> Result<()> {
-    use std::io::BufRead;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
-    writeln!(stream, "{}", serde_json::json!({"text":text}))?;
-    let mut reply = String::new();
-    std::io::BufReader::new(stream).read_line(&mut reply)?;
-    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+    let reply = request(socket, &serde_json::json!({"text": text}))?;
     anyhow::ensure!(
         reply["accepted"].is_string(),
         "protocol inbox rejected message: {reply}"
     );
     Ok(())
+}
+
+/// Hand a message from the operator to the runner: it joins the running
+/// turn when the backend can take it mid-turn, else waits for the next one.
+pub(crate) fn deliver_operator(socket: &std::path::Path, text: &str) -> Result<()> {
+    let reply = request(socket, &serde_json::json!({"text": text, "operator": true}))?;
+    anyhow::ensure!(
+        reply["accepted"].is_string(),
+        "protocol inbox rejected message: {reply}"
+    );
+    Ok(())
+}
+
+/// Ask the runner to stop its turn through the backend's protocol.
+pub(crate) fn interrupt(socket: &std::path::Path) -> Result<super::Interrupt> {
+    let reply = request(socket, &serde_json::json!({"interrupt": true}))?;
+    Ok(if reply["interrupted"] == true {
+        super::Interrupt::Stopped
+    } else {
+        super::Interrupt::Idle
+    })
+}
+
+fn request(socket: &std::path::Path, request: &serde_json::Value) -> Result<serde_json::Value> {
+    use std::io::BufRead;
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
+    writeln!(stream, "{request}")?;
+    let mut reply = String::new();
+    std::io::BufReader::new(stream).read_line(&mut reply)?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+/// The backend line a runner launch keeps in its config, for tests that
+/// check what the backend is started with.
+#[cfg(test)]
+pub(crate) fn runner_command(line: &str) -> String {
+    let path = line
+        .split("--config-file ")
+        .nth(1)
+        .and_then(unquote_single)
+        .expect("a runner launch");
+    let config: crate::backend_runner::Config =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    config.command
 }
 
 /// Read the per-pane endpoint without changing or interpreting CODEX_HOME.

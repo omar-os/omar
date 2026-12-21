@@ -245,6 +245,7 @@ impl Log {
         })
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -332,6 +333,11 @@ impl Drop for Log {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+/// The newest record's sequence number in `path` (not its rotated file).
+pub fn last(path: &Path) -> Option<u64> {
+    last_seq(path).or_else(|| last_seq(&rotated(path)))
 }
 
 fn last_seq(path: &Path) -> Option<u64> {

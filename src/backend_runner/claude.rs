@@ -435,6 +435,133 @@ mod tests {
         assert!(message.contains("not signed in") && message.contains("omar connect"));
     }
 
+    /// The operator answers an approval, steers the running turn and then
+    /// interrupts it: each reaches Claude Code over its protocol, and each
+    /// is in the agent's events.
+    #[tokio::test]
+    async fn approvals_steering_and_an_interrupt_reach_a_running_turn() {
+        use crate::agent_events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        let seen = dir.path().join("seen");
+        std::fs::write(
+            &script,
+            format!(
+                r#"read line
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"chosen"}}'
+printf '%s\n' '{{"type":"control_request","request_id":"r1","request":{{"subtype":"can_use_tool","tool_name":"Write","input":{{"file_path":"n"}}}}}}'
+read answer; printf '%s\n' "$answer" >> {seen}
+printf '%s\n' '{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"allowed"}}]}}}}'
+read steer; printf '%s\n' "$steer" >> {seen}
+printf '%s\n' '{{"type":"assistant","message":{{"id":"m2","content":[{{"type":"text","text":"steered"}}]}}}}'
+read stop; printf '%s\n' "$stop" >> {seen}
+printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true}}'
+sleep 5
+"#,
+                seen = shell_single_quote(&seen.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
+        }))
+        .unwrap();
+        let config = Config {
+            backend: "claude".into(),
+            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
+            context_file: dir.path().join("context"),
+            prompt_file: dir.path().join("prompt"),
+            socket: dir.path().join("socket"),
+            initial_session: None,
+            events: None,
+        };
+        let queue = super::super::Queue {
+            path: dir.path().join("inbox"),
+            state: tokio::sync::Mutex::new(Default::default()),
+            changed: tokio::sync::Notify::new(),
+        };
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "claude",
+            file: dir.path().join("session"),
+        };
+        let mut claude = Claude {
+            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            mapper: Default::default(),
+            session: "chosen".into(),
+            pinned: true,
+        };
+        let (mut io, control, log_dir) = crate::backend_runner::TurnIo::test();
+        let log = log_dir.path().join("events.jsonl");
+        let events = || {
+            crate::agent_events::read_all(&log)
+                .into_iter()
+                .map(|r| r.event)
+                .collect::<Vec<_>>()
+        };
+        let operator = async {
+            let wait_for = |want: &dyn Fn(&Event) -> bool| {
+                let found = events().iter().any(want);
+                found
+            };
+            while !wait_for(&|e| matches!(e, Event::ApprovalRequest { id, .. } if id == "r1")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            control
+                .send(super::super::Control::Approve {
+                    id: "r1".into(),
+                    allow: true,
+                })
+                .unwrap();
+            while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "allowed")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            control
+                .send(super::super::Control::Steer {
+                    id: "s1".into(),
+                    text: "go left".into(),
+                })
+                .unwrap();
+            while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "steered")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            control.send(super::super::Control::Interrupt).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(claude.turn("hi", &sessions, None, &mut io), operator)
+        })
+        .await
+        .unwrap();
+        // An interrupted turn ends cleanly.
+        outcome.unwrap();
+        let _ = claude.engine.child.kill().await;
+        let wire = std::fs::read_to_string(&seen).unwrap();
+        let wire: Vec<Value> = wire
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(wire[0]["type"], "control_response");
+        assert_eq!(wire[0]["response"]["request_id"], "r1");
+        assert_eq!(wire[0]["response"]["response"]["behavior"], "allow");
+        assert_eq!(wire[1]["type"], "user");
+        assert_eq!(wire[1]["message"]["content"], "go left");
+        assert_eq!(wire[2]["request"]["subtype"], "interrupt");
+        let recorded = io.recorded();
+        assert!(recorded.contains(&Event::ApprovalResolution {
+            id: "r1".into(),
+            decision: "allow".into(),
+            by: "operator".into()
+        }));
+        assert!(recorded.contains(&Event::User {
+            id: "s1".into(),
+            text: "go left".into(),
+            origin: "steer".into()
+        }));
+        assert!(recorded.contains(&Event::status("idle", Some("interrupted".into()))));
+    }
+
     /// An attempt's Claude that reports some other conversation in its
     /// `system/init` fails the turn; the runner never takes its word.
     #[tokio::test]

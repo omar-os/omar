@@ -88,8 +88,7 @@ impl Backend for Pi {
     /// A workflow agent, which nobody types into, runs under OMAR's protocol
     /// runner in Pi's RPC mode; everyone else gets the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let protocol =
-            launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Pi);
+        let protocol = super::protocol_agents(Kind::Pi, launch.context);
         let line = if protocol {
             launch_command(launch, false).and_then(|line| {
                 managed_agent_command("pi", &line, launch.prompt_file, launch.context, None)
@@ -335,6 +334,8 @@ mod tests {
     use super::*;
     #[test]
     fn pi_launch_materializes_scoped_bridge_and_resumes_only_saved_chat() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         // A worker's launch line reads OMAR_PERSIST_WORKER_SESSIONS, which
         // another test sets under this lock.
         let _lock = crate::test_env_lock();

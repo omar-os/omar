@@ -198,11 +198,10 @@ impl Backend for Codex {
     fn model_flag(&self, model: &str) -> Option<String> {
         Some(format!("-m {}", crate::manager::shell_single_quote(model)))
     }
-    /// A workflow agent, which nobody types into, runs under OMAR's protocol
-    /// runner on an app-server of its own, with no TUI in front. Everyone
-    /// else gets the TUI.
+    /// Every agent runs under OMAR's protocol runner on an app-server of its
+    /// own, with no TUI in front. The TUI is the fallback (`protocol_agents`).
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Codex) {
+        if super::protocol_agents(Kind::Codex, launch.context) {
             if let Some(command) = app_server_command(launch.base_command, launch.context) {
                 let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
                 return managed_agent_command("codex", &command, &rendered, launch.context, None)
@@ -1291,6 +1290,8 @@ mod tests {
 
     #[test]
     fn deep_state_paths_keep_a_short_native_codex_socket() {
+        // The terminal-UI fallback's app-server socket.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = short_tempdir();
         let deep = dir.path().join("d".repeat(90));
         std::fs::create_dir_all(&deep).unwrap();
@@ -1861,8 +1862,13 @@ mod tests {
         let launch = |context: &McpLaunchContext, base: &str| {
             build_agent_command(&format!("{base} -m 'gpt-x'"), &prompt, &[], context)
         };
-        // An agent a person may chat with keeps the TUI.
-        assert!(!launch(&context, "codex").contains("backend-runner"));
+        // An agent a person may chat with runs under the runner too; only
+        // the fallback keeps the terminal UI.
+        assert!(launch(&context, "codex").contains("backend-runner"));
+        {
+            let _tui = crate::backend::TuiForTest::new();
+            assert!(!launch(&context, "codex").contains("backend-runner"));
+        }
         context.topology = Some(crate::manager::TopologyMcpContext {
             team: "Scoped".into(),
             agent: "t.coder".into(),

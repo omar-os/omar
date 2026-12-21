@@ -60,13 +60,58 @@ pub(crate) enum Control {
 pub(crate) struct TurnIo {
     pub(crate) events: Events,
     pub(crate) control: tokio::sync::mpsc::UnboundedReceiver<Control>,
+    /// The tmux session the runner runs in, when it does: an approval the
+    /// backend waits on marks it blocked, as a prompt on a terminal UI's
+    /// screen does, so Mission Control's alert names it.
+    pub(crate) session: Option<String>,
+    /// Approvals asked and not yet answered.
+    pub(crate) asked: std::collections::BTreeMap<String, String>,
 }
 
 impl TurnIo {
-    pub(crate) fn emit(&self, event: crate::agent_events::Event) {
+    pub(crate) fn emit(&mut self, event: crate::agent_events::Event) {
+        use crate::agent_events::Event;
+        match &event {
+            Event::ApprovalRequest { id, tool, .. } => {
+                self.asked.insert(
+                    id.clone(),
+                    format!("{tool} asks for approval; answer it in Mission Control"),
+                );
+                self.mark_blocked();
+            }
+            Event::ApprovalResolution { id, .. } => {
+                self.asked.remove(id);
+                self.mark_blocked();
+            }
+            _ => {}
+        }
         if let Ok(mut log) = self.events.lock() {
             log.push(event);
         }
+    }
+    fn mark_blocked(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let target = format!("={session}");
+        let mut command = crate::tmux::tmux_command();
+        match self.asked.values().next() {
+            Some(excerpt) => command.args([
+                "set-option",
+                "-t",
+                &target,
+                crate::tmux::BLOCKED_PROMPT_VAR,
+                excerpt,
+            ]),
+            None => command.args([
+                "set-option",
+                "-u",
+                "-t",
+                &target,
+                crate::tmux::BLOCKED_PROMPT_VAR,
+            ]),
+        };
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     /// A turn's io for a test: a log in its own directory, and the sender of
     /// its controls.
@@ -83,6 +128,8 @@ impl TurnIo {
             TurnIo {
                 events: Arc::new(std::sync::Mutex::new(log)),
                 control,
+                session: None,
+                asked: Default::default(),
             },
             sender,
             dir,
@@ -593,12 +640,12 @@ fn fresh_start() -> Result<()> {
 
 /// Where this agent's events go: the config's path, else the log named for
 /// the tmux session the runner runs in (the name Mission Control knows it by).
-fn events_path(config: &Config, context: &crate::manager::McpLaunchContext) -> PathBuf {
-    if let Some(path) = &config.events {
-        return path.clone();
-    }
-    let session = std::env::var("TMUX_PANE").ok().and_then(|pane| {
-        let output = std::process::Command::new("tmux")
+fn events_path(
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+) -> (PathBuf, Option<String>) {
+    let pane_session = std::env::var("TMUX_PANE").ok().and_then(|pane| {
+        let output = crate::tmux::tmux_command()
             .args(["display-message", "-p", "-t", &pane, "#S"])
             .stderr(Stdio::null())
             .output()
@@ -606,15 +653,23 @@ fn events_path(config: &Config, context: &crate::manager::McpLaunchContext) -> P
         let name = String::from_utf8(output.stdout).ok()?.trim().to_owned();
         (output.status.success() && !name.is_empty()).then_some(name)
     });
-    let session = session.unwrap_or_else(|| match &context.agent_name {
-        Some(name) => format!(
-            "{}{}",
-            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
-            crate::tmux::flatten_agent_name(name)
-        ),
-        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
-    });
-    crate::agent_events::log_path(&context.omar_dir, &session)
+    if let Some(path) = &config.events {
+        return (path.clone(), pane_session);
+    }
+    let session = pane_session
+        .clone()
+        .unwrap_or_else(|| match &context.agent_name {
+            Some(name) => format!(
+                "{}{}",
+                crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+                crate::tmux::flatten_agent_name(name)
+            ),
+            None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        });
+    (
+        crate::agent_events::log_path(&context.omar_dir, &session),
+        pane_session,
+    )
 }
 
 /// Open the inbox and run its messages through `driver`, one turn at a time,
@@ -628,13 +683,14 @@ async fn serve(
 ) -> Result<()> {
     use crate::agent_events::Event;
     let instructions = std::fs::read_to_string(&config.prompt_file)?;
-    let events: Events = Arc::new(std::sync::Mutex::new(crate::agent_events::Log::open(
-        &events_path(config, context),
-    )?));
+    let (log, session) = events_path(config, context);
+    let events: Events = Arc::new(std::sync::Mutex::new(crate::agent_events::Log::open(&log)?));
     let (control, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut io = TurnIo {
-        events: events.clone(),
+        events,
         control: receiver,
+        session,
+        asked: Default::default(),
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),

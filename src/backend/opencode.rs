@@ -142,7 +142,7 @@ impl Backend for Opencode {
     /// runner on `opencode serve`: no banner to wait for. Everyone else gets
     /// the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Opencode) {
+        if super::protocol_agents(Kind::Opencode, launch.context) {
             return protocol_launch(launch).unwrap_or_else(|error| super::launch_failed(&error));
         }
         tui_launch(launch)
@@ -1018,8 +1018,13 @@ mod tests {
                 context,
             })
         };
-        // An agent a person may chat with keeps the terminal UI.
-        assert!(!launch(&context).contains("backend-runner"));
+        // An agent a person may chat with runs under the runner too; only
+        // the fallback keeps the terminal UI.
+        assert!(launch(&context).contains("backend-runner"));
+        {
+            let _tui = crate::backend::TuiForTest::new();
+            assert!(!launch(&context).contains("backend-runner"));
+        }
         context.topology = Some(crate::manager::TopologyMcpContext {
             team: "Scoped".into(),
             agent: "t.coder".into(),
