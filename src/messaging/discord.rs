@@ -17,6 +17,7 @@ use tokio::{
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Message;
 
+pub(super) mod attachments;
 mod gateway;
 mod history;
 pub(crate) use history::read_history;
@@ -25,6 +26,15 @@ mod server;
 #[cfg(test)]
 use gateway::{close_action, socket_loop};
 use gateway::{connection, gateway_url, Identity, Reconnect, Session};
+
+/// Metadata supplied by Discord; the bytes are downloaded only after authorization.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Attachment {
+    id: String,
+    filename: String,
+    url: String,
+    size: u64,
+}
 
 const DIRECT_MESSAGES: u64 = 1 << 12;
 
@@ -57,6 +67,19 @@ pub(super) fn normalize(
         return None;
     }
     let message = id(&event["id"])?;
+    let attachments: Vec<Attachment> = serde_json::from_value(
+        event
+            .get("attachments")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )
+    .ok()?;
+    let content = event["content"].as_str()?.trim();
+    let command = if content.is_empty() && !attachments.is_empty() {
+        "Files attached."
+    } else {
+        content
+    };
     Some(Incoming {
         server_context: None,
         plain_text: true,
@@ -64,7 +87,8 @@ pub(super) fn normalize(
         account_id: bot.into(),
         sender_id: sender.into(),
         event_id: message.into(),
-        command: event["content"].as_str()?.trim().into(),
+        command: command.into(),
+        attachments,
         destination: Destination {
             platform: "discord".into(),
             account_id: bot.into(),
@@ -145,6 +169,7 @@ pub(super) fn normalize_slash(
         _ => return None,
     };
     Some(Incoming {
+        attachments: Vec::new(),
         server_context: None,
         plain_text: false,
         platform: "discord".into(),
@@ -197,6 +222,7 @@ pub(super) fn normalize_interaction(
         return None;
     }
     Some(Incoming {
+        attachments: Vec::new(),
         server_context: None,
         plain_text: false,
         platform: "discord".into(),
