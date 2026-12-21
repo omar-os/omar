@@ -249,6 +249,17 @@ button {
   color: var(--text-2);
 }
 .agents-popover header span { color: var(--text-3); font-size: 0.8rem; }
+.agents-close {
+  flex: none;
+  margin-left: auto;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+.agents-close:hover { color: var(--text); }
 .agents-popover ul { margin: 0; padding: 4px 0; overflow-y: auto; list-style: none; }
 .agents-empty { margin: 0; padding: 12px; color: var(--text-3); font-size: 0.9rem; }
 .agent-row {
@@ -4235,4 +4246,50 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   fill: #1b1405;
   font-size: 11px;
   font-weight: 600;
+}
+
+/* The composer's popovers on a phone: the buttons sit mid-row, so one hung off
+   a button's left edge runs off the screen. They hang off the composer instead,
+   spanning its width, and the agents list scrolls inside. */
+@media (max-width: 760px) {
+  .prompt-box { position: relative; }
+  .composer-tools .agents-menu,
+  .composer-tools .backend-menu { position: static; }
+  .agents-popover,
+  .backend-options {
+    left: 0;
+    right: 0;
+    width: auto;
+    min-width: 0;
+  }
+  .agents-popover header { align-items: center; padding: 0 0 0 12px; }
+  .agents-popover header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agents-close { min-width: 44px; min-height: 44px; }
+  .agent-row-head button { min-height: 44px; padding: 0 14px; }
+  .agent-task {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+  .backend-options > button { min-height: 44px; }
+  .backend-note code { white-space: normal; overflow-wrap: anywhere; }
+}
+
+/* An agent's terminal on a phone: the name gives way before Close does, Close
+   takes a finger, and the help note keeps to two lines of the screen. */
+@media (max-width: 760px) {
+  .terminal-heading { gap: 8px; padding: 0 4px 0 12px; }
+  .terminal-heading h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }
+  .terminal-heading span { flex: 1 1 0; }
+  .terminal-heading button { flex: none; height: 44px; }
+  .terminal-note:last-child {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    /* Margin, not padding: a clamped third line shows through padding. */
+    margin-bottom: 8px;
+    padding-bottom: 0;
+  }
 }

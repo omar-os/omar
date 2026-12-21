@@ -62,16 +62,17 @@ export function AgentsPanel({
 
   useEffect(() => {
     if (!open) return;
-    const dismiss = (event: MouseEvent) => {
+    // Pointer, not mouse: iOS sends no mousedown for a tap on plain text.
+    const dismiss = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
-    window.addEventListener("mousedown", dismiss);
+    window.addEventListener("pointerdown", dismiss);
     window.addEventListener("keydown", escape);
     return () => {
-      window.removeEventListener("mousedown", dismiss);
+      window.removeEventListener("pointerdown", dismiss);
       window.removeEventListener("keydown", escape);
     };
   }, [open]);
@@ -86,7 +87,10 @@ export function AgentsPanel({
         type="button"
         className="terminal-button agents-trigger"
         onClick={(event) => {
-          setRoom(event.currentTarget.getBoundingClientRect().top - 16);
+          // Measured from what the popover hangs off: the button, or on a
+          // phone the whole composer.
+          const anchor = event.currentTarget.offsetParent ?? event.currentTarget;
+          setRoom(anchor.getBoundingClientRect().top - 16);
           setOpen(!open);
         }}
         disabled={disabled || !live}
@@ -107,6 +111,9 @@ export function AgentsPanel({
           <header>
             <strong>Agents</strong>
             <span>spawned by this chat&apos;s OMAR agent</span>
+            <button type="button" className="agents-close" aria-label="Close agents" title="Close" onClick={() => setOpen(false)}>
+              ×
+            </button>
           </header>
           {agents === null ? (
             <p className="agents-empty">This runtime does not list its agents.</p>
