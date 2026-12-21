@@ -209,7 +209,8 @@ if [ "$dev" -eq 1 ]; then
   target_dir="${CARGO_TARGET_DIR:-$TMP/src/target}"
   run_stage 'Building omar' cargo build --release --features ui \
     --manifest-path "$TMP/src/Cargo.toml" --target-dir "$target_dir"
-  run_stage 'Building omarc' lake --dir "$TMP/src/lang" build Omar omarc
+  # From inside lang/, so elan uses its lean-toolchain, not the default.
+  run_stage 'Building omarc' sh -c 'cd "$1" && exec lake build Omar omarc' sh "$TMP/src/lang"
   # Lay the build out as the release tarball does.
   cp "$target_dir/release/omar" "$TMP/src/lang/.lake/build/bin/omarc" "$TMP/"
   mkdir -p "$TMP/lib/lean/Omar"

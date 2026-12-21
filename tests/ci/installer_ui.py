@@ -67,11 +67,12 @@ else: shutil.copyfile(os.environ['FIXTURE_ARCHIVE'], out)
 if [ "$1" != clone ]; then exec "$FIXTURE_REAL_GIT" "$@"; fi
 printf '%s\\n' "$*" > "$FIXTURE_LOGS/git"
 for dest; do :; done
-mkdir -p "$dest"
+mkdir -p "$dest/lang"
 printf '[workspace.package]\\nrust-version = "1.89"\\n' > "$dest/Cargo.toml"
+printf 'leanprover/lean4:v4.31.0\\n' > "$dest/lang/lean-toolchain"
 cd "$dest"
 "$FIXTURE_REAL_GIT" init -q
-"$FIXTURE_REAL_GIT" add Cargo.toml
+"$FIXTURE_REAL_GIT" add Cargo.toml lang
 "$FIXTURE_REAL_GIT" -c user.name=fixture -c user.email=fixture@omar.example.com \\
   -c commit.gpgsign=false commit -qm fixture
 "$FIXTURE_REAL_GIT" rev-parse --short HEAD > "$FIXTURE_LOGS/sha"
@@ -94,8 +95,8 @@ binary.chmod(0o755)
 printf 'rustc %s (fixture 2026-01-01)\\n' "${FIXTURE_RUSTC:-1.89.0}"
 """)
         executable(binaries / "lake", """#!/bin/sh
-printf '%s\\n' "$*" > "$FIXTURE_LOGS/lake"
-build="$2/.lake/build"
+printf '%s in %s\\n' "$*" "$PWD" > "$FIXTURE_LOGS/lake"
+build=.lake/build
 mkdir -p "$build/bin" "$build/lib/lean/Omar"
 printf "#!/bin/sh\\nprintf 'omarc fixture\\\\n'\\n" > "$build/bin/omarc"
 chmod 755 "$build/bin/omarc"
@@ -212,7 +213,9 @@ exec "$@"
             npm = (logs / "npm").read_text().splitlines()
             assert [line.split()[-1] for line in npm] == ["ci", "build:spa"], npm
             assert (logs / "cargo").read_text().startswith("build --release --features ui ")
-            assert (logs / "lake").read_text().strip().endswith("build Omar omarc")
+            # Run in lang/, where elan finds the pinned Lean toolchain.
+            lake = (logs / "lake").read_text().strip()
+            assert lake.startswith("build Omar omarc in ") and lake.endswith("/src/lang"), lake
             # Laid out as the release tarball is: omarc beside omar, its library in ../lib.
             assert sorted(p.name for p in destination.iterdir()) == ["omar", "omarc"]
             for binary in ("omar", "omarc"):
