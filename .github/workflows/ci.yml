@@ -985,6 +985,17 @@ jobs:
           test -x "$RUNNER_TEMP/curl-old/omar"
           test ! -e "$RUNNER_TEMP/curl-old/omarc"
 
+      # This PR's install.sh building main for real: clone, web, cargo, lake.
+      # Shares the cached target dir, so dependencies are not rebuilt.
+      - name: install.sh builds main from source
+        run: |
+          mkdir -p "$RUNNER_TEMP/main/bin"
+          OMAR_VERSION=main OMAR_INSTALL_DIR="$RUNNER_TEMP/main/bin" \
+            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" sh install.sh
+          "$RUNNER_TEMP/main/bin/omar" --version
+          test -x "$RUNNER_TEMP/main/bin/omarc"
+          test -f "$RUNNER_TEMP/main/lib/lean/Omar/Reactor.olean"
+
   # This commit's install.sh on clean machines, as the omar.rs shim will run it
   # once released. install-paths covers pinned versions and the compiler guard.
   install-script:

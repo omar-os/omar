@@ -154,7 +154,37 @@ case "$ARCH" in
 esac
 
 TMP="$(mktemp -d)"
-if [ -n "${OMAR_TARBALL:-}" ]; then
+# OMAR_VERSION=main builds the newest commit on main from source: what the
+# release tarball ships, built the way the release workflow builds it.
+dev=0
+if [ "${OMAR_VERSION:-}" = main ]; then
+  dev=1
+  missing=
+  command -v git >/dev/null 2>&1 || missing="$missing
+    git    from your package manager, e.g. apt install git"
+  { command -v cargo && command -v rustc; } >/dev/null 2>&1 || missing="$missing
+    cargo  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+  command -v lake >/dev/null 2>&1 || missing="$missing
+    lake   curl https://elan.lean-lang.org/elan-init.sh -sSf | sh"
+  command -v npm >/dev/null 2>&1 || missing="$missing
+    npm    Node.js 22.13 or newer, from https://nodejs.org"
+  if [ -n "$missing" ]; then
+    printf '  Error: building main from source needs these tools:\n%s\n' "$missing" >&2
+    exit 1
+  fi
+  run_stage 'Cloning main' git clone --quiet --depth 1 --branch main "https://github.com/$REPO.git" "$TMP/src"
+  OMAR_VERSION="main@$(git -C "$TMP/src" rev-parse --short HEAD)"
+  # The minimum Rust version main itself declares.
+  need=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "$TMP/src/Cargo.toml" | head -n 1)
+  have=$(rustc --version | sed -n 's/^rustc \([0-9]*\.[0-9]*\).*/\1/p')
+  need_minor=${need#*.}; need_minor=${need_minor%%.*}
+  if [ "${have%%.*}" -lt "${need%%.*}" ] ||
+    { [ "${have%%.*}" -eq "${need%%.*}" ] && [ "${have#*.}" -lt "$need_minor" ]; }; then
+    printf '  Error: building main needs Rust %s or newer; rustc is %s.\n' "$need" "$have" >&2
+    printf '  Update it with: rustup update stable\n' >&2
+    exit 1
+  fi
+elif [ -n "${OMAR_TARBALL:-}" ]; then
   OMAR_VERSION="${OMAR_VERSION:-local}"
 elif [ -z "${OMAR_VERSION:-}" ]; then
   run_stage 'Finding latest release' curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" -o "$TMP/release.json"
@@ -167,15 +197,32 @@ fi
 
 TARBALL="omar-${OS}-${ARCH}.tar.gz"
 URL="https://github.com/$REPO/releases/download/v${OMAR_VERSION}/${TARBALL}"
-printf '  %s%somar v%s%s  %s%s/%s%s\n' "$bold" "$lavender" "$OMAR_VERSION" "$reset" "$muted" "$OS" "$ARCH" "$reset"
+shown="v$OMAR_VERSION"; [ "$dev" -eq 0 ] || shown=$OMAR_VERSION
+printf '  %s%somar %s%s  %s%s/%s%s\n' "$bold" "$lavender" "$shown" "$reset" "$muted" "$OS" "$ARCH" "$reset"
 printf '  %sDestination%s  %s\n\n' "$muted" "$reset" "$INSTALL_DIR"
 
-if [ -n "${OMAR_TARBALL:-}" ]; then
-  cp "$OMAR_TARBALL" "$TMP/download.tar.gz"
+if [ "$dev" -eq 1 ]; then
+  # Mission Control is embedded in omar, so it is built first.
+  run_stage 'Installing web dependencies' npm --prefix "$TMP/src/web" ci
+  run_stage 'Building Mission Control' npm --prefix "$TMP/src/web" run build:spa
+  # An existing CARGO_TARGET_DIR is honored, so a rebuild can reuse it.
+  target_dir="${CARGO_TARGET_DIR:-$TMP/src/target}"
+  run_stage 'Building omar' cargo build --release --features ui \
+    --manifest-path "$TMP/src/Cargo.toml" --target-dir "$target_dir"
+  run_stage 'Building omarc' lake --dir "$TMP/src/lang" build Omar omarc
+  # Lay the build out as the release tarball does.
+  cp "$target_dir/release/omar" "$TMP/src/lang/.lake/build/bin/omarc" "$TMP/"
+  mkdir -p "$TMP/lib/lean/Omar"
+  cp "$TMP/src/lang/.lake/build/lib/lean/Omar/"*.olean "$TMP/src/lang/.lake/build/lib/lean/Omar/"*.ilean \
+    "$TMP/lib/lean/Omar/"
 else
-  run_stage 'Downloading release' curl -fsSL "$URL" -o "$TMP/download.tar.gz"
+  if [ -n "${OMAR_TARBALL:-}" ]; then
+    cp "$OMAR_TARBALL" "$TMP/download.tar.gz"
+  else
+    run_stage 'Downloading release' curl -fsSL "$URL" -o "$TMP/download.tar.gz"
+  fi
+  run_stage 'Unpacking binaries' tar xzf "$TMP/download.tar.gz" -C "$TMP" --strip-components=1
 fi
-run_stage 'Unpacking binaries' tar xzf "$TMP/download.tar.gz" -C "$TMP" --strip-components=1
 
 # Authentication stays in the foreground with a visible cursor, so sudo can
 # use /dev/tty when the installer itself is being piped into sh.

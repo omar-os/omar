@@ -2,6 +2,8 @@
 """Offline installer checks using real archives/install and a PTY for animation.
 
 Mocks only downloads, platform detection and sudo. No network or privileges.
+OMAR_VERSION=main cases also mock the toolchain: git makes a tiny real repo,
+cargo and lake write stand-in binaries where the real ones would.
 """
 import errno
 import io
@@ -10,6 +12,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -17,6 +20,7 @@ import tempfile
 import time
 
 INSTALLER = Path(__file__).resolve().parents[2] / "install.sh"
+REAL_GIT = shutil.which("git")
 
 
 def executable(path, body):
@@ -25,7 +29,7 @@ def executable(path, body):
 
 
 def run_case(name, *, terminal=False, overrides=None, compiler=True, failure=False,
-             interrupt=False, sudo=False):
+             interrupt=False, sudo=False, dev=False, missing=None, expect_error=None):
     with tempfile.TemporaryDirectory(prefix="omar-installer-test-") as root:
         root = Path(root)
         binaries = root / "bin"
@@ -58,6 +62,56 @@ out = pathlib.Path(args[args.index('-o') + 1])
 if '/releases/latest' in url: out.write_text(json.dumps({'tag_name': 'v9.8.7'}))
 else: shutil.copyfile(os.environ['FIXTURE_ARCHIVE'], out)
 """)
+        # Source-build toolchain. Each records its arguments for the asserts.
+        executable(binaries / "git", """#!/bin/sh
+if [ "$1" != clone ]; then exec "$FIXTURE_REAL_GIT" "$@"; fi
+printf '%s\\n' "$*" > "$FIXTURE_LOGS/git"
+for dest; do :; done
+mkdir -p "$dest"
+printf '[workspace.package]\\nrust-version = "1.89"\\n' > "$dest/Cargo.toml"
+cd "$dest"
+"$FIXTURE_REAL_GIT" init -q
+"$FIXTURE_REAL_GIT" add Cargo.toml
+"$FIXTURE_REAL_GIT" -c user.name=fixture -c user.email=fixture@omar.example.com \\
+  -c commit.gpgsign=false commit -qm fixture
+"$FIXTURE_REAL_GIT" rev-parse --short HEAD > "$FIXTURE_LOGS/sha"
+""")
+        executable(binaries / "cargo", """#!/usr/bin/env python3
+import os, pathlib, sys, time
+args = sys.argv[1:]
+pathlib.Path(os.environ['FIXTURE_LOGS'], 'cargo').write_text(' '.join(args))
+pathlib.Path(os.environ['FIXTURE_PID']).write_text(str(os.getpid()))
+time.sleep(float(os.environ.get('FIXTURE_DELAY', '0.15')))
+if os.environ.get('FIXTURE_FAILURE'):
+    print('error[E0425]: cannot find value `fixture` in this scope', file=sys.stderr)
+    sys.exit(101)
+binary = pathlib.Path(args[args.index('--target-dir') + 1], 'release', 'omar')
+binary.parent.mkdir(parents=True)
+binary.write_text("#!/bin/sh\\nprintf 'omar fixture\\\\n'\\n")
+binary.chmod(0o755)
+""")
+        executable(binaries / "rustc", """#!/bin/sh
+printf 'rustc %s (fixture 2026-01-01)\\n' "${FIXTURE_RUSTC:-1.89.0}"
+""")
+        executable(binaries / "lake", """#!/bin/sh
+printf '%s\\n' "$*" > "$FIXTURE_LOGS/lake"
+build="$2/.lake/build"
+mkdir -p "$build/bin" "$build/lib/lean/Omar"
+printf "#!/bin/sh\\nprintf 'omarc fixture\\\\n'\\n" > "$build/bin/omarc"
+chmod 755 "$build/bin/omarc"
+: > "$build/lib/lean/Omar/Reactor.olean"
+: > "$build/lib/lean/Omar/Reactor.ilean"
+""")
+        executable(binaries / "npm", """#!/bin/sh
+printf '%s\\n' "$*" >> "$FIXTURE_LOGS/npm"
+""")
+        path = os.environ["PATH"]
+        for tool in missing or ():
+            (binaries / tool).unlink()
+            # Hide the real one too, so the check sees it missing.
+            path = os.pathsep.join(d for d in path.split(os.pathsep) if not (Path(d) / tool).exists())
+        logs = root / "logs"
+        logs.mkdir()
         executable(binaries / "uname", """#!/bin/sh
 case "$1" in -s) printf '%s\\n' "${FIXTURE_OS:-Linux}" ;; -m) printf '%s\\n' "${FIXTURE_ARCH:-x86_64}" ;; esac
 """)
@@ -69,13 +123,17 @@ if [ "$1" = -v ]; then
 fi
 exec "$@"
 """)
-        env = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}",
+        env = dict(os.environ, PATH=f"{binaries}:{path}", FIXTURE_LOGS=str(logs),
+                   FIXTURE_REAL_GIT=REAL_GIT,
                    OMAR_INSTALL_DIR=str(destination), TMPDIR=str(temp), TERM="xterm-256color",
                    LC_ALL="C.UTF-8", COLUMNS="80", FIXTURE_ARCHIVE=str(archive),
-                   FIXTURE_REQUESTS=str(root / "requests"), FIXTURE_PID=str(root / "curl.pid"),
+                   FIXTURE_REQUESTS=str(root / "requests"), FIXTURE_PID=str(root / "child.pid"),
                    FIXTURE_SUDO_LOG=str(root / "sudo.log"))
         env.pop("NO_COLOR", None)
         env.pop("OMAR_VERSION", None)
+        env.pop("CARGO_TARGET_DIR", None)
+        if dev:
+            env["OMAR_VERSION"] = "main"
         if failure:
             env["FIXTURE_FAILURE"] = "1"
         if interrupt:
@@ -94,7 +152,7 @@ exec "$@"
                 deadline = time.monotonic() + 15
                 signalled = False
                 while time.monotonic() < deadline:
-                    if interrupt and not signalled and (root / "curl.pid").exists():
+                    if interrupt and not signalled and (root / "child.pid").exists():
                         proc.send_signal(signal.SIGTERM)
                         signalled = True
                     if select.select([master], [], [], .05)[0]:
@@ -123,17 +181,43 @@ exec "$@"
         text = output.decode(errors="replace")
         if interrupt:
             assert proc.returncode == 143, (name, proc.returncode, text)
-            child = int((root / "curl.pid").read_text())
+            child = int((root / "child.pid").read_text())
             try:
                 os.kill(child, 0)
             except ProcessLookupError:
                 pass
             else:
-                raise AssertionError(f"{name}: download child survived")
-        elif failure:
-            assert proc.returncode == 22, (name, proc.returncode, text)
-            assert "connection refused" in text and "Installed successfully" not in text, text
+                raise AssertionError(f"{name}: child survived")
+        elif expect_error:
+            assert proc.returncode == 1, (name, proc.returncode, text)
+            assert all(line in text for line in expect_error), (name, text)
+            if missing:
+                assert not (logs / "git").exists(), (name, "cloned before checking tools")
             assert not list(destination.iterdir())
+        elif failure:
+            code, message = (101, "error[E0425]") if dev else (22, "connection refused")
+            assert proc.returncode == code, (name, proc.returncode, text)
+            assert message in text and "Installed successfully" not in text, text
+            assert not list(destination.iterdir())
+        elif dev:
+            assert proc.returncode == 0, (name, proc.returncode, text)
+            assert "Installed successfully" in text and "omar serve --ui" in text, text
+            assert f"omar main@{(logs / 'sha').read_text().strip()}" in text, text
+            for stage in ("Cloning main", "Installing web dependencies", "Building Mission Control",
+                          "Building omar", "Building omarc"):
+                assert stage in text, (name, stage, text)
+            assert not (root / "requests").exists(), "a source build downloaded a release"
+            assert (logs / "git").read_text().startswith(
+                "clone --quiet --depth 1 --branch main https://github.com/omar-os/omar.git ")
+            npm = (logs / "npm").read_text().splitlines()
+            assert [line.split()[-1] for line in npm] == ["ci", "build:spa"], npm
+            assert (logs / "cargo").read_text().startswith("build --release --features ui ")
+            assert (logs / "lake").read_text().strip().endswith("build Omar omarc")
+            # Laid out as the release tarball is: omarc beside omar, its library in ../lib.
+            assert sorted(p.name for p in destination.iterdir()) == ["omar", "omarc"]
+            for binary in ("omar", "omarc"):
+                assert subprocess.check_output([destination / binary], text=True).strip() == binary + " fixture"
+            assert sorted(p.name for p in (root / "lib/lean/Omar").iterdir()) == ["Reactor.ilean", "Reactor.olean"]
         else:
             assert proc.returncode == 0, (name, proc.returncode, text)
             assert "Installed successfully" in text and "omar serve --ui" in text, text
@@ -177,5 +261,14 @@ if __name__ == "__main__":
     run_case("interrupted download", terminal=True, interrupt=True)
     run_case("foreground sudo", terminal=True, sudo=True)
     run_case("macOS ARM", overrides={"FIXTURE_OS": "Darwin", "FIXTURE_ARCH": "arm64"})
+    run_case("main from source", terminal=True, dev=True)
+    run_case("main from source, piped", dev=True)
+    run_case("main from source, ASCII", terminal=True, dev=True, overrides={"LC_ALL": "C"})
+    run_case("main build failure", terminal=True, dev=True, failure=True)
+    run_case("interrupted main build", terminal=True, dev=True, interrupt=True)
+    run_case("main without cargo", dev=True, missing=["cargo"],
+             expect_error=["building main from source needs", "cargo", "https://sh.rustup.rs"])
+    run_case("main with old Rust", dev=True, overrides={"FIXTURE_RUSTC": "1.80.2"},
+             expect_error=["needs Rust 1.89 or newer; rustc is 1.80", "rustup update stable"])
     if os.environ.get("OMAR_INSTALLER_PREVIEW"):
         Path(os.environ["OMAR_INSTALLER_PREVIEW"]).write_text(preview)
