@@ -128,7 +128,7 @@ intro() {
   else
     printf '  %s%sOMAR%s\n' "$bold" "$purple" "$reset"
   fi
-  printf '\n  %sDeterministic agent orchestration%s\n\n' "$muted" "$reset"
+  printf '\n'
 }
 
 progress_frame() {

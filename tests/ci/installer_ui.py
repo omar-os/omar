@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -272,6 +273,13 @@ exec "$@"
             else:
                 assert not (root / "sudo.log").exists(), (name, "asked for sudo")
         assert not list(temp.iterdir()), (name, "temporary files leaked")
+        if not (usage_error or help):
+            # Logo, one blank line, then the install lines; no tagline.
+            assert "orchestration" not in text, text
+            visible = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text.replace("\r\n", "\n"))
+            lines = visible.split("\n")
+            logo = max(i for i, line in enumerate(lines) if "OMAR" in line or "███" in line)
+            assert lines[logo + 1].strip() == "" and lines[logo + 2].strip(), (name, lines[logo:logo + 3])
         styled = terminal and env.get("TERM") != "dumb" and "NO_COLOR" not in env
         animated = styled and int(env["COLUMNS"]) >= 60
         if animated:
