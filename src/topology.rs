@@ -3126,8 +3126,17 @@ impl AgentReactionExecutor {
                 // Answered while the wait ran out: the writes are on their way.
                 Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    retries += 1;
                     let waited = started.elapsed().as_secs();
+                    // Still printing (tool calls, a spinner): working, not
+                    // stalled, so the wait is only extended.
+                    if let Some(ago) = self.active(&invocation.agent) {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s, last activity {ago}s ago; still working",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    retries += 1;
                     if retries == 1 {
                         eprintln!(
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
@@ -3181,6 +3190,16 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Seconds since the agent's pane last showed output, if that was within
+    /// the retry period. Every pane backend renders its work there, so this
+    /// asks nothing of the backend.
+    fn active(&self, agent: &str) -> Option<u64> {
+        let session = self.client.session_for(agent);
+        let at = self.client.get_pane_activity(&session).ok()?;
+        let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
+        (Duration::from_secs(ago) < self.retry).then_some(ago)
     }
 
     /// Replace the worker of an agent without a lifetime: stop it, process
@@ -9099,6 +9118,102 @@ mod tests {
         assert!(is_web_backend("web"));
         assert!(!is_web_backend("ClaudeCode"));
         assert!(!is_web_backend("Stub"));
+    }
+
+    /// An agent still printing (tool calls, a spinner) is working, however
+    /// long it leaves its invocation unanswered: it is neither told again nor
+    /// restarted. A silent one is told again, then restarted.
+    #[test]
+    fn a_busy_agent_is_not_retried_and_a_silent_one_is() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let run = |label: &str, command: &str, answer_after: Option<Duration>| {
+            let server = InvocationServer::start().unwrap();
+            let bytecode: Bytecode = serde_json::from_str(
+                r#"{
+                  "version": 1,
+                  "team": "Desk",
+                  "instructions": [
+                    {"op":"begin_plan","team":"Desk"},
+                    {"op":"spawn_agent","name":"panel","backend":"Stub"},
+                    {"op":"define_port","kind":"input","name":"topic","type":"string"},
+                    {"op":"define_port","kind":"output","name":"verdict","type":"string"},
+                    {"op":"install_reaction","id":"reaction.0","agent":"panel",
+                     "triggers":["topic"],"effects":["verdict"],
+                     "contract":"verdict","prompt":"Decide on $(topic)"},
+                    {"op":"commit_plan"}
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let state = verify(&bytecode).unwrap();
+            let client = TmuxClient::new(format!("omar-test-busy-{label}-{}-", std::process::id()));
+            let session = client.session_for("panel");
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool");
+            client.new_session(&session, command, None).unwrap();
+            client.set_session_backend(&session, "stub").unwrap();
+            client
+                .set_session_delivery(&session, &crate::backend::spool::stamp(&spool))
+                .unwrap();
+            let executor = AgentReactionExecutor {
+                client: client.clone(),
+                team: state.team.clone(),
+                registry: server.registry.clone(),
+                retry: Duration::from_secs(1),
+                // A restart fails, so any restart shows in the outcome.
+                launcher: None,
+                agents: state.agents.clone(),
+                web: BTreeSet::new(),
+                scoped: None,
+            };
+            let context = TopologyMcpContext {
+                team: state.team.clone(),
+                agent: "panel".into(),
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                attempt: None,
+            };
+            let answerer = answer_after.map(|after| {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let waiting = pending_invocations(&context).unwrap();
+                    let id = waiting["pending"][0]["task_id"].as_u64().unwrap();
+                    mcp_set_port(
+                        &context,
+                        json!({"task_id": id, "port": "verdict", "value": "ship"}),
+                    )
+                    .unwrap();
+                    mcp_complete(&context, json!({"task_id": id})).unwrap();
+                })
+            });
+            let outcome = run_event_loop(
+                &state,
+                BTreeMap::from([("topic".to_string(), json!("x"))]),
+                &executor,
+            );
+            if let Some(answerer) = answerer {
+                answerer.join().unwrap();
+            }
+            let _ = client.kill_session(&session);
+            (outcome, fs::read_to_string(&spool).unwrap_or_default())
+        };
+
+        // Unanswered for several retry periods, printing all along.
+        let (outcome, delivered) = run(
+            "working",
+            "while :; do date +%N; sleep 0.2; done",
+            Some(Duration::from_millis(3500)),
+        );
+        assert_eq!(outcome.unwrap()["verdict"], json!("ship"));
+        assert!(!delivered.contains("OMAR REMINDER"), "{delivered}");
+
+        // Silent: told again after one period, restarted after the next.
+        let (outcome, delivered) = run("silent", "sleep 60", None);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("could not restart it"), "{error}");
+        assert!(delivered.contains("OMAR REMINDER"), "{delivered}");
     }
 
     #[test]
