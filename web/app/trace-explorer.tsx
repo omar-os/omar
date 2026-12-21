@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type DiagramEvent, type PendingInvocation, type RunRecord } from "./lib/protocol";
-import { buildSpans, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents, stepSelection, tagLabel, type FutureEvent, type TraceRow, type TraceSpan } from "./lib/run-trace";
+import { fetchRunTimeline } from "./lib/runtime-client";
+import { buildSpans, compareStarts, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents, stepSelection, tagLabel, type FutureEvent, type TraceRow, type TraceSpan } from "./lib/run-trace";
 import { WorkflowIcon } from "./workflow-icon";
 import { useEvidence, InvocationCalls, ReceiptDetails } from "./invocation-evidence";
 import "./trace-explorer.css";
@@ -71,6 +72,8 @@ function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord;
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState("");
   const [compactDetail, setCompactDetail] = useState(false);
+  const [comparison, setComparison] = useState("");
+  const [comparing, setComparing] = useState(false);
   const [eventLog, setEventLog] = useState(false);
   const [eventFilter, setEventFilter] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -148,13 +151,23 @@ function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord;
     return () => window.removeEventListener("keydown", onKey);
   }, [selected, eventLog]);
   const waiting = panel?.pending.find(item => String(item.task_id) === current?.invocation);
+  const canCompare = run.status === "completed" && !message && rows.some(row => row.event.kind === "run_completed")
+    && rows.every(row => row.segment === rows[0].segment);
+  async function compare() {
+    setComparing(true);
+    try { setComparison(compareStarts(spans, await fetchRunTimeline(base, run.run_id))); }
+    catch { setComparison("Could not load the projection for this run. Try again."); }
+    finally { setComparing(false); }
+  }
   const failureEvent = rows.findLast(({ event }) => event.kind === "run_failed");
   const errorMessage = run.error || failureEvent?.event.payload.message;
   return <>
     <div className="trace-tools"><div className="trace-subtabs" role="group" aria-label="Trace display">
       <button type="button" aria-pressed={!eventLog} onClick={() => setEventLog(false)}>Events</button>
       <button type="button" aria-pressed={eventLog} onClick={() => setEventLog(true)}>Logs</button>
+      {canCompare && <button type="button" disabled={comparing} onClick={() => void compare()}>{comparing ? "Comparing…" : "Compare starts"}</button>}
     </div><div className="trace-stats"><span>{spans.length} {spans.length === 1 ? "event" : "events"}</span><span>{rows.length} log entries</span><span className={run.status === "completed" ? "is-complete" : undefined}>{run.status}</span></div></div>
+    {canCompare && comparison && <p className="trace-comparison" role="status">{comparison}</p>}
     {message && <p className="trace-message" role="status">{message}</p>}
     {run.status === "failed" && <div className="trace-run-error trace-failure" role="alert"><strong>Run failed</strong>
       {typeof errorMessage === "string" && <p>{errorMessage}</p>}</div>}

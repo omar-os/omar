@@ -1,3 +1,4 @@
+import type { TimelineStep } from "./runtime-client.ts";
 import type { DiagramEvent, DiagramTag } from "./protocol.ts";
 import { formatDuration } from "./protocol.ts";
 
@@ -37,6 +38,37 @@ export function buildSpans(rows: TraceRow[]): TraceSpan[] {
     spans.set(key, span);
   }
   return [...spans.values()];
+}
+
+/** A projection includes all output alternatives. A missing start can be a valid branch. */
+export function compareStarts(spans: TraceSpan[], timeline: { steps: TimelineStep[]; truncated: boolean }): string {
+  const { steps, truncated } = timeline;
+  const exact = (tag: DiagramTag) => Number.isSafeInteger(tag.timestamp) && Number.isSafeInteger(tag.microstep);
+  if (truncated || !steps.length || !steps.every(exact) ||
+      spans.some(span => !span.start || span.segment !== spans[0].segment || !exact(span.tag))) {
+    return "Comparison needs a complete projection and a single trace segment with exact logical tags.";
+  }
+  // Use exact times for matching. The displayed tag can round two timestamps to the same label.
+  const key = (tag: DiagramTag, id: string) => `${tag.timestamp}:${tag.microstep}/${id.replace(/^reaction::/, "")}`;
+  const remaining = new Map<string, number>();
+  for (const span of spans) {
+    const id = key(span.tag, span.reaction);
+    remaining.set(id, (remaining.get(id) ?? 0) + 1);
+  }
+  let projected = 0, matched = 0, first = "";
+  for (const step of steps) for (const reaction of step.reactions) {
+    projected++;
+    const id = key(step, reaction);
+    const count = remaining.get(id) ?? 0;
+    if (count) {
+      remaining.set(id, count - 1);
+      matched++;
+    } else if (!first) first = `First missing start: ${reaction.replace(/^reaction::/, "")} at ${tagLabel(step)}.`;
+  }
+  const counts = `${projected} projected · ${spans.length} recorded · ${matched} matched.`;
+  const extra = spans.length - matched;
+  if (!first && !extra) return counts + " All starts match.";
+  return [counts, first, extra ? `${extra} outside the projection.` : "", "The projection includes all output alternatives."].filter(Boolean).join(" ");
 }
 
 /** A scheduled event: due at `tag`, not yet realized. `projected` repeats a periodic timer past the queue. */
