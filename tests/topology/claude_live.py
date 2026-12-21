@@ -61,25 +61,6 @@ def send(tmux, session, *keys, literal=False):
     run(["tmux", "-L", tmux, "send-keys", "-t", session, *(["-l"] if literal else []), *keys])
 
 
-def claude_ready(tmux, session):
-    """Whether Claude shows its prompt; answers its folder-trust dialog first.
-
-    As OMAR does (`Claude::startup_gate`): Down while "No, exit" is selected,
-    Enter only once "Yes" shows selected. Claude drops keys for a moment after
-    painting the dialog, and its menu wraps, so a blind Down then Enter can
-    confirm "No, exit" and end the session.
-    """
-    text = pane(tmux, session)
-    if "Yes, I trust this" in text:
-        selected = [line.strip()[1:].strip() for line in text.splitlines() if line.strip().startswith("❯")]
-        if any(line.startswith("Yes, I trust this") for line in selected):
-            send(tmux, session, "Enter")
-        elif any(line.startswith("No, exit") for line in selected):
-            send(tmux, session, "Down")
-        return False
-    return "bypass permissions" in text and "❯" in text
-
-
 def wait_for(deadline, condition, what):
     while time.time() < deadline:
         value = condition()
@@ -153,7 +134,10 @@ def main():
         ea = "omar-agent-ea-0"
         deadline = time.time() + DEADLINE_S
 
-        wait_for(time.time() + 120, lambda: claude_ready(tmux_server, ea), "the OMAR agent prompt")
+        # The OMAR agent runs under OMAR's protocol runner: a line typed into
+        # its pane is an operator message, as one sent from Mission Control.
+        wait_for(time.time() + 120, lambda: "protocol session ready" in pane(tmux_server, ea),
+                 "the OMAR agent's protocol runner")
         schema = "{type:'object', properties:{count:{type:'integer'}}, required:['count']}"
         task = (f"Count the .rs files directly in {ROOT}/src/backend (not in subdirectories) "
                 "and return {count: <integer>}.")
@@ -166,15 +150,10 @@ def main():
         time.sleep(1)
         send(tmux_server, ea, "Enter")
 
-        done_at = []
-
         def finished():
-            journal = find_journal(slug_dir)
-            if re.search(r"done \d+:\d\d", pane(tmux_server, ea)):
-                done_at.append(time.time())
-                # The OMAR agent may say "done" while the workflow still runs; allow it a grace period.
-                return len(journal_results(journal)) >= 2 or time.time() - done_at[0] > 30
-            return False
+            # The Workflow runs in the background; its results land in the
+            # journal whatever the OMAR agent says meanwhile.
+            return len(journal_results(find_journal(slug_dir))) >= 2
 
         try:
             wait_for(deadline, finished, "the OMAR agent to finish")

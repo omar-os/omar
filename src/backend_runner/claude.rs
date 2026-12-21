@@ -334,6 +334,36 @@ impl Driver for Claude {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
     }
+    /// A background task (a Workflow, a backgrounded command) that finishes
+    /// while no turn runs makes Claude Code start a turn of its own: shown
+    /// like any other, and over by its `result`.
+    async fn idle(&mut self, io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+        use crate::agent_events::Event;
+        let mut busy = false;
+        loop {
+            let event = match self.engine.next().await {
+                Ok(event) => event,
+                Err(_) => return Ok(self.engine.child.wait().await?),
+            };
+            if !busy && event["type"] != "result" {
+                busy = true;
+                io.emit(Event::status("busy", Some("continuing on its own".into())));
+            }
+            for mapped in self.mapper.map(&event) {
+                io.emit(mapped);
+            }
+            if let Some(text) = steps(&event).into_iter().find_map(|step| match step {
+                Step::Say(text) => Some(text),
+                _ => None,
+            }) {
+                println!("{text}");
+            }
+            if event["type"] == "result" {
+                busy = false;
+                io.emit(Event::status("idle", None));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +590,78 @@ sleep 5
             origin: "steer".into()
         }));
         assert!(recorded.contains(&Event::status("idle", Some("interrupted".into()))));
+    }
+
+    /// A turn Claude Code starts on its own between turns (a background
+    /// Workflow finished) is shown, and the next turn ends at its own result.
+    #[tokio::test]
+    async fn a_turn_claude_starts_on_its_own_is_shown_and_not_taken_for_the_next() {
+        use crate::agent_events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        std::fs::write(
+            &script,
+            r#"read line
+printf '%s\n' '{"type":"result","subtype":"success"}'
+sleep 0.2
+printf '%s\n' '{"type":"assistant","message":{"id":"bg","content":[{"type":"text","text":"background done"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success"}'
+read line
+printf '%s\n' '{"type":"assistant","message":{"id":"two","content":[{"type":"text","text":"second answer"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success"}'
+sleep 5
+"#,
+        )
+        .unwrap();
+        let context: McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
+            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
+        }))
+        .unwrap();
+        let config = Config {
+            backend: "claude".into(),
+            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
+            context_file: dir.path().join("context"),
+            prompt_file: dir.path().join("prompt"),
+            socket: dir.path().join("socket"),
+            initial_session: None,
+            events: None,
+        };
+        let queue = super::super::Queue {
+            path: dir.path().join("inbox"),
+            state: tokio::sync::Mutex::new(Default::default()),
+            changed: tokio::sync::Notify::new(),
+        };
+        let sessions = Sessions {
+            queue: &queue,
+            context: &context,
+            backend: "claude",
+            file: dir.path().join("session"),
+        };
+        let mut claude = Claude {
+            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            mapper: Default::default(),
+            session: "chosen".into(),
+            pinned: false,
+        };
+        let (mut io, _control, _log) = crate::backend_runner::TurnIo::test();
+        claude.turn("one", &sessions, None, &mut io).await.unwrap();
+        // Idle for a while, as the runner is between messages.
+        tokio::select! {
+            _ = claude.idle(&mut io) => panic!("the backend exited"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {}
+        }
+        claude.turn("two", &sessions, None, &mut io).await.unwrap();
+        let _ = claude.engine.child.kill().await;
+        let texts: Vec<String> = io
+            .recorded()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["background done", "second answer"]);
     }
 
     /// An attempt's Claude that reports some other conversation in its

@@ -548,6 +548,12 @@ pub(crate) trait Driver {
     /// Resolves when a long-lived backend process exits while idle. A driver
     /// that starts a process per turn never resolves.
     async fn exited(&mut self) -> Result<std::process::ExitStatus>;
+    /// Between turns: what a backend does on its own (a background task's
+    /// result can start a turn nobody sent) goes to `io`'s events, so the
+    /// next turn never reads it as its own. Resolves when the backend exits.
+    async fn idle(&mut self, _io: &mut TurnIo) -> Result<std::process::ExitStatus> {
+        self.exited().await
+    }
 }
 
 pub async fn run(path: &Path) -> Result<()> {
@@ -710,6 +716,10 @@ async fn serve(
     std::thread::spawn(move || {
         use std::io::BufRead;
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            // An Enter on its own is not a message.
+            if line.trim().is_empty() {
+                continue;
+            }
             if let Err(error) = runtime.block_on(operator_queue.push(line, true)) {
                 eprintln!("Cannot save operator message: {error:#}");
             }
@@ -727,7 +737,7 @@ async fn serve(
             let Some(message) = message else {
                 tokio::select! {
                     _ = notified => {},
-                    status = driver.exited() => { bail!("backend exited while idle: {:?}", status?); }
+                    status = driver.idle(&mut io) => { bail!("backend exited while idle: {:?}", status?); }
                 }
                 continue;
             };
