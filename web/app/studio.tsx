@@ -60,7 +60,6 @@ import {
   answerApproval,
   answerPanel,
   ASSISTANT,
-  interruptAgent,
   dismissBlocked,
   fetchBlockedAgents,
   sessionAgentName,
@@ -884,17 +883,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     interruptingRef.current = true;
     const scope = scopeRef.current;
     try {
-      // Under the protocol runner the turn is stopped through it; otherwise
-      // (or when it refuses) the runtime interrupts the assistant. Its
-      // "Interrupted" line, arriving on the stream, ends the wait.
-      if (assistantEvents.available && assistantEvents.records.length > 0) {
-        try {
-          await interruptAgent(serveUrl, ASSISTANT);
-          return;
-        } catch {
-          // Fall back to the chat's own interrupt.
-        }
-      }
+      // The runtime stops the turn (through the backend's protocol when the
+      // assistant runs under it); its "Interrupted" line, arriving on the
+      // stream, ends the wait.
       await agent.stop?.();
     } catch (cause) {
       if (scope === scopeRef.current) setError(describeError(cause));

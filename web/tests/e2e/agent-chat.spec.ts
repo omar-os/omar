@@ -289,7 +289,7 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(details).toBeHidden();
     });
 
-    test("Esc in the main chat interrupts the assistant through its runner", async ({ page }) => {
+    test("Esc in the main chat stops the assistant's turn through the runtime", async ({ page }) => {
       fake.pushAgentEvent("", { kind: "status", state: "idle" });
       await page.reload();
       await page.getByLabel("Describe a workflow").fill(`Wait on this ${STALLED_MARKER}`);
@@ -298,7 +298,7 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(page.locator(".messages")).toContainText("Wait on this");
       await page.locator(".messages").click({ position: { x: 5, y: 5 } });
       await page.keyboard.press("Escape");
-      await expect.poll(() => controls("", "interrupt").length).toBe(1);
+      // /v1/chat/stop: the runtime interrupts through the runner and ends the wait.
       await expect(page.locator(".turn-interrupted")).toContainText("Interrupted");
     });
 
