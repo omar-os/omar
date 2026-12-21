@@ -7,6 +7,7 @@ import {
   switchBackend,
   type BackendStatus,
 } from "./lib/runtime-client";
+import { WorkflowIcon } from "./workflow-icon";
 
 /** How each backend is written for a human. */
 const LABELS: Record<string, string> = {
@@ -97,9 +98,11 @@ export function BackendMenu({
     };
   }, [serveUrl, live]);
 
-  // Asked each time the menu opens: a sign-in may have happened meanwhile.
+  // Asked on load, so the menu opens on an answer, and again on each open,
+  // quietly: the runtime answers from its cache, refreshed in the background,
+  // and the menu keeps what it shows until a new answer replaces it.
   useEffect(() => {
-    if (!open) return;
+    if (!live) return;
     let cancelled = false;
     fetchBackendStatus(serveUrl)
       .then((list) => {
@@ -114,7 +117,7 @@ export function BackendMenu({
     return () => {
       cancelled = true;
     };
-  }, [serveUrl, open, asked]);
+  }, [serveUrl, live, open, asked]);
 
   /** Whether `backend` cannot be switched to as status stands. */
   function blocked(backend: string): boolean {
@@ -165,13 +168,11 @@ export function BackendMenu({
         className="backend-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => {
-          // Status is asked afresh on each open; nothing switches until then.
-          if (!open) setStatusState("loading");
-          setOpen(!open);
-        }}
+        aria-label={`Assistant: ${current ? backendLabel(current) : "unknown"}`}
+        title={current ? backendLabel(current) : "Assistant"}
+        onClick={() => setOpen(!open)}
       >
-        {current ? backendLabel(current) : "Assistant"}
+        <WorkflowIcon name="robot" size={18} />
         <span aria-hidden="true">{open ? "▾" : "▴"}</span>
       </button>
 
@@ -214,12 +215,14 @@ export function BackendMenu({
                 </div>
               ) : null}
               {/* Only what can run is offered; the rest are connected on the
-                  Backends page. Without status, every backend is listed. */}
+                  Backends page. Before the first answer only the current one
+                  is, so nothing appears and vanishes; a runtime without
+                  status lists every backend. */}
               {available
                 .filter(
                   (backend) =>
                     backend === current ||
-                    statusState !== "ready" ||
+                    statusState === "unavailable" ||
                     statuses[backend]?.status === "connected",
                 )
                 .map((backend) => {

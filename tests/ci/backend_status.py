@@ -79,9 +79,15 @@ class BackendStatus(unittest.TestCase):
     def test_an_api_key_in_the_environment_counts_as_signed_in(self):
         self.env["CURSOR_API_KEY"] = "test"
         cursor = self.env["PATH"] + "/cursor"
-        Path(cursor).write_text("#!/bin/sh\nexit 0\n")
+        Path(cursor).write_text('#!/bin/sh\n[ "$1" = --version ] && echo 1999.1.1-abc\nexit 0\n')
         Path(cursor).chmod(0o755)
         status = {row["name"]: row for row in json.loads(self.omar("--json"))}
+        # Its release, older than the oldest OMAR supports: an error to update.
+        tested = status["cursor"].pop("tested")
+        self.assertEqual(status["cursor"].pop("version"), "1999.1.1-abc")
+        warning = status["cursor"].pop("version_warning")
+        self.assertEqual(warning["level"], "error")
+        self.assertIn(f"older than {tested['min']}", warning["message"])
         # No sbx here, so no backend can run in sandboxes.
         self.assertEqual(status["cursor"], {"name": "cursor", "status": "connected",
             "via": "CURSOR_API_KEY", "login": "omar connect cursor",

@@ -14,7 +14,7 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::manager::McpLaunchContext;
-pub use connection::Connection;
+pub use connection::{Connection, KeyCheck};
 
 pub(crate) mod antigravity;
 pub(crate) mod claude;
@@ -28,6 +28,7 @@ pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod spool;
 pub(crate) mod stub;
+pub(crate) mod version;
 
 /// How long to wait on a socket that has accepted the connection but is not
 /// reading. A timeout reports failure; it never enables terminal-input delivery.
@@ -128,6 +129,58 @@ fn deliver_stamped(
             .with_context(|| delivery_failed(target, "opencode http api"));
     }
     backend.discover_and_deliver(target, text)
+}
+
+/// What asking an agent to stop its current turn came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// The backend's own channel stopped the turn.
+    Stopped,
+    /// Press these keys in the pane: the backend's own interrupt key, which
+    /// its screen showed while the turn ran.
+    Keys(&'static str),
+    /// No turn was running, so nothing was sent.
+    Idle,
+    /// The backend has no interrupt OMAR can send safely.
+    Unsupported,
+}
+
+/// A terminal UI's interrupt key, only while its footer offers it, e.g.
+/// Claude Code's "esc to interrupt". Read from the last lines, below the
+/// transcript, where the same words in a message cannot reach.
+pub(crate) fn key_while_offered(screen: &str, hint: &str, key: &'static str) -> Interrupt {
+    let offered = screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(6)
+        .any(|line| line.contains(hint));
+    if offered {
+        Interrupt::Keys(key)
+    } else {
+        Interrupt::Idle
+    }
+}
+
+/// Interrupt through the channel a stamp names, as [`deliver_stamped`] does.
+fn interrupt_stamped(
+    backend: &(impl Backend + ?Sized),
+    target: &Target<'_>,
+    stamp: &str,
+    screen: &str,
+) -> Result<Interrupt> {
+    if let Some(socket) = codex::from_stamp(stamp) {
+        return codex::interrupt_via_app_server(&socket);
+    }
+    if let Some((port, session)) = opencode::from_stamp(stamp) {
+        return opencode::abort_over_http(port, &session);
+    }
+    // The protocol runner's inbox takes messages, never an interrupt.
+    if managed::from_stamp(stamp).is_some() {
+        return Ok(Interrupt::Unsupported);
+    }
+    // A hook spool only carries events in; the pane still runs the TUI.
+    backend.discover_and_interrupt(target, screen)
 }
 
 /// The context every final delivery error carries.
@@ -251,6 +304,8 @@ pub struct TopologyInvocation<'a> {
     /// The program's `within`. A backend that runs past it answers
     /// `DeadlineExpired`, and the program's handler or contract decides.
     pub deadline: Option<Duration>,
+    /// The agent's `model`, when its program named one.
+    pub model: Option<&'a str>,
     /// Set by an operator's hard stop: the request is abandoned, and what
     /// the backend started for it is killed.
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
@@ -315,6 +370,16 @@ pub trait Backend: Send + Sync {
     fn logout(&self) -> Option<Login> {
         None
     }
+    /// Whether a pane line is the session's own report that its sign-in
+    /// stopped working, so a turn waits on a login only the operator can
+    /// redo. Never text the agent merely shows, such as a log it reads.
+    fn signed_out_line(&self, _line: &str) -> bool {
+        false
+    }
+    /// Whether this backend reports a lost sign-in on its pane at all.
+    fn reports_signed_out(&self) -> bool {
+        false
+    }
     /// Set when the CLI's login signs it out before the new sign-in is made.
     fn sign_in_home(&self) -> Option<SignInHome> {
         None
@@ -324,6 +389,12 @@ pub trait Backend: Send + Sync {
     fn sign_in_check(&self, _program: &str) -> Option<Vec<&'static str>> {
         None
     }
+    /// The variable `connection::check_key` puts an API key in for the
+    /// test prompt: the first of `credential_vars`, unless the headless run
+    /// reads its key elsewhere.
+    fn key_check_var(&self) -> Option<&'static str> {
+        self.credential_vars().first().copied()
+    }
 
     fn kind(&self) -> Kind;
     /// Names an operator may type. The first is canonical.
@@ -332,6 +403,10 @@ pub trait Backend: Send + Sync {
     fn executables(&self) -> &'static [&'static str];
     /// The command `omar -a <name>` runs.
     fn default_command(&self) -> &'static str;
+    /// The CLI releases OMAR supports and is tested with, which CI pins.
+    fn tested(&self) -> Option<version::Tested> {
+        None
+    }
     /// Startup banner text, for launch diagnostics only. Delivery waits for
     /// the backend's channel and never types into the widget these describe.
     fn readiness_markers(&self) -> &'static [&'static str] {
@@ -342,6 +417,14 @@ pub trait Backend: Send + Sync {
     fn startup_finished(&self, screen: &str, _pane_pid: u32) -> bool {
         let markers = self.readiness_markers();
         !markers.is_empty() && markers.iter().all(|marker| screen.contains(marker))
+    }
+    /// Whether a launched terminal UI has finished starting, by a signal the
+    /// backend gives besides its screen: `None` when it gives none. The
+    /// prompt watch (`tmux::prompt`) reports a launch that has not, after a
+    /// while, as waiting on someone. `Some(false)` also when a hook of OMAR's
+    /// will say so, by clearing the launch (`tmux::prompt::hook_event`).
+    fn launch_confirmed(&self, _target: &Target<'_>) -> Option<bool> {
+        None
     }
     /// How a caller learns that a launched pane can take work. A launch under
     /// OMAR's protocol runner has no banner: the runner's socket is the proof,
@@ -399,6 +482,18 @@ pub trait Backend: Send + Sync {
     fn discover_and_deliver(&self, _target: &Target<'_>, _text: &str) -> Result<()> {
         Err(NotReady("no delivery channel").into())
     }
+    /// Stop the agent's current turn, as Esc does in Claude Code. `screen` is
+    /// what its pane shows now. Never sends anything when no turn runs.
+    fn interrupt(&self, target: &Target<'_>, screen: &str) -> Result<Interrupt> {
+        match target.stamp {
+            Some(stamp) => interrupt_stamped(self, target, stamp, screen),
+            None => self.discover_and_interrupt(target, screen),
+        }
+    }
+    /// Interrupt a session whose stamp names no channel that can.
+    fn discover_and_interrupt(&self, _target: &Target<'_>, _screen: &str) -> Result<Interrupt> {
+        Ok(Interrupt::Unsupported)
+    }
     /// Whether an event queued in a hook spool reaches an idle agent. A
     /// passive hook only runs once the agent is already working.
     fn spool_wakes_idle(&self) -> bool {
@@ -439,6 +534,13 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// The words that make this backend's worker run `model`, appended to its
+    /// command; `None` if it cannot be told one. omarc's copy of which
+    /// backends can, `lang/Omar/Backends.lean`, is generated from this.
+    fn model_flag(&self, _model: &str) -> Option<String> {
+        None
+    }
+
     /// A new attempt's `native_session`: the id its launch is told to open,
     /// in whatever form the backend takes one.
     fn new_conversation_id(&self) -> String {
@@ -465,7 +567,7 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// An executive assistant's launch line, when it differs from a worker's.
+    /// An OMAR agent's launch line, when it differs from a worker's.
     /// `prompt_file` holds the prompt with its placeholders intact and
     /// `prompt` is the same text with them resolved; a backend that takes the
     /// prompt by file writes the resolved text there. `None` means launch it
@@ -483,7 +585,7 @@ pub trait Backend: Send + Sync {
 
 /// A worker (or topology agent) leaves no native session behind, unless the
 /// operator sets `OMAR_PERSIST_WORKER_SESSIONS=1`. Backends with no
-/// `ea_launch_command` launch the EA through the worker path, so the EA is
+/// `ea_launch_command` launch the OMAR agent through the worker path, so the OMAR agent is
 /// excluded here.
 pub(crate) fn ephemeral_worker(context: &McpLaunchContext) -> bool {
     (context.agent_name.is_some() || context.topology.is_some()) && !persist_worker_sessions()
@@ -495,7 +597,7 @@ fn persist_worker_sessions() -> bool {
 
 /// Kill a worker's tmux session (and its process tree when `tree`), after
 /// deleting its native session. The one teardown for every worker; never call
-/// it for an EA's manager session.
+/// it for an OMAR agent's manager session.
 pub(crate) fn kill_worker(
     client: &crate::tmux::TmuxClient,
     session: &str,
@@ -530,7 +632,27 @@ fn forget_worker(client: &crate::tmux::TmuxClient, session: &str) {
     }
 }
 
-/// Native IDs are scoped to both the EA (one per chat) and backend. Never use
+/// Whether a workflow (topology) agent on `kind` runs under OMAR's protocol
+/// runner, through the backend's machine protocol, rather than in its
+/// terminal UI. `OMAR_TUI_WORKFLOW_AGENTS` names backends (comma-separated)
+/// kept on the terminal path, the fallback until a driver has proven itself.
+pub(crate) fn protocol_workflow_agents(kind: Kind) -> bool {
+    !std::env::var("OMAR_TUI_WORKFLOW_AGENTS").is_ok_and(|kept| {
+        kept.split(',')
+            .any(|name| by_name(name.trim()).is_some_and(|b| b.kind() == kind))
+    })
+}
+
+/// A launch line that only says why the protocol launch could not be built,
+/// and fails, so the pane shows the reason.
+pub(crate) fn launch_failed(error: &anyhow::Error) -> String {
+    format!(
+        "printf '%s\n' {} >&2; exit 1",
+        crate::manager::shell_single_quote(&format!("OMAR protocol launch failed: {error:#}"))
+    )
+}
+
+/// Native IDs are scoped to both the OMAR agent (one per chat) and backend. Never use
 /// a backend's global "last session", which may belong to another window.
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {
     if context.serve.is_none() || context.agent_name.is_some() || context.topology.is_some() {
@@ -594,6 +716,14 @@ pub fn fresh_conversation_backends() -> Vec<&'static str> {
         .collect()
 }
 
+/// The backends an agent may give a model, as an error lists them.
+pub fn model_backends() -> Vec<&'static str> {
+    ALL.iter()
+        .filter(|backend| backend.model_flag("m").is_some())
+        .map(|backend| backend.kind().name())
+        .collect()
+}
+
 pub fn of(kind: Kind) -> &'static dyn Backend {
     ALL.into_iter()
         .find(|backend| backend.kind() == kind)
@@ -614,7 +744,7 @@ pub fn by_name(name: &str) -> Option<&'static dyn Backend> {
 /// Like [`by_name`], with the error an operator reads.
 pub fn resolve(name: &str) -> Result<&'static dyn Backend, String> {
     // Web has no launched process; direct topology backends are registered
-    // but cannot supply a command for an executive assistant or coding pane.
+    // but cannot supply a command for an OMAR agent or coding pane.
     let backend = by_name(name).ok_or_else(|| {
         format!(
             "Unknown backend '{}'. Supported: claude, codex, cursor, opencode, pi, agy, stub, web; topology-only: jev",
@@ -778,6 +908,15 @@ mod tests {
                 format!("  #[{}]", aliases.join(", "))
             })
             .collect();
+        let models: Vec<String> = ALL
+            .iter()
+            .filter(|backend| backend.model_flag("m").is_some())
+            .map(|backend| {
+                let aliases: Vec<String> =
+                    backend.aliases().iter().map(|a| format!("{a:?}")).collect();
+                format!("  #[{}]", aliases.join(", "))
+            })
+            .collect();
         format!(
             "-- Generated from src/backend/mod.rs; do not edit. Regenerate with\n\
              --     UPDATE_BACKENDS=1 cargo test --bin omar the_lean_backends_are_current\n\
@@ -788,8 +927,13 @@ mod tests {
              its name first: those whose `fresh_conversation` is true. -/\n\
              def freshConversation : Array (Array String) := #[\n{}\n]\n\
              \n\
+             /-- The backends an agent may give a model, likewise: those whose\n    \
+             `model_flag` is some. -/\n\
+             def modelSelectable : Array (Array String) := #[\n{}\n]\n\
+             \n\
              end Omar.Backends\n",
-            rows.join(",\n")
+            rows.join(",\n"),
+            models.join(",\n")
         )
     }
 
@@ -1122,5 +1266,92 @@ mod tests {
             let error = of(kind).deliver(&target, "event").unwrap_err();
             assert!(error.is::<NotReady>(), "{kind:?}: {error}");
         }
+    }
+
+    #[test]
+    fn each_backend_interrupts_its_own_way_and_only_a_running_turn() {
+        let unstamped = Target {
+            name: "pane",
+            pane_pid: std::process::id(),
+            stamp: None,
+        };
+        let footer = |hint: &str| {
+            format!("● reading files\n\n────\n❯ \n────\n  ⏵⏵ bypass permissions on · {hint}\n")
+        };
+        // Terminal UIs: their own key, only while their footer offers it.
+        for (kind, hint, key) in [
+            (Kind::Claude, "esc to interrupt", "Escape"),
+            (Kind::Antigravity, "esc to cancel", "Escape"),
+            (Kind::Cursor, "ctrl+c to stop", "C-c"),
+        ] {
+            let backend = of(kind);
+            assert_eq!(
+                backend.interrupt(&unstamped, &footer(hint)).unwrap(),
+                Interrupt::Keys(key),
+                "{kind:?}"
+            );
+            assert_eq!(
+                backend
+                    .interrupt(&unstamped, &footer("shift+tab to cycle"))
+                    .unwrap(),
+                Interrupt::Idle,
+                "{kind:?} idle"
+            );
+        }
+        // The same words in the transcript, above the footer, are not the footer.
+        let quoted = format!("● Press esc to interrupt it.\n{}", "line\n".repeat(8));
+        assert_eq!(
+            of(Kind::Claude).interrupt(&unstamped, &quoted).unwrap(),
+            Interrupt::Idle
+        );
+
+        // No channel, no keys: nothing is sent.
+        for kind in [Kind::Pi, Kind::Stub, Kind::Codex, Kind::Opencode] {
+            assert_eq!(
+                of(kind)
+                    .interrupt(&unstamped, &footer("esc to interrupt"))
+                    .unwrap(),
+                Interrupt::Unsupported,
+                "{kind:?}"
+            );
+        }
+        // The protocol runner's inbox has no interrupt, whatever the backend.
+        let managed = Target {
+            stamp: Some("managed:/nowhere.sock"),
+            ..unstamped
+        };
+        assert_eq!(
+            of(Kind::Claude)
+                .interrupt(&managed, &footer("esc to interrupt"))
+                .unwrap(),
+            Interrupt::Unsupported
+        );
+
+        // opencode: its session's abort, over the port its stamp names.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue")
+                .unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let stamp = format!("opencode:{port}:ses_abc");
+        let opencode = Target {
+            stamp: Some(&stamp),
+            ..unstamped
+        };
+        assert_eq!(
+            of(Kind::Opencode).interrupt(&opencode, "").unwrap(),
+            Interrupt::Stopped
+        );
+        assert!(server
+            .join()
+            .unwrap()
+            .starts_with("POST /session/ses_abc/abort HTTP/1.1"));
     }
 }

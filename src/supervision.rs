@@ -316,6 +316,18 @@ fn preview(text: &str, limit: usize) -> String {
     value
 }
 
+/// Every task one OMAR agent's agents were given, for read-only listings.
+pub fn tasks_of(root: &Path, ea: u32) -> Result<Vec<Task>> {
+    read(root, |ledger| {
+        Ok(ledger
+            .tasks
+            .values()
+            .filter(|task| task.ea_id == ea)
+            .cloned()
+            .collect())
+    })
+}
+
 pub fn get_task(root: &Path, ea: u32, actor: &str, args: &Value) -> Result<Value> {
     let id = args["task_id"].as_str().context("task_id is required")?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
@@ -467,7 +479,7 @@ pub fn inherited_hook_response(input: &Value, backend: &str) -> Result<Value> {
     backend_hook_response(&context, input, backend)
 }
 
-/// MCP is also used without a dashboard (including an EA launched by serve).
+/// MCP is also used without a dashboard (including an OMAR agent launched by serve).
 /// Elect one fallback consumer across these processes. The OS releases the
 /// lease on exit, so another connected agent takes over automatically.
 pub fn start_fallback_runtime(context: &crate::manager::McpLaunchContext) {
@@ -505,7 +517,36 @@ pub fn start_fallback_runtime(context: &crate::manager::McpLaunchContext) {
     });
 }
 
-pub fn run_hook(path: &Path, backend: &str, event: Option<&str>) -> Result<()> {
+/// The tmux session a launch context's agent runs in: its OMAR agent's own
+/// for the OMAR agent.
+fn context_session(context: &crate::manager::McpLaunchContext) -> String {
+    match context.agent_name.as_deref() {
+        None | Some("ea") => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{agent}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix)
+        ),
+    }
+}
+
+/// What a Claude Code hook says about a dialog its session waits on, told
+/// to the prompt watch on that session (`tmux::prompt::hook_event`). The
+/// context file names the session, as it does for every coordination hook.
+pub fn prompt_signal(context: &crate::manager::McpLaunchContext, input: &Value) {
+    if context.topology.is_some() {
+        return;
+    }
+    let client = match &context.tmux_server {
+        Some(server) => crate::tmux::TmuxClient::on_server("", Some(server.clone())),
+        // The pane's own server, which `TMUX` names to its processes.
+        None => crate::tmux::TmuxClient::new(""),
+    };
+    crate::tmux::prompt::hook_event(&client, &context_session(context), input);
+}
+
+/// `prompt_only`: the hook is there only for what it says about a dialog
+/// (see `prompt_signal`), and answers nothing.
+pub fn run_hook(path: &Path, backend: &str, event: Option<&str>, prompt_only: bool) -> Result<()> {
     use std::io::Read;
     let context = serde_json::from_slice(&fs::read(path)?)?;
     let mut raw = String::new();
@@ -517,6 +558,13 @@ pub fn run_hook(path: &Path, backend: &str, event: Option<&str>) -> Result<()> {
     };
     if let Some(event) = event {
         input["hook_event_name"] = json!(event);
+    }
+    if backend == "claude" {
+        prompt_signal(&context, &input);
+    }
+    if prompt_only {
+        println!("{{}}");
+        return Ok(());
     }
     println!("{}", backend_hook_response(&context, &input, backend)?);
     Ok(())

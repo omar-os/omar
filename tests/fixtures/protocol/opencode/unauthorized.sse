@@ -1,0 +1,36 @@
+data: {"id":"evt_29169ff2a001z5dL4CcRH8rpMI","type":"server.connected","properties":{}}
+
+data: {"id":"evt_2916a00af001cqV41AThImqvN7","type":"session.created","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"ses_d6e95ff51ffeHlBM0VnQASqCSs","slug":"neon-circuit","version":"1.19.5","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:06:13.038Z","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735973038,"updated":1797735973038}}}}
+
+data: {"id":"evt_2916a00d5001GxR2iiP4sSOnE6","type":"session.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"ses_d6e95ff51ffeHlBM0VnQASqCSs","slug":"neon-circuit","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:06:13.038Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735973038,"updated":1797735973075}}}}
+
+data: {"id":"evt_2916a00d9001gGSzZh07U58oTc","type":"message.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"msg_2916a00d3001gRoX0qTqYlFMf2","role":"user","sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","time":{"created":1797735973075},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"}}}}
+
+data: {"id":"evt_2916a00db001lqlbt1gjjTLMgY","type":"message.part.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","part":{"type":"text","text":"turn one","messageID":"msg_2916a00d3001gRoX0qTqYlFMf2","sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","id":"prt_2916a00d8001Dw0hAzHMTXQI5s"},"time":1797735973083}}
+
+data: {"id":"evt_2916a00de001Q3Ts9vvSGbR3vN","type":"session.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"ses_d6e95ff51ffeHlBM0VnQASqCSs","slug":"neon-circuit","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:06:13.038Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735973038,"updated":1797735973086}}}}
+
+data: {"id":"evt_2916a00e30018VdzRWxJj21MxK","type":"session.status","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","status":{"type":"busy"}}}
+
+data: {"id":"evt_2916a0330001mvLg7QjJKDM0kx","type":"message.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"msg_2916a033000113JmlPKVvyEORk","parentID":"msg_2916a00d3001gRoX0qTqYlFMf2","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735973680},"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs"}}}
+
+data: {"id":"evt_2916a0359001xCWZkYmtd6kXQg","type":"session.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"ses_d6e95ff51ffeHlBM0VnQASqCSs","slug":"neon-circuit","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:06:13.038Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735973038,"updated":1797735973721}}}}
+
+data: {"id":"evt_2916a035b001oSQO7wqTEXeiaV","type":"session.diff","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","diff":[]}}
+
+data: {"id":"evt_2916a035d001AxLv1HhsEDStjq","type":"message.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"role":"user","time":{"created":1797735973075},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"id":"msg_2916a00d3001gRoX0qTqYlFMf2","sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","summary":{"diffs":[]}}}}
+
+data: {"id":"evt_2916a047d001VRX8sU5TEC7S8J","type":"session.status","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","status":{"type":"busy"}}}
+
+data: {"id":"evt_2916a0484001PPOJvG4iSemf6p","type":"session.error","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","error":{"name":"APIError","data":{"message":"Incorrect API key provided","statusCode":401,"isRetryable":false,"responseHeaders":{"content-type":"application/json","date":"Sun, 20 Dec 2026 03:06:14 GMT","server":"BaseHTTP/0.6 Python"},"responseBody":"{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}","metadata":{"url":"http://127.0.0.1:18731/v1/chat/completions"}}}}}
+
+data: {"id":"evt_2916a0485001O5gg9M1oF9LqHf","type":"session.status","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","status":{"type":"idle"}}}
+
+data: {"id":"evt_2916a0485002MPn0n7oUfYCdVA","type":"session.idle","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs"}}
+
+data: {"id":"evt_2916a0485003bqsTihp06Uz7cF","type":"message.updated","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","info":{"id":"msg_2916a033000113JmlPKVvyEORk","parentID":"msg_2916a00d3001gRoX0qTqYlFMf2","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735973680,"completed":1797735974021},"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","error":{"name":"APIError","data":{"message":"Incorrect API key provided","statusCode":401,"isRetryable":false,"responseHeaders":{"content-type":"application/json","date":"Sun, 20 Dec 2026 03:06:14 GMT","server":"BaseHTTP/0.6 Python"},"responseBody":"{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}","metadata":{"url":"http://127.0.0.1:18731/v1/chat/completions"}}}}}}
+
+data: {"id":"evt_2916a0488001a57JElrKMEhanD","type":"session.status","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs","status":{"type":"idle"}}}
+
+data: {"id":"evt_2916a0488002RR3i1r49w4koCa","type":"session.idle","properties":{"sessionID":"ses_d6e95ff51ffeHlBM0VnQASqCSs"}}
+

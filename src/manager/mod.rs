@@ -3,10 +3,10 @@
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
 #[cfg(test)]
-use std::time::Instant;
+use std::thread;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::ea::{self, EaId};
@@ -56,7 +56,7 @@ pub struct TopologyAttempt {
     pub native_session: String,
 }
 
-/// Lets the EA talk back to whoever is driving `omar serve` — replies and
+/// Lets the OMAR agent talk back to whoever is driving `omar serve` — replies and
 /// proposed programs. Present only when serve launched the manager session.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServeMcpContext {
@@ -68,7 +68,7 @@ pub struct ServeMcpContext {
 pub struct ManagerRuntimeOptions {
     pub default_workdir: String,
     pub health_idle_warning: i64,
-    /// Set by `omar serve` so the EA can reply and propose designs.
+    /// Set by `omar serve` so the OMAR agent can reply and propose designs.
     pub serve: Option<ServeMcpContext>,
 }
 
@@ -76,7 +76,7 @@ pub struct ManagerRuntimeOptions {
 pub(crate) const PROMPT_EA: &str = include_str!("../../prompts/executive-assistant.md");
 const PROMPT_AGENT: &str = include_str!("../../prompts/agent.md");
 
-// Backend-native wake/reminder tools bypass OMAR's durable, EA-scoped scheduler.
+// Backend-native wake/reminder tools bypass OMAR's durable, OMAR-agent-scoped scheduler.
 // Deny these names where a backend exposes per-session tool controls.
 // (Names are a superset across backends; unrecognized names are no-ops.)
 pub(crate) const BACKEND_NATIVE_WAKE_TOOLS: &[&str] = &[
@@ -87,7 +87,7 @@ pub(crate) const BACKEND_NATIVE_WAKE_TOOLS: &[&str] = &[
 ];
 
 // Backend-native subagent/dispatcher tools overlap with OMAR's `spawn_agent`
-// and would let the EA delegate work outside OMAR's bookkeeping (no tmux
+// and would let the OMAR agent delegate work outside OMAR's bookkeeping (no tmux
 // session, no project tracking, no dashboard visibility, no durable scheduler
 // hooks). Deny them so all delegation flows through OMAR's MCP `spawn_agent`.
 // (Names are a superset across backends; unrecognized names are no-ops.)
@@ -107,7 +107,7 @@ const EMBEDDED_PROMPTS: &[(&str, &str)] = &[
 ];
 
 /// The helper a Claude Code Workflow script routes every `agent()` through. It
-/// fills `{{OMAR_WORKFLOW_HELPER}}` in the EA prompt and is quoted by the
+/// fills `{{OMAR_WORKFLOW_HELPER}}` in the OMAR agent prompt and is quoted by the
 /// workflow guard when it denies a script.
 pub(crate) const OMAR_WORKFLOW_HELPER: &str = "const omar = (name, prompt, {backend, model, ...opts} = {}) => agent(`omar: name=${name} backend=${backend ?? ''} model=${model ?? ''}\\n` + prompt, {...opts, agentType: 'omar', label: backend ? `${name} · ${backend}` : name})";
 
@@ -216,10 +216,10 @@ pub(crate) fn materialize_prompt_file(
     }
 }
 
-/// MCP state directory for a given EA. Stable per-EA path — avoids leaking
+/// MCP state directory for a given OMAR agent. Stable per-OMAR-agent path — avoids leaking
 /// files into world-readable `/tmp` and prevents unbounded growth from
 /// per-spawn UUID filenames.
-/// Path of the MCP context an EA's sidecar reads, for callers that need to
+/// Path of the MCP context an OMAR agent's sidecar reads, for callers that need to
 /// check what the launched agent actually received.
 pub fn ea_mcp_context_path(omar_dir: &Path, ea_id: EaId) -> PathBuf {
     omar_dir
@@ -259,7 +259,7 @@ pub(crate) fn attempt_mcp_dir(omar_dir: &Path, ea_id: EaId, attempt: &str) -> Pa
 /// Caller-readable only, because these files embed workdirs and the omar
 /// binary path which leak detail about the user's environment to other
 /// accounts on shared hosts. These paths are shared by every worker under an
-/// EA, so publishing through a temp file avoids launch-time MCP readers seeing
+/// OMAR agent, so publishing through a temp file avoids launch-time MCP readers seeing
 /// a truncated JSON file during rapid multi-agent spawns.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if std::fs::read(path).is_ok_and(|current| current == bytes) {
@@ -331,7 +331,7 @@ pub(crate) fn actor_file(actor: Option<&str>, stem: &str) -> String {
 }
 
 pub(crate) fn materialize_shared_mcp_context_file(context: &McpLaunchContext) -> Option<PathBuf> {
-    // User-global backend configs must not overwrite the EA's private context.
+    // User-global backend configs must not overwrite the OMAR agent's private context.
     // Each launched pane supplies its own full context through the environment.
     // Nor carry a topology agent's: every MCP server reading this file would
     // act as whichever agent, or attempt, launched last.
@@ -434,7 +434,7 @@ pub(crate) fn managed_agent_command(
             .or_else(|| crate::backend::saved_conversation(context, backend)),
     };
     let config_path = mcp_ea_dir(context)
-        .context("missing EA context directory")?
+        .context("missing OMAR agent context directory")?
         .join(format!("protocol-{}.json", Uuid::new_v4().simple()));
     write_private_file(&config_path, &serde_json::to_vec(&config)?)?;
     Ok(format!(
@@ -485,7 +485,7 @@ pub fn build_agent_command(
     }
 }
 
-/// Build the manager (EA) command with memory + notes baked in, and return
+/// Build the manager (OMAR agent) command with memory + notes baked in, and return
 /// the CLI command together with an optional cwd override the caller must
 /// honor when launching the tmux session.
 ///
@@ -499,7 +499,7 @@ pub fn build_agent_command(
 ///    the prompt never touches argv at all and is unbounded.
 /// 2. **codex / agy / opencode** keep the legacy inline shell-expansion
 ///    path because their auto-loaded prompt/config files are anchored at the
-///    agent's *working root*, not at the process cwd. Setting cwd = a per-EA
+///    agent's *working root*, not at the process cwd. Setting cwd = a per-OMAR-agent
 ///    workspace dir would either silently load the wrong project context (the
 ///    one at the user's working root) or force the manager to operate in a dir
 ///    that isn't the user's project. A bounded truncation cap in `memory.rs`
@@ -528,7 +528,7 @@ pub fn build_ea_command(
     let notes = memory::load_manager_notes(omar_dir, ea_id);
     let prompt_content = std::fs::read_to_string(&prompt_file).unwrap_or_default();
 
-    // Write combined prompt (template + memory) to EA-scoped directory
+    // Write combined prompt (template + memory) to OMAR-agent-scoped directory
     let combined_path = state_dir.join("ea_prompt_combined.md");
     std::fs::create_dir_all(&state_dir).ok();
 
@@ -587,7 +587,7 @@ pub fn build_ea_command(
     (cmd, None)
 }
 
-/// Ensure the manager agent session for a specific EA exists, without
+/// Ensure the manager agent session for a specific OMAR agent exists, without
 /// attaching to it. If the existing manager is live but running a different
 /// known backend than requested, replace only that manager session.
 pub fn ensure_manager_session(
@@ -634,7 +634,7 @@ pub fn ensure_manager_session(
         }
     }
 
-    // Build command with EA system prompt + memory baked in. For backends
+    // Build command with OMAR agent system prompt + memory baked in. For backends
     // whose prompt is now loaded from a workspace file (codex/agy/opencode)
     // the build also returns the cwd that backend must be launched in for
     // auto-discovery to work.
@@ -658,20 +658,22 @@ pub fn ensure_manager_session(
     );
 
     // Create manager session — system prompt set at process start
-    println!("Starting manager agent (EA {})...", ea_id);
+    println!("Starting manager agent (OMAR agent {})...", ea_id);
     let cwd = match workspace_cwd {
         Some(p) => p.to_string_lossy().into_owned(),
         None => std::env::current_dir()?.to_string_lossy().into_owned(),
     };
-    client.new_session_with_backend(
+    client.launch_session(
         &session,
         &scope_agent_command(&cmd, ea_id, "ea", omar_dir),
         Some(&cwd),
         crate::backend::command_name(command),
     )?;
 
-    // Give it time to start
-    thread::sleep(Duration::from_secs(2));
+    // No wait for the backend here: delivery waits until it is ready
+    // (`deliver_prompt`: startup gates, then its channel, with a timeout);
+    // `omar up` and `ea start` wait in `wait_backend_ready`. Both report a
+    // backend that exited, with what it printed.
     Ok((session, result))
 }
 
@@ -889,7 +891,7 @@ pub(crate) mod tests {
     /// need the context files on disk must use a real `tempfile::tempdir()`.
     #[test]
     fn serve_context_survives_the_context_file_round_trip() {
-        // The EA's MCP sidecar is a separate process that reads this file back,
+        // The OMAR agent's MCP sidecar is a separate process that reads this file back,
         // so the serve endpoint and token have to serialise or the operator
         // tools silently never work.
         let omar_dir =
@@ -957,12 +959,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// The EA is told where the language reference is, and it is there.
+    /// The OMAR agent is told where the language reference is, and it is there.
     ///
     /// The prompt teaches a summary of the language and points past it at
     /// `lang/spec.md` on GitHub, because the summary does not cover the whole
     /// language and a proposal that misses is a compile error the operator
-    /// waits through. Moving or renaming the spec would leave the EA fetching
+    /// waits through. Moving or renaming the spec would leave the OMAR agent fetching
     /// a 404 -- silently, since nothing else in the tree reads this URL.
     #[test]
     fn the_ea_is_pointed_at_a_language_spec_that_is_there() {
@@ -970,13 +972,22 @@ pub(crate) mod tests {
         let url = PROMPT_EA
             .split_whitespace()
             .find(|word| word.starts_with(RAW))
-            .expect("the EA prompt names the language spec");
+            .expect("the OMAR agent prompt names the language spec");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(url.trim_start_matches(RAW));
         assert!(
             path.exists(),
-            "the EA prompt points at {url}, which is not {}",
+            "the OMAR agent prompt points at {url}, which is not {}",
             path.display()
         );
+    }
+
+    /// Older notes, memory files, tool names and env vars still say EA, so
+    /// the prompt must tell the OMAR agent that EA was its former name.
+    #[test]
+    fn the_omar_agent_prompt_names_its_former_name() {
+        let first = PROMPT_EA.lines().next().unwrap();
+        assert!(first.starts_with("You are the OMAR agent"), "{first}");
+        assert!(PROMPT_EA.contains("formerly called the Executive Assistant (EA)"));
     }
 
     #[test]
@@ -1040,7 +1051,7 @@ pub(crate) mod tests {
         assert!(!first.contains("--no-alt-screen"));
         assert!(first.contains("--remote 'unix://"));
         assert!(first.contains("mcp_servers.omar.command"));
-        assert!(first.contains("features.scheduled_tasks=false"));
+        assert!(!first.contains("features.scheduled_tasks"));
         let socket = crate::backend::codex::codex_launch_socket(&first).unwrap();
         assert_ne!(
             Some(socket.clone()),
@@ -1133,7 +1144,7 @@ pub(crate) mod tests {
         let instructions =
             std::fs::read_to_string(socket.parent().unwrap().join("instructions.json")).unwrap();
         assert!(cmd.contains("mcp-server"));
-        assert!(cmd.contains("features.scheduled_tasks=false"));
+        assert!(!cmd.contains("features.scheduled_tasks"));
         assert!(instructions.contains("CapX"));
         assert!(!cmd.contains("CODEX_HOME="));
         assert!(
@@ -1267,7 +1278,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Regression for the codex-EA-manager-won't-start bug. With a very
+    /// Regression for the codex-OMAR-agent-manager-won't-start bug. With a very
     /// large notes file (here 200 KB), the legacy inline path generated a
     /// `-c "developer_instructions='''<huge>'''"` argv element that
     /// exceeded `MAX_ARG_STRLEN` (~128 KB) and crashed the manager spawn
@@ -1413,7 +1424,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let omar_dir = dir.path();
 
-        // Create state dir for EA
+        // Create state dir for OMAR agent
         let state_dir = ea::ea_state_dir(0, omar_dir);
         std::fs::create_dir_all(&state_dir).unwrap();
 
@@ -1482,11 +1493,11 @@ pub(crate) mod tests {
             },
         );
 
-        // Combined prompt should be in EA-scoped directory, not global
+        // Combined prompt should be in OMAR-agent-scoped directory, not global
         let combined = state_dir.join("ea_prompt_combined.md");
         assert!(combined.exists());
         let content = std::fs::read_to_string(&combined).unwrap();
-        assert!(content.contains("Executive Assistant"));
+        assert!(content.contains("OMAR agent"));
     }
 
     #[test]
@@ -1538,7 +1549,7 @@ pub(crate) mod tests {
         let prompts = dir.join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
         let prompt = prompts.join("agent.md");
-        std::fs::write(&prompt, "You are {{TASK}} for EA {{EA_ID}}.\n").unwrap();
+        std::fs::write(&prompt, "You are {{TASK}} for OMAR agent {{EA_ID}}.\n").unwrap();
         let ctx = test_mcp_context(dir);
         let exe = omar_server_exe().unwrap().display().to_string();
         let hex32 = regex::Regex::new(r"[0-9a-f]{32}").unwrap();
@@ -1564,6 +1575,17 @@ pub(crate) mod tests {
             ("stub", "omar stub-agent"),
             ("unknown", "custom-agent --x"),
             ("env-wrapper", "FOO=bar claude"),
+            // A topology agent with `model = "..."`: the backend's own words
+            // for it, added after the operator's command.
+            (
+                "claude-model",
+                "claude --some-flag --model 'claude-haiku-5-5'",
+            ),
+            ("codex-model", "codex -m 'gpt-5.1-codex'"),
+            (
+                "opencode-model",
+                "opencode --port 4444 --model 'openrouter/nvidia/x:free'",
+            ),
         ] {
             lines.push((name, mask(build_agent_command(base, &prompt, &subs, &ctx))));
         }
@@ -1576,6 +1598,59 @@ pub(crate) mod tests {
             lines.push((name, mask(build_ea_command(base, 7, "Seven", dir, &ctx).0)));
         }
         lines
+    }
+
+    /// What the topology launcher adds for `model = "..."` reaches each
+    /// backend's real launch: on the line for the TUI backends, in the
+    /// runner's saved command for the protocol ones.
+    #[test]
+    fn a_model_reaches_every_backends_launch() {
+        let _env_lock = global_home_env_lock();
+        let dir = short_tempdir();
+        let prompt = dir.path().join("prompt.md");
+        std::fs::write(&prompt, "You are a worker.\n").unwrap();
+        let ctx = test_mcp_context(dir.path());
+        for (name, base, model) in [
+            ("claude", "claude", "claude-haiku-5-5"),
+            ("codex", "codex", "gpt-5.1-codex"),
+            (
+                "opencode",
+                "opencode --port 4444",
+                "openrouter/nvidia/x:free",
+            ),
+            ("cursor", "cursor agent --yolo", "sonnet-4"),
+            ("agy", "agy --dangerously-skip-permissions", "gemini-3-pro"),
+        ] {
+            let backend = crate::backend::by_name(name).unwrap();
+            let flag = backend.model_flag(model).unwrap();
+            assert!(flag.contains(model), "{name}: {flag}");
+            let line = build_agent_command(&format!("{base} {flag}"), &prompt, &[], &ctx);
+            // A protocol backend keeps its command in the runner's config.
+            let saved = line
+                .split("--config-file '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .unwrap_or_default();
+            assert!(
+                line.contains(&flag)
+                    || saved.contains(&flag.replace('\'', "'\\''"))
+                    || saved.contains(model),
+                "{name} lost its model: {line}\n{saved}"
+            );
+            if saved.is_empty() {
+                continue;
+            }
+            let config: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            let command = config["command"].as_str().unwrap();
+            assert!(command.contains(&flag), "{name}: {command}");
+        }
+        // The same names the model has in a pi launch.
+        let pi = crate::backend::by_name("pi")
+            .unwrap()
+            .model_flag("openai/gpt-4o")
+            .unwrap();
+        assert_eq!(pi, "--model 'openai/gpt-4o'");
     }
 
     #[test]

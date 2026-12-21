@@ -841,6 +841,10 @@ async fn server_thread_shares_context_across_people_but_not_other_threads_or_dms
         .text
         .contains("Answer to guild-111-channel-789:"));
     assert!(replies[1].1.text.contains("Discord sender ID: ferit"));
+    assert!(replies[1]
+        .1
+        .text
+        .contains("channel_id=789, parent_channel_id=456, message_id=2"));
     assert!(replies[2]
         .1
         .text

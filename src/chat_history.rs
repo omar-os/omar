@@ -48,6 +48,8 @@ pub struct ConversationSummary {
     pub ea_id: Option<crate::ea::EaId>,
     pub workflow_name: Option<String>,
     pub busy: bool,
+    /// The assistant's last word was a question the operator has not answered.
+    pub awaiting_input: bool,
     pub run: Option<crate::serve::RunRecord>,
 }
 
@@ -57,6 +59,10 @@ pub struct WorkflowState {
     pub revision: u64,
     pub name: Option<String>,
     pub draft: Option<WorkflowDraft>,
+    /// Sequence of the last proposal the operator discarded; 0 when none. The
+    /// transcript keeps the message, so a reload must not show it again.
+    #[serde(default)]
+    pub discarded_proposal: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -74,6 +80,9 @@ pub struct WorkflowUpdate {
     pub draft: Option<WorkflowDraft>,
     #[serde(default)]
     pub clear_draft: bool,
+    /// Discard the proposal with this sequence, and any draft edited from it.
+    #[serde(default)]
+    pub discard_proposal: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -124,8 +133,20 @@ impl Conversation {
             ea_id: self.ea_id,
             workflow_name: self.workspace.name.clone(),
             busy: false,
+            awaiting_input: self.awaiting_input(),
             run: None,
         }
+    }
+
+    /// Derived from the transcript, so it survives a restart and clears as
+    /// soon as the operator (or a later assistant reply) has the last word.
+    /// Progress notes and runtime guidance pass without answering anything.
+    fn awaiting_input(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| !message.progress && !message.runtime)
+            .is_some_and(|message| message.role == ChatRole::Assistant && message.question)
     }
 
     pub fn has_saved_context(&self) -> bool {
@@ -148,7 +169,7 @@ impl Conversation {
 }
 
 impl History {
-    /// Shared archive belongs to the session, including conversations of EA 0.
+    /// Shared archive belongs to the session, including conversations of OMAR agent 0.
     pub(crate) fn load_session(root: &Path) -> Result<Self> {
         let path = root.join("chats.json");
         let legacy = root.join("ea/0/chats.json");
@@ -165,6 +186,29 @@ impl History {
             }
         }
         Self::load(path)
+    }
+
+    /// OMAR agents of archived (or deleted) chats, read without creating or migrating
+    /// the history. The TUI hides them; Restore makes them visible again.
+    pub(crate) fn archived_ea_ids(root: &Path) -> BTreeSet<crate::ea::EaId> {
+        let canonical = root.join("chats.json");
+        let path = if canonical.exists() {
+            canonical
+        } else {
+            root.join("ea/0/chats.json")
+        };
+        let Some(history) = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+        else {
+            return BTreeSet::new();
+        };
+        history
+            .conversations
+            .iter()
+            .filter(|chat| history.is_removed(&chat.id) || history.is_deleted(&chat.id))
+            .filter_map(|chat| chat.ea_id)
+            .collect()
     }
 
     pub(crate) fn remove_ea(
@@ -222,7 +266,7 @@ impl History {
     }
 
     /// One-time imports are backed up, deduplicated by stable chat ID, and
-    /// detach legacy EA handles. Source histories are never rewritten.
+    /// detach legacy OMAR agent handles. Source histories are never rewritten.
     pub fn import_histories(&mut self, paths: &[PathBuf]) -> Result<()> {
         let mut next = self.clone();
         let mut changed = false;
@@ -285,7 +329,9 @@ impl History {
             .iter_mut()
             .find(|c| c.id == id)
             .context("unknown chat")?;
-        anyhow::ensure!((update.draft.is_none() && !update.clear_draft) || chat.workspace.revision == update.revision,
+        let changes_draft =
+            update.draft.is_some() || update.clear_draft || update.discard_proposal.is_some();
+        anyhow::ensure!(!changes_draft || chat.workspace.revision == update.revision,
             "This workflow changed in another tab. Reload before saving; your local edits have been kept.");
         if let Some(name) = update.name {
             anyhow::ensure!(
@@ -294,19 +340,18 @@ impl History {
             );
             chat.workspace.name = Some(name.trim().to_string());
         }
-        let changes_draft = update.draft.is_some() || update.clear_draft;
+        let latest = chat
+            .messages
+            .iter()
+            .filter(|m| m.design.is_some())
+            .map(|m| m.sequence)
+            .max()
+            .unwrap_or(0);
         if let Some(draft) = update.draft {
             anyhow::ensure!(
                 draft.filename.len() <= 240 && !draft.filename.trim().is_empty(),
                 "Invalid filename"
             );
-            let latest = chat
-                .messages
-                .iter()
-                .filter(|m| m.design.is_some())
-                .map(|m| m.sequence)
-                .max()
-                .unwrap_or(0);
             anyhow::ensure!(
                 draft.proposal_sequence == latest,
                 "A newer proposal is available. Reload before saving your edits."
@@ -315,6 +360,14 @@ impl History {
         }
         if update.clear_draft {
             chat.workspace.draft = None;
+        }
+        if let Some(sequence) = update.discard_proposal {
+            anyhow::ensure!(
+                sequence == latest,
+                "A newer proposal is available. Reload before discarding."
+            );
+            chat.workspace.draft = None;
+            chat.workspace.discarded_proposal = sequence;
         }
         if changes_draft {
             chat.workspace.revision += 1;
@@ -387,7 +440,7 @@ impl History {
         Ok(())
     }
 
-    /// Hide a workflow without discarding its transcript, draft, EA, or runs.
+    /// Hide a workflow without discarding its transcript, draft, OMAR agent, or runs.
     /// Persist the replacement selection in the same atomic write.
     pub fn set_removed(&mut self, id: &str, removed: bool) -> Result<()> {
         anyhow::ensure!(
@@ -444,7 +497,7 @@ impl History {
         chats
     }
 
-    /// Allocate an EA's chat without changing any client's selection.
+    /// Allocate an OMAR agent's chat without changing any client's selection.
     pub fn chat_for_ea(&mut self, ea_id: crate::ea::EaId) -> Result<String> {
         if let Some(chat) = self.conversations.iter().find(|c| c.ea_id == Some(ea_id)) {
             anyhow::ensure!(
@@ -739,9 +792,57 @@ mod tests {
             text: text.into(),
             progress: false,
             runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            question: false,
             design: None,
             selection: vec!["flow.planner".into()],
+            files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_unanswered_question_needs_input_across_restart_until_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.json");
+        let mut history = History::load(path.clone()).unwrap();
+        let assistant = |text: &str, progress: bool, question: bool| ChatMessage {
+            role: ChatRole::Assistant,
+            progress,
+            question,
+            selection: Vec::new(),
+            files: Vec::new(),
+            ..message(text)
+        };
+        history.append(message("Draft a review loop")).unwrap();
+        assert!(!history.active().summary().awaiting_input);
+        history
+            .append(assistant("Which reviewer model?", false, true))
+            .unwrap();
+        // A progress note in passing does not answer the question.
+        history
+            .append(assistant("still here", true, false))
+            .unwrap();
+        assert!(
+            History::load(path.clone())
+                .unwrap()
+                .active()
+                .summary()
+                .awaiting_input
+        );
+        history.append(message("Use the default")).unwrap();
+        assert!(
+            !History::load(path.clone())
+                .unwrap()
+                .active()
+                .summary()
+                .awaiting_input
+        );
+        // A plain reply that concludes a turn is not a question.
+        history
+            .append(assistant("Proposed.", false, false))
+            .unwrap();
+        assert!(!history.active().summary().awaiting_input);
     }
 
     #[test]
@@ -760,6 +861,7 @@ mod tests {
                     name: Some("Private name".into()),
                     draft: None,
                     clear_draft: false,
+                    discard_proposal: None,
                 },
             )
             .unwrap();
@@ -1001,6 +1103,7 @@ mod tests {
                     name: Some("My campaign".into()),
                     draft: Some(draft.clone()),
                     clear_draft: false,
+                    discard_proposal: None,
                 },
             )
             .unwrap();
@@ -1028,11 +1131,64 @@ mod tests {
                     revision: 0,
                     name: None,
                     draft: Some(draft),
-                    clear_draft: false
+                    clear_draft: false,
+                    discard_proposal: None,
                 }
             )
             .is_err());
         assert_eq!(History::load(path).unwrap().active().workspace.revision, 1);
+    }
+
+    #[test]
+    fn a_discarded_proposal_stays_discarded_after_restart_and_keeps_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.json");
+        let mut history = History::load(path.clone()).unwrap();
+        let id = history.active_id.clone();
+        let design = crate::serve::ProposedDesign {
+            lemmas: String::new(),
+            properties: Vec::new(),
+            program: "proposed workflow".into(),
+            files: Default::default(),
+            inputs: Default::default(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-grand-test.v1.json"
+            ))
+            .unwrap(),
+        };
+        let proposal = |history: &mut History| {
+            history
+                .append(ChatMessage {
+                    role: ChatRole::Assistant,
+                    design: Some(design.clone()),
+                    ..message("Here is a design")
+                })
+                .unwrap()
+                .sequence
+        };
+        let first = proposal(&mut history);
+        let discard = |revision, sequence| WorkflowUpdate {
+            revision,
+            name: None,
+            draft: None,
+            clear_draft: false,
+            discard_proposal: Some(sequence),
+        };
+        // Only the latest proposal can be discarded, from the latest revision.
+        assert!(history.save_workspace(&id, discard(0, first + 1)).is_err());
+        assert!(history.save_workspace(&id, discard(5, first)).is_err());
+        let saved = history.save_workspace(&id, discard(0, first)).unwrap();
+        assert_eq!((saved.discarded_proposal, saved.revision), (first, 1));
+
+        let mut reloaded = History::load(path.clone()).unwrap();
+        let chat = reloaded.active();
+        assert_eq!(chat.workspace.discarded_proposal, first);
+        assert!(chat.workspace.draft.is_none());
+        assert!(chat.messages[0].design.is_some(), "the transcript is kept");
+
+        // A later proposal is newer than the discard, so it shows.
+        let second = proposal(&mut reloaded);
+        assert!(reloaded.active().workspace.discarded_proposal < second);
     }
 
     #[test]
@@ -1091,6 +1247,7 @@ mod tests {
                         name: Some(format!("{backend} workflow")),
                         draft: Some(draft),
                         clear_draft: false,
+                        discard_proposal: None,
                     },
                 )
                 .unwrap();

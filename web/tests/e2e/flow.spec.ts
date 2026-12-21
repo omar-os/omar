@@ -33,6 +33,10 @@ async function draftUntilProposed(page: import("@playwright/test").Page) {
   await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
+  // Phone width: the proposal opens in its own pane.
+  await expect(page.locator('[aria-label="Deploy design"]')).toBeAttached();
+  const panes = page.getByRole("navigation", { name: "Panes" });
+  if (await panes.isVisible()) await panes.getByRole("button", { name: /^Workflow/ }).click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
 }
 
@@ -373,9 +377,11 @@ test("a delayed connection is solid, with its delay in a break in the line", asy
   expect(connections).toBe(4);
 });
 
-test("Enter sends, modified Enter writes a new line", async ({ page }) => {
+test("Enter sends, Shift+Enter writes a new line, IME composition never sends", async ({ page }) => {
   await useFakeServe(page);
   const composer = page.getByLabel("Describe a workflow");
+  await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
+  await expect(composer).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
 
   await composer.fill("first line");
   await composer.press("Shift+Enter");
@@ -383,6 +389,9 @@ test("Enter sends, modified Enter writes a new line", async ({ page }) => {
   // Still composing: a modified Enter must not send.
   await expect(composer).toHaveValue("first line\nsecond line");
   await expect(page.locator(".messages")).not.toContainText("first line");
+  // Enter that confirms an IME candidate must not send either.
+  await composer.dispatchEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+  await expect(composer).toHaveValue("first line\nsecond line");
 
   await composer.press("Enter");
   await expect(composer).toHaveValue("");
@@ -390,6 +399,26 @@ test("Enter sends, modified Enter writes a new line", async ({ page }) => {
   // The sent message keeps its line break rather than collapsing it.
   const sent = page.locator(".message.operator p").last();
   expect(await sent.evaluate((el) => (el as HTMLElement).innerText)).toBe("first line\nsecond line");
+});
+
+test("a question from the assistant shows Input needed until the operator answers", async ({ page }) => {
+  await useFakeServe(page);
+  const history = page.getByRole("complementary", { name: "Chat history" });
+  const status = history.locator('[aria-current="true"] .workflow-status');
+  await expect(status).toHaveText("Draft");
+
+  await page.getByLabel("Describe a workflow").fill("Review the release plan");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(status).toHaveText("Input needed");
+  await expect(status).toHaveClass(/status-input-needed/);
+  // Persisted with the conversation: a reload still shows it.
+  await page.reload();
+  await expect(status).toHaveText("Input needed");
+
+  await page.getByLabel("Describe a workflow").fill("The planner");
+  await page.keyboard.press("Enter");
+  await expect(status).not.toHaveText("Input needed");
 });
 
 test("waiting holds one verb per turn and changes between turns", async ({
@@ -491,27 +520,60 @@ test("highlighted message text can be quoted into the next message", async ({ pa
   await page.evaluate(() => window.getSelection()!.removeAllRanges());
   await expect(button).toBeHidden();
 
+  const comment = page.getByLabel("Comment on the quote");
+  const quote = page.locator(".composer-quote");
+  // The comment is typed at the passage, not in the composer.
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  const at = (await button.boundingBox())!;
   await button.click();
   await expect(button).toBeHidden();
-  const quote = page.locator(".composer-quote");
-  await expect(quote).toContainText("Which agent should own");
+  await expect(comment).toBeFocused();
+  const box = (await comment.boundingBox())!;
+  expect(Math.abs(box.x + box.width / 2 - (at.x + at.width / 2))).toBeLessThan(40);
+  // Escape drops it without quoting anything.
+  await comment.fill("never mind");
+  await comment.press("Escape");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(0);
+
+  // Enter adds the quote and its comment to the composer, not to the thread.
+  const operators = await page.locator(".message.operator").count();
+  await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
+  await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+  await expect(comment).toBeHidden();
+  await expect(quote).toHaveCount(1);
+  await expect(quote.locator("blockquote")).toHaveText("Which agent should own");
+  await expect(quote.locator("p")).toHaveText("Not the reviewer");
+  await expect(page.locator(".message.operator")).toHaveCount(operators);
   await expect(page.getByLabel("Describe a workflow")).toBeFocused();
 
   // Removable before sending.
   await page.getByRole("button", { name: "Remove quote" }).click();
-  await expect(quote).toBeHidden();
+  await expect(quote).toHaveCount(0);
   await highlight(".message.assistant:not(.progress) .message-body", "Which agent should own");
   await button.click();
+  await comment.fill("Not the reviewer");
+  await comment.press("Enter");
+
+  // A second item joins the first rather than replacing it; it may have no comment.
+  await highlight(".message.assistant:not(.progress) .message-body", "the planner or the reviewer");
+  await button.click();
+  await comment.press("Enter");
+  await expect(quote).toHaveCount(2);
+  await expect(quote.nth(1).locator("blockquote")).toHaveText("the planner or the reviewer");
 
   const sent = page.waitForRequest((request) => request.method() === "POST" && (request.postData() ?? "").includes("The planner"));
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
-  expect((await sent).postDataJSON().text).toBe("> Which agent should own\n\nThe planner");
-  await expect(quote).toBeHidden();
+  expect((await sent).postDataJSON().text).toBe(
+    "> Which agent should own\n\nNot the reviewer\n\n> the planner or the reviewer\n\nThe planner",
+  );
+  await expect(quote).toHaveCount(0);
   const operator = page.locator(".message.operator").last();
-  await expect(operator.locator(".message-quote")).toHaveText("Which agent should own");
-  await expect(operator.locator("p")).toHaveText("The planner");
+  await expect(operator.locator(".message-quote")).toHaveText(["Which agent should own", "the planner or the reviewer"]);
+  await expect(operator.locator(".message-body")).toHaveText(["Not the reviewer", "The planner"]);
 });
 
 test("discarding a design leaves the gate without running anything", async ({
@@ -836,10 +898,9 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   expect(Math.abs(middle - viewport.height / 2)).toBeLessThan(viewport.height / 4);
   await expect(page.locator(".builder-panel")).toHaveClass(/opening/);
 
-  // A compact box, like the one a chat client opens with — a full-width slab
-  // five lines deep asks for an essay. Measured against claude.ai at the same
-  // window size, with room for the larger chat text.
-  expect(opening.width).toBe(500);
+  // A short box — five lines deep asks for an essay — as wide as the
+  // conversation's, so sending the first message does not resize it.
+  expect(opening.width).toBe(720);
   expect(opening.height).toBeLessThan(130);
   await expect(composer.locator("textarea")).toHaveCSS("font-size", "16px");
 
@@ -853,9 +914,7 @@ test("the studio opens on a centred prompt, then settles into a thread", async (
   await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
   const threaded = (await composer.boundingBox())!;
   expect(threaded.y).toBeGreaterThan(opening.y + 100);
-  // The compact size belongs to the opening screen only; in a thread the box
-  // spans the column, so a reply can be written at length.
-  expect(threaded.width).toBeGreaterThan(opening.width);
+  expect(threaded.width).toBe(opening.width);
 
   // And the thread stays a centred column rather than stretching across the
   // window, which is unreadable at this width.
@@ -1239,6 +1298,25 @@ test("discarding puts the topology away too", async ({ page }) => {
   await expect(page.locator(".diagram-panel")).toBeVisible();
 });
 
+test("a discarded design stays discarded after a reload", async ({ page }) => {
+  await useFakeServe(page);
+  await draftUntilProposed(page);
+  const saved = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/v1/workflow"));
+  await page.getByRole("button", { name: "Discard" }).click();
+  expect((await saved).ok()).toBe(true);
+
+  await page.reload();
+  // The transcript is kept; the proposal in it is not offered again.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
+  await expect(page.locator(".message.assistant").last()).toBeVisible();
+  await expect(page.getByRole("group", { name: "Deploy design" })).toBeHidden();
+  await expect(page.locator(".diagram-panel")).toHaveCount(0);
+
+  // A newer proposal still shows.
+  await draftUntilProposed(page);
+  await expect(page.locator(".diagram-panel")).toBeVisible();
+});
+
 test("a zoomed diagram stays put while the run updates it", async ({ page }) => {
   await useFakeServe(page);
   await draftUntilProposed(page);
@@ -1303,6 +1381,8 @@ test("selecting components names them for the assistant", async ({ page }) => {
   // A design has to exist before there is anything to point at.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1356,6 +1436,8 @@ test("dragging the canvas pans it rather than selecting what is under it", async
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1385,6 +1467,8 @@ test("double clicking a running reaction opens its agent's terminal", async ({
   // Agents only exist once a run is going, so get there first.
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1418,6 +1502,8 @@ test("a finished run leaves nothing running and still opens a terminal", async (
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await page.getByRole("button", { name: "Deploy", exact: true }).click();
@@ -1571,23 +1657,57 @@ test("the composer says which assistant is answering, and can change it", async 
 });
 
 test("no backend can be chosen before its status is known", async ({ page }) => {
-  await useFakeServe(page);
   let answer: () => void = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
+  // Held from load, when the menu first asks.
   await page.route("**/v1/agent/backends", async (route) => {
     await held;
     await route.continue();
   });
+  await useFakeServe(page);
 
   await page.getByRole("button", { name: /Codex/ }).click();
   const menu = page.getByRole("menu");
-  // Still asking: a signed-out one must not slip through.
-  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeDisabled();
-  await expect(menu.getByRole("menuitem", { name: /Cursor/ })).toBeDisabled();
+  // Still asking: only the current one, so a signed-out one cannot slip
+  // through and nothing is listed only to vanish.
+  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/]);
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   answer();
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();
   await expect(menu.getByRole("menuitem", { name: /Cursor/ })).toBeHidden();
+});
+
+test("the backend menu opens on the status asked at load, and a new ask changes nothing shown", async ({
+  page,
+}) => {
+  // Asked at load, by the menu and by the check for a first sign-in; once
+  // those have answered, every later ask hangs.
+  let answered = 0;
+  page.on("response", (response) => {
+    if (response.url().endsWith("/v1/agent/backends")) answered += 1;
+  });
+  await useFakeServe(page);
+  const trigger = page.getByRole("button", { name: /Codex/ });
+  await expect(trigger).toBeVisible();
+  await expect.poll(() => answered).toBeGreaterThanOrEqual(2);
+  let asks = 0;
+  await page.route("**/v1/agent/backends", async (route) => {
+    asks += 1;
+    await new Promise<void>(() => {});
+    await route.continue();
+  });
+
+  await trigger.click();
+  const menu = page.getByRole("menu");
+  // Open at once on what load asked, though the open's own ask hangs.
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Claude CodeClaude Max",
+    "CodexChatGPT✓",
+    "Connect more backends…",
+  ]);
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();
+  await expect.poll(() => asks).toBeGreaterThanOrEqual(1);
 });
 
 test("a backend the runtime finds signed out is refused with how to sign in", async ({
@@ -1614,16 +1734,17 @@ test("a backend the runtime finds signed out is refused with how to sign in", as
 test("a failed status check blocks switching until a retry answers", async ({
   page,
 }) => {
-  await useFakeServe(page);
+  // Failing from load, when the menu first asks.
   await page.route("**/v1/agent/backends", (route) =>
     route.fulfill({ status: 500, json: { error: "boom" } }),
   );
+  await useFakeServe(page);
 
   await page.getByRole("button", { name: /Codex/ }).click();
   const menu = page.getByRole("menu");
   // Only a missing endpoint means an older runtime; a failure is not one.
   await expect(menu.getByRole("alert")).toContainText("Couldn't check backends");
-  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeDisabled();
+  await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   await page.unroute("**/v1/agent/backends");
   await menu.getByRole("button", { name: "Retry" }).click();
@@ -1642,8 +1763,8 @@ test("a backend is connected from the Backends page, in a terminal that closes o
   const backends = page.getByRole("dialog", { name: "Backends" });
   await expect(backends).toContainText("2 of 6 connected.");
   await expect(backends.getByRole("listitem")).toHaveText([
-    /Claude CodeConnected · Claude Max/,
-    /CodexConnected · ChatGPT/,
+    /Claude CodeConnected · Claude Max.*v9\.9\.9 · untested, may break; report issues/,
+    /CodexConnected · ChatGPT.*v0\.160\.0/,
     /CursorNot signed in.*Connect/,
     /opencodeUnknown · no answer.*Connect/,
     /piNot installed.*Connect/,
@@ -1879,6 +2000,27 @@ test("settings open the Backends page", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Backends" })).toContainText("2 of 6 connected.");
 });
 
+test("the gear's Settings menu opens the assistant's Memory", async ({ page }) => {
+  await useFakeServe(page);
+  const settings = page.getByRole("button", { name: "Settings" });
+  // A gear, not the sun that stood for the theme alone.
+  await expect(settings.locator("svg.settings-gear")).toBeVisible();
+  // Memory is no longer a button of its own beside it.
+  await expect(page.locator(".conversation-actions").getByRole("button", { name: "Memory", exact: true })).toHaveCount(0);
+  await settings.click();
+  await expect(page.getByRole("menuitemradio", { name: "Dark" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  const memory = page.getByRole("dialog", { name: "Assistant memory" });
+  await expect(memory).toBeVisible();
+  await expect(page.getByRole("menu", { name: "Settings" })).toBeHidden();
+  // Closed, it opens again from the menu.
+  await memory.getByRole("button", { name: "Close" }).click();
+  await expect(memory).toBeHidden();
+  await settings.click();
+  await page.getByRole("menuitem", { name: "Memory…" }).click();
+  await expect(memory).toBeVisible();
+});
+
 test("a runtime without backend status still switches", async ({ page }) => {
   await useFakeServe(page);
   await page.route("**/v1/agent/backends", (route) =>
@@ -1895,6 +2037,8 @@ test("a chevron names the backend behind its agent", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1920,6 +2064,8 @@ test("a design from a runtime without instances still renders", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -1938,6 +2084,8 @@ test("a message with a selection still reads as a paragraph", async ({
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.getByRole("group", { name: "Deploy design" })).toBeVisible();
@@ -1966,6 +2114,8 @@ test("Fit eases the view back rather than cutting to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
 
@@ -2161,25 +2311,21 @@ test("a program wider than the panel still fits in it", async ({ page }) => {
   expect(scene.height).toBeLessThanOrEqual(panel.height + 1);
 });
 
-test("every edge at a task card ends on that card's own triangle", async ({ page }) => {
-  // A card used to have one dot per side and every line converged on its
-  // border near it, so three inputs read as one. Now each trigger and each
-  // effect has its own triangle, and its line has to land on it.
+test("every edge at a task card ends on that card's chevron, each at its own point", async ({ page }) => {
+  // A task has no ports, so no triangles: a trigger runs straight to the
+  // card's left notch and an effect leaves from its right point. Each still
+  // ends at its own height, so the fan-in's three inputs do not read as one.
   await showFanIn(page);
-  await expect(page.locator(".omar-card-port").first()).toBeVisible();
+  await expect(page.locator(".omar-reaction").first()).toBeVisible();
+  await expect(page.locator(".omar-reaction polygon")).toHaveCount(0);
 
-  // Shapes are placed by a transform that transitions, so a triangle and its
+  // Shapes are placed by a transform that transitions, so a card and its
   // line can be sampled mid-flight and read as a few pixels apart. Poll until
   // they agree: the transition is 320ms, and a real regression never converges.
   const strays = () =>
     page.evaluate(() => {
-      const screen = (element: SVGGraphicsElement, x: number, y: number) => {
-        const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
-        return { x: point.x, y: point.y };
-      };
-      const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
       const found: string[] = [];
-      const claimed = new Set<Element>();
+      const heights = new Map<string, number[]>();
       for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
         // `trigger::<port>::<task>` arrives at the task's left side;
         // `effect::<task>::<port>` leaves from its right.
@@ -2187,43 +2333,36 @@ test("every edge at a task card ends on that card's own triangle", async ({ page
         const trigger = path.classList.contains("trigger");
         const [, a, b] = id.split("::");
         const task = trigger ? b : a;
-        const side = trigger ? "in" : "out";
-        const triangle = document.querySelector<SVGPolygonElement>(
-          `.omar-card-port[data-port="card-${side}::${CSS.escape(id)}"]`,
+        const body = document.querySelector<SVGGeometryElement>(
+          `.omar-reaction[data-component="${CSS.escape(task)}"] .omar-reaction-body`,
         );
-        if (!triangle) {
-          found.push(`${id}: no triangle`);
+        if (!body) {
+          found.push(`${id}: no card for ${task}`);
           continue;
         }
-        claimed.add(triangle);
-        const card = triangle.closest(".omar-reaction");
-        if (card?.getAttribute("data-component") !== task || !triangle.classList.contains(side)) {
-          found.push(`${id}: triangle is on ${card?.getAttribute("data-component")}, not ${side} of ${task}`);
-          continue;
+        const raw = path.getPointAtLength(trigger ? path.getTotalLength() : 0);
+        const screen = new DOMPoint(raw.x, raw.y).matrixTransform(path.getScreenCTM()!);
+        const local = screen.matrixTransform(body.getScreenCTM()!.inverse());
+        // On the outline, within a pixel and a half.
+        const probe = body.cloneNode() as SVGGeometryElement;
+        probe.style.strokeWidth = "3";
+        body.parentNode!.appendChild(probe);
+        const onOutline = probe.isPointInStroke(new DOMPoint(local.x, local.y));
+        probe.remove();
+        const box = body.getBBox();
+        const rightSide = trigger ? local.x < box.width / 2 : local.x > box.width / 2;
+        if (!onOutline || !rightSide) {
+          found.push(`${id}: ends at ${local.x.toFixed(1)},${local.y.toFixed(1)} of ${task}, not on its ${trigger ? "notch" : "point"}`);
         }
-        // The triangle's centre: its back edge is 5 units behind it.
-        const [p, , q] = [...triangle.points];
-        const centre = screen(triangle, p.x + 5, (p.y + q.y) / 2);
-        const length = path.getTotalLength();
-        const raw = path.getPointAtLength(trigger ? length : 0);
-        const end = screen(path, raw.x, raw.y);
-        // Ends are pulled back from the glyph by a few units, along the line.
-        if (Math.abs(centre.y - end.y) > 1.5 || Math.abs(centre.x - end.x) > 11 * scale) {
-          found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)}, triangle at ${centre.x.toFixed(1)},${centre.y.toFixed(1)}`);
-        }
+        const key = `${task}:${trigger}`;
+        heights.set(key, [...(heights.get(key) ?? []), Math.round(local.y)]);
       }
-      // And no triangle that no line uses.
-      for (const triangle of document.querySelectorAll(".omar-card-port")) {
-        if (!claimed.has(triangle)) found.push(`${triangle.getAttribute("data-port")}: no line`);
+      for (const [key, ys] of heights) {
+        if (new Set(ys).size !== ys.length) found.push(`${key}: lines share a height ${ys}`);
       }
       return found;
     });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
-
-  // One triangle per trigger and per effect: the fan-in's last task reads
-  // several ports, so its card shows several on its left.
-  const triggers = await page.locator(".omar-edge.trigger, .omar-edge.effect").count();
-  await expect(page.locator(".omar-card-port")).toHaveCount(triggers);
 });
 
 test("the timeline projects a program before anything is deployed", async ({
@@ -2320,6 +2459,17 @@ test("the assistant terminal remains available before and after a topology opens
   const backendBounds = (await page.locator(".backend-trigger").boundingBox())!;
   const submitBounds = (await page.getByLabel("Draft workflow").boundingBox())!;
   expect(backendBounds.height).toBe(submitBounds.height);
+  // Outline icons in the text color, on one row; the names stay as labels.
+  const attachBounds = (await page.locator(".attach-button").boundingBox())!;
+  expect(attachBounds.height).toBe(submitBounds.height);
+  await expect(page.locator(".attach-button")).toHaveCSS("border-top-style", "solid");
+  for (const bounds of [inspectBounds, filesBounds, attachBounds, submitBounds]) {
+    expect(Math.abs(bounds.y + bounds.height / 2 - (backendBounds.y + backendBounds.height / 2))).toBeLessThanOrEqual(1);
+  }
+  for (const button of [inspect, files, page.locator(".backend-trigger")]) {
+    await expect(button.locator("svg")).toHaveCount(1);
+    await expect(button).not.toContainText(/[A-Za-z]/);
+  }
   await page.screenshot({ path: "/tmp/omar-chat-layout-desktop.png" });
   await inspect.click();
   const terminal = page.getByRole("dialog", { name: "Terminal for the assistant" });
@@ -2362,6 +2512,8 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.getByLabel("Draft workflow").click();
+  // A message sent mid-reply queues; answer the question first.
+  await expect(page.locator(".messages")).toContainText("Which agent should own");
   await page.getByLabel("Describe a workflow").fill("The planner");
   await page.getByLabel("Draft workflow").click();
   await expect(page.locator(".omar-team")).toHaveCount(1);
@@ -2469,7 +2621,7 @@ test("a drag resizes the view every frame and the session once", async ({
 
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Inspect terminal" }).click();
+  await page.locator(".composer-tools").getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("dialog")).toContainText("attached");
 
@@ -2516,7 +2668,7 @@ test("the terminal fits the panel and reflows to it", async ({ page }) => {
   await useFakeServe(page);
   await page.getByLabel("Describe a workflow").fill("Review the release plan");
   await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Inspect terminal" }).click();
+  await page.locator(".composer-tools").getByRole("button", { name: "Inspect terminal" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 
   const inside = async () => {
@@ -2769,6 +2921,8 @@ test("chat history reports load failures and allows switching during a reply", a
   await page.keyboard.press("Escape");
   await expect(history).toBeHidden();
   await expect(page.getByRole("button", { name: "Open chat history" })).toBeFocused();
+  // Esc closed the drawer, and only that: the reply is still coming.
+  await expect(page.locator(".messages .turn-interrupted")).toHaveCount(0);
   await page.route("**/v1/chats", (route) => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Cannot read saved chats" }) }));
   await page.getByRole("button", { name: "Open chat history" }).click();
   await expect(history.getByRole("alert")).toContainText("Cannot read saved chats");
@@ -3163,7 +3317,10 @@ test("workflow names save on Enter or blur, cancel on Escape, and survive reload
   await name.fill("Launch review");
   await name.press("Enter");
   await expect(history.locator(".workflow-title")).toHaveText("Launch review");
-  await expect(page.locator(".conversation-crumb")).toContainText("Launch review");
+  // The top bar shows the title alone, with no "Workflow builder /" prefix.
+  await expect(page.locator(".conversation-crumb")).toHaveText("Launch review");
+  // The sidebar heading is just "Workflows": no WORKSPACE label, no count.
+  await expect(history.locator(".sidebar-heading")).toHaveText("Workflows");
   await history.locator(".workflow-title").dblclick();
   await name.fill("Cancelled title");
   await name.press("Escape");
@@ -3204,6 +3361,13 @@ test("step configuration validates real source edits and never starts a run", as
   page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/v1/runs")) admissions++; });
   await page.locator(".omar-reaction").first().press("Enter");
   const inspector = page.getByRole("complementary", { name: "Step details" });
+  const editPrompt = inspector.getByRole("button", { name: "Edit prompt", exact: true });
+  await editPrompt.click();
+  await expect(inspector.getByLabel("Step prompt")).toBeFocused();
+  await inspector.getByLabel("Step prompt").fill("Discard this edit");
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(editPrompt).toBeFocused();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue(/Draft a concrete plan/);
   let releaseValidation: (() => void) | undefined;
   await page.route("**/v1/programs/check", async (route) => {
@@ -3211,13 +3375,19 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await inspector.getByLabel("Step execution agent").selectOption("ClaudeCode");
-  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
   await inspector.getByRole("button", { name: "Apply configuration" }).click();
   await expect(page.getByRole("button", { name: "Deploy", exact: true })).toBeDisabled();
   releaseValidation?.();
   await expect(inspector.getByRole("button", { name: "Apply configuration", exact: true })).toBeDisabled();
+  await editPrompt.click();
+  await inspector.getByLabel("Step prompt").fill('Read $(request), then produce a "reviewed" plan.');
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editPrompt).toBeVisible();
+  await editPrompt.click();
   await expect(inspector.getByLabel("Step prompt")).toHaveValue('Read $(request), then produce a "reviewed" plan.');
-  await inspector.getByRole("button", { name: "Edit prompt & backend in source" }).click();
+  await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  await inspector.getByRole("button", { name: "Open source", exact: true }).click();
   const program = page.getByRole("textbox", { name: "OMAR program", exact: true });
   await expect(program).toContainText(/planner\s+: ClaudeCode/);
   await expect(program).toContainText(/\\"reviewed\\"/);
@@ -3228,8 +3398,9 @@ test("step configuration validates real source edits and never starts a run", as
     return route.continue();
   });
   await page.locator(".omar-reaction").first().press("Enter");
+  await editPrompt.click();
   await inspector.getByLabel("Step prompt").fill("Rejected edit");
-  await inspector.getByRole("button", { name: "Apply configuration" }).click();
+  await inspector.getByRole("button", { name: "Save", exact: true }).click();
   await expect(inspector.getByRole("alert")).toContainText("not declared");
   await inspector.getByRole("button", { name: "Add connection", exact: true }).click();
   await inspector.getByLabel("Input connection").selectOption("critique");
@@ -3255,6 +3426,7 @@ test("workspace files refresh, preview snapshots, and dismiss on backdrop or Esc
     if (path.endsWith("/work-one")) return route.fulfill({ json: { snapshots: [{ id: "snap-one", label: "Initial workspace", created_at: 1700000000, sequence: 1 }] } });
     if (path.endsWith("/browse")) return route.fulfill({ json: { entries: [{ name: "CLAUDE.md", kind: "file", size: 32 }], truncated: false } });
     if (path.endsWith("/preview")) return route.fulfill({ json: { kind: "text", text: route.request().postDataJSON().snapshot ? "Saved instructions" : "Current instructions", size: 32 } });
+    if (path.endsWith("/raw")) return route.fulfill({ body: "Saved instructions", headers: { "content-type": "text/plain", "content-disposition": "attachment; filename*=UTF-8''CLAUDE.md" } });
     return route.fulfill({ status: 404, json: { error: "Unexpected workspace operation" } });
   });
   await useFakeServe(page);
@@ -3269,6 +3441,15 @@ test("workspace files refresh, preview snapshots, and dismiss on backdrop or Esc
   await expect(modal).toContainText("Saved version · read-only");
   await modal.getByRole("button", { name: /CLAUDE.md/ }).click();
   await expect(modal.getByLabel("File preview")).toContainText("Saved instructions");
+  // The version shown is the one downloaded, whole.
+  const widget = modal.getByLabel("File preview").getByRole("group", { name: "File CLAUDE.md" });
+  await expect(widget).toContainText("MD · 32 B");
+  const download = widget.getByRole("link", { name: "Download CLAUDE.md" });
+  await expect(download).toHaveAttribute("href", /\/v1\/workspaces\/work-one\/raw\?path=CLAUDE.md&snapshot=snap-one&download=1$/);
+  await expect(widget.getByRole("link", { name: "CLAUDE.md", exact: true })).toHaveAttribute("target", "_blank");
+  const saved = page.waitForEvent("download");
+  await download.click();
+  expect((await saved).suggestedFilename()).toBe("CLAUDE.md");
   await modal.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(modal.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
   releaseRefresh?.();
@@ -3435,6 +3616,8 @@ for (const width of [1280, 390]) {
     await useFakeServe(page);
     await draftUntilProposed(page);
     await expect(page.locator(".messages")).toContainText("It is in your queue for approval.");
+    // The workflow list opens from the chat pane's header.
+    if (width < 761) await page.getByRole("navigation", {name:"Panes"}).getByRole("button", {name:"Chat"}).click();
     if (width < 901) await page.getByRole("button", {name:"Open chat history", exact:true}).click();
     const history = page.locator("#chat-history");
     const archive = history.getByRole("button", {name:"Archive",exact:true});
@@ -3543,3 +3726,22 @@ test("a design's safety properties show their Lean proofs and single out what th
   expect(workspace.properties[0].source).toContain("def topology : Omar.Reactor.Topology");
   await opened.close();
 });
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }]) {
+  test(`the confirmation fits a ${viewport.width}x${viewport.height} window without scrolling`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await useFakeServe(page);
+    await draftUntilProposed(page);
+    await page.getByRole("button", { name: "Deploy", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: /Deploy/ });
+    // Every section shows: the fake daemon has Docker Sandboxes installed.
+    await expect(dialog.getByRole("checkbox", { name: "Run each team in a Docker Sandbox" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Confirm deploy" })).toBeInViewport({ ratio: 1 });
+    const overflow = await dialog.evaluate((element) => element.scrollHeight - element.clientHeight);
+    expect(overflow).toBeLessThanOrEqual(0);
+    // Opening a custom period grows the dialog; Confirm stays on screen.
+    await dialog.getByRole("checkbox", { name: "Enable checkpoints" }).check();
+    await dialog.getByLabel("Checkpoint cadence").selectOption("custom");
+    await expect(dialog.getByRole("button", { name: "Confirm deploy" })).toBeInViewport({ ratio: 1 });
+  });
+}

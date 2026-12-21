@@ -1,5 +1,5 @@
 /**
- * `omar serve --ui`: the daemon handing out Mission Control itself.
+ * `omar up --ui`: the daemon handing out Mission Control itself.
  *
  * The point of serving it from the daemon's own port is that the page is
  * same-origin with the API, so the address is read from the page rather than
@@ -28,7 +28,7 @@ import { chromium } from "@playwright/test";
 const OMAR_BIN = process.env.OMAR_BIN ?? resolve("../target/debug/omar");
 const PORT = Number(process.env.SERVE_UI_PORT ?? 7356);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-// Serving owns durable chat/EA metadata: never write the operator's state.
+// Serving owns durable chat/OMAR agent metadata: never write the operator's state.
 const testHome = mkdtempSync(resolve(tmpdir(), "omar-serve-ui-"));
 const testEnv = { ...process.env, HOME: testHome };
 after(() => rmSync(testHome, { recursive: true, force: true }));
@@ -40,7 +40,7 @@ after(() => rmSync(testHome, { recursive: true, force: true }));
  */
 function bundled() {
   if (!existsSync(OMAR_BIN)) return false;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,
@@ -72,13 +72,13 @@ function get(path) {
   });
 }
 
-describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
+describe("omar up --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
   let daemon;
 
   before(async () => {
     // `--no-ea` keeps this from launching an assistant in tmux: the bundle is
     // what is under test, not the agent.
-    daemon = spawn(OMAR_BIN, ["serve", "--port", String(PORT), "--no-ea"], {
+    daemon = spawn(OMAR_BIN, ["up", "--fg", "--port", String(PORT), "--no-ea"], {
       stdio: "ignore",
       env: testEnv,
     });
@@ -93,7 +93,17 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
     throw new Error("the daemon never answered /health");
   });
 
-  after(() => daemon?.kill());
+  // On SIGTERM the daemon publishes `stopping` then `stopped` under
+  // `$HOME/.omar`; removing the home before it exits races those writes
+  // (ENOTEMPTY).
+  after(async () => {
+    if (!daemon || daemon.exitCode !== null || daemon.signalCode !== null) return;
+    const exited = new Promise((done) => daemon.once("exit", done));
+    daemon.kill();
+    const forced = setTimeout(() => daemon.kill("SIGKILL"), 30_000);
+    await exited;
+    clearTimeout(forced);
+  });
 
   test("the shell is served, compressed, from the API's own port", async () => {
     const response = await fetch(ORIGIN, { headers: { "accept-encoding": "gzip" } });
@@ -165,7 +175,7 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
 /** Guards the other half: a build without the feature must say so. */
 test("a runtime without the bundle refuses --ui and explains itself", { skip: AVAILABLE }, () => {
   if (!existsSync(OMAR_BIN)) return;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,

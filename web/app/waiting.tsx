@@ -40,7 +40,11 @@ export function formatElapsed(totalSeconds: number): string {
   return `${hours}h ${pad(minutes % 60)}m ${pad(seconds % 60)}s`;
 }
 
-export function Waiting({ label }: { label?: string }) {
+/**
+ * `onInterrupt`: the wait can be interrupted. Esc does it (the caller listens);
+ * the hint is also a button, for a touch screen with no Esc key.
+ */
+export function Waiting({ label, onInterrupt }: { label?: string; onInterrupt?: () => void }) {
   const [elapsed, setElapsed] = useState(0);
   // Chosen on mount and held for this wait; a new wait mounts a new component.
   const [verb] = useState(() => label ?? takeVerb());
@@ -63,6 +67,12 @@ export function Waiting({ label }: { label?: string }) {
         <i />
       </span>
       <span className="waiting-elapsed">{formatElapsed(elapsed)}</span>
+      {onInterrupt ? (
+        <button type="button" className="waiting-interrupt" onClick={onInterrupt} aria-keyshortcuts="Escape" aria-label="Interrupt (Esc)">
+          <span className="waiting-interrupt-key">esc to interrupt</span>
+          <span className="waiting-interrupt-tap">tap to interrupt</span>
+        </button>
+      ) : null}
     </p>
   );
 }

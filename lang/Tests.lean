@@ -382,6 +382,13 @@ def contextTeam (decl : String) : String :=
      task a(go) -> out \"Do $(go)\" }
    main { t = T() }"
 
+/-- `Outer` contains `ci = Inner()`; `decl` goes in `Outer`'s body. -/
+def containedTeam (decl : String) : String :=
+  "team Inner[worker : Codex] { input brief : string output done : string
+     task worker(brief) -> done \"Do $(brief)\" }
+   team Outer[lead : Codex] { input start : string ci = Inner() " ++ decl ++ " }
+   main { o = Outer() }"
+
 def rejectionCases : Array (String × String × String) := #[
   -- Only zero may be unitless; every other delay says what it means.
   ("connection delay without a unit",
@@ -486,6 +493,43 @@ def rejectionCases : Array (String × String × String) := #[
     contextTeam "context ops()", "lists no agents"),
   ("a context listing an agent twice",
     contextTeam "context ops(a, a)", "lists an agent twice"),
+  -- An `env` grant names agents of its own team, a variable a program may
+  -- set, and a vault entry that is not OMAR's own.
+  ("an env grant listing an unknown agent",
+    contextTeam "env FOO(a, ghost) = \"x\"", "env 'FOO' lists 'ghost', which is not an agent of team 'T'"),
+  ("an env grant listing no agents",
+    contextTeam "env FOO() = \"x\"", "env 'FOO' lists no agents"),
+  ("an env grant listing an agent twice",
+    contextTeam "env FOO(a, a) = \"x\"", "env 'FOO' lists an agent twice"),
+  ("an env name set twice for one agent",
+    contextTeam "env FOO(a) = \"x\" env FOO(b, a) = vault(\"k\")", "env 'FOO' is granted to 'a' twice"),
+  ("an env grant to a Web agent",
+    "team T[a : Codex, panel : Web] { input go : int output out : string
+       env FOO(panel) = \"x\"
+       task a(go) -> out \"Do $(go)\" }
+     main { t = T() }", "env 'FOO' lists 'panel', a Web agent"),
+  ("an env grant of PATH",
+    contextTeam "env PATH(a) = \"/tmp\"", "env 'PATH' would change how the agent's process runs"),
+  ("an env grant of a loader variable",
+    contextTeam "env LD_PRELOAD(a) = \"x.so\"", "env 'LD_PRELOAD' would change"),
+  ("an env grant of OMAR's own variable",
+    contextTeam "env OMAR_WORKTREE(a) = \"/\"", "env 'OMAR_WORKTREE' would change"),
+  ("an env grant of a tmux variable",
+    contextTeam "env TMUX_PANE(a) = \"%1\"", "env 'TMUX_PANE' would change"),
+  ("an env grant of OMAR's login record",
+    contextTeam "env L(a) = vault(\"omar/login/root\")", "is OMAR's own (omar/*)"),
+  ("an env grant of the Slack token",
+    contextTeam "env S(a) = vault(\"slack/bot_token\")", "is OMAR's own (slack/*)"),
+  ("an env grant of a backend's key",
+    contextTeam "env K(a) = vault(\"backends/codex\")", "is OMAR's own (backends/*)"),
+  ("an env grant of a malformed vault name",
+    contextTeam "env K(a) = vault(\"stripe//key\")", "is not a vault entry name"),
+  ("an env grant of a vault name that climbs",
+    contextTeam "env K(a) = vault(\"../vault\")", "is not a vault entry name"),
+  ("an env grant with an unquoted vault name",
+    contextTeam "env K(a) = vault(stripe)", "write vault(\"name\")"),
+  ("an env grant without a value",
+    contextTeam "env K(a) = 3", "is a string or vault(\"name\")"),
   ("a context named like a port",
     contextTeam "context go(a)", "context 't.go' is also a port"),
   ("a context named like a state variable",
@@ -496,7 +540,23 @@ def rejectionCases : Array (String × String × String) := #[
        task a(go) -> out \"Do $(go)\" }
      main { t = T() }", "context 'constraints' lists 'panel', a Web agent; Mission Control can't keep a context yet"),
   ("an unterminated block string",
-    contextTeam "context ops(a) \"\"\"never closed", "unterminated")
+    contextTeam "context ops(a) \"\"\"never closed", "unterminated"),
+  -- An action relaying to a port is a hop with nothing in it: the reaction
+  -- that sets the action writes the port itself.
+  ("an action relayed to a contained input",
+    containedTeam "action relay : string relay -> ci.brief task lead(start) -> relay \"go\"",
+    "relays action 'o.relay' to input 'o.ci.brief'; write the port directly in the effects \
+      of the task or reaction that sets the action (`-> ci.brief`)"),
+  ("an action relayed to an output",
+    wireTeam "action mid : int mid -> dst", "relays action 'w.mid' to output 'w.dst'"),
+  -- Only a contained instance's input: its outputs are its own to write.
+  ("an effect on a contained output",
+    containedTeam "task lead(start) -> ci.done \"go\"", "unknown output/action production 'o.ci.done'"),
+  ("an effect on a nested instance's input",
+    "team Leaf { input brief : string }
+     team Mid { input brief : string leaf = Leaf() }
+     team Top[a : Codex] { input go : string mid = Mid() task a(go) -> mid.leaf.brief \"go\" }
+     main { t = Top() }", "unknown output/action production 't.mid.leaf'")
 ]
 
 /-- A task reads its team's state as `$(notes)`, which the runtime looks up
@@ -548,6 +608,56 @@ def testContexts : IO Unit := do
   | .ok _ => pure ()
   | .error message => throw (IO.userError s!"port named context: {message}")
   IO.println "context tests passed"
+
+/-- `env NAME(agents) = …` reaches the bytecode on each listed agent, the vault
+    entry by name only, and makes it version 4. A grant is the declaring
+    team's: a nested team's agents get nothing from it. -/
+def testEnv : IO Unit := do
+  let source := "team Inner[c : Codex] { input go : int output out : int
+       env ONLY_INNER(c) = \"inner\"
+       task c(go) -> out \"Do $(go)\" }
+     team T[a : Codex, b : Codex] { input go : int output out : string
+       env STRIPE_KEY(a) = vault(\"stripe/api_key\")
+       env MODE(a, b) = \"test\"
+       i = Inner()
+       task a(go) -> out \"Do $(go)\" }
+     main { t = T() }"
+  match lex source >>= parse "T" with
+  | .ok program =>
+      let env (agent : String) := (program.agents.find? (·.name == agent)).map (·.env)
+      assertEqual "a's grants" (env "t.a" == some #[
+        { name := "STRIPE_KEY", source := .vault "stripe/api_key" },
+        { name := "MODE", source := .literal "test" }]) true
+      assertEqual "b's grants" (env "t.b" == some #[{ name := "MODE", source := .literal "test" }]) true
+      -- Nested: only what its own team granted.
+      assertEqual "nested grants" (env "t.i.c" == some #[{ name := "ONLY_INNER", source := .literal "inner" }]) true
+      let model := Omar.Model.ofProgram program
+      assertEqual "model grants" model.grants.length 4
+      assertEqual "model vault grant" (model.grants.contains
+        { agent := "t.a", name := "STRIPE_KEY", source := .vault "stripe/api_key" }) true
+  | .error message => throw (IO.userError s!"env: {message}")
+  match compileSource "T" source with
+  | .ok bytecode =>
+      assertEqual "env version" (mentions bytecode "\"version\": 4") true
+      assertEqual "env field" (mentions bytecode
+        "\"env\": [{\"name\":\"STRIPE_KEY\",\"vault\":\"stripe/api_key\"},{\"name\":\"MODE\",\"value\":\"test\"}]") true
+  | .error message => throw (IO.userError s!"env bytecode: {message}")
+  -- Without a grant, nothing changes: no field, the old version.
+  match compileSource "T" (contextTeam "") with
+  | .ok bytecode =>
+      assertEqual "no env field" (mentions bytecode "\"env\"") false
+      assertEqual "no env version" (mentions bytecode "\"version\": 1") true
+  | .error message => throw (IO.userError s!"no env: {message}")
+  -- A credential-looking literal compiles, with a warning on stderr.
+  match compileSource "T" (contextTeam "env KEY(a) = \"sk_live_123\"") with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"literal credential: {message}")
+  -- A port may still be called `env`, and connect.
+  match lex "team W { input env : int output dst : int env -> dst } main { w = W() }"
+      >>= parse "W" with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"port named env: {message}")
+  IO.println "env tests passed"
 
 /-- Every type state may have has a literal to start from. -/
 def testStateLiterals : IO Unit :=
@@ -601,6 +711,30 @@ def testCodeTerminator : IO Unit :=
           IO.println "code terminator test passed"
       | none => throw (IO.userError "code terminator: the reaction has no body")
   | .error message => throw (IO.userError s!"code terminator: {message}")
+
+/-- A task or a reaction writes a contained instance's input directly, as a
+    Lingua Franca reaction writes `inner.in`, and the value lands there at the
+    same tag. -/
+def testContainedInput : IO Unit := do
+  let source := containedTeam "second = Inner() output ok : bool output note : string
+    task lead(start) -> ci.brief \"Brief $(start)\"
+    reaction(ci.done) -> second.brief, (ok = true | note)? {= brief = done; =}"
+  let program ← match lex source >>= parse "Contained" with
+    | .ok program => pure program
+    | .error message => throw (IO.userError s!"contained input: {message}")
+  let effects := program.reactions.filter (·.instance_ == "o") |>.map (·.effects)
+  assertEqual "effects name the contained inputs" (reprStr effects)
+    (reprStr #[#["o.ci.brief"], #["o.second.brief", "o.ok", "o.note"]])
+  let contracts := program.reactions.filter (·.instance_ == "o") |>.map (·.contract)
+  assertEqual "contracts are qualified" (reprStr contracts)
+    (reprStr #["o.ci.brief", "o.second.brief , ( o.ok = true | o.note ) ?"])
+  -- What a proof sees: the parent's reaction is the input's writer, and the
+  -- value lands at the tag it was written.
+  let model := Omar.Model.ofProgram program
+  assertEqual "writers of a contained input" (model.writers "o.ci.brief") ["o.reaction.0"]
+  assertEqual "a contained input lands at once" (reprStr (model.land "o.ci.brief" ⟨5, 1⟩))
+    (reprStr (⟨5, 1⟩ : Omar.Reactor.Tag))
+  IO.println "contained input test passed"
 
 def testRejection (label : String) (source : String) (expected : String) : IO Unit :=
   match lex source >>= parse "check" with
@@ -1164,6 +1298,26 @@ def testProve : IO Unit := do
     throw (IO.userError s!"a statement about a missing port was accepted: {reprStr (misspelled.problems.map (·.message))}")
   -- The mistake is reported where it is, counting from the theorem.
   assertEqual "wrong proof's line" ((verdict "wrong").map (·.problems.map (·.line) |>.contains 4)) (some true)
+  -- What OMAR injects into which agent is proved from the grants.
+  let source ← IO.FS.readFile "../tests/verification/Payments.omar"
+  let program ← match elaborateSourceWithSchemas "Payments" source #[] with
+    | .ok program => pure program
+    | .error message => throw (IO.userError message)
+  let request ← match Json.parse (← IO.FS.readFile "../tests/verification/payments-properties.json")
+      >>= fromJson? (α := Omar.Prove.Request) with
+    | .ok request => pure request
+    | .error message => throw (IO.userError message)
+  let wrong : Omar.Prove.Property := {
+    name := "reviewer_gets_the_key"
+    statement := "e.injected \"pay.reviewer\" \"STRIPE_KEY\" = some (.vault \"stripe/api_key\")"
+    proof := "by\n  sorry" }
+  let verdicts ← Omar.Prove.check (Omar.Model.render (Omar.Model.ofProgram program))
+    { request with properties := request.properties.push wrong } ".lake/prove-env-test"
+  for name in ["stripe_key_only_in_coder", "reviewer_gets_no_vault_secret"] do
+    let some v := verdicts.find? (·.name == name) | throw (IO.userError s!"no verdict for {name}")
+    if !v.proved then throw (IO.userError s!"{name} not proved: {reprStr (v.problems.map (·.message))}")
+  if (verdicts.find? (·.name == "reviewer_gets_the_key")).any (·.proved) then
+    throw (IO.userError "a grant the program does not make was proved")
 
 /-- `agent : Backend per tag`: the default, every form of the lifetime, what
     is refused, and that only a lifetime changes the bytecode. -/
@@ -1251,7 +1405,7 @@ def testAgentLifetime : IO Unit := do
       ("coder : Claude per 5", "lifetime must be written"),
       ("coder : Claude per 5 weeks", "lifetime must be written"),
       ("coder : Claude per tags tasks", "expected"),
-      ("coder : Claude(scope = invocation)", "expected"),
+      ("coder : Claude(scope = invocation)", "unknown option 'scope'"),
       ("coder : Claude per 1.5 tags", "lifetime must be written")] do
     match compileSource "Scoped" (source decl) with
     | .ok _ => throw (IO.userError s!"accepted {decl}")
@@ -1274,7 +1428,91 @@ def testAgentLifetime : IO Unit := do
     assertEqual s!"{before} -> {after}" ops #["begin_mutation", "kill_agent", "spawn_agent", "commit_plan"]
   IO.println "agent lifetime tests passed"
 
-/-- Every complete program in the EA's prompt — a fenced block with a team
+/-- `agent : Backend(model = "...")`: carried, and refused where
+    the backend cannot take one or the name is not safe on a command line. -/
+def testAgentModel : IO Unit := do
+  let source (decl : String) :=
+    "team T[" ++ decl ++ "] { input token : string output out : string " ++
+    "task coder(token) -> out \"Go $(token)\" } main M { t = T() }"
+  let compiled (decl : String) : IO Json := do
+    match compileSource "M" (source decl) >>= Json.parse with
+    | .ok json => pure json
+    | .error error => throw (IO.userError s!"{decl}: {error}")
+  let spawn (json : Json) : IO Json := do
+    let instructions ← IO.ofExcept (json.getObjValAs? (Array Json) "instructions")
+    match instructions.find? (fun i => (i.getObjValAs? String "op").toOption == some "spawn_agent") with
+    | some instruction => pure instruction
+    | none => throw (IO.userError "no spawn_agent")
+  let version (json : Json) := (json.getObjValAs? Nat "version").toOption
+  let model (instruction : Json) := (instruction.getObjValAs? String "model").toOption
+  let lifetime (instruction : Json) :=
+    (instruction.getObjVal? "lifetime").toOption.map (·.compress)
+  -- No model: the bytecode is what it was before models existed.
+  let plain ← compiled "coder : Claude"
+  assertEqual "default model omitted" (model (← spawn plain)) none
+  assertEqual "default version" (version plain) (some 1)
+  -- A model is carried without a version bump; `per` composes with it, after it.
+  let named ← compiled "coder : Claude(model = \"claude-sonnet-5-5\")"
+  assertEqual "model" (model (← spawn named)) (some "claude-sonnet-5-5")
+  assertEqual "model version" (version named) (some 1)
+  for (decl, expected) in [
+      ("coder : Claude(model = \"claude-haiku-5-5\") per tag",
+        "{\"count\":1,\"unit\":\"tag\"}"),
+      ("coder : Codex(model = \"gpt-x\") per 2 tasks", "{\"count\":2,\"unit\":\"task\"}")] do
+    let json ← compiled decl
+    assertEqual decl (version json) (some 2)
+    assertEqual decl (lifetime (← spawn json)) (some expected)
+  let lifetimeOnly ← compiled "coder : Codex per 2 tasks"
+  assertEqual "lifetime without model stays v2" (version lifetimeOnly) (some 2)
+  assertEqual "lifetime without model" (model (← spawn lifetimeOnly)) none
+  let routed ← compiled "coder : OpenCode(model = \"openrouter/nvidia/x:free\")"
+  assertEqual "provider/model" (model (← spawn routed)) (some "openrouter/nvidia/x:free")
+  -- Every backend that can take one, by any alias a source file can spell.
+  for aliases in Omar.Backends.modelSelectable do
+    for alias in aliases.filter (!·.contains '-') do
+      let _ ← compiled s!"coder : {alias.capitalize}(model = \"m\")"
+  -- One that cannot, or one omarc does not know, is refused before bytecode.
+  let names := ", ".intercalate (Omar.Backends.modelSelectable.map (·[0]!)).toList
+  for backend in ["Web", "Stub", "Nope"] do
+    match compileSource "M" (source s!"coder : {backend}(model = \"m\")") with
+    | .ok _ => throw (IO.userError s!"accepted {backend}(model)")
+    | .error error =>
+      if error != s!"agent 'coder' sets a model, but backend '{backend}' cannot take one; \
+          supported: {names}" then
+        throw (IO.userError s!"{backend}: {error}")
+  -- Claude aliases carry brackets; the model is single-quoted at every use.
+  let _ ← compiled "coder : Claude(model = \"opus[1m]\")"
+  for (decl, expected) in [
+      ("coder : Claude(model = \"\")", "invalid model"),
+      ("coder : Claude(model = \"$(x)\")", "invalid model"),
+      ("coder : Claude(model = \"a b\")", "invalid model"),
+      ("coder : Claude(model = \"--dangerous\")", "invalid model"),
+      ("coder : Claude(model = \"a'b\")", "invalid model"),
+      ("coder : Claude(model = \"a;b\")", "invalid model"),
+      ("coder : Claude(model = sonnet)", "must be a quoted name"),
+      ("coder : Claude(model = \"a\", model = \"b\")", "options must be written"),
+      ("coder : Claude(scope = agent)", "unknown option 'scope'"),
+      ("coder : Claude(model = \"a\", scope = agent)", "options must be written"),
+      ("coder : Claude()", "options must be written"),
+      ("coder : Claude(model = \"a\"", "options must be written"),
+      ("coder : Claude per tag(model = \"a\")", "expected")] do
+    match compileSource "M" (source decl) with
+    | .ok _ => throw (IO.userError s!"accepted {decl}")
+    | .error error =>
+      if !mentions error expected then
+        throw (IO.userError s!"{decl}: expected '{expected}', got {error}")
+  -- A model change is a different agent: killed and spawned again.
+  let plan ← match compileDiffSourcesWithSchemas "M" (source "coder : Claude") #[]
+      "M" (source "coder : Claude(model = \"claude-haiku-5-5\")") #[] >>= Json.parse with
+    | .ok plan => pure plan
+    | .error error => throw (IO.userError s!"model plan: {error}")
+  assertEqual "model plan version" (version plan) (some 1)
+  let ops := ((plan.getObjValAs? (Array Json) "instructions").toOption.getD #[]).map
+    (fun i => (i.getObjValAs? String "op").toOption.getD "")
+  assertEqual "model plan" ops #["begin_mutation", "kill_agent", "spawn_agent", "commit_plan"]
+  IO.println "agent model tests passed"
+
+/-- Every complete program in the OMAR agent's prompt — a fenced block with a team
     and a `main` — compiles, so the examples it designs from cannot drift
     from the language. -/
 def testPromptExamples : IO Unit := do
@@ -1284,12 +1522,12 @@ def testPromptExamples : IO Unit := do
   let programs := blocks.filter fun block =>
     (block.splitOn "team ").length > 1 && (block.splitOn "main ").length > 1
   if !programs.any (fun block => (block.splitOn "context ").length > 1) then
-    throw (IO.userError "the EA prompt has no example program with a context")
+    throw (IO.userError "the OMAR agent prompt has no example program with a context")
   for program in programs do
     match compileSource "Example" program with
     | .ok _ => pure ()
-    | .error message => throw (IO.userError s!"EA prompt example: {message}\n{program}")
-  IO.println s!"{programs.size} EA prompt examples compile"
+    | .error message => throw (IO.userError s!"OMAR agent prompt example: {message}\n{program}")
+  IO.println s!"{programs.size} OMAR agent prompt examples compile"
 
 def main : IO UInt32 := do
   try
@@ -1303,9 +1541,11 @@ def main : IO UInt32 := do
     testCheck
     testRustTag
     testDelayUnits
+    testContainedInput
     testStateLiterals
     testPromptReads
     testContexts
+    testEnv
     testPromptExamples
     testShutdown
     testSetup
@@ -1317,6 +1557,7 @@ def main : IO UInt32 := do
     testTaskMetadata
     testMutation
     testAgentLifetime
+    testAgentModel
     testContracts
     testModels
     testProve

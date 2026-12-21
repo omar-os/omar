@@ -57,6 +57,12 @@ pub enum Instruction {
         /// bytecode it always had.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lifetime: Option<Lifetime>,
+        /// `Claude(model = "...")`; absent for the CLI's own default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// What its team's `env` lines grant it; absent for none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env: Vec<EnvVar>,
     },
     DefinePort {
         name: String,
@@ -273,6 +279,97 @@ pub const LIFETIME_BYTECODE: u32 = 2;
 /// tag the program said to handle.
 pub const HANDLER_BYTECODE: u32 = 3;
 
+/// The bytecode version a program with an `env` grant carries: an older
+/// runtime would start its agents without what the program grants them.
+pub const ENV_BYTECODE: u32 = 4;
+
+/// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
+/// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
+/// its value) and `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Names a grant may not set, because they steer the agent's process rather
+/// than hand it data. omarc's `envDeniedNames` says why each is here.
+pub const ENV_DENIED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "TERM",
+    "TMPDIR",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "SSH_AUTH_SOCK",
+];
+
+/// Prefixes likewise: the dynamic loaders, OMAR's own, tmux's, exported shell
+/// functions, and where CLIs find their config and logins.
+pub const ENV_DENIED_PREFIXES: &[&str] = &["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"];
+
+/// Vault entries that are OMAR's: its own records, the messaging tokens, and
+/// backend API keys, which each agent gets only for its own backend.
+pub const VAULT_RESERVED: &[&str] = &[crate::vault::RESERVED, "slack/", "backends/"];
+
+/// Whether a program may set `name`: a POSIX name, not a denied one.
+fn check_env_var(agent: &str, var: &EnvVar) -> Result<()> {
+    let name = &var.name;
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        bail!("agent '{agent}' has env '{name}', which is not an environment variable name");
+    }
+    if ENV_DENIED.contains(&name.as_str())
+        || ENV_DENIED_PREFIXES.iter().any(|p| name.starts_with(p))
+    {
+        bail!("agent '{agent}' has env '{name}', which a program may not set");
+    }
+    match (&var.vault, &var.value) {
+        (Some(id), None) => {
+            crate::vault::check_name(id)?;
+            if let Some(reserved) = VAULT_RESERVED.iter().find(|p| id.starts_with(*p)) {
+                bail!("agent '{agent}' has env '{name}' from vault entry '{id}', which is OMAR's own ({reserved}*)");
+            }
+        }
+        (None, Some(_)) => {}
+        _ => bail!(
+            "agent '{agent}' has env '{name}' with neither or both of a vault entry and a value"
+        ),
+    }
+    Ok(())
+}
+
+/// A model name a worker's command line can carry: no space, quote or control
+/// character, and not mistakable for a flag. omarc enforces the same.
+pub fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('-')
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@+-[]".contains(c))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
     pub backend: String,
@@ -282,6 +379,11 @@ pub struct AgentState {
     pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What its team's `env` lines grant it, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
 }
 
 /// A team instantiated by `main`, and the team it came from.
@@ -731,7 +833,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=HANDLER_BYTECODE).contains(&bytecode.version) {
+    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -811,8 +913,24 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 backend,
                 instance,
                 lifetime,
+                model,
+                env,
             } => {
                 check_instance(&state, "agent", name, instance)?;
+                if !env.is_empty() && bytecode.version < ENV_BYTECODE {
+                    bail!(
+                        "agent '{name}' has env grants, which need bytecode version {ENV_BYTECODE}"
+                    );
+                }
+                for (index, var) in env.iter().enumerate() {
+                    check_env_var(name, var)?;
+                    if env[..index].iter().any(|earlier| earlier.name == var.name) {
+                        bail!("agent '{name}' is granted env '{}' twice", var.name);
+                    }
+                }
+                if !env.is_empty() && !needs_agent_process(backend) {
+                    bail!("agent '{name}' is a Web agent: it has no process to set env in");
+                }
                 require_identifier("agent", name)?;
                 if backend.trim().is_empty() {
                     bail!("agent '{name}' has an empty backend");
@@ -838,6 +956,19 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         );
                     }
                 }
+                if let Some(model) = model {
+                    if !valid_model(model) {
+                        bail!("agent '{name}' has invalid model '{model}'");
+                    }
+                    if !crate::backend::by_name(backend)
+                        .is_some_and(|b| b.model_flag("m").is_some())
+                    {
+                        bail!(
+                            "agent '{name}' sets a model, but backend '{backend}' cannot take one; supported: {}",
+                            crate::backend::model_backends().join(", ")
+                        );
+                    }
+                }
                 // Agents live in tmux sessions, and qualification is flattened
                 // to get there, so two names that differ only by a '.' would
                 // land in one session and answer each other's invocations.
@@ -856,6 +987,8 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             backend: backend.clone(),
                             instance: instance.clone(),
                             lifetime: *lifetime,
+                            model: model.clone(),
+                            env: env.clone(),
                         },
                     )
                     .is_some()
@@ -1071,6 +1204,14 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
+                // omarc refuses an action relaying to a port: the reaction that
+                // sets the action writes the port itself. So does the runtime,
+                // for bytecode that did not come from omarc.
+                if source_port.kind == PortKind::Action && target_port.kind != PortKind::Action {
+                    bail!(
+                        "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -1172,7 +1313,12 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     let port = state.ports.get(effect).with_context(|| {
                         format!("reaction '{id}' has unknown effect '{effect}'")
                     })?;
-                    if port.kind == PortKind::Input {
+                    // An input is written only by its instance's parent, the
+                    // way a Lingua Franca reaction writes a contained
+                    // reactor's input (`-> inner.in`).
+                    if port.kind == PortKind::Input
+                        && state.instances.get(&port.instance).map(|i| &i.parent) != Some(instance)
+                    {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
                     }
                 }
@@ -1610,6 +1756,7 @@ struct InvocationEntry {
 
 #[derive(Clone, Default)]
 struct InvocationRegistry {
+    evidence_directory: Option<PathBuf>,
     entries: Arc<Mutex<BTreeMap<u64, InvocationEntry>>>,
     on_check: Arc<std::sync::OnceLock<CheckSink>>,
     /// A hard stop ended the run: nothing more may be invoked.
@@ -1648,7 +1795,7 @@ fn resolve_name<'a>(
     }
     let mut matches = names
         .iter()
-        .filter(|(full, _)| full.rsplit_once('.').is_some_and(|(_, last)| last == name));
+        .filter(|(full, _)| full.ends_with(&format!(".{name}")));
     match (matches.next(), matches.next()) {
         (Some(entry), None) => Some(entry),
         _ => None,
@@ -1688,6 +1835,15 @@ impl InvocationRegistry {
 
     /// Where each check run is reported. Set once, before agents are told of
     /// any invocation.
+    fn trace_complete(&self, task_id: u64) {
+        crate::trace::runtime_call(
+            self.evidence_directory.as_deref(),
+            task_id,
+            "omar_complete",
+            None,
+        );
+    }
+
     fn set_check_sink(&self, sink: CheckSink) {
         let _ = self.on_check.set(sink);
     }
@@ -1837,6 +1993,12 @@ impl InvocationRegistry {
                 validate_value(&ty, &args.value)
                     .with_context(|| format!("invalid value for port '{}'", port))?;
                 invocation.record.writes.insert(port.clone(), args.value);
+                crate::trace::runtime_call(
+                    self.evidence_directory.as_deref(),
+                    args.task_id,
+                    "omar_set_port",
+                    Some(&port),
+                );
                 Ok(json!({"status":"buffered","port":port}))
             }
             // Any state of the invocation's own instance: its reactions run
@@ -1925,7 +2087,11 @@ impl InvocationRegistry {
                 })?;
                 let writes = invocation.record.writes.clone();
                 let Some(plan) = invocation.record.check.clone() else {
-                    return release(invocation, writes);
+                    let result = release(invocation, writes);
+                    if result.is_ok() {
+                        self.trace_complete(args.task_id);
+                    }
+                    return result;
                 };
                 if invocation.checking.swap(true, Ordering::AcqRel) {
                     bail!("the completion check is already running");
@@ -1952,6 +2118,9 @@ impl InvocationRegistry {
                 // Freeze writes until the result is committed under the lock.
                 // Also wake remove() if it cancelled this invocation meanwhile.
                 checking.store(false, Ordering::Release);
+                if result.is_ok() {
+                    self.trace_complete(task_id);
+                }
                 result
             }
         }
@@ -2062,11 +2231,18 @@ struct InvocationServer {
 
 impl InvocationServer {
     fn start() -> Result<Self> {
+        Self::start_with_evidence(None)
+    }
+
+    fn start_with_evidence(directory: Option<&Path>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .context("failed to bind topology invocation service")?;
         let endpoint = listener.local_addr()?.to_string();
         let token = Uuid::new_v4().to_string();
-        let registry = InvocationRegistry::default();
+        let registry = InvocationRegistry {
+            evidence_directory: directory.map(Path::to_owned),
+            ..Default::default()
+        };
         let thread_registry = registry.clone();
         let thread_token = token.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -2193,7 +2369,11 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    // Run records keep a run's vault values as `[secret NAME]`.
+    fs::write(
+        &tmp,
+        crate::redact::bytes(&serde_json::to_vec_pretty(value)?),
+    )?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -2967,8 +3147,17 @@ impl AgentReactionExecutor {
                 // Answered while the wait ran out: the writes are on their way.
                 Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    retries += 1;
                     let waited = started.elapsed().as_secs();
+                    // Still printing (tool calls, a spinner): working, not
+                    // stalled, so the wait is only extended.
+                    if let Some(ago) = self.active(&invocation.agent) {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s, last activity {ago}s ago; still working",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    retries += 1;
                     if retries == 1 {
                         eprintln!(
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
@@ -3022,6 +3211,17 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Seconds since the agent's pane last showed output, if that was within
+    /// the retry period. Every pane backend renders its work there, so this
+    /// asks nothing of the backend. tmux keeps the time in whole seconds, so
+    /// output a moment ago can read as a second ago: the bound is inclusive.
+    fn active(&self, agent: &str) -> Option<u64> {
+        let session = self.client.session_for(agent);
+        let at = self.client.get_pane_activity(&session).ok()?;
+        let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
+        (Duration::from_secs(ago) <= self.retry).then_some(ago)
     }
 
     /// Replace the worker of an agent without a lifetime: stop it, process
@@ -3906,6 +4106,7 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
                 deadline: invocation.within,
+                model: self.state.agents[&invocation.agent].model.as_deref(),
                 cancel: Some(&self.abort),
             });
             // Bounded by `within` like any agent, so its expiry means the same.
@@ -4133,7 +4334,7 @@ fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
 /// stdout is reserved for bounded protocol frames; backend panes/logs stay in VM.
 pub fn sandbox_worker() -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
-    let init: crate::sandbox::Init =
+    let mut init: crate::sandbox::Init =
         serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
     anyhow::ensure!(
         init.protocol == crate::sandbox::PROTOCOL,
@@ -4159,11 +4360,17 @@ pub fn sandbox_worker() -> Result<()> {
         pace: Pace::Fast,
         diagram_address: None,
         diagram_ready: None,
+        trace_path: None,
         panel_ready: None,
         // The host checkpoints and owns the workspace's lifetime.
         checkpoint_policy: None,
         keep_workspaces: true,
         program_path: None,
+        // The host read them; only this instance's agents' come in `init`.
+        secrets: Arc::new(crate::grants::Secrets::from_values(
+            &init.state,
+            std::mem::take(&mut init.secrets),
+        )),
     };
     let server = InvocationServer::start()?;
     // Check runs go back to the host with each result: the host keeps the
@@ -4198,7 +4405,7 @@ pub fn sandbox_worker() -> Result<()> {
                 && launch.get("launch").and_then(Value::as_bool) == Some(true),
             "expected sandbox launch after setup"
         );
-        let launcher = AgentLauncher::new(
+        let mut launcher = AgentLauncher::new(
             &init.state,
             &client,
             &runtime_dir,
@@ -4208,6 +4415,7 @@ pub fn sandbox_worker() -> Result<()> {
             trusted.clone(),
             init.resumed_from.as_ref(),
         );
+        launcher.sandboxed = true;
         spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
         let executor = DispatchExecutor {
             state: &init.state,
@@ -4285,6 +4493,7 @@ pub struct TopologyRunConfig<'a> {
     /// Receives the bound diagram address once the server is up. `omar serve`
     /// needs it while the run is still in flight; `omar run` prints it instead.
     pub diagram_ready: Option<mpsc::Sender<std::net::SocketAddr>>,
+    pub trace_path: Option<PathBuf>,
     /// Receives the invocation service's address and token once it is up.
     ///
     /// A `web` agent has nothing spawned for it, so nothing is ever handed the
@@ -4300,6 +4509,9 @@ pub struct TopologyRunConfig<'a> {
     /// The program file, recorded in checkpoints so a resume can place
     /// generated code beside it. `None` for a program that arrived over HTTP.
     pub program_path: Option<&'a Path>,
+    /// What the run read from the vault for its agents' environments,
+    /// resolved before it starts (`grants::Secrets::resolve`).
+    pub secrets: Arc<crate::grants::Secrets>,
 }
 
 /// Where a run's invocations are answered, and the secret that authorises it.
@@ -4722,6 +4934,26 @@ pub fn run_topology(bytecode: &Bytecode, config: TopologyRunConfig<'_>) -> Resul
     launch(&state, bytecode, config, None)
 }
 
+/// The program a paused run of `team` would resume with, and whether it
+/// runs in sandboxes: what `resume_topology` will launch, read without
+/// changing anything.
+pub fn paused_program(
+    omar_dir: &Path,
+    ea_id: crate::ea::EaId,
+    team: &str,
+) -> Result<(VmState, bool)> {
+    let runtime_dir = deploy::dir_for(omar_dir, ea_id, team);
+    let record = deploy::DeploymentRecord::load(&runtime_dir)?
+        .with_context(|| format!("no deployment '{team}'"))?;
+    let store = checkpoint::Store::new(&runtime_dir);
+    let point = store
+        .resume_point()?
+        .with_context(|| format!("deployment '{team}' has no complete checkpoint"))?;
+    let (_, _, program) = store.load(&point.id)?;
+    let state = verify(&serde_json::from_value(program)?)?;
+    Ok((state, record.sandbox_template.is_some()))
+}
+
 /// Continue a paused team from its resume point: the head a rollback chose,
 /// else its latest checkpoint. Files come back as new workspaces restored
 /// from the captured versions; agents start fresh conversations and are
@@ -4859,7 +5091,7 @@ fn launch(
             let failures = if existing.sandboxes.is_empty() {
                 let old_client = existing.session_client()?;
                 for session in existing.sessions.values() {
-                    if old_client.has_session_for_cleanup(session)? {
+                    if old_client.has_session(session)? {
                         old_client.ensure_session_not_attached(session)?;
                     }
                 }
@@ -4937,10 +5169,15 @@ fn launch(
         guard.keep_workspaces = config.keep_workspaces;
         guard.save(&runtime_dir)?;
     }
-    let diagram_server = config
+    let mut diagram_server = config
         .diagram_address
         .map(|address| DiagramServer::start(&state, address))
         .transpose()?;
+    if let (Some(server), Some(path)) = (&mut diagram_server, &config.trace_path) {
+        if let Err(error) = server.record_trace(path) {
+            eprintln!("Could not start run trace: {error:#}");
+        }
+    }
     if let Some(server) = &diagram_server {
         println!("Diagram server: http://{}", server.address());
         if let Some(sender) = &config.diagram_ready {
@@ -5013,7 +5250,8 @@ fn launch(
         if resumed_from.is_none() && config.sandbox_template.is_none() {
             run_setups(&state, &workspaces, config.omar_dir, &runtime_dir)?;
         }
-        let invocation_server = InvocationServer::start()?;
+        let invocation_server =
+            InvocationServer::start_with_evidence(observer.evidence_directory())?;
         // Each check run is kept beside the deployment record and sent to the
         // diagram stream, so what an agent was told is auditable afterwards.
         let check_log = runtime_dir.join("checks.jsonl");
@@ -5034,7 +5272,7 @@ fn launch(
                     timestamp: tag.0,
                     microstep: tag.1
                 });
-                let line = format!("{line}\n");
+                let line = format!("{}\n", crate::redact::text(&line.to_string()));
                 if let (Ok(_writing), Ok(mut file)) = (
                     writing.lock(),
                     fs::OpenOptions::new()
@@ -5092,6 +5330,7 @@ fn launch(
                     root: config.omar_dir.to_path_buf(),
                     retry: config.retry,
                     resumed_from: resumed_from.clone(),
+                    secrets: config.secrets.for_instance(&state, instance),
                 };
                 let timeout = sandbox_init_timeout(&init);
                 worker.request(serde_json::to_value(init)?, timeout)?;
@@ -5549,11 +5788,25 @@ fn run_setups(
 
 const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, use omar_set_port only for the invocation's allowed output ports, and omar_set_state for your team's state, then call omar_complete to finish. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
 
+/// The command an agent's worker launches with: the backend's own, plus its
+/// model flag when the program named one. Every launch goes through here, a
+/// new window's included, so no worker runs the CLI's default by accident.
+fn model_command(agent: &AgentState, backend: &str, base_command: &str) -> Result<String> {
+    match (&agent.model, crate::backend::by_name(backend)) {
+        (Some(model), Some(b)) => match b.model_flag(model) {
+            Some(flag) => Ok(format!("{base_command} {flag}")),
+            None => bail!("backend '{backend}' cannot take a model"),
+        },
+        _ => Ok(base_command.to_string()),
+    }
+}
+
 /// What it takes to start one topology agent's worker. Kept for the whole
 /// run, because an agent with a `per` lifetime is started again for every
 /// window.
 #[derive(Clone)]
 struct AgentLauncher {
+    evidence_directory: Option<PathBuf>,
     client: TmuxClient,
     team: String,
     runtime_dir: PathBuf,
@@ -5574,6 +5827,11 @@ struct AgentLauncher {
     /// Set by an operator's hard stop: no worker is started after it, and a
     /// running body or topology-only request is abandoned.
     abort: Arc<AtomicBool>,
+    /// The values the agents' `env` grants and backend keys need.
+    secrets: Arc<crate::grants::Secrets>,
+    /// Inside a sandbox VM: the environment is the VM's own plus the grants,
+    /// and backend keys are sbx's proxy's to supply.
+    sandboxed: bool,
 }
 
 impl AgentLauncher {
@@ -5611,6 +5869,7 @@ impl AgentLauncher {
             ea_id: config.ea_id,
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
+            evidence_directory: invocation_server.registry.evidence_directory.clone(),
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
             workspaces: workspaces
@@ -5631,6 +5890,8 @@ impl AgentLauncher {
                 .collect(),
             trusted,
             abort: Arc::default(),
+            secrets: config.secrets.clone(),
+            sandboxed: false,
         }
     }
 
@@ -5699,22 +5960,50 @@ impl AgentLauncher {
                 attempt: attempt.cloned(),
             }),
         };
-        let command = manager::build_agent_command(&base_command, &prompt_file, &[], &context);
+        // The model is part of the command the backend launches, not of the
+        // context: sub-agents the worker spawns keep the backend's default.
+        let launch_command = model_command(agent, backend, &base_command)?;
+        let command = manager::build_agent_command(&launch_command, &prompt_file, &[], &context);
         let mut environment = vec![
             ("OMAR_WORKTREE".into(), workdir.into()),
             ("OMAR_TEMP".into(), temp.to_string_lossy().into_owned()),
             ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
         ];
+        if let Some(directory) = &self.evidence_directory {
+            environment.push((
+                "OMAR_TRACE_EVIDENCE_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            ));
+        }
         // So what the attempt leaves running can be found once it stops.
         if let Some(attempt) = attempt {
             environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
         }
-        self.client.new_session_with_backend_env(
+        // What the program grants it, and its own backend's key from the
+        // vault. On the host it starts without other backends' keys; a VM
+        // never had the host's.
+        let granted = crate::tmux::Granted {
+            set: self.secrets.environment(name, agent, self.sandboxed)?,
+            remove: if self.sandboxed {
+                Vec::new()
+            } else {
+                crate::grants::foreign_keys(agent)
+            },
+        };
+        // A protocol runner that fails as it starts (signed out, a session
+        // it refuses) leaves its words on a held pane, for `wait_ready`.
+        let create = match resolved.readiness(&command) {
+            crate::backend::Readiness::Channel => TmuxClient::launch_session_with_backend_env,
+            _ => TmuxClient::new_session_with_backend_env,
+        };
+        create(
+            &self.client,
             &session,
             &command,
             Some(workdir),
             Some(backend),
             &environment,
+            &granted,
         )?;
         // Raced the hard stop's teardown: either it saw this session, or this
         // sees the stop and kills it.
@@ -5725,12 +6014,20 @@ impl AgentLauncher {
         Ok(command)
     }
 
-    /// Wait for a launched worker's banner, when its backend paints one.
+    /// Wait for a launched worker's banner, when its backend paints one, or
+    /// its protocol runner's socket, failing with what a runner that exited
+    /// first said.
     fn wait_ready(&self, name: &str, agent: &AgentState, command: &str) -> Result<()> {
         let Some(backend) = crate::backend::by_name(canonical_backend(&agent.backend)) else {
             return Ok(());
         };
-        if let crate::backend::Readiness::Banner(markers) = backend.readiness(command) {
+        let readiness = backend.readiness(command);
+        if let crate::backend::Readiness::Channel = readiness {
+            self.client
+                .wait_backend_ready(&self.client.session_for(name), WORKER_START_TIMEOUT)
+                .with_context(|| format!("agent '{name}' did not start"))?;
+        }
+        if let crate::backend::Readiness::Banner(markers) = readiness {
             if !self.client.wait_for_markers(
                 &self.client.session_for(name),
                 markers,
@@ -5798,15 +6095,21 @@ pub fn open_inputs(state: &VmState) -> Vec<String> {
     state
         .ports
         .iter()
-        .filter(|(name, port)| {
-            port.kind == PortKind::Input
-                && !state
-                    .connections
-                    .iter()
-                    .any(|connection| connection.target == **name)
-        })
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A connection or a parent's reaction writes `port` from inside the topology.
+fn driven(state: &VmState, port: &str) -> bool {
+    state
+        .connections
+        .iter()
+        .any(|connection| connection.target == port)
+        || state
+            .reactions
+            .values()
+            .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
@@ -5833,14 +6136,11 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
-        // An input fed by a connection gets its value from inside the topology,
-        // so the operator has nothing to supply. Supplying one anyway is still
-        // allowed: that is how a feedback loop is seeded.
-        let connected = state
-            .connections
-            .iter()
-            .any(|connection| connection.target == *name);
-        if port.kind == PortKind::Input && !connected && !inputs.contains_key(name) {
+        // An input fed by a connection or a parent's reaction gets its value
+        // from inside the topology, so the operator has nothing to supply.
+        // Supplying one anyway is still allowed: that is how a feedback loop
+        // is seeded.
+        if port.kind == PortKind::Input && !driven(state, name) && !inputs.contains_key(name) {
             bail!("missing input '{name}'");
         }
     }
@@ -6401,6 +6701,9 @@ fn settle_boundary(
     Ok(Boundary::Continue)
 }
 
+/// How many of the earliest queued tags a boundary reports to observers.
+const QUEUE_REPORT_LIMIT: usize = 100;
+
 fn queued(queue: &BTreeMap<Tag, BTreeMap<String, Value>>) -> Vec<QueuedTag> {
     queue
         .iter()
@@ -6540,8 +6843,27 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     let mut stop_requested = false;
     // The queue holds only the `shutdown` tag: the run ends once it is over.
     let mut shutting_down = false;
+    // The pending future last reported, so a boundary only reports a change.
+    let mut announced = None;
 
     loop {
+        // Bounded: a client reads the earliest few, and repeats of a periodic
+        // timer follow from its period.
+        let pending: Vec<_> = queue
+            .iter()
+            .take(QUEUE_REPORT_LIMIT)
+            .map(|(tag, events)| {
+                (
+                    tag.timestamp,
+                    tag.microstep,
+                    events.keys().cloned().collect(),
+                )
+            })
+            .collect();
+        if announced.as_ref() != Some(&pending) {
+            observer.queue_changed(&pending);
+            announced = Some(pending);
+        }
         // A tag boundary: nothing is in flight, so this is where an
         // operator's stop ends the run without abandoning any invocation's
         // contract, and where a checkpoint describes the run exactly. The
@@ -6712,6 +7034,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                     tag.microstep,
                     &spec.reaction_id,
                     &spec.id.to_string(),
+                    &spec.trigger_values,
                 );
             }
             let task_ids: Vec<_> = specs.iter().map(|spec| spec.id).collect();
@@ -6744,7 +7067,17 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                                 // in a run that is already failing.
                                 let mut done = Vec::new();
                                 for (index, spec) in run {
+                                    let task_id = spec.id;
+                                    let start = Instant::now();
                                     let result = executor.invoke(spec);
+                                    if let Some(directory) = observer.evidence_directory() {
+                                        crate::trace::record_receipt(
+                                            directory,
+                                            task_id,
+                                            start.elapsed(),
+                                            result.as_ref().err(),
+                                        );
+                                    }
                                     let failed = result.is_err();
                                     done.push((index, result));
                                     if failed {
@@ -8127,6 +8460,8 @@ mod tests {
                         backend: "claude".into(),
                         instance: String::new(),
                         lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -8135,6 +8470,8 @@ mod tests {
                         backend: "codex".into(),
                         instance: String::new(),
                         lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -8143,6 +8480,8 @@ mod tests {
                         backend: "opencode".into(),
                         instance: String::new(),
                         lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
             ]),
@@ -8383,6 +8722,64 @@ mod tests {
         assert_eq!(inputs.len(), 1);
     }
 
+    /// The VM checks a grant as omarc does, so bytecode from elsewhere cannot
+    /// set what a program may not.
+    #[test]
+    fn env_grants_are_verified_like_omarc_checks_them() {
+        let program = |version: u32, backend: &str, env: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"T","instructions":[
+                  {{"op":"begin_plan","team":"T"}},
+                  {{"op":"declare_instance","name":"t","team":"T","parent":""}},
+                  {{"op":"spawn_agent","instance":"t","name":"t.a","backend":"{backend}","env":{env}}},
+                  {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        let ok =
+            r#"[{"name":"STRIPE_KEY","vault":"stripe/api_key"},{"name":"MODE","value":"test"}]"#;
+        let state = program(ENV_BYTECODE, "Claude", ok).unwrap();
+        assert_eq!(state.agents["t.a"].env.len(), 2);
+        assert_eq!(
+            state.agents["t.a"].env[0].vault.as_deref(),
+            Some("stripe/api_key")
+        );
+        let refused = |version, backend, env| {
+            program(version, backend, env)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        // An older runtime would drop the grants; the version makes it refuse.
+        let old = refused(3, "Claude", ok);
+        assert!(old.contains("need bytecode version 4"), "{old}");
+        for (env, expected) in [
+            (r#"[{"name":"PATH","value":"/x"}]"#, "may not set"),
+            (r#"[{"name":"LD_PRELOAD","value":"x"}]"#, "may not set"),
+            (r#"[{"name":"OMAR_TEMP","value":"x"}]"#, "may not set"),
+            (
+                r#"[{"name":"1BAD","value":"x"}]"#,
+                "not an environment variable name",
+            ),
+            (r#"[{"name":"K","vault":"omar/login/root"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"slack/bot_token"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"backends/claude"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"../x"}]"#, "invalid secret name"),
+            (
+                r#"[{"name":"K","vault":"a","value":"b"}]"#,
+                "neither or both",
+            ),
+            (
+                r#"[{"name":"K","value":"a"},{"name":"K","value":"b"}]"#,
+                "twice",
+            ),
+            (r#"[{"name":"K","secret":"a"}]"#, "unknown field"),
+        ] {
+            let error = refused(ENV_BYTECODE, "Claude", env);
+            assert!(error.contains(expected), "{env}: {error}");
+        }
+        assert!(refused(ENV_BYTECODE, "Web", ok).contains("Web agent"));
+    }
+
     #[test]
     fn agents_that_would_share_a_tmux_session_are_rejected() {
         // tmux flattens '.' to '_', so these two would answer for each other.
@@ -8394,6 +8791,8 @@ mod tests {
                 backend: "Codex".to_string(),
                 instance: String::new(),
                 lifetime: None,
+                model: None,
+                env: Vec::new(),
             },
         );
 
@@ -8447,6 +8846,62 @@ mod tests {
         .unwrap();
         let error = verify(&orphan).unwrap_err().to_string();
         assert!(error.contains("undeclared parent 'b'"), "{error}");
+    }
+
+    /// A parent writes a contained instance's input directly, as a Lingua
+    /// Franca reaction writes `inner.in`; nobody else may, and an action may
+    /// not relay to a port in its place.
+    #[test]
+    fn only_a_parent_writes_a_contained_input() {
+        let program = |extra: &str| -> Bytecode {
+            serde_json::from_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "team": "Nest",
+                  "instructions": [
+                    {{"op":"begin_plan","team":"Nest"}},
+                    {{"op":"declare_instance","name":"b","team":"B","parent":""}},
+                    {{"op":"declare_instance","name":"b.a","team":"A","parent":"b"}},
+                    {{"op":"declare_instance","name":"c","team":"C","parent":""}},
+                    {{"op":"spawn_agent","name":"b.lead","backend":"Codex","instance":"b"}},
+                    {{"op":"spawn_agent","name":"c.lead","backend":"Codex","instance":"c"}},
+                    {{"op":"define_port","kind":"input","name":"b.go","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"action","name":"b.relay","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"input","name":"b.a.inp","type":"int","instance":"b.a"}},
+                    {{"op":"define_port","kind":"input","name":"c.go","type":"int","instance":"c"}},
+                    {extra}
+                    {{"op":"commit_plan"}}
+                  ]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let state = verify(&program(
+            r#"{"op":"install_reaction","id":"b.reaction.0","agent":"b.lead","triggers":["b.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"b"},"#,
+        ))
+        .unwrap();
+        // The parent drives it, so the operator has nothing to supply.
+        assert!(!open_inputs(&state).contains(&"b.a.inp".to_string()));
+        let inputs = parse_inputs(&state, &["b.go=1".into(), "c.go=2".into()]).unwrap();
+        assert!(!inputs.contains_key("b.a.inp"));
+
+        let error = verify(&program(
+            r#"{"op":"install_reaction","id":"c.reaction.0","agent":"c.lead","triggers":["c.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"c"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot affect input 'b.a.inp'"), "{error}");
+
+        let error = verify(&program(
+            r#"{"op":"connect_ports","source":"b.relay","target":"b.a.inp"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
     }
 
     /// One reaction under a contract of the caller's choosing, with or without
@@ -8553,7 +9008,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(4, r#","within":1"#).is_err());
+        assert!(program(5, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -8749,6 +9204,102 @@ mod tests {
         assert!(!is_web_backend("Stub"));
     }
 
+    /// An agent still printing (tool calls, a spinner) is working, however
+    /// long it leaves its invocation unanswered: it is neither told again nor
+    /// restarted. A silent one is told again, then restarted.
+    #[test]
+    fn a_busy_agent_is_not_retried_and_a_silent_one_is() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let run = |label: &str, command: &str, answer_after: Option<Duration>| {
+            let server = InvocationServer::start().unwrap();
+            let bytecode: Bytecode = serde_json::from_str(
+                r#"{
+                  "version": 1,
+                  "team": "Desk",
+                  "instructions": [
+                    {"op":"begin_plan","team":"Desk"},
+                    {"op":"spawn_agent","name":"panel","backend":"Stub"},
+                    {"op":"define_port","kind":"input","name":"topic","type":"string"},
+                    {"op":"define_port","kind":"output","name":"verdict","type":"string"},
+                    {"op":"install_reaction","id":"reaction.0","agent":"panel",
+                     "triggers":["topic"],"effects":["verdict"],
+                     "contract":"verdict","prompt":"Decide on $(topic)"},
+                    {"op":"commit_plan"}
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let state = verify(&bytecode).unwrap();
+            let client = TmuxClient::new(format!("omar-test-busy-{label}-{}-", std::process::id()));
+            let session = client.session_for("panel");
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool");
+            client.new_session(&session, command, None).unwrap();
+            client.set_session_backend(&session, "stub").unwrap();
+            client
+                .set_session_delivery(&session, &crate::backend::spool::stamp(&spool))
+                .unwrap();
+            let executor = AgentReactionExecutor {
+                client: client.clone(),
+                team: state.team.clone(),
+                registry: server.registry.clone(),
+                retry: Duration::from_secs(1),
+                // A restart fails, so any restart shows in the outcome.
+                launcher: None,
+                agents: state.agents.clone(),
+                web: BTreeSet::new(),
+                scoped: None,
+            };
+            let context = TopologyMcpContext {
+                team: state.team.clone(),
+                agent: "panel".into(),
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                attempt: None,
+            };
+            let answerer = answer_after.map(|after| {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let waiting = pending_invocations(&context).unwrap();
+                    let id = waiting["pending"][0]["task_id"].as_u64().unwrap();
+                    mcp_set_port(
+                        &context,
+                        json!({"task_id": id, "port": "verdict", "value": "ship"}),
+                    )
+                    .unwrap();
+                    mcp_complete(&context, json!({"task_id": id})).unwrap();
+                })
+            });
+            let outcome = run_event_loop(
+                &state,
+                BTreeMap::from([("topic".to_string(), json!("x"))]),
+                &executor,
+            );
+            if let Some(answerer) = answerer {
+                answerer.join().unwrap();
+            }
+            let _ = client.kill_session(&session);
+            (outcome, fs::read_to_string(&spool).unwrap_or_default())
+        };
+
+        // Unanswered for several retry periods, printing all along.
+        let (outcome, delivered) = run(
+            "working",
+            "while :; do date +%N; sleep 0.2; done",
+            Some(Duration::from_millis(3500)),
+        );
+        assert_eq!(outcome.unwrap()["verdict"], json!("ship"));
+        assert!(!delivered.contains("OMAR REMINDER"), "{delivered}");
+
+        // Silent: told again after one period, restarted after the next.
+        let (outcome, delivered) = run("silent", "sleep 60", None);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("could not restart it"), "{error}");
+        assert!(delivered.contains("OMAR REMINDER"), "{delivered}");
+    }
+
     #[test]
     fn a_web_agent_is_answered_through_the_registry() {
         // Nothing is spawned for a web agent, so the registration is the whole
@@ -8901,7 +9452,7 @@ mod tests {
                 {{"op":"begin_plan","team":"Desk"}},
                 {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
                 {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
-                {{"op":"define_port","kind":"action","name":"staged","type":"string"}},
+                {{"op":"define_port","kind":"output","name":"staged","type":"string"}},
                 {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
                 {{"op":"connect_ports","source":"staged","target":"memo","delay":{delay}}},
                 {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
@@ -9367,7 +9918,14 @@ mod tests {
             tag: Mutex<Option<(u64, u64)>>,
         }
         impl TopologyObserver for At {
-            fn reaction_started(&self, timestamp: u64, microstep: u64, _: &str, _: &str) {
+            fn reaction_started(
+                &self,
+                timestamp: u64,
+                microstep: u64,
+                _: &str,
+                _: &str,
+                _: &BTreeMap<String, Value>,
+            ) {
                 *self.tag.lock().unwrap() = Some((timestamp, microstep));
             }
         }
@@ -9544,6 +10102,43 @@ mod tests {
         assert_eq!(fired.len(), 1500, "kept its period the whole way");
         // Every firing is one period on from the last, all the way out.
         assert_eq!(*fired.last().unwrap(), 10 * 1499);
+    }
+
+    #[test]
+    fn each_boundary_reports_a_changed_queue_as_the_pending_future() {
+        type Queued = Vec<(u64, u64, Vec<String>)>;
+        struct Queues(Mutex<Vec<Queued>>);
+        impl TopologyObserver for Queues {
+            fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+                self.0.lock().unwrap().push(queued.to_vec());
+            }
+        }
+        let state = verify(&timer_bytecode(5, 10)).unwrap();
+        let executor = TimerExecutor {
+            fired: Mutex::new(Vec::new()),
+            stop_after: 3,
+        };
+        let observer = Queues(Mutex::new(Vec::new()));
+        let _ = run_event_loop_observed(
+            &state,
+            BTreeMap::new(),
+            &executor,
+            &observer,
+            Pace::Fast,
+            None,
+        );
+        let tick = |at| (at, 0, vec!["t".to_string()]);
+        // The empty start tag first, then each re-armed firing once: a
+        // boundary whose queue did not change reports nothing.
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                vec![(0, 0, vec![]), tick(5)],
+                vec![tick(5)],
+                vec![tick(15)],
+                vec![tick(25)],
+            ]
+        );
     }
 
     /// A clock that ticks every 10ns, and a reaction to `shutdown`.
@@ -11141,6 +11736,7 @@ mod tests {
             root: root.path().into(),
             retry: Duration::from_secs(300),
             resumed_from: None,
+            secrets: Default::default(),
         };
         assert_eq!(sandbox_init_timeout(&init), Duration::MAX);
         init.state.instances.get_mut("a").unwrap().setup = None;
@@ -12660,6 +13256,8 @@ mod tests {
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: None,
+                trace_path: None,
+                secrets: Default::default(),
             },
             None,
         )
@@ -12751,6 +13349,125 @@ mod tests {
             .is_none());
     }
 
+    /// `coder : Backend(model = "...")` as `omarc` emits it, at `version`.
+    fn modelled_program(version: u32, backend: &str, model: &str) -> Bytecode {
+        serde_json::from_value(json!({
+            "version": version,
+            "team": "Scoped",
+            "instructions": [
+                {"op":"begin_plan","team":"Scoped"},
+                {"op":"declare_instance","name":"t","parent":"","team":"T"},
+                {"op":"spawn_agent","instance":"t","name":"t.coder","backend":backend,"model":model},
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_agent_model_is_carried_and_the_default_is_not_written() {
+        let program = modelled_program(1, "Claude", "claude-haiku-5-5");
+        let state = verify(&program).unwrap();
+        assert_eq!(
+            state.agents["t.coder"].model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        let kept: Bytecode =
+            serde_json::from_value(serde_json::to_value(&program).unwrap()).unwrap();
+        assert_eq!(kept.instructions, program.instructions);
+        assert_eq!(
+            serde_json::to_value(&state.agents["t.coder"]).unwrap()["model"],
+            json!("claude-haiku-5-5")
+        );
+        // No model: neither the instruction nor the state mention one.
+        let plain = lifetime_program(1, "Claude", None);
+        let state = verify(&plain).unwrap();
+        assert_eq!(state.agents["t.coder"].model, None);
+        assert!(serde_json::to_value(&plain.instructions[2])
+            .unwrap()
+            .get("model")
+            .is_none());
+        assert!(serde_json::to_value(&state.agents["t.coder"])
+            .unwrap()
+            .get("model")
+            .is_none());
+        // Every backend that can take one.
+        for backend in ["Claude", "Codex", "Cursor", "OpenCode", "Pi", "Agy", "Jev"] {
+            verify(&modelled_program(1, backend, "m")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_relaunched_window_keeps_the_agents_model() {
+        let state = verify(
+            &serde_json::from_value::<Bytecode>(json!({
+                "version": 3, "team": "Scoped", "instructions": [
+                    {"op":"begin_plan","team":"Scoped"},
+                    {"op":"spawn_agent","name":"coder","backend":"Claude",
+                     "lifetime":{"unit":"task","count":1},"model":"claude-haiku-5-5"},
+                    {"op":"commit_plan"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let agent = &state.agents["coder"];
+        assert_eq!(
+            agent.lifetime,
+            Some(Lifetime {
+                unit: LifetimeUnit::Task,
+                count: 1
+            })
+        );
+        // The launcher is given the agent's state afresh for each window, so
+        // the first launch of every window is this one, and carries the flag.
+        for window in 0..3 {
+            let command = model_command(agent, "claude", "claude --some-flag").unwrap();
+            assert_eq!(
+                command, "claude --some-flag --model 'claude-haiku-5-5'",
+                "window {window}"
+            );
+        }
+        // No model, no flag.
+        let plain = AgentState {
+            model: None,
+            ..agent.clone()
+        };
+        assert_eq!(
+            model_command(&plain, "claude", "claude --some-flag").unwrap(),
+            "claude --some-flag"
+        );
+    }
+
+    #[test]
+    fn an_agent_model_is_refused_where_it_could_be_dropped_or_misused() {
+        for backend in ["Web", "Stub", "Nope"] {
+            let error = verify(&modelled_program(1, backend, "m"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot take one")
+                    && error.contains("supported: claude, codex, cursor, opencode, pi, agy, jev"),
+                "{backend}: {error}"
+            );
+        }
+        for model in ["", "a b", "--x", "a'b", "a;b", "$(x)", "a\nb"] {
+            let error = verify(&modelled_program(1, "Claude", model))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid model"), "{model:?}: {error}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "openrouter/nvidia/x:free",
+            "sonnet:high",
+            "gpt-5.1",
+            "opus[1m]",
+        ] {
+            assert!(valid_model(model), "{model}");
+        }
+    }
+
     #[test]
     fn a_lifetime_is_refused_where_it_could_be_dropped_or_unkept() {
         // Version 1 is what a runtime that predates lifetimes reads, ignoring
@@ -12797,7 +13514,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(4, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
@@ -12844,6 +13561,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            evidence_directory: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),
             runtime_dir: dir.path().to_owned(),
@@ -12858,6 +13576,8 @@ mod tests {
             setups: BTreeSet::new(),
             trusted: Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::at(None))),
             abort: Arc::default(),
+            secrets: Default::default(),
+            sandboxed: false,
         };
         let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
             &state.team,

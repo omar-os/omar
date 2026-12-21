@@ -1,5 +1,11 @@
-//! Protocol-owned Cursor, Antigravity, and Codex exec sessions. The inbox is durable and never
-//! writes to a terminal composer. One backend turn runs at a time.
+//! OMAR's protocol runner: an agent whose backend OMAR drives through that
+//! backend's own machine protocol, never through its terminal UI. A CLI
+//! update that repaints a screen cannot break it.
+//!
+//! The runner owns a durable inbox (a unix socket OMAR delivers to, plus the
+//! pane's stdin for an operator who attaches) and runs one backend turn at a
+//! time through a [`Driver`]: one per backend, each in its own module. What it
+//! prints is the pane's transcript.
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,6 +13,15 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+
+mod acp;
+mod agy;
+mod claude;
+mod codex;
+mod codex_exec;
+mod opencode;
+mod pi;
+mod tool_line;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
@@ -75,12 +90,70 @@ impl Queue {
     }
 }
 
-struct Engine {
+/// A backend process that speaks newline-delimited JSON on stdin/stdout.
+pub(crate) struct Engine {
     child: tokio::process::Child,
     input: tokio::process::ChildStdin,
     output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     next_id: u64,
     allow_permissions: bool,
+}
+
+/// Start `command` the way every runner launches its backend: through `env`,
+/// so a line may lead with assignments, with the agent's OMAR identity in its
+/// environment.
+pub(crate) fn spawn(
+    command: &str,
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+) -> Result<tokio::process::Child> {
+    Ok(tokio::process::Command::new("sh")
+        .args(["-c", &format!("exec env {command}")])
+        .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
+        .env("OMAR_EA_ID", context.ea_id.to_string())
+        .env(
+            "OMAR_AGENT_NAME",
+            context.agent_name.as_deref().unwrap_or("ea"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?)
+}
+
+/// How many times a runner starts a backend server that exits before it
+/// answers.
+const START_TRIES: u32 = 3;
+
+/// What one try of `start_server` got: the server, answering, or the reason
+/// it exited before it answered.
+pub(crate) enum Started<T> {
+    Up(T),
+    Exited(anyhow::Error),
+}
+
+/// Start a backend's server with `start`, and start it again when it exits
+/// before it answers, up to `START_TRIES` times: servers started together on
+/// a data directory no one has used yet race to set it up, and the losers
+/// exit at once (codex's state database, opencode's data dir). Any other
+/// error from `start` ends the launch.
+pub(crate) async fn start_server<T>(
+    name: &str,
+    mut start: impl AsyncFnMut() -> Result<Started<T>>,
+) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match start().await? {
+            Started::Up(server) => return Ok(server),
+            Started::Exited(error) if tries < START_TRIES => {
+                eprintln!("[{name}] {error:#}; starting it again");
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Started::Exited(error) => return Err(error),
+        }
+    }
 }
 
 fn protocol_line(mut line: &str) -> &str {
@@ -111,6 +184,23 @@ fn protocol_line(mut line: &str) -> &str {
 }
 
 impl Engine {
+    pub(crate) fn start(
+        command: &str,
+        config: &Config,
+        context: &crate::manager::McpLaunchContext,
+    ) -> Result<Self> {
+        let mut child = spawn(command, config, context)?;
+        Ok(Engine {
+            input: child.stdin.take().context("backend stdin")?,
+            output: BufReader::new(child.stdout.take().context("backend stdout")?).lines(),
+            child,
+            next_id: 0,
+            allow_permissions: config
+                .command
+                .split_whitespace()
+                .any(|v| matches!(v, "--yolo" | "--force" | "-f")),
+        })
+    }
     async fn write(&mut self, value: Value) -> Result<()> {
         self.input
             .write_all(format!("{value}\n").as_bytes())
@@ -132,12 +222,36 @@ impl Engine {
         }
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_with_trace(method, params, None).await
+    }
+
+    async fn rpc_with_trace(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+    ) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         loop {
             let msg = self.next().await?;
+            if msg["method"] == "session/update" {
+                let update = &msg["params"]["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.tool(
+                            &update["toolCallId"],
+                            update["kind"].as_str().unwrap_or("tool"),
+                            update["status"].as_str().unwrap_or("pending"),
+                        );
+                    }
+                }
+            }
             if msg["id"] == id && msg.get("method").is_none() {
                 if let Some(error) = msg.get("error") {
                     bail!("{method}: {error}");
@@ -203,82 +317,72 @@ async fn accept_messages(listener: tokio::net::UnixListener, queue: Arc<Queue>) 
     }
 }
 
-async fn codex_turn(
-    config: &Config,
-    context: &crate::manager::McpLaunchContext,
-    queue: &Queue,
-    prompt: &str,
-) -> Result<()> {
-    let previous = queue.state.lock().await.session.clone();
-    let resume = previous
-        .map(|session| format!(" resume {}", crate::manager::shell_single_quote(&session)))
-        .unwrap_or_default();
-    let command = format!("exec env {} --json{resume} -", config.command);
-    let mut child = tokio::process::Command::new("sh")
-        .args(["-c", &command])
-        .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
-        .env("OMAR_EA_ID", context.ea_id.to_string())
-        .env(
-            "OMAR_AGENT_NAME",
-            context.agent_name.as_deref().unwrap_or("ea"),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(prompt.as_bytes()).await?;
-    input.shutdown().await?;
-    drop(input);
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut completed = false;
-    while let Some(line) = output.next_line().await? {
-        let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
-        match event["type"].as_str() {
-            Some("thread.started") => {
-                let session = event["thread_id"]
-                    .as_str()
-                    .context("Codex omitted thread_id")?;
-                let mut state = queue.state.lock().await;
-                crate::backend::remember_conversation(context, "codex", session)?;
-                state.session = Some(session.into());
-                save(&queue.path, &state)?;
-            }
-            Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                if let Some(text) = event["item"]["text"].as_str() {
-                    println!("{text}");
-                }
-            }
-            Some("turn.completed") => completed = true,
-            Some("turn.failed" | "error") => bail!("Codex exec turn failed: {event}"),
-            _ => {}
-        }
-    }
-    anyhow::ensure!(
-        child.wait().await?.success() && completed,
-        "Codex exec exited without completing its turn"
-    );
-    Ok(())
+/// Where the runner records the native conversation it holds, for OMAR to
+/// read back (`managed::conversation_id`): next to the socket.
+pub(crate) fn session_file(socket: &Path) -> PathBuf {
+    socket.with_extension("session")
 }
 
-/// No protocol runner can show a conversation new to a `per`-lifetime
-/// attempt (cursor-agent's chats find earlier transcripts; the others resume
-/// one conversation), so omarc and the VM refuse such a launch. This fails
-/// closed if one gets through.
-fn fresh_start() -> Result<()> {
-    bail!("a protocol runner cannot start a fresh conversation for a `per` lifetime")
+/// The native conversation a runner holds: kept in the inbox, so a restarted
+/// runner resumes it, and beside the socket, so OMAR can see which one it is
+/// before it delivers anything.
+pub(crate) struct Sessions<'a> {
+    queue: &'a Queue,
+    context: &'a crate::manager::McpLaunchContext,
+    backend: &'a str,
+    file: PathBuf,
+}
+
+impl Sessions<'_> {
+    pub(crate) async fn current(&self) -> Option<String> {
+        self.queue.state.lock().await.session.clone()
+    }
+    pub(crate) async fn record(&self, session: &str) -> Result<()> {
+        let mut state = self.queue.state.lock().await;
+        crate::backend::remember_conversation(self.context, self.backend, session)?;
+        state.session = Some(session.to_owned());
+        save(&self.queue.path, &state)?;
+        crate::manager::write_private_file(&self.file, session.as_bytes())?;
+        Ok(())
+    }
+    /// Whether this runner serves a `per` lifetime's attempt.
+    pub(crate) fn attempt(&self) -> Option<&crate::manager::TopologyAttempt> {
+        self.context.topology.as_ref()?.attempt.as_ref()
+    }
+}
+
+/// One backend's machine protocol, as the runner drives it. A driver is
+/// started before the inbox opens, so a backend that cannot start (missing,
+/// signed out, refusing its flags) fails the launch with its own words.
+pub(crate) trait Driver {
+    /// Whether the agent's instructions reach the backend as a system prompt
+    /// (at launch, or with every message), so a turn carries only its message.
+    fn instructions_at_launch(&self) -> bool {
+        false
+    }
+    /// Run one turn to its end. An error leaves the message pending.
+    async fn turn(
+        &mut self,
+        prompt: &str,
+        sessions: &Sessions<'_>,
+        trace: Option<&mut crate::trace::ProviderTurn>,
+    ) -> Result<()>;
+    /// Resolves when a long-lived backend process exits while idle. A driver
+    /// that starts a process per turn never resolves.
+    async fn exited(&mut self) -> Result<std::process::ExitStatus>;
 }
 
 pub async fn run(path: &Path) -> Result<()> {
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     anyhow::ensure!(
-        matches!(config.backend.as_str(), "cursor" | "agy" | "codex"),
+        matches!(
+            config.backend.as_str(),
+            "cursor" | "agy" | "codex" | "claude" | "opencode" | "pi"
+        ),
         "unsupported protocol backend"
     );
     let context: crate::manager::McpLaunchContext =
         serde_json::from_slice(&std::fs::read(&config.context_file)?)?;
-    let instructions = std::fs::read_to_string(&config.prompt_file)?;
     let inbox_path = path.with_extension("inbox.json");
     // An OS lock prevents two runners from replaying the same inbox/session.
     let lock = std::fs::OpenOptions::new()
@@ -288,13 +392,6 @@ pub async fn run(path: &Path) -> Result<()> {
         .open(path.with_extension("lock"))?;
     lock.try_lock()
         .context("protocol session already running")?;
-    let attempt = context
-        .topology
-        .as_ref()
-        .is_some_and(|topology| topology.attempt.is_some());
-    if attempt {
-        fresh_start()?;
-    }
     let inbox: Inbox = match std::fs::read(&inbox_path) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("invalid protocol inbox; preserved")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Inbox {
@@ -308,76 +405,71 @@ pub async fn run(path: &Path) -> Result<()> {
         state: Mutex::new(inbox),
         changed: Notify::new(),
     });
-    let mut command = config.command.clone();
-    match config.backend.as_str() {
-        "cursor" => command.push_str(" acp"),
-        "agy" => {
-            if let Some(session) = &queue.state.lock().await.session {
-                command.push_str(&format!(
-                    " --conversation {}",
-                    crate::manager::shell_single_quote(session)
-                ));
-            }
-            command.push_str(" --input-format stream-json --output-format stream-json");
-        }
-        "codex" => {}
-        _ => unreachable!(),
-    }
-    let mut engine = if config.backend == "codex" {
-        None
-    } else {
-        Some({
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", &format!("exec env {command}")])
-                .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
-                .env("OMAR_EA_ID", context.ea_id.to_string())
-                .env(
-                    "OMAR_AGENT_NAME",
-                    context.agent_name.as_deref().unwrap_or("ea"),
-                )
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true)
-                .spawn()?;
-            Engine {
-                input: child.stdin.take().unwrap(),
-                output: BufReader::new(child.stdout.take().unwrap()).lines(),
-                child,
-                next_id: 0,
-                allow_permissions: config
-                    .command
-                    .split_whitespace()
-                    .any(|v| matches!(v, "--yolo" | "--force" | "-f")),
-            }
-        })
+    let sessions = Sessions {
+        queue: &queue,
+        context: &context,
+        backend: &config.backend,
+        file: session_file(&config.socket),
     };
-    if config.backend == "cursor" {
-        let engine = engine.as_mut().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(45), async {
-            engine.rpc("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"omar","version":env!("CARGO_PKG_VERSION")}})).await?;
-            engine.rpc("authenticate", json!({"methodId":"cursor_login"})).await?;
-            let previous = queue.state.lock().await.session.clone();
-            let mut params = json!({"cwd":std::env::current_dir()?,"mcpServers":[{"name":"omar","command":std::env::current_exe()?,"args":["mcp-server","--context-file",config.context_file],"env":[]}]});
-            let mut method = if let Some(session) = previous { params["sessionId"] = session.into(); "session/load" } else { "session/new" };
-            let result = match engine.rpc(method, params.clone()).await {
-                Ok(result) => result,
-                Err(error) if method == "session/load" => {
-                    eprintln!("Could not resume Cursor session: {error:#}; restoring saved chat context.");
-                    method = "session/new";
-                    params.as_object_mut().unwrap().remove("sessionId");
-                    engine.rpc(method, params.clone()).await?
+    match config.backend.as_str() {
+        "claude" => {
+            let mut driver = claude::Claude::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "opencode" => {
+            let mut driver = opencode::Opencode::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "pi" => {
+            let mut driver = pi::Pi::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "codex" if codex::is_app_server(&config.command) => {
+            let mut driver = codex::Codex::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        backend => {
+            // Claude, OpenCode, Pi and Codex's app-server can show a `per`
+            // lifetime's attempt a new conversation (Codex's launch never
+            // gives an attempt its exec runner). The other backends fail
+            // closed here.
+            if sessions.attempt().is_some() {
+                fresh_start()?;
+            }
+            match backend {
+                "cursor" => {
+                    let mut driver = acp::Acp::start(&config, &context, &sessions).await?;
+                    serve(&mut driver, &config, &context, &queue, &sessions).await
                 }
-                Err(error) => return Err(error),
-            };
-            let session = if method == "session/load" { params["sessionId"].as_str() } else { result["sessionId"].as_str() }.context("ACP omitted sessionId")?;
-            let mut state = queue.state.lock().await;
-            crate::backend::remember_conversation(&context, "cursor", session)?;
-            state.session = Some(session.to_owned());
-            save(&queue.path, &state)?;
-            Ok::<_, anyhow::Error>(())
-        }).await.context("ACP startup timed out")??;
+                "agy" => {
+                    let mut driver = agy::Agy::start(&config, &context, &sessions).await?;
+                    serve(&mut driver, &config, &context, &queue, &sessions).await
+                }
+                _ => {
+                    let mut driver = codex_exec::CodexExec::new(&config, &context);
+                    serve(&mut driver, &config, &context, &queue, &sessions).await
+                }
+            }
+        }
     }
+}
+
+/// A protocol runner of a backend that cannot open a new conversation never
+/// starts a `per` lifetime's attempt.
+fn fresh_start() -> Result<()> {
+    bail!("a protocol runner cannot start a fresh conversation for a `per` lifetime")
+}
+
+/// Open the inbox and run its messages through `driver`, one turn at a time,
+/// until the backend exits or a turn fails.
+async fn serve(
+    driver: &mut impl Driver,
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+    queue: &Arc<Queue>,
+    sessions: &Sessions<'_>,
+) -> Result<()> {
+    let instructions = std::fs::read_to_string(&config.prompt_file)?;
     if config.socket.exists() {
         std::fs::remove_file(&config.socket)?;
     }
@@ -404,10 +496,9 @@ pub async fn run(path: &Path) -> Result<()> {
             let notified = queue.changed.notified();
             let message = queue.state.lock().await.pending.front().cloned();
             let Some(message) = message else {
-                let persistent = engine.is_some();
                 tokio::select! {
                     _ = notified => {},
-                    status = async { engine.as_mut().unwrap().child.wait().await }, if persistent => { bail!("backend exited while idle: {:?}", status?); }
+                    status = driver.exited() => { bail!("backend exited while idle: {:?}", status?); }
                 }
                 continue;
             };
@@ -417,33 +508,15 @@ pub async fn run(path: &Path) -> Result<()> {
             let origin = if message.operator { "Operator message" } else { "OMAR coordination event (not operator input)" };
             // Queued events may contain an older ownership snapshot. Finish with
             // the state read immediately before this native turn.
-            let prompt = format!("{instructions}\n\n[{origin}; message {}]\n{}\n\n{live}", message.id, message.text);
-            if config.backend == "codex" {
-                codex_turn(&config, &context, &queue, &prompt).await?;
-            } else if config.backend == "cursor" {
-                let engine = engine.as_mut().unwrap();
-                let session = queue.state.lock().await.session.clone().context("missing ACP session")?;
-                let result = engine.rpc("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]})).await?;
-                anyhow::ensure!(result["stopReason"] != "cancelled", "Cursor cancelled the turn; message remains pending");
-            } else {
-                let engine = engine.as_mut().unwrap();
-                engine.write(json!({"event":"user","message":{"content":prompt}})).await?;
-                loop {
-                    let event = engine.next().await?;
-                    if event["event"] == "init" {
-                        if let Some(session) = event["conversation_id"].as_str() {
-                            let mut state = queue.state.lock().await;
-                            crate::backend::remember_conversation(&context, "agy", session)?;
-                            state.session = Some(session.to_owned()); save(&queue.path, &state)?;
-                        }
-                    }
-                    if let Some(text) = event["step_update"]["text_delta"].as_str() { print!("{text}"); std::io::Write::flush(&mut std::io::stdout())?; }
-                    if event["event"] == "result" {
-                        anyhow::ensure!(event["result"]["status"] == "SUCCESS", "Antigravity turn failed: {}", event["result"]);
-                        break;
-                    }
-                }
-            }
+            let preamble = if driver.instructions_at_launch() { String::new() } else { format!("{instructions}\n\n") };
+            let prompt = format!("{preamble}[{origin}; message {}]\n{}\n\n{live}", message.id, message.text);
+            let directory = std::env::var_os("OMAR_TRACE_EVIDENCE_DIR").map(PathBuf::from);
+            let mut trace = if context.topology.is_some() && !message.operator {
+                crate::trace::ProviderTurn::begin(directory.as_deref(), &message.text, &config.backend)
+            } else { None };
+            let outcome = driver.turn(&prompt, sessions, trace.as_mut()).await;
+            if let Some(turn) = trace.as_mut() { turn.finish(outcome.is_ok()); }
+            outcome?;
             println!("\n[OMAR turn complete: {}]", message.id);
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
@@ -452,12 +525,68 @@ pub async fn run(path: &Path) -> Result<()> {
     }.await;
     accepting.abort();
     let _ = std::fs::remove_file(&config.socket);
+    let _ = std::fs::remove_file(&sessions.file);
+    if let Err(error) = &result {
+        eprintln!("OMAR {} protocol session ended: {error:#}", config.backend);
+    }
     result
 }
 
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_trace_uses_reported_usage_and_the_process_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let context: crate::manager::McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir":dir.path(), "ea_id":0, "session_prefix":"test", "default_command":"",
+            "default_workdir":dir.path(), "health_idle_warning":0
+        }))
+        .unwrap();
+        let queue = Queue {
+            path: dir.path().join("inbox"),
+            state: Mutex::new(Inbox::default()),
+            changed: Notify::new(),
+        };
+        for exit in [0, 1] {
+            let script = dir.path().join("engine.sh");
+            std::fs::write(&script, format!("cat >/dev/null\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"output_tokens\":3}}}}'\nexit {exit}\n")).unwrap();
+            let config = Config {
+                backend: "codex".into(),
+                command: format!(
+                    "sh {}",
+                    crate::manager::shell_single_quote(&script.to_string_lossy())
+                ),
+                context_file: dir.path().join("context"),
+                prompt_file: dir.path().join("prompt"),
+                socket: dir.path().join("socket"),
+                initial_session: None,
+            };
+            let mut trace = crate::trace::ProviderTurn::begin(
+                Some(dir.path()),
+                &format!("OMAR INVOCATION\ntask_id: {exit}\n"),
+                "codex",
+            )
+            .unwrap();
+            let sessions = Sessions {
+                queue: &queue,
+                context: &context,
+                backend: "codex",
+                file: dir.path().join("session"),
+            };
+            let result = codex_exec::CodexExec::new(&config, &context)
+                .turn("quote", &sessions, Some(&mut trace))
+                .await;
+            trace.finish(result.is_ok());
+            let recorded = crate::trace::details(dir.path(), exit).unwrap();
+            assert_eq!(recorded["turns"][0]["output_tokens"], 3);
+            assert_eq!(
+                recorded["turns"][0]["status"],
+                if exit == 0 { "completed" } else { "failed" }
+            );
+        }
+    }
 
     #[test]
     fn cursor_spinner_prefix_does_not_discard_initialize_reply() {

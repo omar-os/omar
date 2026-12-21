@@ -18,6 +18,8 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 mod gateway;
+mod history;
+pub(crate) use history::read_history;
 mod server;
 
 #[cfg(test)]

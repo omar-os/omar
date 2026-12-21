@@ -89,7 +89,7 @@ if [ "${PI_E2E_LIVE:-0}" != "1" ]; then
 fi
 pi --version
 
-# A runtime session owns the EA-scoped state and the tmux server; the MCP
+# A runtime session owns the OMAR-agent-scoped state and the tmux server; the MCP
 # protocol below is the one the extension uses, pointed at that session.
 session_json="$(cd "$test_root" && "$OMAR_BIN" up --no-ea -s pi-tree --json)"
 session_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<<"$session_json")"

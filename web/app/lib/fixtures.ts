@@ -24,6 +24,8 @@ export const reviewWorkflow: DiagramSnapshot = {
       backend: "Codex",
       instance: "flow",
       lifetime: null,
+      model: null,
+      env: [],
       attempts: [],
     },
     {
@@ -32,6 +34,8 @@ export const reviewWorkflow: DiagramSnapshot = {
       backend: "Codex",
       instance: "flow",
       lifetime: null,
+      model: null,
+      env: [],
       attempts: [],
     },
   ],

@@ -12,7 +12,18 @@
 
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
+
+/** What the assistant's terminal copies when "c" is pressed in it. */
+export const SIGN_IN_LINK = "https://omar.example.com/oauth/authorize?code=true&client_id=omar&state=abc123";
+
+/** What tmux copies when a drag in the assistant's terminal is released. */
+export const DRAGGED_TEXT = "text tmux selected with the mouse";
+
+/** A line wider than the terminal, so it wraps onto a second row. */
+export const WRAPPED_LINE = `wrapped-start-${"w".repeat(300)}-wrapped-end`;
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 
 /** Mirrors the daemon's cap; the names reach the assistant's pane. */
@@ -21,7 +32,7 @@ const MAX_SELECTION = 64;
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers": "content-type, x-attachment-extension",
 };
 
 /**
@@ -36,7 +47,17 @@ const PROPERTY_VERDICTS = JSON.parse(
 /** Marker a test can put in a program to exercise the compile-failure path. */
 const INVALID_MARKER = "!!invalid!!";
 
-/** What the stand-in EA proposes. Real source, verified against omarc. */
+/**
+ * Marker a test can put in a message to fail its delivery. As serve does, the
+ * message is still recorded, and the chat is no busier than before it.
+ */
+const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+/** Delivered, but the assistant's sign-in has expired: it never replies. */
+const SIGNED_OUT_MARKER = "!!signed-out!!";
+/** Delivered, and the assistant never replies, for no reason the runtime sees. */
+const STALLED_MARKER = "!!stalled!!";
+
+/** What the stand-in OMAR agent proposes. Real source, verified against omarc. */
 const PROPOSED_PROGRAM = await readFile(
   new URL("./fixtures/review-flow.omar", import.meta.url),
   "utf8",
@@ -54,6 +75,8 @@ export async function startFakeServe({
   /** The geometry a terminal announces, as the daemon reports the agent's. */
   terminal: terminalSize = { cols: 96, rows: 28 },
   terminalReflow = false,
+  /** The assistant's terminal behaves like tmux with mouse on. */
+  terminalMouse = false,
   /** Fail a parked Web step without making tests wait for a real deadline. */
   webFailure = /** @type {string | null} */ (null),
   /** Also serve a view-only port over the same state, as `omar serve` can. */
@@ -70,6 +93,16 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
+  let blocked = { assistant: null, agents: [] };
+  /** Who the page dismissed, by `POST /v1/agents/blocked/dismiss`: null for the assistant. */
+  const dismissed = [];
+  /** The chat's spawned worker agents, as `GET /v1/agents` lists them. */
+  let chatAgents = [];
+  /** Images attached to messages, by the name the runtime serves them under. */
+  const attachments = new Map();
+  /** Files the assistant attached to replies, by id. */
+  const chatFiles = new Map();
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -378,7 +411,30 @@ export async function startFakeServe({
       if (!owner) return json(response, 404, { error: "unknown workspace" });
       if (request.method === "GET" && action === "") return json(response, 200, { workspace: owner.workspaces[0], snapshots: [] });
       if (action === "browse") return json(response, 200, { entries: [{ name: "notes.txt", kind: "file", size: 12 }], truncated: false });
+      if (action === "preview") return json(response, 200, { kind: "text", text: "Fake notes\n", size: 11 });
+      if (request.method === "GET" && action === "raw") return sendFile(response, "notes.txt", Buffer.from("Fake notes\n"), url.searchParams.has("download"));
       return json(response, 404, { error: "unsupported in the fake" });
+    }
+    // The trace explorer's reads: every reaction fires once, a tag apart.
+    if (request.method === "GET" && url.pathname === "/v1/traces") {
+      return json(response, 200, { runs: [...chat.runs.values()].map((entry) => entry.record) });
+    }
+    const trace = /^\/v1\/runs\/([^/]+)\/trace\/(\d+)$/.exec(url.pathname);
+    if (request.method === "GET" && trace) {
+      const entry = chat.runs.get(decodeURIComponent(trace[1]));
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      const rows = golden.reactions.flatMap((reaction, index) => {
+        const tag = { timestamp: index * 1_000_000_000, microstep: 0 };
+        const payload = { reaction: `reaction::${reaction.name}`, invocation_id: String(index + 1) };
+        return ["reaction_started", "reaction_completed"].map((kind, step) => ({
+          segment: "s0", elapsed_us: index * 1000 + step,
+          event: { sequence: index * 2 + step, kind, tag, payload: step ? { ...payload, writes: {} } : { ...payload, title: reaction.title ?? reaction.name, backend: "Code", inputs: {} } },
+        }));
+      });
+      return json(response, 200, { rows: Number(trace[2]) ? [] : rows, cursor: 1, more: false, truncated: false });
+    }
+    if (request.method === "GET" && /^\/v1\/runs\/[^/]+\/trace\/invocations\//.test(url.pathname)) {
+      return json(response, 404, { error: "no evidence recorded" });
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/runs/") && url.pathname.endsWith("/snapshot")) {
       // The picture a paused run left behind, as serve keeps it.
@@ -407,6 +463,23 @@ export async function startFakeServe({
     // to mirror the real daemon's surface rather than to be used.
     // Which assistant is answering, and moving it to another one. The real
     // daemon relaunches the process; the fake only has to agree on the wire.
+    // Who waits on a prompt in their terminal, as the real daemon's prompt
+    // watch records it; a test sets it with `setBlocked`.
+    if (request.method === "GET" && url.pathname === "/v1/agents/blocked") {
+      return json(response, 200, blocked);
+    }
+    // The real daemon clears the dismissed agent's mark, and its next look
+    // stops listing it; the fake only records who was dismissed.
+    if (request.method === "POST" && url.pathname === "/v1/agents/blocked/dismiss") {
+      return readBody(request).then((body) => {
+        dismissed.push(JSON.parse(body).agent);
+        json(response, 200, {});
+      });
+    }
+    // The workers the chat's OMAR agent spawned; a test sets them with `setAgents`.
+    if (request.method === "GET" && url.pathname === "/v1/agents") {
+      return json(response, 200, { agents: chatAgents });
+    }
     if (request.method === "GET" && url.pathname === "/v1/agent") {
       return json(response, 200, {
         backend,
@@ -487,7 +560,19 @@ export async function startFakeServe({
           return json(response, 403, { error: "forbidden" });
         }
         if (url.pathname === "/v1/agent/reply") {
-          publishChat("assistant", String(payload.text ?? ""), null, payload.progress === true, [], chat);
+          // The runtime keeps a copy of each attached file, as here.
+          let files;
+          try {
+            files = (payload.files ?? []).map((path) => {
+              const bytes = readFileSync(path);
+              const file = { id: randomUUID(), name: basename(path), size: bytes.length };
+              chatFiles.set(file.id, { ...file, bytes });
+              return file;
+            });
+          } catch (error) {
+            return json(response, 400, { error: `cannot attach: ${error.message}` });
+          }
+          publishChat("assistant", String(payload.text ?? ""), null, payload.progress === true, [], chat, false, false, files);
         } else if (url.pathname === "/v1/agent/proposals") {
           const preview = structuredClone(golden);
           preview.status = "ready";
@@ -508,19 +593,21 @@ export async function startFakeServe({
       if (request.method === "GET") return json(response, 200, chat.workspace);
       if (request.method === "POST") {
         const update = JSON.parse(await readBody(request));
-        const edits = update.draft != null || update.clear_draft === true;
+        const edits = update.draft != null || update.clear_draft === true || update.discard_proposal != null;
         if (edits && update.revision !== chat.workspace.revision) return json(response, 409, { error: "This workflow changed in another tab. Reload before saving; your local edits have been kept." });
         const sequence = chat.messages.filter(message => message.design).at(-1)?.sequence ?? 0;
         if (update.draft && update.draft.proposal_sequence !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before saving your edits." });
+        if (update.discard_proposal != null && update.discard_proposal !== sequence) return json(response, 409, { error: "A newer proposal is available. Reload before discarding." });
         if (update.name != null) chat.workspace.name = update.name.trim();
         if (update.draft != null) chat.workspace.draft = update.draft;
         if (update.clear_draft) chat.workspace.draft = null;
+        if (update.discard_proposal != null) { chat.workspace.draft = null; chat.workspace.discarded_proposal = update.discard_proposal; }
         if (edits) chat.workspace.revision++;
         chat.updated_at = Date.now();
         return json(response, 200, chat.workspace);
       }
     }
-    // Operator/EA conversation.
+    // Operator/OMAR agent conversation.
     if (request.method === "GET" && url.pathname === "/v1/chats") return json(response, 200, historyListing());
     if (request.method === "GET" && ["/v1/chats/removed", "/v1/chats/archived"].includes(url.pathname)) return json(response, 200, {conversations:[...chats.values()].filter(chat => chat.removed && !chat.deleted).map(chatSummary)});
     if (request.method === "POST" && /^\/v1\/chats\/[^/]+\/(remove|archive|restore|delete)$/.test(url.pathname)) {
@@ -560,6 +647,36 @@ export async function startFakeServe({
     }
     if (request.method === "POST" && url.pathname === "/v1/chat") {
       return readBody(request).then((body) => converse(body, response, chat));
+    }
+    if (request.method === "POST" && url.pathname === "/v1/chat/stop") {
+      // As the daemon does once the assistant's backend took the interrupt.
+      if (chat.busy) publishChat("assistant", "Interrupted", null, false, [], chat, true, false, [], true, true);
+      return json(response, 200, { busy: false });
+    }
+    // The real daemon saves the image under the chat's state directory and
+    // answers with that path; the fake only needs to answer the same way.
+    if (request.method === "POST" && url.pathname === "/v1/chat/attachments") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      const png = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"));
+      const extension = request.headers["x-attachment-extension"] || "bin";
+      const name = randomUUID() + "." + (png ? "png" : extension);
+      attachments.set(name, bytes);
+      return json(response, 201, { path: `/omar/state/attachments/${name}` });
+    }
+    const attached = /^\/v1\/chat\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && attached) {
+      const bytes = attachments.get(attached[1]);
+      if (!bytes) return json(response, 404, { error: "not found" });
+      response.writeHead(200, { "content-type": attached[1].endsWith(".png") ? "image/png" : "application/octet-stream", "content-length": bytes.length, "x-content-type-options": "nosniff" });
+      return response.end(bytes);
+    }
+    const kept = /^\/v1\/chat\/files\/([^/]+)$/.exec(url.pathname);
+    if (request.method === "GET" && kept) {
+      const file = chatFiles.get(kept[1]);
+      if (!file) return json(response, 404, { error: "not found" });
+      return sendFile(response, file.name, file.bytes, url.searchParams.has("download"));
     }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
       return subscribeChat(response, chat);
@@ -627,7 +744,12 @@ export async function startFakeServe({
       if (terminalReflow) client.send(Buffer.from("\x1b[?1049h"));
       draw();
       if (!terminalReflow) client.send(Buffer.from(`${agent} $ `));
+      // tmux with mouse on asks for button-event tracking in SGR encoding.
+      if (assistant && terminalMouse) {
+        client.send(Buffer.from(`\x1b[?1002h\x1b[?1006h\r\n${WRAPPED_LINE}\r\n`));
+      }
       let typed = "";
+      let dragging = false;
       client.on("message", (data, isBinary) => {
         // A view port discards keystrokes; a resize it honours.
         if (view && isBinary) {
@@ -665,6 +787,32 @@ export async function startFakeServe({
             }
           }
         }
+        // "c" on the assistant's sign-in screen copies its link, as Claude
+        // Code does: an OSC 52 write, which tmux forwards to the viewer.
+        if (assistant && data.toString() === "c") {
+          const link = Buffer.from(SIGN_IN_LINK).toString("base64");
+          client.send(Buffer.from(`\x1b]52;c;${link}\x07`));
+          return;
+        }
+        if (assistant && terminalMouse) {
+          const keys = data.toString();
+          // Releasing a drag ends tmux's selection: copy-pipe-and-cancel
+          // sends it as OSC 52. A click without motion copies nothing.
+          if (keys.startsWith("\x1b[<")) {
+            if (/^\x1b\[<32;/.test(keys)) dragging = true;
+            if (/^\x1b\[<0;\d+;\d+m$/.test(keys) && dragging) {
+              const text = Buffer.from(DRAGGED_TEXT).toString("base64");
+              client.send(Buffer.from(`\x1b]52;;${text}\x07`));
+            }
+            if (keys.endsWith("m")) dragging = false;
+            return;
+          }
+          // Echoed as a terminal echoes it, so a test can see it arrive.
+          if (keys === "\x03") {
+            client.send(Buffer.from("^C"));
+            return;
+          }
+        }
         client.send(Buffer.from(data));
       });
     });
@@ -690,8 +838,19 @@ export async function startFakeServe({
   const signInActions = {};
   /** Each backend's status; a sign-in in its terminal connects it. */
   const backendStatus = {
-    claude: { status: "connected", via: "Claude Max" },
-    codex: { status: "connected", via: "ChatGPT" },
+    claude: {
+      status: "connected",
+      via: "Claude Max",
+      version: "9.9.9",
+      tested: { min: "2.1.274", max: "2.1.310" },
+      version_warning: { level: "warning", message: "claude 9.9.9 is newer than 2.1.310, the newest release OMAR is tested with; it may break, report issues at https://github.com/omar-os/omar/issues" },
+    },
+    codex: {
+      status: "connected",
+      via: "ChatGPT",
+      version: "0.160.0",
+      tested: { min: "0.154.0", max: "0.164.0" },
+    },
     cursor: { status: "signed_out" },
     opencode: { status: "unknown", reason: "no answer" },
     pi: { status: "not_installed" },
@@ -703,12 +862,18 @@ export async function startFakeServe({
   let activeChat = newChat();
   const chats = new Map([[activeChat.id, activeChat]]);
   function chatSummary(value = activeChat) {
-    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, run: value.run ?? null };
+    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
   }
   function historyListing() { return { active_id: activeChat.id, conversations: [...chats.values()].filter(chat => !chat.removed).map(chatSummary).sort((a, b) => b.updated_at - a.updated_at), removed_ids: [...chats.values()].filter(chat => chat.removed).map(chat => chat.id) }; }
   const agentToken = randomUUID();
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false) {
+  // As the daemon derives it: the last word that ends a turn is an unanswered question.
+  function awaitingInput(chat) {
+    const last = chat.messages.findLast((message) => !message.progress && !message.runtime);
+    return last?.role === "assistant" && last.question === true;
+  }
+
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false, interrupted = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -716,14 +881,18 @@ export async function startFakeServe({
       text,
       progress,
       ...(runtime ? { runtime: true } : {}),
+      ...(endsTurn ? { ends_turn: true } : {}),
+      ...(interrupted ? { interrupted: true } : {}),
+      ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
+      ...(files.length ? { files } : {}),
     };
     if (role === "operator" && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
     chat.messages.push(message);
     chat.updated_at = Date.now();
     if (role === "operator") chat.busy = true;
-    else if (!progress && !runtime) chat.busy = false;
+    else if (endsTurn || !progress && !runtime) chat.busy = false;
     const kind = design ? "design_proposed" : "message";
     const frame = `id: ${message.sequence}\nevent: ${kind}\ndata: ${JSON.stringify(message)}\n\n`;
     for (const subscriber of chat.subscribers) subscriber.write(frame);
@@ -755,7 +924,7 @@ export async function startFakeServe({
   }
 
   /**
-   * Stands in for the EA. Asks one clarifying question first, so the studio's
+   * Stands in for the OMAR agent. Asks one clarifying question first, so the studio's
    * multi-turn handling is exercised, then proposes on the next message.
    */
   function converse(body, response, chat) {
@@ -775,9 +944,20 @@ export async function startFakeServe({
       });
     }
     if (request.conversation_id && request.conversation_id !== chat.id) return json(response, 409, { error: "The active chat changed." });
-    const publish = (role, text, design, progress = false) => publishChat(role, text, design, progress, [], chat);
+    const publish = (role, text, design, progress = false, question = false) => publishChat(role, text, design, progress, [], chat, false, question);
+    const wasBusy = chat.busy;
     const operator = publishChat("operator", request.text, null, false, selection, chat);
+    if (request.text.includes(UNDELIVERABLE_MARKER)) {
+      chat.busy = wasBusy;
+      return json(response, 502, { error: "the assistant is not running" });
+    }
     json(response, 202, operator);
+    if (request.text.includes(STALLED_MARKER)) return;
+    if (request.text.includes(SIGNED_OUT_MARKER)) {
+      // As the daemon's sign-in watch reports a lost login.
+      setTimeout(() => publishChat("assistant", "**The assistant is signed out of claude**, so it cannot answer. Sign it in again: run `omar connect claude --replace`, or open its terminal (Inspect terminal, beside the message box) and sign in there. Or choose another connected assistant from the backend menu. Then send your message again.", null, false, [], chat, true, false, [], true), stepMs);
+      return;
+    }
 
     const asked = chat.messages.some(
       (message) => message.role === "assistant" && !message.progress,
@@ -789,7 +969,7 @@ export async function startFakeServe({
     );
     setTimeout(() => {
       // Asked while the chat's run is live, it changes that run's program,
-      // as the envelope tells the real EA to: same main, edited in place.
+      // as the envelope tells the real OMAR agent to: same main, edited in place.
       const live = latest(chat);
       if (live && ["running", "paused"].includes(live.record.status)) {
         const preview = structuredClone(golden);
@@ -805,6 +985,9 @@ export async function startFakeServe({
         publish(
           "assistant",
           "Which agent should own the final write, the planner or the reviewer?",
+          null,
+          false,
+          true,
         );
         return;
       }
@@ -812,7 +995,7 @@ export async function startFakeServe({
       // the operator sees what they are approving before any run exists.
       const preview = structuredClone(golden);
       preview.status = "ready";
-      // Markdown, because that is what the EA actually writes.
+      // Markdown, because that is what the OMAR agent actually writes.
       publish(
         "assistant",
         "Drafted a **three-reaction** review loop.\n\n" +
@@ -823,7 +1006,7 @@ export async function startFakeServe({
           program: PROPOSED_PROGRAM,
           inputs: { "flow.request": chat.messages[0]?.text ?? "" },
           preview,
-          // Asked for safety, the real EA proves properties of what it proposes.
+          // Asked for safety, the real OMAR agent proves properties of what it proposes.
           ...(chat.messages.some((m) => m.role === "operator" && /\bsafe|\bprove/i.test(m.text))
             ? { lemmas: "", properties: structuredClone(PROPERTY_VERDICTS) }
             : {}),
@@ -1215,6 +1398,18 @@ export async function startFakeServe({
       return viewKeystrokes;
     },
     agentToken,
+    /** Who the page dismissed: an agent's name, or null for the assistant. */
+    get dismissed() {
+      return [...dismissed];
+    },
+    /** Mark the assistant or agents as waiting on a terminal prompt. */
+    setBlocked(next) {
+      blocked = { assistant: null, agents: [], ...next };
+    },
+    /** List worker agents as the chat's OMAR agent's spawned ones. */
+    setAgents(next) {
+      chatAgents = next;
+    },
     publishRuntime(text) {
       return publishChat("assistant", text, null, false, [], activeChat, true);
     },
@@ -1249,6 +1444,19 @@ function readBody(request) {
     request.on("end", () => resolve(body));
     request.on("error", reject);
   });
+}
+
+/** A file to open or, with `download`, save; typed by name as the runtime does. */
+function sendFile(response, name, bytes, download) {
+  const types = { pdf: "application/pdf", txt: "text/plain; charset=utf-8", png: "image/png" };
+  const type = types[name.split(".").pop().toLowerCase()];
+  response.writeHead(200, {
+    "content-type": type ?? "application/octet-stream",
+    "content-disposition": `${type && !download ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+    "content-length": bytes.length,
+    "x-content-type-options": "nosniff",
+  });
+  response.end(bytes);
 }
 
 function json(response, status, body) {

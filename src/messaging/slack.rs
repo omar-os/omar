@@ -14,6 +14,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use zeroize::Zeroizing;
 
 pub fn normalize(payload: &Value, bot: &str) -> Option<Incoming> {
     let event = payload.get("event")?;
@@ -188,12 +189,12 @@ fn review_buttons(destination: &Destination, token: &str) -> Value {
 pub struct SlackApi {
     client: reqwest::Client,
     base: String,
-    bot_token: String,
-    app_token: String,
+    bot_token: Zeroizing<String>,
+    app_token: Zeroizing<String>,
     rate_limit: super::transport::RateLimit,
 }
 impl SlackApi {
-    pub fn new(bot_token: String, app_token: String) -> Result<Self> {
+    pub fn new(bot_token: Zeroizing<String>, app_token: Zeroizing<String>) -> Result<Self> {
         Ok(Self {
             client: client()?,
             base: "https://slack.com/api/".into(),
@@ -211,9 +212,9 @@ impl SlackApi {
                     .client
                     .post(format!("{}{method}", self.base))
                     .bearer_auth(if app {
-                        &self.app_token
+                        self.app_token.as_str()
                     } else {
-                        &self.bot_token
+                        self.bot_token.as_str()
                     })
                     .timeout(Duration::from_secs(15));
                 let request = if method == "files.getUploadURLExternal" {

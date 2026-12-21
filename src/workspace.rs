@@ -340,7 +340,7 @@ impl Workspace {
                     continue;
                 }
                 for session in record.sessions.values() {
-                    client.has_session_for_cleanup(session)?;
+                    client.has_session(session)?;
                 }
                 anyhow::bail!("stop remaining topology sessions before taking a file snapshot; cleanup is unconfirmed");
             }
