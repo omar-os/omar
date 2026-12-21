@@ -3194,12 +3194,13 @@ impl AgentReactionExecutor {
 
     /// Seconds since the agent's pane last showed output, if that was within
     /// the retry period. Every pane backend renders its work there, so this
-    /// asks nothing of the backend.
+    /// asks nothing of the backend. tmux keeps the time in whole seconds, so
+    /// output a moment ago can read as a second ago: the bound is inclusive.
     fn active(&self, agent: &str) -> Option<u64> {
         let session = self.client.session_for(agent);
         let at = self.client.get_pane_activity(&session).ok()?;
         let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
-        (Duration::from_secs(ago) < self.retry).then_some(ago)
+        (Duration::from_secs(ago) <= self.retry).then_some(ago)
     }
 
     /// Replace the worker of an agent without a lifetime: stop it, process
