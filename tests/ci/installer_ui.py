@@ -2,7 +2,7 @@
 """Offline installer checks using real archives/install and a PTY for animation.
 
 Mocks only downloads, platform detection and sudo. No network or privileges.
-OMAR_VERSION=main cases also mock the toolchain: git makes a tiny real repo,
+--dev cases also mock the toolchain: git makes a tiny real repo,
 cargo and lake write stand-in binaries where the real ones would.
 """
 import errno
@@ -28,8 +28,12 @@ def executable(path, body):
     path.chmod(0o755)
 
 
-def run_case(name, *, terminal=False, overrides=None, compiler=True, failure=False,
-             interrupt=False, sudo=False, dev=False, missing=None, expect_error=None):
+def run_case(name, *, args=("--dir", "{dir}"), pinned=None, terminal=False, overrides=None,
+             compiler=True, failure=False, interrupt=False, sudo=False, dev=False, missing=None,
+             expect_error=None, usage_error=None, help=False, env_ignored=False):
+    """`args` go to install.sh as in `curl ... | sh -s -- ARGS`; {dir} is the install dir.
+
+    `pinned` is the release the args select, None for the latest."""
     with tempfile.TemporaryDirectory(prefix="omar-installer-test-") as root:
         root = Path(root)
         binaries = root / "bin"
@@ -126,15 +130,20 @@ exec "$@"
 """)
         env = dict(os.environ, PATH=f"{binaries}:{path}", FIXTURE_LOGS=str(logs),
                    FIXTURE_REAL_GIT=REAL_GIT,
-                   OMAR_INSTALL_DIR=str(destination), TMPDIR=str(temp), TERM="xterm-256color",
+                   TMPDIR=str(temp), TERM="xterm-256color",
                    LC_ALL="C.UTF-8", COLUMNS="80", FIXTURE_ARCHIVE=str(archive),
                    FIXTURE_REQUESTS=str(root / "requests"), FIXTURE_PID=str(root / "child.pid"),
                    FIXTURE_SUDO_LOG=str(root / "sudo.log"))
         env.pop("NO_COLOR", None)
-        env.pop("OMAR_VERSION", None)
         env.pop("CARGO_TARGET_DIR", None)
+        args = [arg.replace("{dir}", str(destination)).replace("{archive}", str(archive))
+                for arg in args]
         if dev:
-            env["OMAR_VERSION"] = "main"
+            args.append("--dev")
+        if env_ignored:
+            # What earlier installers read; this one takes flags only.
+            env.update(OMAR_VERSION="0.3.3", OMAR_INSTALL_DIR=str(root / "decoy"),
+                       OMAR_TARBALL=str(root / "decoy.tar.gz"))
         if failure:
             env["FIXTURE_FAILURE"] = "1"
         if interrupt:
@@ -142,7 +151,7 @@ exec "$@"
         env.update(overrides or {})
         master, slave = pty.openpty() if terminal else (None, None)
         # Feed the script over stdin just like curl | sh, even with a PTY output.
-        proc = subprocess.Popen(["sh"], stdin=subprocess.PIPE, stdout=slave or subprocess.PIPE,
+        proc = subprocess.Popen(["sh", "-s", "--", *args], stdin=subprocess.PIPE, stdout=slave or subprocess.PIPE,
                                 stderr=slave or subprocess.PIPE, env=env, start_new_session=True)
         output = bytearray()
         try:
@@ -189,6 +198,18 @@ exec "$@"
                 pass
             else:
                 raise AssertionError(f"{name}: child survived")
+        elif usage_error:
+            assert proc.returncode == 2, (name, proc.returncode, text)
+            assert all(line in text for line in usage_error), (name, text)
+            assert "Run install.sh --help for usage." in text, (name, text)
+            assert not (root / "requests").exists() and not (logs / "git").exists(), name
+            assert not list(destination.iterdir())
+        elif help:
+            assert proc.returncode == 0, (name, proc.returncode, text)
+            for flag in ("Usage: install.sh", "--dev", "--version X.Y.Z", "--dir PATH", "--help",
+                         "sh -s -- [options]"):
+                assert flag in text, (name, flag, text)
+            assert not (root / "requests").exists() and not list(destination.iterdir())
         elif expect_error:
             assert proc.returncode == 1, (name, proc.returncode, text)
             assert all(line in text for line in expect_error), (name, text)
@@ -227,12 +248,19 @@ exec "$@"
             assert sorted(p.name for p in destination.iterdir()) == sorted(members)
             for member in members:
                 assert subprocess.check_output([destination / member], text=True).strip() == member + " fixture"
-            requests = (root / "requests").read_text()
-            if "OMAR_VERSION" in env:
+            if "--tarball" in args:
+                # omar upgrade hands over the tarball it verified; nothing is fetched.
+                assert not (root / "requests").exists(), name
+                assert f"omar v{pinned}" in text, text
+            elif pinned:
+                requests = (root / "requests").read_text()
                 assert "/releases/latest" not in requests
-                assert f"/v{env['OMAR_VERSION']}/" in requests
+                assert f"/v{pinned}/" in requests and f"omar v{pinned}" in text, (requests, text)
             else:
+                requests = (root / "requests").read_text()
                 assert "/releases/latest" in requests and "/v9.8.7/" in requests
+            if env_ignored:
+                assert not (root / "decoy").exists(), name
             if sudo:
                 assert (root / "sudo.log").read_text().startswith("-v\n")
         assert not list(temp.iterdir()), (name, "temporary files leaked")
@@ -254,7 +282,24 @@ exec "$@"
 
 if __name__ == "__main__":
     run_case("piped latest release")
-    run_case("pinned legacy archive", compiler=False, overrides={"OMAR_VERSION": "0.3.3"})
+    run_case("pinned legacy archive", compiler=False, pinned="0.3.3",
+             args=("--version", "0.3.3", "--dir", "{dir}"))
+    run_case("--flag=value form", pinned="1.2.3", args=("--version=v1.2.3", "--dir={dir}"))
+    run_case("OMAR_* environment ignored", env_ignored=True)
+    run_case("omar upgrade's tarball", pinned="1.2.3",
+             args=("--tarball", "{archive}", "--version", "1.2.3", "--dir", "{dir}"))
+    run_case("--help", help=True, args=("--help",))
+    run_case("-h", help=True, args=("--dir", "{dir}", "-h"))
+    run_case("unknown flag", args=("--dir", "{dir}", "--prefix", "/opt"),
+             usage_error=["Error: unknown option: --prefix"])
+    run_case("positional argument", args=("--dir", "{dir}", "0.3.3"),
+             usage_error=["Error: unknown option: 0.3.3"])
+    run_case("--dir without a value", args=("--dir",), usage_error=["Error: --dir needs a value"])
+    run_case("--version followed by a flag", args=("--version", "--dir", "{dir}"),
+             usage_error=["Error: --version needs a value"])
+    run_case("empty --dir=", args=("--dir=",), usage_error=["Error: --dir needs a value"])
+    run_case("--dev with --version", dev=True, args=("--version", "1.2.3", "--dir", "{dir}"),
+             usage_error=["Error: --dev builds main, so it cannot be combined with --version"])
     preview = run_case("purple animated terminal", terminal=True)
     run_case("NO_COLOR", terminal=True, overrides={"NO_COLOR": ""})
     run_case("dumb terminal", terminal=True, overrides={"TERM": "dumb"})

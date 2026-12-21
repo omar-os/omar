@@ -2,7 +2,56 @@
 set -eu
 
 REPO="omar-os/omar"
-INSTALL_DIR="${OMAR_INSTALL_DIR:-/usr/local/bin}"
+
+usage() {
+  cat <<'EOF'
+Install OMAR: omar, its compiler omarc, and their helpers.
+
+Usage: install.sh [--dev | --version X.Y.Z] [--dir PATH]
+  curl -fsSL https://omar.rs/install.sh | sh -s -- [options]
+
+Options:
+  --dev            Build the newest commit on main from source
+                   (needs git, cargo, lake and npm)
+  --version X.Y.Z  Install this release instead of the latest
+  --dir PATH       Install into PATH (default /usr/local/bin)
+  --tarball FILE   Install a release tarball already downloaded
+                   (omar upgrade uses this)
+  -h, --help       Show this help
+EOF
+}
+
+usage_error() {
+  printf 'Error: %s\nRun install.sh --help for usage.\n' "$1" >&2
+  exit 2
+}
+
+# Accepts both --flag value and --flag=value.
+dev=0 version= tarball= INSTALL_DIR=/usr/local/bin
+while [ $# -gt 0 ]; do
+  option=$1 value=
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --dev) dev=1 ;;
+    --version=*|--dir=*|--tarball=*)
+      option=${1%%=*} value=${1#*=}
+      [ -n "$value" ] || usage_error "$option needs a value" ;;
+    --version|--dir|--tarball)
+      case "${2-}" in ''|-*) usage_error "$1 needs a value" ;; esac
+      value=$2; shift ;;
+    *) usage_error "unknown option: $1" ;;
+  esac
+  case "$option" in
+    --version) version=${value#v} ;;
+    --dir) INSTALL_DIR=$value ;;
+    --tarball) tarball=$value ;;
+  esac
+  shift
+done
+if [ "$dev" -eq 1 ] && [ -n "$version$tarball" ]; then
+  usage_error "--dev builds main, so it cannot be combined with --version or --tarball"
+fi
+
 TMP=
 job_pid=
 ui=0
@@ -154,11 +203,9 @@ case "$ARCH" in
 esac
 
 TMP="$(mktemp -d)"
-# OMAR_VERSION=main builds the newest commit on main from source: what the
-# release tarball ships, built the way the release workflow builds it.
-dev=0
-if [ "${OMAR_VERSION:-}" = main ]; then
-  dev=1
+# --dev builds the newest commit on main from source: what the release
+# tarball ships, built the way the release workflow builds it.
+if [ "$dev" -eq 1 ]; then
   missing=
   command -v git >/dev/null 2>&1 || missing="$missing
     git    from your package manager, e.g. apt install git"
@@ -173,7 +220,7 @@ if [ "${OMAR_VERSION:-}" = main ]; then
     exit 1
   fi
   run_stage 'Cloning main' git clone --quiet --depth 1 --branch main "https://github.com/$REPO.git" "$TMP/src"
-  OMAR_VERSION="main@$(git -C "$TMP/src" rev-parse --short HEAD)"
+  version="main@$(git -C "$TMP/src" rev-parse --short HEAD)"
   # The minimum Rust version main itself declares.
   need=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "$TMP/src/Cargo.toml" | head -n 1)
   have=$(rustc --version | sed -n 's/^rustc \([0-9]*\.[0-9]*\).*/\1/p')
@@ -184,20 +231,20 @@ if [ "${OMAR_VERSION:-}" = main ]; then
     printf '  Update it with: rustup update stable\n' >&2
     exit 1
   fi
-elif [ -n "${OMAR_TARBALL:-}" ]; then
-  OMAR_VERSION="${OMAR_VERSION:-local}"
-elif [ -z "${OMAR_VERSION:-}" ]; then
+elif [ -n "$tarball" ]; then
+  version="${version:-local}"
+elif [ -z "$version" ]; then
   run_stage 'Finding latest release' curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" -o "$TMP/release.json"
-  OMAR_VERSION=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([^"]*\)".*/\1/p' "$TMP/release.json")
-  if [ -z "$OMAR_VERSION" ]; then
-    printf 'Error: could not determine latest version. Set OMAR_VERSION manually.\n' >&2
+  version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([^"]*\)".*/\1/p' "$TMP/release.json")
+  if [ -z "$version" ]; then
+    printf 'Error: could not determine latest version. Pass --version X.Y.Z.\n' >&2
     exit 1
   fi
 fi
 
 TARBALL="omar-${OS}-${ARCH}.tar.gz"
-URL="https://github.com/$REPO/releases/download/v${OMAR_VERSION}/${TARBALL}"
-shown="v$OMAR_VERSION"; [ "$dev" -eq 0 ] || shown=$OMAR_VERSION
+URL="https://github.com/$REPO/releases/download/v${version}/${TARBALL}"
+shown="v$version"; [ "$dev" -eq 0 ] || shown=$version
 printf '  %s%somar %s%s  %s%s/%s%s\n' "$bold" "$lavender" "$shown" "$reset" "$muted" "$OS" "$ARCH" "$reset"
 printf '  %sDestination%s  %s\n\n' "$muted" "$reset" "$INSTALL_DIR"
 
@@ -217,8 +264,8 @@ if [ "$dev" -eq 1 ]; then
   cp "$TMP/src/lang/.lake/build/lib/lean/Omar/"*.olean "$TMP/src/lang/.lake/build/lib/lean/Omar/"*.ilean \
     "$TMP/lib/lean/Omar/"
 else
-  if [ -n "${OMAR_TARBALL:-}" ]; then
-    cp "$OMAR_TARBALL" "$TMP/download.tar.gz"
+  if [ -n "$tarball" ]; then
+    cp "$tarball" "$TMP/download.tar.gz"
   else
     run_stage 'Downloading release' curl -fsSL "$URL" -o "$TMP/download.tar.gz"
   fi

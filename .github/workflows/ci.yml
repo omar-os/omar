@@ -974,24 +974,24 @@ jobs:
       - name: install.sh installs a compiler the tarball carries
         run: |
           mkdir -p "$RUNNER_TEMP/curl-new"
-          OMAR_VERSION=0.4.1 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-new" sh install.sh
+          sh install.sh --version 0.4.1 --dir "$RUNNER_TEMP/curl-new"
           test -x "$RUNNER_TEMP/curl-new/omar"
           test -x "$RUNNER_TEMP/curl-new/omarc"
 
       - name: install.sh skips a compiler an older tarball lacks
         run: |
           mkdir -p "$RUNNER_TEMP/curl-old"
-          OMAR_VERSION=0.3.3 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-old" sh install.sh
+          sh install.sh --version=0.3.3 --dir="$RUNNER_TEMP/curl-old"
           test -x "$RUNNER_TEMP/curl-old/omar"
           test ! -e "$RUNNER_TEMP/curl-old/omarc"
 
       # This PR's install.sh building main for real: clone, web, cargo, lake.
       # Shares the cached target dir, so dependencies are not rebuilt.
-      - name: install.sh builds main from source
+      - name: install.sh --dev builds main from source
         run: |
           mkdir -p "$RUNNER_TEMP/main/bin"
-          OMAR_VERSION=main OMAR_INSTALL_DIR="$RUNNER_TEMP/main/bin" \
-            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" sh install.sh
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            sh install.sh --dev --dir "$RUNNER_TEMP/main/bin"
           "$RUNNER_TEMP/main/bin/omar" --version
           test -x "$RUNNER_TEMP/main/bin/omarc"
           test -f "$RUNNER_TEMP/main/lib/lean/Omar/Reactor.olean"
