@@ -302,15 +302,22 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Messages a chat opens with, and each older page adds as the operator
- * scrolls up: a few screens of an ordinary chat, so scrolling rarely waits,
- * and about 35 KB, against ~870 KB and ~1 s to render a 1,200-message one.
+ * Messages a chat opens with: about a screen, so a switch replays ~5 KB and
+ * renders only what is in view, against ~870 KB and ~1 s for a
+ * 1,200-message chat replayed whole.
+ */
+export const CHAT_OPEN = 7;
+
+/**
+ * Messages each older page adds as the operator scrolls up: a few screens,
+ * so scrolling rarely waits and a long chat takes few requests (24 for
+ * 1,200 messages, where pages of 7 would take ~170).
  */
 export const CHAT_PAGE = 50;
 
 /**
  * Subscribe to the operator/OMAR agent conversation. The stream replays the
- * newest `CHAT_PAGE` messages on connect, so a reload does not lose the
+ * newest `CHAT_OPEN` messages on connect, so a reload does not lose the
  * thread; `fetchChatPage` pages in older ones. `onProposal` gets the newest
  * proposal when it is older than that replay, to restore without showing.
  */
@@ -325,7 +332,7 @@ export function subscribeToChat(
   // Every tab holds this stream; a hidden one gives its connection back.
   return whileVisible(() => {
     const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_PAGE}`,
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}`,
     );
     stream.addEventListener("latest_proposal", (raw) => {
       onProposal?.(assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)));
