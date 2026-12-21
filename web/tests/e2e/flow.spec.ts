@@ -61,6 +61,11 @@ async function dragDivider(
   await page.mouse.up();
 }
 
+/** Settings → Advanced → Show terminal, for the tests that drive a terminal. */
+async function showTerminal(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+}
+
 async function useFakeServe(page: import("@playwright/test").Page) {
   await page.goto("/");
   await expect(page.locator(".daemon")).toHaveClass(/live/);
@@ -1462,6 +1467,7 @@ test("dragging the canvas pans it rather than selecting what is under it", async
 test("double clicking a running reaction opens its agent's terminal", async ({
   page,
 }) => {
+  await showTerminal(page);
   await useFakeServe(page);
 
   // Agents only exist once a run is going, so get there first.
@@ -2442,6 +2448,7 @@ test("the diagram follows the text", async ({ page }) => {
 });
 
 test("the assistant terminal remains available before and after a topology opens", async ({ page }) => {
+  await showTerminal(page);
   await useFakeServe(page);
   const inspect = page.getByRole("button", { name: "Inspect terminal" });
   await expect(inspect).toBeEnabled();
@@ -2537,6 +2544,7 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
 });
 
 test("Escape reaches the terminal and only the explicit close chord detaches", async ({ page }) => {
+  await showTerminal(page);
   await useFakeServe(page);
   const keys: Buffer[] = [];
   page.on("websocket", (socket) => socket.on("framesent", (frame) => {
@@ -2560,6 +2568,7 @@ test("Escape reaches the terminal and only the explicit close chord detaches", a
 });
 
 test("an alternate-screen terminal draws at the initial and resized geometry without duplicate or cutoff rows", async ({ page }) => {
+  await showTerminal(page);
   await fake.close();
   fake = (await startFakeServe({ port: FAKE_SERVE_PORT, terminalReflow: true })) as FakeServe;
   await useFakeServe(page);
@@ -2594,6 +2603,7 @@ test("an alternate-screen terminal draws at the initial and resized geometry wit
 test("a drag resizes the view every frame and the session once", async ({
   page,
 }) => {
+  await showTerminal(page);
   // Reflowing locally is cheap: xterm re-wraps its own buffer. Telling the
   // session is not — it resizes a tmux window and redraws the pane — so a drag
   // that sent one for every pixel would spend the whole drag redrawing.
@@ -2654,6 +2664,7 @@ test("a drag resizes the view every frame and the session once", async ({
 });
 
 test("the terminal fits the panel and reflows to it", async ({ page }) => {
+  await showTerminal(page);
   // Scaling a fixed-size terminal to the panel meant getting a placement right
   // as well as a size, and the placement is what kept spilling off the edge. A
   // terminal that reflows has nothing to place: it is the panel.

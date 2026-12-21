@@ -105,6 +105,27 @@ export async function startFakeServe({
   const attachments = new Map();
   /** Files the assistant attached to replies, by id. */
   const chatFiles = new Map();
+  /**
+   * Agents' event logs, as the protocol runner writes them: by agent name, ""
+   * for the assistant. A log exists once a test pushes to it.
+   * @type {Map<string, {records: object[], subscribers: Set<import("node:http").ServerResponse>, steers: boolean}>}
+   */
+  const agentLogs = new Map();
+  /** The controls the page posted: `{agent, action, body}`. */
+  const agentControls = [];
+  const agentLog = (agent) => {
+    if (!agentLogs.has(agent)) agentLogs.set(agent, { records: [], subscribers: new Set(), steers: true });
+    return agentLogs.get(agent);
+  };
+  const pushAgentEvent = (agent, event) => {
+    const log = agentLog(agent);
+    const record = { seq: (log.records.at(-1)?.seq ?? 0) + 1, ts: Date.now(), ...event };
+    log.records.push(record);
+    const frame = `event: agent_event\nid: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`;
+    for (const subscriber of log.subscribers) subscriber.write(frame);
+    return record;
+  };
+  const agentBusy = (log) => log.records.findLast((record) => record.kind === "status")?.state === "busy";
 
   const handle = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
@@ -550,6 +571,60 @@ export async function startFakeServe({
         return json(response, 200, { backend });
       });
     }
+    // An agent's event log and controls: `/v1/agent/<op>` for the
+    // assistant, `/v1/agents/<name>/<op>` for a worker, as serve routes them.
+    const agentRoute = /^\/v1\/agent\/(events|events\/stream|interrupt|approval)$/.exec(url.pathname)
+      ?? /^\/v1\/agents\/([^/]+)\/(events|events\/stream|message|interrupt|approval)$/.exec(url.pathname);
+    if (agentRoute) {
+      const [agent, op] = agentRoute.length === 3 ? [decodeURIComponent(agentRoute[1]), agentRoute[2]] : ["", agentRoute[1]];
+      const log = agentLogs.get(agent);
+      if (request.method === "GET" && op === "events") {
+        // The server drops deltas whose final is written.
+        const finals = new Set((log?.records ?? []).filter((r) => r.delta === false).map((r) => `${r.kind}:${r.id}`));
+        const kept = (log?.records ?? []).filter((r) => !(r.delta === true && finals.has(`${r.kind}:${r.id}`)));
+        const before = Number(url.searchParams.get("before") ?? Infinity);
+        const limit = Number(url.searchParams.get("limit") ?? 100);
+        const older = kept.filter((record) => record.seq < before);
+        return json(response, 200, { events: older.slice(-limit), more: older.length > limit });
+      }
+      if (request.method === "GET" && op === "events/stream") {
+        response.writeHead(200, { ...CORS, "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        const after = url.searchParams.get("after");
+        if (after !== null) {
+          for (const record of log?.records ?? []) {
+            if (record.seq > Number(after)) response.write(`event: agent_event\nid: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
+          }
+        }
+        response.write(": connected\n\n");
+        const target = agentLog(agent);
+        target.subscribers.add(response);
+        response.on("close", () => target.subscribers.delete(response));
+        return;
+      }
+      if (request.method === "POST") {
+        const body = JSON.parse((await readBody(request)) || "{}");
+        agentControls.push({ agent, action: op, body });
+        if (!log) return json(response, 409, { error: "this agent does not run under OMAR's protocol runner" });
+        const busy = agentBusy(log);
+        if (op === "message") {
+          if (busy && log.steers) {
+            pushAgentEvent(agent, { kind: "user", id: randomUUID(), text: body.text, origin: "steer" });
+            return json(response, 200, { accepted: "s1", steered: true });
+          }
+          pushAgentEvent(agent, { kind: "user", id: randomUUID(), text: body.text, origin: "operator" });
+          return json(response, 200, { accepted: "q1", queued: busy });
+        }
+        if (op === "interrupt") {
+          if (!busy) return json(response, 409, { error: "the agent is idle" });
+          pushAgentEvent(agent, { kind: "status", state: "idle", detail: "interrupted" });
+          // The assistant's interrupted turn ends the chat's wait, as /v1/chat/stop does.
+          if (agent === "" && activeChat.busy) publishChat("assistant", "Interrupted", null, false, [], activeChat, true, false, [], true, true);
+          return json(response, 200, { interrupted: true });
+        }
+        pushAgentEvent(agent, { kind: "approval_resolution", id: body.id, decision: body.decision, by: "operator" });
+        return json(response, 200, { answered: body.id });
+      }
+    }
     if (request.method === "POST" && url.pathname.startsWith("/v1/agent/")) {
       return readBody(request).then((body) => {
         let payload;
@@ -901,6 +976,8 @@ export async function startFakeServe({
       design: design ?? null,
       selection,
       ...(files.length ? { files } : {}),
+      // The assistant's last event when this was appended, where it keeps a log.
+      ...(agentLogs.has("") ? { agent_seq: agentLogs.get("").records.at(-1)?.seq ?? 0 } : {}),
     };
     if (role === "operator" && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
     chat.messages.push(message);
@@ -1424,6 +1501,23 @@ export async function startFakeServe({
     setAgents(next) {
       chatAgents = next;
     },
+    /**
+     * Append to an agent's event log (`""` for the assistant) and send it to
+     * the page's live tail. `event` is a record without its seq and ts.
+     */
+    pushAgentEvent,
+    /** Whether `agent` takes a message into its running turn (else queues it). */
+    setAgentSteers(agent, steers) {
+      agentLog(agent).steers = steers;
+    },
+    /** What the page posted to agents' controls. */
+    get agentControls() {
+      return [...agentControls];
+    },
+    /** A chat message, as the runtime appends one: `operator` or `assistant`. */
+    say(role, text) {
+      return publishChat(role, text, null, false, [], activeChat);
+    },
     publishRuntime(text) {
       return publishChat("assistant", text, null, false, [], activeChat, true);
     },
@@ -1437,6 +1531,7 @@ export async function startFakeServe({
         await new Promise((resolve) => entry.diagramServer.close(resolve));
       }
       for (const chat of chats.values()) for (const subscriber of chat.subscribers) subscriber.end();
+      for (const log of agentLogs.values()) for (const subscriber of log.subscribers) subscriber.end();
       // Pooled keep-alive sockets would otherwise hold `close` open until they
       // idle out, adding seconds to every test.
       server.closeAllConnections();
@@ -1483,7 +1578,7 @@ function json(response, status, body) {
   response.end(payload);
 }
 
-export { INVALID_MARKER };
+export { INVALID_MARKER, STALLED_MARKER };
 
 // `node tests/fake-serve.mjs` for manual poking against `npm run dev`.
 if (import.meta.url === `file://${process.argv[1]}`) {

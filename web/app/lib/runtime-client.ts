@@ -17,6 +17,7 @@ import {
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
 import { parseChatAgents, type ChatAgent } from "./agents.ts";
+import { agentBase, parseRecord, type AgentRecord } from "./agent-events.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -1059,6 +1060,55 @@ export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | n
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
   return parseChatAgents(await response.json());
+}
+
+/** Where `agent`'s event log and controls are served; `ASSISTANT` is the chat's own. */
+export function agentEventsBase(serveUrl: string, agent: string): string {
+  return agentBase(normalizeRuntimeUrl(serveUrl), agent === ASSISTANT ? null : agent);
+}
+
+/** The newest `limit` events of an agent before `before`, oldest first; `null` where the runtime has no event log. */
+export async function fetchAgentEvents(
+  serveUrl: string,
+  agent: string,
+  { before, limit = 100 }: { before?: number; limit?: number } = {},
+): Promise<{ events: AgentRecord[]; more: boolean } | null> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (before !== undefined) query.set("before", String(before));
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/events?${query}`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { events?: unknown[]; more?: unknown };
+  const events = (body.events ?? []).map(parseRecord).filter((record): record is AgentRecord => record !== null);
+  return { events, more: body.more === true };
+}
+
+/** What became of a message sent to a running agent. */
+export type SteerReply = { accepted?: string; steered?: boolean; queued?: boolean };
+
+async function postAgent<T>(serveUrl: string, agent: string, action: string, body: object): Promise<T> {
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as T;
+}
+
+/** Send the operator's message: into the running turn (`steered`) or for the next (`queued`). */
+export function steerAgent(serveUrl: string, agent: string, text: string): Promise<SteerReply> {
+  return postAgent(serveUrl, agent, "message", { text });
+}
+
+/** Stop the agent's running turn; throws when it is idle or not under the protocol runner. */
+export async function interruptAgent(serveUrl: string, agent: string): Promise<void> {
+  await postAgent(serveUrl, agent, "interrupt", {});
+}
+
+/** Answer an approval the agent asked for. */
+export async function answerApproval(serveUrl: string, agent: string, id: string, decision: "allow" | "deny"): Promise<void> {
+  await postAgent(serveUrl, agent, "approval", { id, decision });
 }
 
 /** How an agent's name is spelled in its tmux session, as serve flattens it. */
