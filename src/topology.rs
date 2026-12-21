@@ -1204,6 +1204,14 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
+                // omarc refuses an action relaying to a port: the reaction that
+                // sets the action writes the port itself. So does the runtime,
+                // for bytecode that did not come from omarc.
+                if source_port.kind == PortKind::Action && target_port.kind != PortKind::Action {
+                    bail!(
+                        "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -1305,7 +1313,12 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     let port = state.ports.get(effect).with_context(|| {
                         format!("reaction '{id}' has unknown effect '{effect}'")
                     })?;
-                    if port.kind == PortKind::Input {
+                    // An input is written only by its instance's parent, the
+                    // way a Lingua Franca reaction writes a contained
+                    // reactor's input (`-> inner.in`).
+                    if port.kind == PortKind::Input
+                        && state.instances.get(&port.instance).map(|i| &i.parent) != Some(instance)
+                    {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
                     }
                 }
@@ -1782,7 +1795,7 @@ fn resolve_name<'a>(
     }
     let mut matches = names
         .iter()
-        .filter(|(full, _)| full.rsplit_once('.').is_some_and(|(_, last)| last == name));
+        .filter(|(full, _)| full.ends_with(&format!(".{name}")));
     match (matches.next(), matches.next()) {
         (Some(entry), None) => Some(entry),
         _ => None,
@@ -6074,15 +6087,21 @@ pub fn open_inputs(state: &VmState) -> Vec<String> {
     state
         .ports
         .iter()
-        .filter(|(name, port)| {
-            port.kind == PortKind::Input
-                && !state
-                    .connections
-                    .iter()
-                    .any(|connection| connection.target == **name)
-        })
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A connection or a parent's reaction writes `port` from inside the topology.
+fn driven(state: &VmState, port: &str) -> bool {
+    state
+        .connections
+        .iter()
+        .any(|connection| connection.target == port)
+        || state
+            .reactions
+            .values()
+            .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
@@ -6109,14 +6128,11 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
-        // An input fed by a connection gets its value from inside the topology,
-        // so the operator has nothing to supply. Supplying one anyway is still
-        // allowed: that is how a feedback loop is seeded.
-        let connected = state
-            .connections
-            .iter()
-            .any(|connection| connection.target == *name);
-        if port.kind == PortKind::Input && !connected && !inputs.contains_key(name) {
+        // An input fed by a connection or a parent's reaction gets its value
+        // from inside the topology, so the operator has nothing to supply.
+        // Supplying one anyway is still allowed: that is how a feedback loop
+        // is seeded.
+        if port.kind == PortKind::Input && !driven(state, name) && !inputs.contains_key(name) {
             bail!("missing input '{name}'");
         }
     }
@@ -8821,6 +8837,62 @@ mod tests {
         assert!(error.contains("undeclared parent 'b'"), "{error}");
     }
 
+    /// A parent writes a contained instance's input directly, as a Lingua
+    /// Franca reaction writes `inner.in`; nobody else may, and an action may
+    /// not relay to a port in its place.
+    #[test]
+    fn only_a_parent_writes_a_contained_input() {
+        let program = |extra: &str| -> Bytecode {
+            serde_json::from_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "team": "Nest",
+                  "instructions": [
+                    {{"op":"begin_plan","team":"Nest"}},
+                    {{"op":"declare_instance","name":"b","team":"B","parent":""}},
+                    {{"op":"declare_instance","name":"b.a","team":"A","parent":"b"}},
+                    {{"op":"declare_instance","name":"c","team":"C","parent":""}},
+                    {{"op":"spawn_agent","name":"b.lead","backend":"Codex","instance":"b"}},
+                    {{"op":"spawn_agent","name":"c.lead","backend":"Codex","instance":"c"}},
+                    {{"op":"define_port","kind":"input","name":"b.go","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"action","name":"b.relay","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"input","name":"b.a.inp","type":"int","instance":"b.a"}},
+                    {{"op":"define_port","kind":"input","name":"c.go","type":"int","instance":"c"}},
+                    {extra}
+                    {{"op":"commit_plan"}}
+                  ]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let state = verify(&program(
+            r#"{"op":"install_reaction","id":"b.reaction.0","agent":"b.lead","triggers":["b.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"b"},"#,
+        ))
+        .unwrap();
+        // The parent drives it, so the operator has nothing to supply.
+        assert!(!open_inputs(&state).contains(&"b.a.inp".to_string()));
+        let inputs = parse_inputs(&state, &["b.go=1".into(), "c.go=2".into()]).unwrap();
+        assert!(!inputs.contains_key("b.a.inp"));
+
+        let error = verify(&program(
+            r#"{"op":"install_reaction","id":"c.reaction.0","agent":"c.lead","triggers":["c.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"c"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot affect input 'b.a.inp'"), "{error}");
+
+        let error = verify(&program(
+            r#"{"op":"connect_ports","source":"b.relay","target":"b.a.inp"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
+    }
+
     /// One reaction under a contract of the caller's choosing, with or without
     /// a deadline the program set for itself.
     fn deadline_spec(contract: &str, within: Option<u64>) -> InvocationSpec {
@@ -9369,7 +9441,7 @@ mod tests {
                 {{"op":"begin_plan","team":"Desk"}},
                 {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
                 {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
-                {{"op":"define_port","kind":"action","name":"staged","type":"string"}},
+                {{"op":"define_port","kind":"output","name":"staged","type":"string"}},
                 {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
                 {{"op":"connect_ports","source":"staged","target":"memo","delay":{delay}}},
                 {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
