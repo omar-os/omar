@@ -50,7 +50,7 @@ FAILED_RUN = {"jobs": [
     job(3, "Live Topology (cursor)", "cancelled"),  # hit timeout-minutes
     job(4, "Live Topology (pi)", "cancelled", runner=""),  # queued until cancelled
     job(5, "Live Topology (opencode)", "cancelled", runner="omar-live", steps=()),
-    job(6, "Live Ultracode", "cancelled"),  # cancelled mid-run
+    job(6, "Live Claude", "cancelled"),  # cancelled mid-run
     job(7, "Skipped one", "skipped", runner=None, steps=()),
     job(8, "Report nightly failure", None, runner="GitHub Actions 1", status="in_progress"),
 ]}
@@ -111,7 +111,7 @@ def main():
                      "- Live Topology (cursor): timed out",
                      "- Live Topology (pi): never started (no runner picked it up)",
                      "- Live Topology (opencode): never started (no runner picked it up)",
-                     "- Live Ultracode: cancelled"):
+                     "- Live Claude: cancelled"):
             assert line in body.splitlines(), (line, body)
         assert "Plan backends" not in body and "Skipped one" not in body and "Report" not in body, body
         assert body.rstrip().endswith("@alice @bob"), body

@@ -164,6 +164,7 @@ jobs:
           python3 tests/ci/protocol_runner.py
           python3 tests/ci/mission_control_lifecycle.py
           python3 tests/ci/backend_status.py
+          python3 tests/ci/claude_live_trust_dialog.py
 
       - name: Run tests that shell out to cargo
         run: cargo test --bin omar -- --ignored --test-threads=1
