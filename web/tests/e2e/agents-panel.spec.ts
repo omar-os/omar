@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
 
@@ -88,4 +88,65 @@ test("the agents button lists the chat's spawned agents and attaches to one", as
   await expect(trigger).toHaveAccessibleName("Agents (1)", { timeout: 10_000 });
   await trigger.click();
   await expect(panel.getByRole("listitem", { name: "fix-flaky-test" })).toContainText("Finished");
+});
+
+/** Every edge of `box` inside the window, and the page not scrolling sideways. */
+async function fitsTheScreen(page: Page, box: Locator) {
+  const { width, height } = page.viewportSize()!;
+  const rect = (await box.boundingBox())!;
+  expect(rect.x).toBeGreaterThanOrEqual(0);
+  expect(rect.y).toBeGreaterThanOrEqual(0);
+  expect(rect.x + rect.width).toBeLessThanOrEqual(width);
+  expect(rect.y + rect.height).toBeLessThanOrEqual(height);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+}
+
+test.describe("phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("the agents list and an agent's terminal fit the screen and work by touch", async ({ page }) => {
+    const long = (name: string, i: number) => ({
+      ...AGENTS[i],
+      name,
+      task: `${name}: fix a Mission Control web UI bug on mobile where the transcript scrolls sideways, then open a PR with evidence`,
+      project: { id: 1, name: "Mobile chat horizontal scroll and paging fixes" },
+      last_output: "▸▸ bypass permissions on (shift+tab to cycle) · esc to interrupt · ctrl+t to show todos",
+    });
+    fake.setAgents([long("chat-hscroll-with-a-long-name", 0), long("chat-paging-with-a-long-name", 1)]);
+    const trigger = page.getByRole("button", { name: /^Agents \(2/ });
+    await expect(trigger).toBeVisible({ timeout: 10_000 });
+    await trigger.tap();
+    const panel = page.getByRole("dialog", { name: "Agents" });
+    await expect(panel).toBeVisible();
+    await fitsTheScreen(page, panel);
+
+    const row = panel.getByRole("listitem", { name: "chat-paging-with-a-long-name" });
+    // The state is never pushed off the edge by a long name.
+    await expect(row.locator(".agent-state")).toBeInViewport({ ratio: 1 });
+    const attach = row.getByRole("button", { name: "Attach to chat-paging-with-a-long-name" });
+    await expect(attach).toBeInViewport({ ratio: 1 });
+    const close = panel.getByRole("button", { name: "Close agents" });
+    for (const target of [attach, close]) {
+      expect((await target.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+
+    // A tap outside dismisses it, as the close button does.
+    // An empty chat: the space under the composer is blank.
+    await page.touchscreen.tap(195, 780);
+    await expect(panel).toBeHidden();
+    await trigger.tap();
+    await close.tap();
+    await expect(panel).toBeHidden();
+
+    await trigger.tap();
+    await attach.tap();
+    const terminal = page.getByRole("dialog", { name: /Terminal/i });
+    await expect(terminal.locator(".xterm-rows")).toContainText("chat-paging-with-a-long-name $");
+    await fitsTheScreen(page, terminal);
+    const closeTerminal = terminal.getByRole("button", { name: "Close terminal", exact: true });
+    await expect(closeTerminal).toBeInViewport({ ratio: 1 });
+    expect((await closeTerminal.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await closeTerminal.tap();
+    await expect(terminal).toBeHidden();
+  });
 });
