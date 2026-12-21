@@ -504,7 +504,7 @@ const CAPTURE_LINES: i32 = 10_000;
 
 impl SessionHost for TmuxClient {
     fn exists(&self, session: &str) -> Result<bool> {
-        self.has_session_for_cleanup(session)
+        self.has_session(session)
     }
 
     fn capture(&self, session: &str) -> Result<String> {

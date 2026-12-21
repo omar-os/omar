@@ -57,25 +57,20 @@ team Division(mission : string)[director : ClaudeCode]
 {
     input mandate : string
     output brief : string
-    action probe_task : string
-    action stress_task : string
 
     probe = Cell("probe");
     stress = Cell("stress");
 
-    task director(mandate) -> probe_task, stress_task
+    task director(mandate) -> probe.assignment, stress.assignment
     "
         You direct the $(mission) division. Your mandate: $(mandate)
 
         Split it into two assignments of at most 40 words each for two cells that
         must not duplicate each other's work.
-        Set `probe_task` to the assignment that establishes what is true.
-        Set `stress_task` to the assignment that tries to break it.
+        Set `probe.assignment` to the assignment that establishes what is true.
+        Set `stress.assignment` to the assignment that tries to break it.
         Answer from your own knowledge; do not browse or run commands.
     "
-
-    probe_task -> probe.assignment
-    stress_task -> stress.assignment
 
     task director(probe.report, stress.report) -> brief
     "
@@ -94,29 +89,22 @@ team Bureau[chief : ClaudeCode, editor : ClaudeCode]
 {
     input topic : string
     output dossier : string
-    action markets_mandate : string
-    action tech_mandate : string
-    action risk_mandate : string
 
     d_markets = Division("markets");
     d_tech = Division("technology");
     d_risk = Division("risk");
 
-    task chief(topic) -> markets_mandate, tech_mandate, risk_mandate
+    task chief(topic) -> d_markets.mandate, d_tech.mandate, d_risk.mandate
     "
         You run a research bureau with three divisions. The topic is: $(topic)
 
         Write one mandate per division, at most 50 words each, phrased as a
         question that division can actually answer. They must not overlap.
-        Set `markets_mandate` for the markets division (demand, money, adoption).
-        Set `tech_mandate` for the technology division (what is buildable, and when).
-        Set `risk_mandate` for the risk division (what fails, and who is harmed).
+        Set `d_markets.mandate` for the markets division (demand, money, adoption).
+        Set `d_tech.mandate` for the technology division (what is buildable, and when).
+        Set `d_risk.mandate` for the risk division (what fails, and who is harmed).
         Answer from your own knowledge; do not browse or run commands.
     "
-
-    markets_mandate -> d_markets.mandate
-    tech_mandate -> d_tech.mandate
-    risk_mandate -> d_risk.mandate
 
     task editor(d_markets.brief, d_tech.brief, d_risk.brief) -> dossier
     "

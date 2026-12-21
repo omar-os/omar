@@ -26,8 +26,12 @@ export type Runtime = {
   takeWrites(): number;
   /** Most connections to the serve port open at once since the last call. */
   takeConnections(): { max: number; opened: number };
-  /** Connections to the serve port open right now. */
-  openNow(): number;
+  /**
+   * Connections to the serve port open for the whole of the next 300 ms:
+   * streams, not the polls every tab sends (serve closes each after its
+   * response, but one in flight at a single instant would count).
+   */
+  heldNow(): Promise<number>;
   close(): Promise<void>;
 };
 
@@ -101,7 +105,15 @@ export async function startRuntime(port: number): Promise<Runtime> {
     port,
     state,
     takeWrites() { const value = writes; writes = 0; return value; },
-    openNow: () => connections(port).size,
+    async heldNow() {
+      let held = connections(port);
+      for (let sample = 0; sample < 30; sample += 1) {
+        await new Promise((done) => setTimeout(done, 10));
+        const now = connections(port);
+        held = new Set([...held].filter((client) => now.has(client)));
+      }
+      return held.size;
+    },
     takeConnections() {
       const value = { max, opened };
       seen = connections(port);

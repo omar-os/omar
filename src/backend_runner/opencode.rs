@@ -3,13 +3,13 @@
 //! read off the `/event` stream and ended by `session.idle`. The server paints
 //! no screen, so no banner or dialog can hold a workflow agent.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use super::tool_line::{first_line, summary, Calls};
 use super::{start_server, Config, Driver, Sessions, Started};
 use crate::backend::opencode::{
     create_session, free_port, http_json, served_by_worker, PROVISION_TIMEOUT,
@@ -229,11 +229,15 @@ pub(crate) enum Step {
     Busy,
     /// Text the model finished writing.
     Say(String),
-    /// A tool call's state: `pending`, `running`, `completed` or `error`.
+    /// A tool call's state: `pending`, `running`, `completed` or `error`,
+    /// with its input's summary (none while pending) and its error's first
+    /// line.
     Tool {
         id: String,
         name: String,
         status: String,
+        input: String,
+        error: String,
     },
     /// A model step finished: its model and usage.
     Usage(Value),
@@ -271,14 +275,17 @@ pub(crate) fn steps(event: &Value, session: &str) -> Vec<Step> {
                 None => return Vec::new(),
             }
         }
-        Some("message.part.updated") if part["type"] == "tool" => Step::Tool {
-            id: part["callID"].as_str().unwrap_or_default().to_owned(),
-            name: part["tool"].as_str().unwrap_or("tool").to_owned(),
-            status: part["state"]["status"]
-                .as_str()
-                .unwrap_or("pending")
-                .to_owned(),
-        },
+        Some("message.part.updated") if part["type"] == "tool" => {
+            let name = part["tool"].as_str().unwrap_or("tool");
+            let state = &part["state"];
+            Step::Tool {
+                id: part["callID"].as_str().unwrap_or_default().to_owned(),
+                name: name.to_owned(),
+                status: state["status"].as_str().unwrap_or("pending").to_owned(),
+                input: summary(name, &state["input"]),
+                error: first_line(state["error"].as_str().unwrap_or_default()),
+            }
+        }
         Some("message.updated")
             if info["role"] == "assistant" && !info["time"]["completed"].is_null() =>
         {
@@ -343,7 +350,7 @@ impl Driver for Opencode {
         );
         let mut busy = false;
         let mut error = None;
-        let mut tools = HashSet::new();
+        let mut calls = Calls::default();
         loop {
             let event = events
                 .next()
@@ -353,17 +360,21 @@ impl Driver for Opencode {
                 match step {
                     Step::Busy => busy = true,
                     Step::Say(text) => println!("{text}"),
-                    Step::Tool { id, name, status } => {
-                        if tools.insert(id.clone()) {
-                            println!("› {name}");
+                    Step::Tool {
+                        id,
+                        name,
+                        status,
+                        input,
+                        error,
+                    } => {
+                        // A pending call's input is still empty.
+                        if status != "pending" {
+                            calls.start(&id, &name, &input, trace.as_deref_mut());
                         }
-                        if let Some(turn) = trace.as_deref_mut() {
-                            let status = match status.as_str() {
-                                "error" => "failed",
-                                "pending" | "running" => "in_progress",
-                                other => other,
-                            };
-                            turn.tool(&json!(id), &name, status);
+                        match status.as_str() {
+                            "completed" => calls.end(&id, &name, Ok(()), trace.as_deref_mut()),
+                            "error" => calls.end(&id, &name, Err(error), trace.as_deref_mut()),
+                            _ => {}
                         }
                     }
                     Step::Usage(usage) => {
@@ -470,14 +481,21 @@ mod tests {
         let tool: Vec<_> = steps
             .iter()
             .filter_map(|s| match s {
-                Step::Tool { id, name, status } => {
-                    Some((id.as_str(), name.as_str(), status.as_str()))
-                }
+                Step::Tool {
+                    id,
+                    name,
+                    status,
+                    input,
+                    ..
+                } => Some((id.as_str(), name.as_str(), status.as_str(), input.as_str())),
                 _ => None,
             })
             .collect();
-        assert_eq!(tool.first(), Some(&("call_1", "bash", "pending")));
-        assert_eq!(tool.last(), Some(&("call_1", "bash", "completed")));
+        assert_eq!(tool.first(), Some(&("call_1", "bash", "pending", "")));
+        assert_eq!(
+            tool.last(),
+            Some(&("call_1", "bash", "completed", "echo hi (say hi)"))
+        );
         assert_eq!(steps.last(), Some(&Step::Idle));
     }
 
@@ -495,7 +513,9 @@ mod tests {
         assert!(steps.contains(&Step::Tool {
             id: "call_1".into(),
             name: "bash".into(),
-            status: "error".into()
+            status: "error".into(),
+            input: "echo hi (say hi)".into(),
+            error: "The user rejected permission to use this specific tool call with the following feedback: no operator".into(),
         }));
         assert_eq!(steps.last(), Some(&Step::Idle));
     }

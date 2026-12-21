@@ -68,7 +68,7 @@ triggers    = endpoint, { ",", endpoint } ;
 effects     = effect, { ",", effect } ;
 effect      = atom, [ "?" ]
             | "(", atom, { "|", atom }, ")", [ "?" ] ;
-atom        = identifier, [ "=", literal ] ;
+atom        = endpoint, [ "=", literal ] ;
 
 type        = "bool" | "int" | "float" | "string" | "path" | "bytes"
             | "list", "<", type, ">"
@@ -332,7 +332,8 @@ Inside a team, what it instantiated is reached as `instance.port` — the same
 spelling `main` uses. A reaction may trigger on a contained instance's
 *output* (`reporter(refine.out)`), which is how a team observes what it
 contains; to send data the other way, connect to the contained input
-(`brief -> draft.inp`). A bare name is this team's own port. From outside,
+(`brief -> draft.inp`) or write it in an effect (`task a(x) -> draft.inp`).
+A bare name is this team's own port. From outside,
 reach a nested port by its full path: `run.draft.out`.
 
 A `;` may separate declarations in a team body and means nothing else. It is
@@ -349,6 +350,11 @@ not accepted in `main`.
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
+- A connection from an action goes to another action, never to an input or
+  output: the reaction that sets the action writes the port itself
+  (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
+  `relay -> inner.brief`). The compiler refuses `relay -> inner.brief` and
+  says so.
 - `a -> b after 0` copies it one microstep later. No time passes, but the tag
   moves, which is what lets a cycle close.
 - `a -> b after 3s` copies it three seconds later.
@@ -518,6 +524,7 @@ The expression after `->` declares the ports a reaction may set:
 -> result
 -> result, log?
 -> (continue_work | accepted = false)
+-> inner.brief
 ```
 
 - `a, b` requires both effects.
@@ -527,9 +534,15 @@ The expression after `->` declares the ports a reaction may set:
 - A bare typed effect requires the agent to set a value.
 - A bare untyped action emits a signal.
 
-Every trigger must be an input, action, timer or `shutdown`. Every effect must be an output or
-action. A connection target must be an output or action, and its source and
-target types must match. A port takes at most one incoming connection: it holds
+Every trigger must be an input, action, timer or `shutdown`. Every effect must be
+an output or action of the team, or `inner.port`, an input of an instance the
+team contains directly. The latter lands on that input at the tag the reaction
+fired, as a plain connection would, and the operator supplies no value for it;
+it is how Lingua Franca's `reaction(t) -> inner.in` writes a contained
+reactor's input. A contained instance's outputs, and the ports of instances
+nested deeper, are not effects. A connection target must be an output or action,
+or an input of a contained instance or, in `main`, of an instance; a connection
+from an action must target an action; its source and target types must match. A port takes at most one incoming connection: it holds
 one value per tag, so two would drop one. Give each source its own input and
 merge them in a reaction. Values must match their port types.
 

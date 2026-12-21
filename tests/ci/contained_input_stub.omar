@@ -1,0 +1,30 @@
+// Model-free regression: a task and a code reaction each write a contained
+// instance's input directly, with no action relaying to it.
+team Worker[worker : Stub]
+{
+    input brief : string
+    output done : string
+
+    task worker(brief) -> done
+    "Answer $(brief)."
+}
+
+team Lead[lead : Stub]
+{
+    input request : string
+    output result : string
+
+    first = Worker();
+    second = Worker();
+
+    task lead(request) -> first.brief
+    "Brief the first worker on $(request)."
+
+    reaction(first.done) -> second.brief {= brief = done.map(|d| format!("after {d}")); =}
+
+    second.done -> result
+}
+
+main {
+    run = Lead()
+}

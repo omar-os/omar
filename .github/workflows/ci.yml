@@ -453,6 +453,18 @@ jobs:
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
 
+      # A task and a code reaction write contained inputs directly; the stub
+      # answers, so no model call.
+      - name: Verify effects write a contained instance's input
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/ci/contained_input_stub.omar --input run.request=go \
+            --replace --fg)
+          echo "$output"
+          grep -Fq 'Output run.result = "stub"' <<<"$output"
+
       # This reaction program has code bodies, so
       # the ring is deterministic and costs no model call.
       - name: Verify a reaction end to end

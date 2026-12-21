@@ -2875,4 +2875,68 @@ mod tests {
             "tmux copy-command should pipe native tmux selections into the macOS clipboard"
         );
     }
+
+    #[test]
+    fn a_hard_stop_confirms_cleanup_of_sessions_already_gone() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        // Short path: a socket path is limited to ~100 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("tmux.sock").display().to_string();
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-S", &socket])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        };
+        struct Server<'a>(&'a dyn Fn(&[&str]) -> bool);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                (self.0)(&["kill-server"]);
+            }
+        }
+        let _server = Server(&tmux);
+        let (team, session) = ("gone", "omar-agent-1-gone");
+        // Another session keeps the server up, so tmux says "can't find session".
+        assert!(tmux(&["new-session", "-d", "-s", "keeper", "sleep 60"]));
+        assert!(tmux(&["new-session", "-d", "-s", session, "sleep 60"]));
+        let run = deployment_dir(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::create(
+            team,
+            std::collections::BTreeMap::from([("t.a".to_string(), session.to_string())]),
+        );
+        record.tmux_server = Some(None);
+        record.tmux_socket = Some(socket.clone());
+        record
+            .advance(deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        record
+            .advance(deploy::DeploymentState::Running, None)
+            .unwrap();
+        record.save(&run).unwrap();
+
+        // The agent's session is killed outside OMAR, then the run is hard stopped.
+        assert!(tmux(&["kill-session", "-t", session]));
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
+        assert_eq!(record.state, deploy::DeploymentState::Cancelled);
+
+        // With no server left at all, cleanup is confirmed too.
+        assert!(tmux(&["kill-server"]));
+        record.sessions_cleaned = false;
+        record.save(&run).unwrap();
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
+    }
 }
