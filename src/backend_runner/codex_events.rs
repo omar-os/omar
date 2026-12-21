@@ -169,6 +169,8 @@ pub(crate) struct Mapper {
     used: [u64; 2],
     /// Changes of file items, by item id, for their approval requests.
     changes: HashMap<String, Value>,
+    /// Tool calls started and not yet ended, in order.
+    open: Vec<String>,
 }
 
 impl Mapper {
@@ -178,6 +180,7 @@ impl Mapper {
             model,
             used: [0; 2],
             changes: HashMap::new(),
+            open: Vec::new(),
         }
     }
 
@@ -238,13 +241,23 @@ impl Mapper {
                 Vec::new()
             }
             "turn/completed" => {
+                // An interrupted turn ends its running tools without their
+                // `item/completed`.
+                let mut events: Vec<Event> = std::mem::take(&mut self.open)
+                    .iter()
+                    .map(|id| {
+                        let status = params["turn"]["status"].as_str().unwrap_or("ended");
+                        Event::tool_result(id, &format!("turn {status}"), None, true)
+                    })
+                    .collect();
                 let [input, output] = std::mem::take(&mut self.used);
-                vec![Event::Usage {
+                events.push(Event::Usage {
                     model: self.model.clone(),
                     input_tokens: Some(input),
                     output_tokens: Some(output),
                     cost_usd: None,
-                }]
+                });
+                events
             }
             "turn/plan/updated" => {
                 let mut plan = params["explanation"]
@@ -332,6 +345,7 @@ impl Mapper {
         if kind == "fileChange" {
             self.changes.insert(id.clone(), item["changes"].clone());
         }
+        self.open.push(id.clone());
         vec![Event::ToolCall {
             id,
             name: tool_name(item),
@@ -341,6 +355,7 @@ impl Mapper {
 
     fn completed(&mut self, item: &Value) -> Vec<Event> {
         let id = item["id"].as_str().unwrap_or_default();
+        self.open.retain(|open| open != id);
         let status = item["status"].as_str();
         let failed = matches!(status, Some("failed" | "declined"));
         match item["type"].as_str().unwrap_or_default() {
@@ -701,6 +716,26 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    /// Verified on codex-cli 0.163.0: an interrupted command gets no
+    /// `item/completed`; the turn's end closes it.
+    #[test]
+    fn an_interrupted_turn_ends_its_running_tools() {
+        let mut mapper = Mapper::new(THREAD, None);
+        mapper.map(
+            &json!({"method":"item/started","params":{"threadId":THREAD,"item":{
+            "type":"commandExecution","id":"c","command":"sleep 30","status":"inProgress"}}}),
+        );
+        let events = mapper.map(
+            &json!({"method":"turn/completed","params":{"threadId":THREAD,
+            "turn":{"id":"T","status":"interrupted"}}}),
+        );
+        assert_eq!(
+            events[0],
+            Event::tool_result("c", "turn interrupted", None, true)
+        );
+        assert!(matches!(events[1], Event::Usage { .. }));
     }
 
     #[test]

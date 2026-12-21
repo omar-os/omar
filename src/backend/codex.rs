@@ -292,7 +292,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
 /// It runs whatever the workspace's `setup` installed, which is already code
 /// the program's author chose to run, and OMAR's workers are launched with
 /// `--dangerously-bypass-approvals-and-sandbox` anyway.
-const HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
+pub(crate) const HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
 
 /// `command` with Codex told to run its project's hooks, right after the
 /// executable: the flag belongs to the top-level `codex`, before a subcommand.
@@ -573,11 +573,15 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     // Codex aborts an MCP tool call after 60 s by default. omar_complete runs the
     // task's check and get_task can wait up to 600 s, so Codex's bound must not
     // cut in first: OMAR's own bound is the task's within(...) or the run timeout.
+    // Under `approval_policy="never"` (every OMAR launch) Codex fails an MCP
+    // call that would need approval ("MCP tool call requires approval",
+    // codex-cli 0.163) unless the server's tools are approved up front.
     Some(format!(
-        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={}",
+        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {}",
         shell_single_quote(&command_arg),
         shell_single_quote(&args_arg),
-        MCP_TOOL_TIMEOUT_SEC
+        MCP_TOOL_TIMEOUT_SEC,
+        shell_single_quote(r#"mcp_servers.omar.default_tools_approval_mode="approve""#),
     ))
 }
 
@@ -1216,6 +1220,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
         assert!(overrides.contains("mcp_servers.omar.tool_timeout_sec=86400"));
+        assert!(overrides.contains(r#"mcp_servers.omar.default_tools_approval_mode="approve""#));
     }
 
     /// Codex 0.178 rejects any `-c` key it does not know and the app-server

@@ -77,7 +77,7 @@ impl Codex {
                 let reply = engine
                     .rpc(
                         "thread/resume",
-                        json!({"threadId": saved, "developerInstructions": instructions}),
+                        json!({"threadId": saved, "developerInstructions": instructions, "config": thread_config(&config.command)}),
                     )
                     .await;
                 match reply {
@@ -107,6 +107,7 @@ impl Codex {
                         json!({
                             "developerInstructions": instructions,
                             "ephemeral": crate::backend::ephemeral_worker(context),
+                            "config": thread_config(&config.command),
                         }),
                     )
                     .await?;
@@ -127,6 +128,21 @@ impl Codex {
             thread,
             host_approvals: context.topology.is_none(),
         })
+    }
+}
+
+/// The thread's config overrides. The app-server ignores the top-level
+/// `--dangerously-bypass-hook-trust` (and `-c bypass_hook_trust`), and runs
+/// the project's hooks only when the thread itself is told so (codex-cli
+/// 0.154 and 0.163).
+fn thread_config(command: &str) -> Value {
+    if command
+        .split_whitespace()
+        .any(|word| word == crate::backend::codex::HOOK_TRUST)
+    {
+        json!({"bypass_hook_trust": true})
+    } else {
+        json!({})
     }
 }
 
