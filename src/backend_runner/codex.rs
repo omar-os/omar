@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::tool_line::{first_line, summary, text_of, Calls};
 use super::{start_server, Config, Driver, Engine, Sessions, Started};
 use crate::backend::codex::{api_key_flags, thread_file, API_KEY_VAR};
 use crate::manager::McpLaunchContext;
@@ -137,13 +138,17 @@ pub(crate) fn signed_out(account: &Value) -> Option<String> {
 pub(crate) enum Step {
     /// The model's text, as a finished message.
     Say(String),
-    /// A tool call started.
-    Tool { id: String, name: String },
-    /// A tool call finished.
+    /// A tool call started, with its input's summary.
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+    },
+    /// A tool call finished. `Err` holds its error's first line.
     ToolDone {
         id: String,
         name: String,
-        failed: bool,
+        outcome: Result<(), String>,
     },
     /// One model call's tokens: input, cached input, output.
     Usage([u64; 3]),
@@ -166,6 +171,36 @@ fn tool(item: &Value) -> Option<String> {
     }
 }
 
+/// What a tool item was asked, in the shape `summary` reads.
+fn input(item: &Value) -> Value {
+    match item["type"].as_str() {
+        Some("mcpToolCall" | "dynamicToolCall") => item["arguments"].clone(),
+        Some("commandExecution") => json!({"command": item["command"]}),
+        Some("webSearch") => json!({"query": item["query"]}),
+        Some("fileChange") => json!({"path": item["changes"][0]["path"]}),
+        _ => Value::Null,
+    }
+}
+
+/// A failed tool item's error: its message, its result, or a command's
+/// output or exit code.
+fn error(item: &Value) -> String {
+    let said = [
+        item["error"]["message"].as_str().map(str::to_owned),
+        item["error"].as_str().map(str::to_owned),
+        Some(text_of(&item["result"]["content"])),
+        item["aggregatedOutput"].as_str().map(str::to_owned),
+        item["exitCode"].as_i64().map(|code| format!("exit {code}")),
+    ];
+    first_line(
+        &said
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default(),
+    )
+}
+
 /// The steps in one notification. Others (status changes, MCP startup,
 /// deltas, another thread's events) mean nothing to the turn.
 pub(crate) fn steps(message: &Value, thread: &str) -> Vec<Step> {
@@ -178,6 +213,7 @@ pub(crate) fn steps(message: &Value, thread: &str) -> Vec<Step> {
         Some("item/started") => tool(item)
             .map(|name| Step::Tool {
                 id: item["id"].as_str().unwrap_or_default().to_owned(),
+                input: summary(&name, &input(item)),
                 name,
             })
             .into_iter()
@@ -192,7 +228,10 @@ pub(crate) fn steps(message: &Value, thread: &str) -> Vec<Step> {
             .map(|name| Step::ToolDone {
                 id: item["id"].as_str().unwrap_or_default().to_owned(),
                 name,
-                failed: matches!(item["status"].as_str(), Some("failed" | "declined")),
+                outcome: match item["status"].as_str() {
+                    Some("failed" | "declined") => Err(error(item)),
+                    _ => Ok(()),
+                },
             })
             .into_iter()
             .collect(),
@@ -256,6 +295,7 @@ impl Driver for Codex {
             }))
             .await?;
         let mut used = [0u64; 3];
+        let mut calls = Calls::default();
         loop {
             let message = self
                 .engine
@@ -285,20 +325,11 @@ impl Driver for Codex {
             for step in steps(&message, &self.thread) {
                 match step {
                     Step::Say(text) => println!("{text}"),
-                    Step::Tool { id, name } => {
-                        println!("› {name}");
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.tool(&json!(id), &name, "in_progress");
-                        }
+                    Step::Tool { id, name, input } => {
+                        calls.start(&id, &name, &input, trace.as_deref_mut());
                     }
-                    Step::ToolDone { id, name, failed } => {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.tool(
-                                &json!(id),
-                                &name,
-                                if failed { "failed" } else { "completed" },
-                            );
-                        }
+                    Step::ToolDone { id, name, outcome } => {
+                        calls.end(&id, &name, outcome, trace.as_deref_mut());
                     }
                     Step::Usage(call) => {
                         for (sum, n) in used.iter_mut().zip(call) {
@@ -384,26 +415,61 @@ mod tests {
             [
                 &Step::Tool {
                     id: "call_3".into(),
-                    name: "echo".into()
+                    name: "echo".into(),
+                    input: "hi".into(),
                 },
                 &Step::ToolDone {
                     id: "call_3".into(),
                     name: "echo".into(),
-                    failed: false
+                    outcome: Ok(())
                 },
                 &Step::Tool {
                     id: "call_5".into(),
-                    name: "commandExecution".into()
+                    name: "commandExecution".into(),
+                    input: "/bin/bash -lc 'echo shell-ok'".into(),
                 },
                 &Step::ToolDone {
                     id: "call_5".into(),
                     name: "commandExecution".into(),
-                    failed: false
+                    outcome: Ok(())
                 },
             ]
         );
         let ends = steps.iter().filter(|s| matches!(s, Step::End(_))).count();
         assert_eq!(ends, 2);
+    }
+
+    /// A failed item ends with its error, or a command's output or exit code.
+    #[test]
+    fn a_failed_tool_item_carries_its_error_first_line() {
+        let done = |item: Value| {
+            steps(
+                &json!({"method": "item/completed", "params": {"threadId": THREAD, "item": item}}),
+                THREAD,
+            )
+        };
+        let outcome = |item: Value| match done(item).pop() {
+            Some(Step::ToolDone { outcome, .. }) => outcome,
+            other => panic!("expected a tool end, got {other:?}"),
+        };
+        assert_eq!(
+            outcome(
+                json!({"type": "mcpToolCall", "id": "c", "tool": "echo", "status": "failed", "error": {"message": "no such server\nretry"}})
+            ),
+            Err("no such server".into())
+        );
+        assert_eq!(
+            outcome(
+                json!({"type": "commandExecution", "id": "c", "status": "failed", "aggregatedOutput": "ls: nope\n", "exitCode": 2})
+            ),
+            Err("ls: nope".into())
+        );
+        assert_eq!(
+            outcome(
+                json!({"type": "commandExecution", "id": "c", "status": "failed", "aggregatedOutput": "", "exitCode": 2})
+            ),
+            Err("exit 2".into())
+        );
     }
 
     /// Recorded from codex-cli 0.163.0 under an empty CODEX_HOME: the server
