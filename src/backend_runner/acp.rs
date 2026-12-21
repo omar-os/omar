@@ -49,6 +49,7 @@ impl Driver for Acp {
         prompt: &str,
         _sessions: &Sessions<'_>,
         trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         let result = self
             .engine

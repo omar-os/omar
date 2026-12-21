@@ -1,3 +1,5 @@
+mod agent_events;
+mod agent_stream;
 mod app;
 mod backend;
 mod backend_probe;

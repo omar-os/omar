@@ -17,6 +17,7 @@ use std::sync::Arc;
 mod acp;
 mod agy;
 mod claude;
+mod claude_events;
 mod codex;
 mod codex_exec;
 mod opencode;
@@ -34,6 +35,79 @@ pub struct Config {
     pub socket: PathBuf,
     #[serde(default)]
     pub initial_session: Option<String>,
+    /// The agent's event log (`agent_events`). When absent the runner keeps
+    /// it under its tmux session's name.
+    #[serde(default)]
+    pub events: Option<PathBuf>,
+}
+
+/// The agent's event log, shared by the runner and the turn in progress.
+pub(crate) type Events = Arc<std::sync::Mutex<crate::agent_events::Log>>;
+
+/// What the operator asks of a turn in progress, through the inbox socket.
+#[derive(Debug)]
+pub(crate) enum Control {
+    /// A message to inject into the running turn (`steer`).
+    Steer { id: String, text: String },
+    /// Stop the turn.
+    Interrupt,
+    /// Answer an approval the backend asked for.
+    Approve { id: String, allow: bool },
+}
+
+/// What a turn has besides its prompt: where its events go, and the
+/// operator's controls while it runs.
+pub(crate) struct TurnIo {
+    pub(crate) events: Events,
+    pub(crate) control: tokio::sync::mpsc::UnboundedReceiver<Control>,
+}
+
+impl TurnIo {
+    pub(crate) fn emit(&self, event: crate::agent_events::Event) {
+        if let Ok(mut log) = self.events.lock() {
+            log.push(event);
+        }
+    }
+    /// A turn's io for a test: a log in its own directory, and the sender of
+    /// its controls.
+    #[cfg(test)]
+    pub(crate) fn test() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedSender<Control>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::agent_events::Log::open(&dir.path().join("events.jsonl")).unwrap();
+        let (sender, control) = tokio::sync::mpsc::unbounded_channel();
+        (
+            TurnIo {
+                events: Arc::new(std::sync::Mutex::new(log)),
+                control,
+            },
+            sender,
+            dir,
+        )
+    }
+    /// What a test turn recorded.
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> Vec<crate::agent_events::Event> {
+        let log = self.events.lock().unwrap();
+        let path = log.path().to_owned();
+        drop(log);
+        self.events.lock().unwrap().flush();
+        crate::agent_events::read_all(&path)
+            .into_iter()
+            .map(|r| r.event)
+            .collect()
+    }
+    /// The next control, or never: for a `select!` beside the backend's
+    /// next event.
+    pub(crate) async fn control(&mut self) -> Control {
+        match self.control.recv().await {
+            Some(control) => control,
+            None => std::future::pending().await,
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
@@ -282,10 +356,61 @@ impl Engine {
     }
 }
 
-async fn accept_messages(listener: tokio::net::UnixListener, queue: Arc<Queue>) -> Result<()> {
+/// What the inbox socket reaches: the queue, and the turn in progress.
+struct Inlet {
+    queue: Arc<Queue>,
+    control: tokio::sync::mpsc::UnboundedSender<Control>,
+    busy: std::sync::atomic::AtomicBool,
+    /// Whether the driver injects a message into a running turn; when it
+    /// does not, an operator's message waits for the next turn.
+    steers: bool,
+}
+
+impl Inlet {
+    /// Handle one request on the inbox socket:
+    /// - `{"text"}`: an OMAR event, queued;
+    /// - `{"text", "operator": true}`: the operator's message, injected into
+    ///   the running turn when the backend can take it, else queued;
+    /// - `{"interrupt": true}`: stop the running turn;
+    /// - `{"approval": id, "decision": "allow"|"deny"}`: answer an approval.
+    async fn handle(&self, request: &Value) -> Result<Value> {
+        let busy = self.busy.load(std::sync::atomic::Ordering::SeqCst);
+        if request["interrupt"] == true {
+            anyhow::ensure!(busy, "the agent is idle");
+            self.control.send(Control::Interrupt)?;
+            return Ok(json!({"interrupted": true}));
+        }
+        if let Some(id) = request["approval"].as_str() {
+            let allow = match request["decision"].as_str() {
+                Some("allow") => true,
+                Some("deny") => false,
+                _ => bail!("decision must be allow or deny"),
+            };
+            self.control.send(Control::Approve {
+                id: id.to_owned(),
+                allow,
+            })?;
+            return Ok(json!({"answered": id}));
+        }
+        let text = request["text"].as_str().context("text is required")?;
+        let operator = request["operator"] == true;
+        if operator && busy && self.steers {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.control.send(Control::Steer {
+                id: id.clone(),
+                text: text.to_owned(),
+            })?;
+            return Ok(json!({"accepted": id, "steered": true}));
+        }
+        let id = self.queue.push(text.to_owned(), operator).await?;
+        Ok(json!({"accepted": id, "queued": busy}))
+    }
+}
+
+async fn accept_messages(listener: tokio::net::UnixListener, inlet: Arc<Inlet>) -> Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let queue = queue.clone();
+        let inlet = inlet.clone();
         tokio::spawn(async move {
             let mut stream = BufReader::new(stream);
             let reply: Result<Value> = async {
@@ -300,9 +425,7 @@ async fn accept_messages(listener: tokio::net::UnixListener, queue: Arc<Queue>) 
                     "invalid or oversized message"
                 );
                 let request: Value = serde_json::from_str(&line)?;
-                let text = request["text"].as_str().context("text is required")?;
-                let id = queue.push(text.to_owned(), false).await?;
-                Ok(json!({"accepted":id}))
+                inlet.handle(&request).await
             }
             .await;
             let response = match reply {
@@ -360,12 +483,20 @@ pub(crate) trait Driver {
     fn instructions_at_launch(&self) -> bool {
         false
     }
-    /// Run one turn to its end. An error leaves the message pending.
+    /// Whether a message sent while a turn runs reaches that turn (`steer`)
+    /// rather than waiting for the next one.
+    fn steers(&self) -> bool {
+        false
+    }
+    /// Run one turn to its end, mapping everything the backend reports into
+    /// `io`'s events and answering `io`'s controls. An interrupted turn ends
+    /// `Ok`. An error leaves the message pending.
     async fn turn(
         &mut self,
         prompt: &str,
         sessions: &Sessions<'_>,
         trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut TurnIo,
     ) -> Result<()>;
     /// Resolves when a long-lived backend process exits while idle. A driver
     /// that starts a process per turn never resolves.
@@ -460,6 +591,32 @@ fn fresh_start() -> Result<()> {
     bail!("a protocol runner cannot start a fresh conversation for a `per` lifetime")
 }
 
+/// Where this agent's events go: the config's path, else the log named for
+/// the tmux session the runner runs in (the name Mission Control knows it by).
+fn events_path(config: &Config, context: &crate::manager::McpLaunchContext) -> PathBuf {
+    if let Some(path) = &config.events {
+        return path.clone();
+    }
+    let session = std::env::var("TMUX_PANE").ok().and_then(|pane| {
+        let output = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", &pane, "#S"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let name = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (output.status.success() && !name.is_empty()).then_some(name)
+    });
+    let session = session.unwrap_or_else(|| match &context.agent_name {
+        Some(name) => format!(
+            "{}{}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+            crate::tmux::flatten_agent_name(name)
+        ),
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+    });
+    crate::agent_events::log_path(&context.omar_dir, &session)
+}
+
 /// Open the inbox and run its messages through `driver`, one turn at a time,
 /// until the backend exits or a turn fails.
 async fn serve(
@@ -469,14 +626,29 @@ async fn serve(
     queue: &Arc<Queue>,
     sessions: &Sessions<'_>,
 ) -> Result<()> {
+    use crate::agent_events::Event;
     let instructions = std::fs::read_to_string(&config.prompt_file)?;
+    let events: Events = Arc::new(std::sync::Mutex::new(crate::agent_events::Log::open(
+        &events_path(config, context),
+    )?));
+    let (control, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut io = TurnIo {
+        events: events.clone(),
+        control: receiver,
+    };
+    let inlet = Arc::new(Inlet {
+        queue: queue.clone(),
+        control,
+        busy: std::sync::atomic::AtomicBool::new(false),
+        steers: driver.steers(),
+    });
     if config.socket.exists() {
         std::fs::remove_file(&config.socket)?;
     }
     let listener = tokio::net::UnixListener::bind(&config.socket)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&config.socket, std::fs::Permissions::from_mode(0o600))?;
-    let accepting = tokio::spawn(accept_messages(listener, queue.clone()));
+    let accepting = tokio::spawn(accept_messages(listener, inlet.clone()));
     let operator_queue = queue.clone();
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
@@ -491,6 +663,7 @@ async fn serve(
         "OMAR {} protocol session ready. Type an operator message, or send one through OMAR.",
         config.backend
     );
+    io.emit(Event::status("idle", None));
     let result = async {
         loop {
             let notified = queue.changed.notified();
@@ -514,9 +687,24 @@ async fn serve(
             let mut trace = if context.topology.is_some() && !message.operator {
                 crate::trace::ProviderTurn::begin(directory.as_deref(), &message.text, &config.backend)
             } else { None };
-            let outcome = driver.turn(&prompt, sessions, trace.as_mut()).await;
+            // Controls meant for a turn that already ended mean nothing now.
+            while io.control.try_recv().is_ok() {}
+            io.emit(Event::User {
+                id: message.id.clone(),
+                text: message.text.clone(),
+                origin: if message.operator { "operator" } else { "omar" }.into(),
+            });
+            io.emit(Event::status("busy", None));
+            inlet.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+            let outcome = driver.turn(&prompt, sessions, trace.as_mut(), &mut io).await;
+            inlet.busy.store(false, std::sync::atomic::Ordering::SeqCst);
             if let Some(turn) = trace.as_mut() { turn.finish(outcome.is_ok()); }
+            if let Err(error) = &outcome {
+                io.emit(Event::error(format!("{error:#}")));
+                io.emit(Event::status("error", Some(format!("{error:#}"))));
+            }
             outcome?;
+            io.emit(Event::status("idle", None));
             println!("\n[OMAR turn complete: {}]", message.id);
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
@@ -562,6 +750,7 @@ mod protocol_tests {
                 prompt_file: dir.path().join("prompt"),
                 socket: dir.path().join("socket"),
                 initial_session: None,
+                events: None,
             };
             let mut trace = crate::trace::ProviderTurn::begin(
                 Some(dir.path()),
@@ -576,7 +765,7 @@ mod protocol_tests {
                 file: dir.path().join("session"),
             };
             let result = codex_exec::CodexExec::new(&config, &context)
-                .turn("quote", &sessions, Some(&mut trace))
+                .turn("quote", &sessions, Some(&mut trace), &mut TurnIo::test().0)
                 .await;
             trace.finish(result.is_ok());
             let recorded = crate::trace::details(dir.path(), exit).unwrap();

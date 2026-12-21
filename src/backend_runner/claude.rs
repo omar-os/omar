@@ -16,10 +16,16 @@ use crate::manager::{shell_single_quote, McpLaunchContext};
 /// The flags that put Claude Code in its machine protocol, appended to the
 /// launch line `Claude::launch_command` built.
 pub(crate) const PROTOCOL_FLAGS: &str =
-    "-p --input-format stream-json --output-format stream-json --verbose";
+    "-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages";
+
+/// Asks Claude Code to route its permission prompts to the runner, which
+/// shows them in Mission Control. Only for agents an operator chats with: a
+/// workflow agent nobody watches keeps print mode's default, a refusal.
+pub(crate) const HOST_APPROVALS: &str = "--permission-prompt-tool stdio";
 
 pub(crate) struct Claude {
     engine: Engine,
+    mapper: super::claude_events::Mapper,
     /// The conversation this process was opened on.
     session: String,
     /// Whether the conversation must stay the one OMAR chose: an attempt's.
@@ -55,9 +61,13 @@ impl Claude {
             }
         }
         sessions.record(&session).await?;
-        let command = launch_line(&config.command, &session, resume);
+        let mut command = launch_line(&config.command, &session, resume);
+        if context.topology.is_none() {
+            command = format!("{command} {HOST_APPROVALS}");
+        }
         Ok(Self {
             engine: Engine::start(&command, config, context)?,
+            mapper: Default::default(),
             session,
             pinned: sessions.attempt().is_some(),
         })
@@ -196,8 +206,27 @@ pub(crate) fn failure(error: Option<&str>, said: &str) -> String {
     }
 }
 
+impl Claude {
+    /// Answer the approval `id` asked over the control protocol.
+    async fn answer(&mut self, id: &str, allow: bool, input: Value) -> Result<()> {
+        let response = if allow {
+            json!({"behavior":"allow","updatedInput":input})
+        } else {
+            json!({"behavior":"deny","message":"The operator denied this in Mission Control."})
+        };
+        self.engine
+            .write(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))
+            .await
+    }
+}
+
 impl Driver for Claude {
     fn instructions_at_launch(&self) -> bool {
+        true
+    }
+    /// A user message written while a turn runs joins that turn: Claude Code
+    /// reads it at its next step (verified on 2.1.353).
+    fn steers(&self) -> bool {
         true
     }
     async fn turn(
@@ -205,18 +234,62 @@ impl Driver for Claude {
         prompt: &str,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut super::TurnIo,
     ) -> Result<()> {
+        use crate::agent_events::Event;
         self.engine
             .write(json!({"type":"user","message":{"role":"user","content":prompt}}))
             .await?;
         let mut error = None;
         let mut calls = Calls::default();
+        let mut interrupted = false;
+        // Approvals asked and not yet answered: request id → the tool input.
+        let mut asked: std::collections::HashMap<String, Value> = Default::default();
         loop {
-            let event = self
-                .engine
-                .next()
-                .await
-                .context("Claude Code exited mid-turn")?;
+            let event = tokio::select! {
+                event = self.engine.next() => event.context("Claude Code exited mid-turn")?,
+                control = io.control() => {
+                    match control {
+                        super::Control::Steer { id, text } => {
+                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
+                            self.engine
+                                .write(json!({"type":"user","message":{"role":"user","content":text}}))
+                                .await?;
+                        }
+                        super::Control::Interrupt => {
+                            interrupted = true;
+                            for (id, _) in asked.drain() {
+                                self.answer(&id, false, Value::Null).await?;
+                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
+                            }
+                            self.engine
+                                .write(json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))
+                                .await?;
+                        }
+                        super::Control::Approve { id, allow } => {
+                            if let Some(input) = asked.remove(&id) {
+                                self.answer(&id, allow, input).await?;
+                                io.emit(Event::ApprovalResolution {
+                                    id,
+                                    decision: if allow { "allow" } else { "deny" }.into(),
+                                    by: "operator".into(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            for mapped in self.mapper.map(&event) {
+                if let Event::ApprovalRequest {
+                    id, input, tool, ..
+                } = &mapped
+                {
+                    println!("? {tool} asks for approval; answer it in Mission Control");
+                    asked.insert(id.clone(), input.clone());
+                }
+                io.emit(mapped);
+            }
             for step in steps(&event) {
                 match step {
                     Step::Session { id, model } => {
@@ -245,6 +318,11 @@ impl Driver for Claude {
                     Step::End(outcome) => {
                         if let Some(turn) = trace.as_deref_mut() {
                             turn.usage(&event);
+                        }
+                        if interrupted {
+                            println!("[interrupted]");
+                            io.emit(Event::status("idle", Some("interrupted".into())));
+                            return Ok(());
                         }
                         return outcome
                             .map_err(|said| anyhow::anyhow!(failure(error.as_deref(), &said)));
@@ -380,6 +458,7 @@ mod tests {
             prompt_file: dir.path().join("prompt"),
             socket: dir.path().join("socket"),
             initial_session: None,
+            events: None,
         };
         let queue = super::super::Queue {
             path: dir.path().join("inbox"),
@@ -394,10 +473,19 @@ mod tests {
         };
         let mut claude = Claude {
             engine: Engine::start(&config.command, &config, &context).unwrap(),
+            mapper: Default::default(),
             session: "chosen".into(),
             pinned: true,
         };
-        let error = claude.turn("hi", &sessions, None).await.unwrap_err();
+        let error = claude
+            .turn(
+                "hi",
+                &sessions,
+                None,
+                &mut crate::backend_runner::TurnIo::test().0,
+            )
+            .await
+            .unwrap_err();
         // Reaped here, not left to tokio's orphan queue.
         let _ = claude.engine.child.kill().await;
         assert!(

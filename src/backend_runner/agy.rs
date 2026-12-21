@@ -33,6 +33,7 @@ impl Driver for Agy {
         prompt: &str,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         let engine = &mut self.0;
         engine

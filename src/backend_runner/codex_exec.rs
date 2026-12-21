@@ -25,6 +25,7 @@ impl Driver for CodexExec<'_> {
         prompt: &str,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         let resume = sessions
             .current()

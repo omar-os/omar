@@ -2338,6 +2338,58 @@ fn handle_client(
         );
     }
 
+    // An agent's event log and its controls: `/v1/agent/<op>` for the
+    // chat's assistant, `/v1/agents/<name>/<op>` for an agent the terminal
+    // route reaches the same way.
+    if let Some((agent, op)) = agent_route(route) {
+        let session = agent_session(&context, agent);
+        match (method.as_str(), op) {
+            ("GET", "events") => {
+                let log = crate::agent_events::log_path(&context.omar_dir, &session);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &crate::agent_stream::history(&log, query),
+                    origin,
+                );
+            }
+            ("GET", "events/stream") => {
+                let log = crate::agent_events::log_path(&context.omar_dir, &session);
+                let after = query_value(query, "after").and_then(|after| after.parse().ok());
+                drop(admission);
+                return crate::agent_stream::stream(
+                    stream,
+                    &log,
+                    after,
+                    &crate::diagram::cors_origin_header(origin),
+                );
+            }
+            ("POST", "message" | "interrupt" | "approval") => {
+                if !same_origin {
+                    return write_json(
+                        &mut stream,
+                        403,
+                        &json!({"error": "origin refused"}),
+                        origin,
+                    );
+                }
+                let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                let reply = crate::agent_stream::request(op, &body).and_then(|request| {
+                    let socket = agent_socket(&context, &session)
+                        .context("this agent does not run under OMAR's protocol runner")?;
+                    crate::agent_stream::control(&socket, &request)
+                });
+                let (status, body) = match reply {
+                    Ok(reply) if reply.get("error").is_some() => (409, reply),
+                    Ok(reply) => (200, reply),
+                    Err(error) => (409, json!({"error": format!("{error:#}")})),
+                };
+                return write_json(&mut stream, status, &body, origin);
+            }
+            _ => {}
+        }
+    }
+
     let (status, body) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => (
             200,
@@ -2727,6 +2779,46 @@ fn handle_client(
 /// Steering an agent means typing into it, which is why this is a socket and
 /// not a stream: keystrokes and screen output share one connection, and closing
 /// it is the detach.
+/// `/v1/agent/<op>` (the assistant: `None`) or `/v1/agents/<name>/<op>`,
+/// for the event-log and control operations.
+fn agent_route(route: &str) -> Option<(Option<&str>, &str)> {
+    const OPS: [&str; 5] = [
+        "events",
+        "events/stream",
+        "message",
+        "interrupt",
+        "approval",
+    ];
+    if let Some(op) = route.strip_prefix("/v1/agent/") {
+        return OPS.contains(&op).then_some((None, op));
+    }
+    let rest = route.strip_prefix(TERMINAL_PREFIX)?;
+    let (name, op) = rest.split_once('/')?;
+    (!name.is_empty() && OPS.contains(&op)).then_some((Some(name), op))
+}
+
+/// The tmux session of the chat's assistant (`None`) or of one of its agents.
+fn agent_session(context: &Context_, agent: Option<&str>) -> String {
+    match agent {
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+            crate::tmux::flatten_agent_name(agent)
+        ),
+    }
+}
+
+/// The inbox socket of the protocol runner in `session`, from the delivery
+/// stamp its launch left.
+fn agent_socket(context: &Context_, session: &str) -> Option<std::path::PathBuf> {
+    let client = TmuxClient::new(&crate::ea::ea_prefix(
+        context.ea_id,
+        &context.session_prefix,
+    ));
+    crate::backend::managed::from_stamp(&client.session_delivery(session)?)
+}
+
 fn attach_terminal(
     mut stream: TcpStream,
     session: &str,

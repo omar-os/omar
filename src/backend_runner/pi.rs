@@ -259,6 +259,7 @@ impl Driver for Pi {
         prompt: &str,
         _sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         if let Some(refused) = &self.refused {
             bail!("{refused}");
@@ -476,6 +477,7 @@ mod tests {
             prompt_file: dir.join("prompt"),
             socket: dir.join("socket"),
             initial_session: None,
+            events: None,
         };
         (config, context)
     }
@@ -527,7 +529,15 @@ mod tests {
             std::fs::read_to_string(dir.path().join("session")).unwrap(),
             "other"
         );
-        let error = pi.turn("secret", &sessions, None).await.unwrap_err();
+        let error = pi
+            .turn(
+                "secret",
+                &sessions,
+                None,
+                &mut crate::backend_runner::TurnIo::test().0,
+            )
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -570,8 +580,23 @@ mod tests {
             "other"
         );
         // A retried error that then succeeds is a clean turn.
-        pi.turn("one", &sessions, None).await.unwrap();
-        let error = pi.turn("two", &sessions, None).await.unwrap_err();
+        pi.turn(
+            "one",
+            &sessions,
+            None,
+            &mut crate::backend_runner::TurnIo::test().0,
+        )
+        .await
+        .unwrap();
+        let error = pi
+            .turn(
+                "two",
+                &sessions,
+                None,
+                &mut crate::backend_runner::TurnIo::test().0,
+            )
+            .await
+            .unwrap_err();
         let _ = pi.engine.child.kill().await;
         assert!(error.to_string().contains("omar connect pi"), "{error:#}");
     }

@@ -332,6 +332,7 @@ impl Driver for Opencode {
         prompt: &str,
         _sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         let mut events = Events::connect(self.port).await?;
         let (status, said) = http(

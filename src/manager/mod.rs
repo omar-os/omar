@@ -432,6 +432,7 @@ pub(crate) fn managed_agent_command(
         socket: socket.clone(),
         initial_session: initial_session
             .or_else(|| crate::backend::saved_conversation(context, backend)),
+        events: None,
     };
     let config_path = mcp_ea_dir(context)
         .context("missing OMAR agent context directory")?

@@ -283,6 +283,7 @@ impl Driver for Codex {
         prompt: &str,
         _sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
+        _io: &mut super::TurnIo,
     ) -> Result<()> {
         self.engine.next_id += 1;
         let request = self.engine.next_id;
@@ -542,6 +543,7 @@ cat >/dev/null
             prompt_file: dir.path().join("prompt"),
             socket: dir.path().join("socket"),
             initial_session: None,
+            events: None,
         };
         let queue = super::super::Queue {
             path: dir.path().join("inbox"),
