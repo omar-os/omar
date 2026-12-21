@@ -85,6 +85,8 @@ export async function startFakeServe({
   eventFlood = 0,
   /** Hold each relayed diagram snapshot this long, as a flooded serve does. */
   diagramDelayMs = 0,
+  /** Messages the active chat starts with, as `{role, text}`. */
+  chatMessages = /** @type {Array<{role: string, text: string}>} */ ([]),
 } = {}) {
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
@@ -861,6 +863,7 @@ export async function startFakeServe({
   }
   let activeChat = newChat();
   const chats = new Map([[activeChat.id, activeChat]]);
+  for (const { role, text } of chatMessages) publishChat(role, text, null);
   function chatSummary(value = activeChat) {
     return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
   }
