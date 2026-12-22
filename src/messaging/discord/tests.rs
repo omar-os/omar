@@ -267,6 +267,14 @@ async fn gateway_heartbeats_during_work_and_resumes_without_duplicate_execution(
             json!({"op":0,"s":2,"t":"INTERACTION_CREATE","d":run_slash_event()}),
         )
         .await;
+        // The run starts on its own task; wait for it so the heartbeat is read during work.
+        timeout(Duration::from_secs(3), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let heartbeat = read_event(&mut server).await;
         assert_eq!(heartbeat["op"], 1);
         send_event(&mut server, json!({"op":11})).await;
@@ -981,9 +989,18 @@ async fn server_socket_queues_two_users_runs_while_keeping_gateway_responsive() 
             )
             .await;
         }
+        // Nothing orders the first run's start before the first heartbeat; wait for it.
+        timeout(Duration::from_secs(3), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         // The Discord heartbeat continues while the first run is waiting.
         assert_eq!(read_event(&mut socket).await["op"], 1);
         send_event(&mut socket, json!({"op":11})).await;
+        // The second user's run is queued, not started concurrently.
         assert_eq!(gateway.runtime.starts.load(Ordering::SeqCst), 1);
         gate.notify_one();
         timeout(Duration::from_secs(3), async {
