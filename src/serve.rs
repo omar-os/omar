@@ -5010,6 +5010,16 @@ fn stream_chat(
     // The assistant's events: from now on (`Some(None)`), or after a seq.
     follow: Option<Option<u64>>,
 ) -> Result<()> {
+    // Where the live tail starts, before anything is sent: a record written
+    // while the opening is on its way is then sent, not lost.
+    let mut assistant = follow.map(|after| {
+        let log = crate::agent_events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let tail = crate::agent_stream::Tail::at_end(&log);
+        (log, tail, after)
+    });
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Vary: Origin\r\n\r\n",
@@ -5055,14 +5065,6 @@ fn stream_chat(
         "event: chat_state\ndata: {}\n",
         serde_json::to_string(&conversation)?
     )?;
-    let mut assistant = follow.map(|after| {
-        let log = crate::agent_events::log_path(
-            &context.omar_dir,
-            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
-        );
-        let tail = crate::agent_stream::Tail::at_end(&log);
-        (log, tail, after)
-    });
     if let Some((log, _, Some(after))) = &assistant {
         for record in crate::agent_events::after(log, *after) {
             crate::agent_stream::send(&mut stream, &record)?;
