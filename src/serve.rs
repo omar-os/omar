@@ -1264,17 +1264,15 @@ impl Serve {
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
     }
 
-    /// Serve Mission Control on the Unix socket `path` (see
-    /// `crate::http_socket`), until this stops or the guard returned drops.
+    /// Serve Mission Control on the Unix socket `path` (`crate::http_socket`)
+    /// until this stops or the returned guard drops.
     ///
-    /// The proxy in front terminates HTTPS, so requests are taken as
-    /// `serve_https` takes its own: relayed to a loopback listener of their
-    /// own, as HTTPS. Same-origin then means `https://<Host>`: with the
-    /// proxy passing the browser's Host on, a page is held to the origin the
-    /// proxy served it from, for CSRF and WebSocket checks alike, and the
-    /// login cookie's `Secure` holds. From then on every request needs a
-    /// sign-in or the local token: being able to reach the socket (the
-    /// proxy's group) is not being this user.
+    /// Taken like `serve_https`: relayed to a loopback listener of its own, as
+    /// HTTPS, since the proxy in front terminates it. Same-origin is then
+    /// `https://<Host>` (the proxy passes Host on), so the CSRF and WebSocket
+    /// Origin checks hold a page to the proxy's origin and the cookie's
+    /// `Secure` holds. Sign-in always: reaching the socket (the proxy's
+    /// group) is not being this user.
     pub fn serve_unix(
         &self,
         path: &Path,
@@ -12085,9 +12083,10 @@ while True:
 
     #[test]
     fn on_a_unix_socket_sign_in_is_always_required_and_the_page_is_its_https_origin() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let server = test_server();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("mc.sock");
         let socket = server.serve_unix(&path, None).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o660);

@@ -416,7 +416,21 @@ fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
     );
 
     ok(run(omar(home.path()).arg("passwd"), "pw\n"));
-    let socket = home.path().join("mc.sock");
+    // Everything signs in, so there is no read-only view to serve.
+    let mut view = omar(home.path());
+    managed(&mut view);
+    fails(
+        run(
+            view.args(["up", "--no-ea", "--view-address", "127.0.0.1:0"]),
+            "",
+        ),
+        "drop --view-address",
+    );
+    // In a directory no other user can write, as the socket needs.
+    let run_dir = home.path().join("run");
+    std::fs::create_dir(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run_dir.join("mc.sock");
     let session = Session {
         record: {
             let mut up = omar(home.path());
@@ -457,4 +471,12 @@ fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
     let down = session.omar(&["down", "--timeout", "30"], "");
     assert!(down.status.success(), "down: {}", text(&down));
     assert!(!socket.exists(), "the socket goes with the daemon");
+    // A restart serves it again, unasked.
+    ok(session.omar(&["up", "--no-ea"], ""));
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "the socket is back"
+    );
+    let down = session.omar(&["down", "--timeout", "30"], "");
+    assert!(down.status.success(), "down: {}", text(&down));
 }

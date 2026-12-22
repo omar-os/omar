@@ -1,10 +1,7 @@
-//! An administrator's policy for the daemons on a shared machine, read from
-//! `/etc/omar/managed.toml` (`OMAR_MANAGED_CONFIG` names another file). No
-//! file: no policy, everything as on a personal machine.
-//!
-//! It is the policy of the daemons the administrator starts, not a boundary
-//! against the Unix user they run as, who may run any omar they like;
-//! separate Unix users are what keep users apart.
+//! An administrator's policy for the daemons on a machine:
+//! `/etc/omar/managed.toml`, or the file `OMAR_MANAGED_CONFIG` names. No file,
+//! no policy. Not a boundary against this Unix user, who can run any omar;
+//! separate Unix users keep users apart.
 
 use std::path::{Path, PathBuf};
 

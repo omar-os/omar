@@ -93,7 +93,8 @@ pub struct UpOptions {
     /// Also serve Mission Control on this Unix socket, mode 0660, for a
     /// proxy on this machine that terminates HTTPS and passes the browser's
     /// Host on. Needs root's password set first (omar passwd): every browser
-    /// signs in. Kept across restarts; giving it again replaces it
+    /// signs in. Its directory must be writable only by this user (or be
+    /// sticky). Kept across restarts; giving it again replaces it
     #[arg(long)]
     pub http_socket: Option<PathBuf>,
     /// Put --http-socket in this group, the proxy's, so it can connect
@@ -2648,6 +2649,7 @@ mod tests {
             "OMAR_JEV_ON_ERROR",
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
+            "OMAR_MANAGED_CONFIG",
             "PATH",
         ] {
             assert!(

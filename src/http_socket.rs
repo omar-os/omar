@@ -20,14 +20,28 @@ pub struct HttpSocket {
 }
 
 impl HttpSocket {
-    /// Listen at `path`. A socket left there by a daemon that is gone is
-    /// replaced; one that still answers, or anything not a socket, is not.
+    /// Listen at `path`. A socket of ours left there by a daemon that is gone
+    /// is replaced; one that still answers, or anything else, is not.
     pub fn bind(path: &Path, group: Option<&str>) -> Result<(UnixListener, Self)> {
         let gid = group.map(group_id).transpose()?;
-        if let Ok(metadata) = fs::symlink_metadata(path) {
+        let name = path
+            .file_name()
+            .with_context(|| format!("{} names no file", path.display()))?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let existing = fs::symlink_metadata(path).ok();
+        check_parent(parent, existing.as_ref())?;
+        if let Some(metadata) = existing {
             anyhow::ensure!(
                 metadata.file_type().is_socket(),
                 "{} exists and is not a socket",
+                path.display()
+            );
+            anyhow::ensure!(
+                metadata.uid() == euid(),
+                "{} is another user's socket",
                 path.display()
             );
             match UnixStream::connect(path) {
@@ -40,38 +54,41 @@ impl HttpSocket {
                 }
             }
         }
-        // Bound in a private directory, given its mode and group there, then
-        // linked into place: no one can connect before both are set, and a
-        // socket that appeared at `path` meanwhile is never replaced.
-        let name = path
-            .file_name()
-            .with_context(|| format!("{} names no file", path.display()))?;
-        let staging = path.with_file_name(format!(
-            ".{}.{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&staging);
-        let bound = fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&staging)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| {
-                let staged = staging.join("s");
-                let listener = UnixListener::bind(&staged)?;
-                fs::set_permissions(&staged, fs::Permissions::from_mode(0o660))?;
-                if let Some(gid) = gid {
-                    std::os::unix::fs::chown(&staged, None, Some(gid)).with_context(|| {
-                        format!(
-                            "cannot give the socket to group {}: is this user in it?",
-                            group.unwrap_or_default()
-                        )
-                    })?;
+        // Bound in a fresh private directory, given its mode and group there,
+        // then linked into place: no one can connect before both are set, and
+        // a socket that appeared at `path` meanwhile is never replaced.
+        let staging = loop {
+            let staging = parent.join(format!(
+                ".{}.{}",
+                name.to_string_lossy(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&staging) {
+                Ok(()) => break staging,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("cannot serve on {}", path.display()))
                 }
-                fs::hard_link(&staged, path)?;
-                Ok(listener)
-            });
-        let _ = fs::remove_dir_all(&staging);
+            }
+        };
+        let staged = staging.join("s");
+        let bound = (|| {
+            let listener = UnixListener::bind(&staged)?;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o660))?;
+            if let Some(gid) = gid {
+                std::os::unix::fs::chown(&staged, None, Some(gid)).with_context(|| {
+                    format!(
+                        "cannot give the socket to group {}: is this user in it?",
+                        group.unwrap_or_default()
+                    )
+                })?;
+            }
+            fs::hard_link(&staged, path)?;
+            Ok::<_, anyhow::Error>(listener)
+        })();
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&staging);
         let listener = bound.with_context(|| format!("cannot serve on {}", path.display()))?;
         let metadata = fs::symlink_metadata(path)?;
         Ok((
@@ -82,6 +99,34 @@ impl HttpSocket {
             },
         ))
     }
+}
+
+/// Only this user (or root) may rename or unlink in `parent`, so what is
+/// checked at the socket's path stays what is removed there. A shared
+/// directory will do if sticky and any socket already there is ours.
+fn check_parent(parent: &Path, existing: Option<&fs::Metadata>) -> Result<()> {
+    let dir =
+        fs::File::open(parent).with_context(|| format!("cannot open {}", parent.display()))?;
+    let metadata = dir.metadata()?;
+    anyhow::ensure!(metadata.is_dir(), "{} is not a directory", parent.display());
+    anyhow::ensure!(
+        metadata.uid() == euid() || metadata.uid() == 0,
+        "{} belongs to another user: put the socket in a directory of this user's or root's",
+        parent.display()
+    );
+    let mode = metadata.mode();
+    let sticky = mode & 0o1000 != 0 && existing.is_none_or(|socket| socket.uid() == euid());
+    anyhow::ensure!(
+        mode & 0o022 == 0 || sticky,
+        "{} is writable by other users: put the socket in a directory only this user can write",
+        parent.display()
+    );
+    Ok(())
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 impl Drop for HttpSocket {
@@ -138,31 +183,67 @@ mod tests {
             "omar-hs-{}",
             &uuid::Uuid::new_v4().to_string()[..8]
         ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
     }
 
-    fn own_group() -> (String, u32) {
-        // SAFETY: getegid cannot fail; getgrgid's result is read at once.
-        let gid = unsafe { libc::getegid() };
-        let group = unsafe { libc::getgrgid(gid) };
-        assert!(!group.is_null(), "this test's group has a name");
-        let name = unsafe { std::ffi::CStr::from_ptr((*group).gr_name) };
-        (name.to_string_lossy().into_owned(), gid)
+    /// A group this user is in other than its own, which a new socket would
+    /// not get unasked.
+    fn other_group() -> Option<(String, u32)> {
+        // SAFETY: getgroups fills at most `len` gids; getgrgid's result is
+        // read at once.
+        let own = unsafe { libc::getegid() };
+        let mut gids = vec![0 as libc::gid_t; 256];
+        let count = unsafe { libc::getgroups(gids.len() as libc::c_int, gids.as_mut_ptr()) };
+        gids.truncate(count.max(0) as usize);
+        gids.into_iter().filter(|&gid| gid != own).find_map(|gid| {
+            let group = unsafe { libc::getgrgid(gid) };
+            (!group.is_null()).then(|| {
+                let name = unsafe { std::ffi::CStr::from_ptr((*group).gr_name) };
+                (name.to_string_lossy().into_owned(), gid)
+            })
+        })
     }
 
     #[test]
-    fn the_socket_is_0660_in_its_group_and_goes_on_drop() {
+    fn the_socket_is_0660_and_goes_on_drop() {
         let path = scratch().join("mc.sock");
-        let (name, gid) = own_group();
-        let (_listener, socket) = HttpSocket::bind(&path, Some(&name)).unwrap();
+        let (_listener, socket) = HttpSocket::bind(&path, None).unwrap();
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert!(metadata.file_type().is_socket());
         assert_eq!(metadata.mode() & 0o777, 0o660);
-        assert_eq!(metadata.gid(), gid);
         // Nothing staged is left beside it.
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         UnixStream::connect(&path).unwrap();
+        drop(socket);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_socket_is_given_to_the_group_named() {
+        let Some((name, gid)) = other_group() else {
+            eprintln!("skipped: this user is in no group but its own");
+            return;
+        };
+        let path = scratch().join("mc.sock");
+        let (_listener, _socket) = HttpSocket::bind(&path, Some(&name)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(metadata.gid(), gid);
+        assert_eq!(metadata.mode() & 0o777, 0o660);
+    }
+
+    #[test]
+    fn a_directory_others_can_write_is_refused_unless_sticky() {
+        let dir = scratch();
+        let path = dir.join("mc.sock");
+        for mode in [0o777, 0o775] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let error = HttpSocket::bind(&path, None).err().unwrap().to_string();
+            assert!(error.contains("writable by other users"), "{error}");
+            assert!(!path.exists());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let (_listener, socket) = HttpSocket::bind(&path, None).unwrap();
         drop(socket);
         assert!(!path.exists());
     }
