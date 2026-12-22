@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { OmarLogo } from "./chat-history";
 import { Studio } from "./studio";
-import { fetchGate, signIn, signOut, type Gate as GateState } from "./lib/login-client";
+import { fetchGate, fetchNotice, signIn, signOut, type Gate as GateState } from "./lib/login-client";
 
 /** How often an open page checks it is still signed in. */
 const RECHECK_MS = 5000;
@@ -13,9 +13,25 @@ const RECHECK_MS = 5000;
  * just the studio. Once one is set, every browser (this machine's too)
  * signs in first; signing in also unlocks the vault after a restart. The page
  * keeps checking, so a new password (`omar passwd`, which signs every browser
- * out) or a restart brings the login screen back.
+ * out) or a restart brings the login screen back. A notice from the
+ * server's administrator stays above it all.
  */
 export function Gate({ origin }: { origin: string }) {
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    fetchNotice(origin).then(setNotice, () => {});
+  }, [origin]);
+  const page = <GatedPage origin={origin} />;
+  if (!notice) return page;
+  return (
+    <div className="noticed">
+      <p className="admin-notice" role="note" aria-label="Notice from this server's administrator">{notice}</p>
+      <div className="noticed-page">{page}</div>
+    </div>
+  );
+}
+
+function GatedPage({ origin }: { origin: string }) {
   const [gate, setGate] = useState<GateState | null>(null);
   const [error, setError] = useState("");
   const refresh = useCallback(() => {

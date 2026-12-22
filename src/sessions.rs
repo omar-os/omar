@@ -40,7 +40,9 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         // Where omar upgrade gets builds, which Mission Control's upgrade
         // (src/upgrade.rs) starts from inside a session too.
         && key != "OMAR_RELEASES_URL"
-        && key != "OMAR_SOURCE_URL")
+        && key != "OMAR_SOURCE_URL"
+        // The administrator's policy (`crate::managed`) holds in sessions too.
+        && key != "OMAR_MANAGED_CONFIG")
         || key == "TMUX"
         || key == "TMUX_PANE"
         || key == "OMARC_BIN"
@@ -88,6 +90,16 @@ pub struct UpOptions {
     /// every browser signs in. Plain HTTP is for loopback only, in place of --port
     #[arg(long, verbatim_doc_comment, value_parser = Endpoint::parse)]
     pub url: Option<Endpoint>,
+    /// Also serve Mission Control on this Unix socket, mode 0660, for a
+    /// proxy on this machine that terminates HTTPS and passes the browser's
+    /// Host on. Needs root's password set first (omar passwd): every browser
+    /// signs in. Its directory must be writable only by this user (or be
+    /// sticky). Kept across restarts; giving it again replaces it
+    #[arg(long)]
+    pub http_socket: Option<PathBuf>,
+    /// Put --http-socket in this group, the proxy's, so it can connect
+    #[arg(long, requires = "http_socket")]
+    pub http_socket_group: Option<String>,
     /// Stay in the foreground: the session's log goes to this terminal and
     /// Ctrl-C stops it. New sessions only
     #[arg(long, conflicts_with_all = ["web", "tui"])]
@@ -259,10 +271,59 @@ impl Default for UpOptions {
             web: false,
             tui: false,
             url: None,
+            http_socket: None,
+            http_socket_group: None,
             fg: false,
             ui: false,
         }
     }
+}
+
+impl UpOptions {
+    fn http_socket(&self) -> Result<Option<HttpSocket>> {
+        self.http_socket
+            .as_ref()
+            .map(|path| {
+                Ok(HttpSocket {
+                    path: std::path::absolute(path)?,
+                    group: self.http_socket_group.clone(),
+                })
+            })
+            .transpose()
+    }
+}
+
+/// `omar up --http-socket`, as kept across restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HttpSocket {
+    path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+}
+
+/// Mission Control on a Unix socket needs root's password, as beyond
+/// loopback: it is there for a proxy that puts it online.
+fn check_http_socket(socket: &HttpSocket) -> Result<()> {
+    anyhow::ensure!(
+        crate::vault::Vault::at(&home_root()).exists(),
+        "refusing to serve {} with no password: no browser could sign in. \
+         Set root's password first: omar passwd",
+        socket.path.display()
+    );
+    Ok(())
+}
+
+/// The administrator's policy (`crate::managed`), if a daemon may start
+/// under it with these options.
+fn managed_start(view_address: Option<SocketAddr>) -> Result<crate::managed::Managed> {
+    let managed = crate::managed::Managed::load()?;
+    managed.check_start(&home_root())?;
+    anyhow::ensure!(
+        !(managed.require_password && view_address.is_some()),
+        "this server requires a sign-in for everything, so it serves no read-only view: \
+         drop --view-address"
+    );
+    Ok(managed)
 }
 #[derive(Args, Debug)]
 pub struct StartOptions {
@@ -343,6 +404,9 @@ pub struct Session {
     /// Mission Control over HTTPS (`omar up --url https://...`), behind sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_url: Option<String>,
+    /// Mission Control on a Unix socket (`omar up --http-socket`), behind sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_socket: Option<PathBuf>,
     pub socket: PathBuf,
     pub directory: PathBuf,
     pub executable: PathBuf,
@@ -363,6 +427,9 @@ struct Launch {
     /// Before `--url`: read once, then saved as `url`.
     #[serde(default, skip_serializing)]
     https: Option<LegacyHttps>,
+    /// `omar up --http-socket`, kept across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_socket: Option<HttpSocket>,
     no_ea: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
@@ -964,6 +1031,11 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         Some(Endpoint::Https { listen, .. }) => check_public(*listen)?,
         None => {}
     }
+    let http_socket = options.http_socket()?;
+    if let Some(socket) = &http_socket {
+        check_http_socket(socket)?;
+    }
+    managed_start(options.view_address)?;
     let _lock = RegistryLock::acquire()?;
     let existing = discover()?;
     let name = match cli.session.clone().or(options.name) {
@@ -991,6 +1063,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
                     options.port.map(loopback),
                     options.view_address,
                     options.url.as_ref(),
+                    http_socket,
                     options.startup_timeout,
                 )
                 .map(|started| (started, Some(stopped.clone())));
@@ -1063,6 +1136,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         url: String::new(),
         view_url: None,
         https_url: None,
+        http_socket: None,
         socket,
         directory: directory.clone(),
         executable,
@@ -1082,6 +1156,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             view_address: options.view_address,
             url: options.url.as_ref().and_then(Endpoint::https_url),
             https: None,
+            http_socket,
             no_ea: options.no_ea,
             json: foreground && cli.json,
         },
@@ -1209,7 +1284,8 @@ fn repin_executable(source: &Path, dest: &Path) -> Result<String> {
 /// is a new incarnation. `address` None keeps the port the session had, so
 /// clients that know its URL find it again; `view_address` None likewise keeps
 /// its view port, if it had one. `url` None keeps its `--url`; a new one
-/// replaces it.
+/// replaces it; `http_socket` likewise.
+#[allow(clippy::too_many_arguments)]
 fn relaunch(
     stopped: &Session,
     executable: Option<&Path>,
@@ -1217,6 +1293,7 @@ fn relaunch(
     address: Option<SocketAddr>,
     view_address: Option<SocketAddr>,
     url: Option<&Endpoint>,
+    http_socket: Option<HttpSocket>,
     startup_timeout: u64,
 ) -> Result<Session> {
     let lock = RegistryLock::acquire()?;
@@ -1303,6 +1380,9 @@ fn relaunch(
         let asked = launch.view_address?;
         Some(bound_view.map_or(asked, |bound| SocketAddr::new(asked.ip(), bound.port())))
     });
+    if http_socket.is_some() {
+        launch.http_socket = http_socket;
+    }
     launch.json = false;
     write_json(&directory.join("launch.json"), &launch)?;
     let config = Config::load(directory.join("config.toml").to_str())?;
@@ -1598,6 +1678,10 @@ async fn daemon(directory: &Path) -> Result<()> {
     crate::vault::harden_process();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let https_url = launch.https_url()?;
+    let managed = managed_start(launch.view_address)?;
+    if let Some(socket) = &launch.http_socket {
+        check_http_socket(socket)?;
+    }
     let mut session = launch.session;
     session.pid = std::process::id();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1633,6 +1717,7 @@ async fn daemon(directory: &Path) -> Result<()> {
         directory,
         initial_ea,
     )?);
+    server.manage(managed);
     // Asked now, so the composer's backend menu opens on an answer.
     crate::serve::refresh_backend_status_in_background();
     // Every public port binds before the OMAR agent starts: a busy one fails here
@@ -1658,6 +1743,14 @@ async fn daemon(directory: &Path) -> Result<()> {
             }
             server.serve_https(listen, source)?;
             Some(url)
+        }
+        None => None,
+    };
+    // Held to the end: dropping it removes the socket.
+    let _http_socket = match &launch.http_socket {
+        Some(socket) => {
+            session.http_socket = Some(socket.path.clone());
+            Some(server.serve_unix(&socket.path, socket.group.as_deref())?)
         }
         None => None,
     };
@@ -1916,6 +2009,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         if let Some(https_url) = &session.https_url {
             println!("HTTPS:  {https_url} (sign in as root)");
         }
+        if let Some(socket) = &session.http_socket {
+            println!("Socket: {} (sign in as root)", socket.display());
+        }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
             session.name, session.name, session.name
@@ -1957,6 +2053,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
     }
     if let Some(https_url) = &session.https_url {
         println!("HTTPS:  {https_url} (sign in as root)");
+    }
+    if let Some(socket) = &session.http_socket {
+        println!("Socket: {} (sign in as root)", socket.display());
     }
     if paused.is_empty() {
         println!("No paused workflows.");
@@ -2050,6 +2149,7 @@ fn open_workspace(cli: &Cli, print_url: bool) -> Result<()> {
                 session,
                 Some(&source),
                 compiler.as_deref(),
+                None,
                 None,
                 None,
                 None,
@@ -2147,7 +2247,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         }
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
-        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && options.url.is_none() && !options.fg && !options.ui && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
+        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && options.url.is_none() && options.http_socket.is_none() && !options.fg && !options.ui && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
         Some(Commands::Up(options)) if options.fg => launch(cli, options.clone(), true).map(|_| ()),
         Some(Commands::Up(options)) => launch(cli, options.clone(), false).and_then(|(s, previous)| {
             print_started(&s, previous.as_ref(), cli.json)?;
@@ -2549,6 +2649,7 @@ mod tests {
             "OMAR_JEV_ON_ERROR",
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
+            "OMAR_MANAGED_CONFIG",
             "PATH",
         ] {
             assert!(
