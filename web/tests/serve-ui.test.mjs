@@ -93,7 +93,17 @@ describe("omar up --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () 
     throw new Error("the daemon never answered /health");
   });
 
-  after(() => daemon?.kill());
+  // On SIGTERM the daemon publishes `stopping` then `stopped` under
+  // `$HOME/.omar`; removing the home before it exits races those writes
+  // (ENOTEMPTY).
+  after(async () => {
+    if (!daemon || daemon.exitCode !== null || daemon.signalCode !== null) return;
+    const exited = new Promise((done) => daemon.once("exit", done));
+    daemon.kill();
+    const forced = setTimeout(() => daemon.kill("SIGKILL"), 30_000);
+    await exited;
+    clearTimeout(forced);
+  });
 
   test("the shell is served, compressed, from the API's own port", async () => {
     const response = await fetch(ORIGIN, { headers: { "accept-encoding": "gzip" } });

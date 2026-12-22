@@ -345,6 +345,12 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, type = "Array<ChatFile>")]
     pub files: Vec<ChatFile>,
+    /// The assistant's last event (`backend::events`) when this message was
+    /// added, so Mission Control can show the assistant's own actions
+    /// between the messages they came between. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub agent_seq: Option<u64>,
 }
 
 /// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
@@ -608,6 +614,7 @@ impl Context_ {
             design,
             selection,
             files: Vec::new(),
+            agent_seq: None,
         })
     }
 
@@ -647,11 +654,16 @@ impl Context_ {
             design: None,
             selection: Vec::new(),
             files: Vec::new(),
+            agent_seq: None,
         })
     }
 
-    fn publish_message(&self, draft: ChatMessage) -> Result<ChatMessage> {
+    fn publish_message(&self, mut draft: ChatMessage) -> Result<ChatMessage> {
         let _admission = self.admit()?;
+        draft.agent_seq = crate::backend::events::last(&crate::backend::events::log_path(
+            &self.omar_dir,
+            &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
+        ));
         let mut chat = self.chat.lock().expect("serve chat poisoned");
         let message = self
             .history
@@ -2207,11 +2219,23 @@ fn handle_client(
 
     // A viewer watches without counting as an operator window, and without
     // waking the assistant the way an operator's arrival does.
-    if access == Access::View && method == "GET" && path == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission);
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    // `?tail=N` replays only the newest N messages; older ones are paged in
+    // from `/v1/chat/messages` as the operator scrolls up.
+    let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    // `agent=1`, or `agent_after=<seq>` to resume: the stream carries the
+    // assistant's own events too, so a tab holds one connection, not two.
+    let follow = match query_value(query, "agent_after").and_then(|after| after.parse().ok()) {
+        Some(after) => Some(Some(after)),
+        None => query_value(query, "agent")
+            .filter(|v| v == "1")
+            .map(|_| None),
+    };
+    if access == Access::View && method == "GET" && route == "/v1/chat/events" {
+        return stream_chat(stream, &context, None, admission, tail, follow);
     }
     // Streams for as long as the operator keeps Mission Control open.
-    if method == "GET" && path == "/v1/chat/events" {
+    if method == "GET" && route == "/v1/chat/events" {
         {
             workspaces
                 .presence
@@ -2241,7 +2265,7 @@ fn handle_client(
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission);
+        return stream_chat(stream, &context, origin, admission, tail, follow);
     }
 
     if method == "GET" {
@@ -2334,6 +2358,58 @@ fn handle_client(
         );
     }
 
+    // An agent's event log and its controls: `/v1/agent/<op>` for the
+    // chat's assistant, `/v1/agents/<name>/<op>` for an agent the terminal
+    // route reaches the same way.
+    if let Some((agent, op)) = agent_route(route) {
+        let session = agent_session(&context, agent);
+        match (method.as_str(), op) {
+            ("GET", "events") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &crate::agent_stream::history(&log, query),
+                    origin,
+                );
+            }
+            ("GET", "events/stream") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                let after = query_value(query, "after").and_then(|after| after.parse().ok());
+                drop(admission);
+                return crate::agent_stream::stream(
+                    stream,
+                    &log,
+                    after,
+                    &crate::diagram::cors_origin_header(origin),
+                );
+            }
+            ("POST", "message" | "interrupt" | "approval") => {
+                if !same_origin {
+                    return write_json(
+                        &mut stream,
+                        403,
+                        &json!({"error": "origin refused"}),
+                        origin,
+                    );
+                }
+                let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                let reply = crate::agent_stream::request(op, &body).and_then(|request| {
+                    let socket = agent_socket(&context, &session)
+                        .context("this agent does not run under OMAR's protocol runner")?;
+                    crate::backend::managed::request(&socket, &request)
+                });
+                let (status, body) = match reply {
+                    Ok(reply) if reply.get("error").is_some() => (409, reply),
+                    Ok(reply) => (200, reply),
+                    Err(error) => (409, json!({"error": format!("{error:#}")})),
+                };
+                return write_json(&mut stream, status, &body, origin);
+            }
+            _ => {}
+        }
+    }
+
     let (status, body) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => (
             200,
@@ -2363,6 +2439,21 @@ fn handle_client(
         ("GET", "/v1/chat") => {
             let history = context.history.lock().expect("history poisoned");
             (200, json!(history.conversation(&context.conversation_id)))
+        }
+        ("GET", route) if route.split('?').next() == Some("/v1/chat/messages") => chat_page(
+            &context,
+            route.split_once('?').map_or("", |(_, query)| query),
+        ),
+        ("GET", "/v1/chat/files") => {
+            let history = context.history.lock().expect("history poisoned");
+            let files: Vec<_> = history
+                .conversation(&context.conversation_id)
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Assistant)
+                .flat_map(|message| &message.files)
+                .collect();
+            (200, json!({ "files": files }))
         }
         ("POST", "/v1/chat/approve") => {
             let presence = workspaces.presence.lock().expect("presence poisoned");
@@ -2708,6 +2799,43 @@ fn handle_client(
 /// Steering an agent means typing into it, which is why this is a socket and
 /// not a stream: keystrokes and screen output share one connection, and closing
 /// it is the detach.
+/// `/v1/agent/<op>` (the assistant: `None`) or `/v1/agents/<name>/<op>`,
+/// for the event-log and control operations.
+fn agent_route(route: &str) -> Option<(Option<&str>, &str)> {
+    const OPS: [&str; 5] = [
+        "events",
+        "events/stream",
+        "message",
+        "interrupt",
+        "approval",
+    ];
+    if let Some(op) = route.strip_prefix("/v1/agent/") {
+        return OPS.contains(&op).then_some((None, op));
+    }
+    let rest = route.strip_prefix(TERMINAL_PREFIX)?;
+    let (name, op) = rest.split_once('/')?;
+    (!name.is_empty() && OPS.contains(&op)).then_some((Some(name), op))
+}
+
+/// The tmux session of the chat's assistant (`None`) or of one of its agents.
+fn agent_session(context: &Context_, agent: Option<&str>) -> String {
+    match agent {
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+            crate::tmux::flatten_agent_name(agent)
+        ),
+    }
+}
+
+/// The inbox socket of the protocol runner in `session`, from the delivery
+/// stamp its launch left.
+fn agent_socket(context: &Context_, session: &str) -> Option<std::path::PathBuf> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    crate::backend::managed::from_stamp(&client.session_delivery(session)?)
+}
+
 fn attach_terminal(
     mut stream: TcpStream,
     session: &str,
@@ -4715,11 +4843,17 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         client.has_session(&session)?,
         "the OMAR agent is not running; start it with `omar` first"
     );
-    client.deliver_prompt(
-        &session,
-        &mission_control_envelope(text, selection, live_run(context).as_ref()),
-        &DeliveryOptions::default(),
-    )?;
+    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    // Under the protocol runner the operator's message is marked as theirs,
+    // and joins a running turn when the backend can take it mid-turn.
+    if let Some(socket) = client
+        .session_delivery(&session)
+        .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
+        .filter(|socket| socket.exists())
+    {
+        return crate::backend::managed::deliver(&socket, &envelope, true);
+    }
+    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
 }
 
@@ -4753,6 +4887,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         design: None,
         selection: Vec::new(),
         files,
+        agent_seq: None,
     }) {
         Ok(_) => {
             if !reply.progress {
@@ -4871,7 +5006,20 @@ fn stream_chat(
     context: &Arc<Context_>,
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
+    tail: Option<usize>,
+    // The assistant's events: from now on (`Some(None)`), or after a seq.
+    follow: Option<Option<u64>>,
 ) -> Result<()> {
+    // Where the live tail starts, before anything is sent: a record written
+    // while the opening is on its way is then sent, not lost.
+    let mut assistant = follow.map(|after| {
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let tail = crate::agent_stream::Tail::at_end(&log);
+        (log, tail, after)
+    });
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Vary: Origin\r\n\r\n",
@@ -4883,8 +5031,14 @@ fn stream_chat(
         chat.subscribers.push(sender);
         let history = context.history.lock().expect("history poisoned");
         let saved = history.conversation(&context.conversation_id);
-        (saved.summary(), saved.messages.clone())
+        let tail = tail.unwrap_or(usize::MAX);
+        let proposal = saved.proposal_before_tail(tail).cloned();
+        (
+            saved.summary(),
+            (proposal, saved.page(None, tail).0.to_vec()),
+        )
     };
+    let (proposal, backlog) = backlog;
     context.live_summary(&mut conversation);
     drop(admission);
     writeln!(
@@ -4894,6 +5048,15 @@ fn stream_chat(
     )?;
     // Replay so a reload does not lose the conversation.
     stream.write_all(b": connected\n\n")?;
+    // Restores the proposal on screen without its place in the transcript,
+    // which the client pages in like any other message.
+    if let Some(message) = proposal {
+        writeln!(
+            stream,
+            "event: latest_proposal\ndata: {}\n",
+            crate::redact::text(&serde_json::to_string(&message)?)
+        )?;
+    }
     for message in backlog {
         write_chat_event(&mut stream, &message)?;
     }
@@ -4902,6 +5065,11 @@ fn stream_chat(
         "event: chat_state\ndata: {}\n",
         serde_json::to_string(&conversation)?
     )?;
+    if let Some((log, _, Some(after))) = &assistant {
+        for record in crate::backend::events::after(log, *after) {
+            crate::agent_stream::send(&mut stream, &record)?;
+        }
+    }
     stream.flush()?;
     // A read-side EOF notices a browser close immediately; write-side
     // keepalives alone can miss the FIN until a subsequent write.
@@ -4917,6 +5085,20 @@ fn stream_chat(
                 ) => {}
             Err(_) => break,
             Ok(_) => {}
+        }
+        if let Some((_, tail, _)) = &mut assistant {
+            let records = tail.read();
+            if !records.is_empty() {
+                if records
+                    .iter()
+                    .try_for_each(|record| crate::agent_stream::send(&mut stream, record))
+                    .and_then(|_| stream.flush().map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+                heartbeat = Instant::now();
+            }
         }
         match receiver.recv_timeout(WINDOW_POLL) {
             Ok(message) => {
@@ -4944,6 +5126,37 @@ fn stream_chat(
         }
     }
     Ok(())
+}
+
+/// Messages a client pages in as the operator scrolls up the transcript.
+const CHAT_PAGE: usize = 50;
+const CHAT_PAGE_MAX: usize = 500;
+
+/// `GET /v1/chat/messages?before=<sequence>&limit=<n>`: the newest `limit`
+/// messages before `before`, oldest first, redacted as the stream is.
+fn chat_page(context: &Context_, query: &str) -> (u16, Value) {
+    let number = |key| {
+        query_value(query, key)
+            .map(|v| v.parse::<u64>())
+            .transpose()
+    };
+    let (Ok(before), Ok(limit)) = (number("before"), number("limit")) else {
+        return (400, json!({"error": "before and limit must be numbers"}));
+    };
+    let limit = limit.map_or(CHAT_PAGE, |limit| (limit as usize).clamp(1, CHAT_PAGE_MAX));
+    let history = context.history.lock().expect("history poisoned");
+    let (messages, more) = history
+        .conversation(&context.conversation_id)
+        .page(before, limit);
+    let body = json!({
+        "conversation_id": context.conversation_id,
+        "messages": messages,
+        "more": more,
+    });
+    match serde_json::from_str(&crate::redact::text(&body.to_string())) {
+        Ok(body) => (200, body),
+        Err(_) => (500, json!({"error": "could not redact the page"})),
+    }
 }
 
 fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()> {
@@ -7199,6 +7412,7 @@ mod tests {
                     design: None,
                     selection: vec![],
                     files: Vec::new(),
+                    agent_seq: None,
                 },
             )
             .unwrap();
@@ -7256,6 +7470,7 @@ mod tests {
             design: None,
             selection: vec![],
             files: Vec::new(),
+            agent_seq: None,
         };
         // Ordinary assistant text and unapproved designs are not registrations.
         server
@@ -7929,6 +8144,206 @@ mod tests {
         assert!(!is_running(server.address()));
     }
 
+    fn page_message(text: &str, design: Option<ProposedDesign>) -> ChatMessage {
+        ChatMessage {
+            sequence: 0,
+            role: ChatRole::Assistant,
+            text: text.into(),
+            progress: false,
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            question: false,
+            design,
+            selection: vec![],
+            files: Vec::new(),
+            agent_seq: None,
+        }
+    }
+
+    fn page_sequences(server: &Serve, query: &str) -> (Vec<u64>, bool) {
+        let response = request(
+            server.address(),
+            "GET",
+            &format!("/v1/chat/messages{query}"),
+            None,
+        );
+        assert!(response.contains(" 200 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["conversation_id"],
+            json!(server.context.conversation_id)
+        );
+        let sequences = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["sequence"].as_u64().unwrap())
+            .collect();
+        (sequences, body["more"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn chat_history_pages_back_by_sequence_while_new_messages_arrive() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let append = |text: &str| {
+            server
+                .context
+                .history
+                .lock()
+                .unwrap()
+                .append_to(&id, page_message(text, None))
+                .unwrap();
+        };
+        // Empty history: one empty page, nothing older.
+        assert_eq!(page_sequences(&server, ""), (vec![], false));
+        for n in 1..=120 {
+            append(&format!("message {n}"));
+        }
+        // The newest page, oldest first.
+        let (newest, more) = page_sequences(&server, "");
+        assert_eq!(newest, (71..=120).collect::<Vec<_>>());
+        assert!(more);
+        // Messages sent between page fetches do not shift the older pages.
+        for n in 121..=130 {
+            append(&format!("message {n}"));
+        }
+        let (older, more) = page_sequences(&server, "?before=71");
+        assert_eq!(older, (21..=70).collect::<Vec<_>>());
+        assert!(more);
+        // The start of history: a short last page, then nothing.
+        let (oldest, more) = page_sequences(&server, "?before=21&limit=50");
+        assert_eq!(oldest, (1..=20).collect::<Vec<_>>());
+        assert!(!more);
+        assert_eq!(page_sequences(&server, "?before=1"), (vec![], false));
+        // Limits are bounded either way; a bad cursor is refused.
+        assert_eq!(page_sequences(&server, "?before=11&limit=0").0, vec![10]);
+        assert_eq!(page_sequences(&server, "?limit=100000").0.len(), 130);
+        assert!(
+            request(server.address(), "GET", "/v1/chat/messages?before=x", None).contains(" 400 ")
+        );
+        // The full history stays available to existing clients.
+        let full = request(server.address(), "GET", "/v1/chat", None);
+        assert!(full.contains("message 1\"") && full.contains("message 130\""));
+    }
+
+    #[test]
+    fn the_chat_stream_carries_the_assistants_events_when_asked() {
+        let server = test_server();
+        let context = &server.context;
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let mut events = crate::backend::events::Log::open(&log).unwrap();
+        events.push(crate::backend::events::Event::status("busy", None));
+        events.flush();
+        let open = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            browser
+        };
+        let read_until = |browser: &mut TcpStream, needle: &str| {
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains(needle) {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        // Resuming: what came after the seq the tab saw, then what follows.
+        let mut resumed = open("?agent_after=0");
+        let replay = read_until(&mut resumed, "\"state\":\"busy\"");
+        assert!(replay.contains("event: agent_event\nid: 1\n"), "{replay}");
+        // `agent=1`: only what happens from now on.
+        let mut live = open("?agent=1");
+        let start = read_until(&mut live, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+        events.push(crate::backend::events::Event::status("idle", None));
+        events.flush();
+        let next = read_until(&mut live, "\"state\":\"idle\"");
+        assert!(next.contains("event: agent_event\nid: 2\n"), "{next}");
+        // Without either, no assistant events, as before.
+        let mut plain = open("");
+        let start = read_until(&mut plain, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+    }
+
+    #[test]
+    fn chat_stream_tail_replays_the_newest_messages_and_the_latest_proposal() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let proposal = ProposedDesign {
+            files: BTreeMap::new(),
+            program: include_str!("../web/tests/fixtures/review-flow.omar").into(),
+            inputs: BTreeMap::new(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-snapshot.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        {
+            let mut history = server.context.history.lock().unwrap();
+            history
+                .append_to(&id, page_message("old proposal", Some(proposal)))
+                .unwrap();
+            for n in 2..=10 {
+                history
+                    .append_to(&id, page_message(&format!("message {n}"), None))
+                    .unwrap();
+            }
+        }
+        let replay = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains("event: chat_state") {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        let tail = replay("?tail=3");
+        let ids: Vec<&str> = tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .collect();
+        assert_eq!(ids, ["8", "9", "10"], "{tail}");
+        assert!(tail.contains("event: latest_proposal") && tail.contains("old proposal"));
+        // Once the proposal is in the tail, it is replayed in place only.
+        let within = replay("?tail=10");
+        assert!(!within.contains("event: latest_proposal"));
+        assert!(within.contains("event: design_proposed") && within.contains("id: 1\n"));
+        // Without `tail`, the whole history, as before.
+        let all = replay("");
+        assert_eq!(
+            all.matches("\nid: ").count() + usize::from(all.starts_with("id: ")),
+            10
+        );
+        assert!(!all.contains("event: latest_proposal"));
+    }
+
     #[test]
     fn chat_history_routes_reopen_only_the_selected_conversation() {
         let server = test_server();
@@ -8354,6 +8769,7 @@ mod tests {
                 design: None,
                 selection: vec![],
                 files: Vec::new(),
+                agent_seq: None,
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -8647,6 +9063,11 @@ mod tests {
         config.agent.default_workdir = dir.path().display().to_string();
         // A recording backend drains its side-channel queue. No TTY input,
         // real Claude installation, or model credentials are involved.
+        // The recorder stands in for Claude Code's terminal UI, the fallback.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
         let recorder = dir.path().join("claude");
         fs::write(
             &recorder,
@@ -10500,6 +10921,7 @@ while True:
                     design: Some(design),
                     selection: Vec::new(),
                     files: Vec::new(),
+                    agent_seq: None,
                 },
             )
             .unwrap()

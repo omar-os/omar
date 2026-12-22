@@ -46,7 +46,7 @@ npm --prefix src/backend/pi test
 The RPC test uses `npx` to obtain the pinned host unless `PI_BINARY` points to a
 Pi 0.85.1 executable. First use may require network access.
 
-The Rust half is `src/backend/pi.rs`, beside this directory. Launched panes use
+The Rust half is `mod.rs` (launch, delivery) and `driver.rs` (protocol), in this directory. Launched panes use
 `OMAR_PI_SOCKET`, a private per-launch Unix socket published after successful
 tool discovery. Delivery uses `sendMessage` with `triggerTurn` and `followUp`,
 so an idle Pi wakes and a busy Pi queues the event without touching the composer.

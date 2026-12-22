@@ -773,7 +773,7 @@ def a_reused_conversation_fails_closed(backend='claude', fault='FAKE_WRONG_SESSI
         # A TUI reports its conversation before it is handed anything. Under
         # the protocol runner OMAR names it (proven new: no transcript holds
         # it) and Claude first reports it in the turn's `system/init`, so this
-        # runs the terminal fallback; backend_runner::claude refuses a
+        # runs the terminal fallback; backend::claude::driver refuses a
         # mismatch there.
         environment = dict(environment or {}, OMAR_TUI_WORKFLOW_AGENTS='claude')
     if tui:

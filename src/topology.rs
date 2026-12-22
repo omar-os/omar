@@ -1204,6 +1204,14 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
+                // omarc refuses an action relaying to a port: the reaction that
+                // sets the action writes the port itself. So does the runtime,
+                // for bytecode that did not come from omarc.
+                if source_port.kind == PortKind::Action && target_port.kind != PortKind::Action {
+                    bail!(
+                        "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -1305,7 +1313,12 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     let port = state.ports.get(effect).with_context(|| {
                         format!("reaction '{id}' has unknown effect '{effect}'")
                     })?;
-                    if port.kind == PortKind::Input {
+                    // An input is written only by its instance's parent, the
+                    // way a Lingua Franca reaction writes a contained
+                    // reactor's input (`-> inner.in`).
+                    if port.kind == PortKind::Input
+                        && state.instances.get(&port.instance).map(|i| &i.parent) != Some(instance)
+                    {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
                     }
                 }
@@ -1782,7 +1795,7 @@ fn resolve_name<'a>(
     }
     let mut matches = names
         .iter()
-        .filter(|(full, _)| full.rsplit_once('.').is_some_and(|(_, last)| last == name));
+        .filter(|(full, _)| full.ends_with(&format!(".{name}")));
     match (matches.next(), matches.next()) {
         (Some(entry), None) => Some(entry),
         _ => None,
@@ -3126,8 +3139,17 @@ impl AgentReactionExecutor {
                 // Answered while the wait ran out: the writes are on their way.
                 Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    retries += 1;
                     let waited = started.elapsed().as_secs();
+                    // Still printing (tool calls, a spinner): working, not
+                    // stalled, so the wait is only extended.
+                    if let Some(ago) = self.active(&invocation.agent) {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s, last activity {ago}s ago; still working",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    retries += 1;
                     if retries == 1 {
                         eprintln!(
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
@@ -3181,6 +3203,17 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Seconds since the agent's pane last showed output, if that was within
+    /// the retry period. Every pane backend renders its work there, so this
+    /// asks nothing of the backend. tmux keeps the time in whole seconds, so
+    /// output a moment ago can read as a second ago: the bound is inclusive.
+    fn active(&self, agent: &str) -> Option<u64> {
+        let session = self.client.session_for(agent);
+        let at = self.client.get_pane_activity(&session).ok()?;
+        let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
+        (Duration::from_secs(ago) <= self.retry).then_some(ago)
     }
 
     /// Replace the worker of an agent without a lifetime: stop it, process
@@ -5050,7 +5083,7 @@ fn launch(
             let failures = if existing.sandboxes.is_empty() {
                 let old_client = existing.session_client()?;
                 for session in existing.sessions.values() {
-                    if old_client.has_session_for_cleanup(session)? {
+                    if old_client.has_session(session)? {
                         old_client.ensure_session_not_attached(session)?;
                     }
                 }
@@ -6054,15 +6087,21 @@ pub fn open_inputs(state: &VmState) -> Vec<String> {
     state
         .ports
         .iter()
-        .filter(|(name, port)| {
-            port.kind == PortKind::Input
-                && !state
-                    .connections
-                    .iter()
-                    .any(|connection| connection.target == **name)
-        })
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A connection or a parent's reaction writes `port` from inside the topology.
+fn driven(state: &VmState, port: &str) -> bool {
+    state
+        .connections
+        .iter()
+        .any(|connection| connection.target == port)
+        || state
+            .reactions
+            .values()
+            .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
@@ -6089,14 +6128,11 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
-        // An input fed by a connection gets its value from inside the topology,
-        // so the operator has nothing to supply. Supplying one anyway is still
-        // allowed: that is how a feedback loop is seeded.
-        let connected = state
-            .connections
-            .iter()
-            .any(|connection| connection.target == *name);
-        if port.kind == PortKind::Input && !connected && !inputs.contains_key(name) {
+        // An input fed by a connection or a parent's reaction gets its value
+        // from inside the topology, so the operator has nothing to supply.
+        // Supplying one anyway is still allowed: that is how a feedback loop
+        // is seeded.
+        if port.kind == PortKind::Input && !driven(state, name) && !inputs.contains_key(name) {
             bail!("missing input '{name}'");
         }
     }
@@ -8801,6 +8837,62 @@ mod tests {
         assert!(error.contains("undeclared parent 'b'"), "{error}");
     }
 
+    /// A parent writes a contained instance's input directly, as a Lingua
+    /// Franca reaction writes `inner.in`; nobody else may, and an action may
+    /// not relay to a port in its place.
+    #[test]
+    fn only_a_parent_writes_a_contained_input() {
+        let program = |extra: &str| -> Bytecode {
+            serde_json::from_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "team": "Nest",
+                  "instructions": [
+                    {{"op":"begin_plan","team":"Nest"}},
+                    {{"op":"declare_instance","name":"b","team":"B","parent":""}},
+                    {{"op":"declare_instance","name":"b.a","team":"A","parent":"b"}},
+                    {{"op":"declare_instance","name":"c","team":"C","parent":""}},
+                    {{"op":"spawn_agent","name":"b.lead","backend":"Codex","instance":"b"}},
+                    {{"op":"spawn_agent","name":"c.lead","backend":"Codex","instance":"c"}},
+                    {{"op":"define_port","kind":"input","name":"b.go","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"action","name":"b.relay","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"input","name":"b.a.inp","type":"int","instance":"b.a"}},
+                    {{"op":"define_port","kind":"input","name":"c.go","type":"int","instance":"c"}},
+                    {extra}
+                    {{"op":"commit_plan"}}
+                  ]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let state = verify(&program(
+            r#"{"op":"install_reaction","id":"b.reaction.0","agent":"b.lead","triggers":["b.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"b"},"#,
+        ))
+        .unwrap();
+        // The parent drives it, so the operator has nothing to supply.
+        assert!(!open_inputs(&state).contains(&"b.a.inp".to_string()));
+        let inputs = parse_inputs(&state, &["b.go=1".into(), "c.go=2".into()]).unwrap();
+        assert!(!inputs.contains_key("b.a.inp"));
+
+        let error = verify(&program(
+            r#"{"op":"install_reaction","id":"c.reaction.0","agent":"c.lead","triggers":["c.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"c"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot affect input 'b.a.inp'"), "{error}");
+
+        let error = verify(&program(
+            r#"{"op":"connect_ports","source":"b.relay","target":"b.a.inp"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
+    }
+
     /// One reaction under a contract of the caller's choosing, with or without
     /// a deadline the program set for itself.
     fn deadline_spec(contract: &str, within: Option<u64>) -> InvocationSpec {
@@ -9101,6 +9193,102 @@ mod tests {
         assert!(!is_web_backend("Stub"));
     }
 
+    /// An agent still printing (tool calls, a spinner) is working, however
+    /// long it leaves its invocation unanswered: it is neither told again nor
+    /// restarted. A silent one is told again, then restarted.
+    #[test]
+    fn a_busy_agent_is_not_retried_and_a_silent_one_is() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let run = |label: &str, command: &str, answer_after: Option<Duration>| {
+            let server = InvocationServer::start().unwrap();
+            let bytecode: Bytecode = serde_json::from_str(
+                r#"{
+                  "version": 1,
+                  "team": "Desk",
+                  "instructions": [
+                    {"op":"begin_plan","team":"Desk"},
+                    {"op":"spawn_agent","name":"panel","backend":"Stub"},
+                    {"op":"define_port","kind":"input","name":"topic","type":"string"},
+                    {"op":"define_port","kind":"output","name":"verdict","type":"string"},
+                    {"op":"install_reaction","id":"reaction.0","agent":"panel",
+                     "triggers":["topic"],"effects":["verdict"],
+                     "contract":"verdict","prompt":"Decide on $(topic)"},
+                    {"op":"commit_plan"}
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let state = verify(&bytecode).unwrap();
+            let client = TmuxClient::new(format!("omar-test-busy-{label}-{}-", std::process::id()));
+            let session = client.session_for("panel");
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool");
+            client.new_session(&session, command, None).unwrap();
+            client.set_session_backend(&session, "stub").unwrap();
+            client
+                .set_session_delivery(&session, &crate::backend::spool::stamp(&spool))
+                .unwrap();
+            let executor = AgentReactionExecutor {
+                client: client.clone(),
+                team: state.team.clone(),
+                registry: server.registry.clone(),
+                retry: Duration::from_secs(1),
+                // A restart fails, so any restart shows in the outcome.
+                launcher: None,
+                agents: state.agents.clone(),
+                web: BTreeSet::new(),
+                scoped: None,
+            };
+            let context = TopologyMcpContext {
+                team: state.team.clone(),
+                agent: "panel".into(),
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                attempt: None,
+            };
+            let answerer = answer_after.map(|after| {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let waiting = pending_invocations(&context).unwrap();
+                    let id = waiting["pending"][0]["task_id"].as_u64().unwrap();
+                    mcp_set_port(
+                        &context,
+                        json!({"task_id": id, "port": "verdict", "value": "ship"}),
+                    )
+                    .unwrap();
+                    mcp_complete(&context, json!({"task_id": id})).unwrap();
+                })
+            });
+            let outcome = run_event_loop(
+                &state,
+                BTreeMap::from([("topic".to_string(), json!("x"))]),
+                &executor,
+            );
+            if let Some(answerer) = answerer {
+                answerer.join().unwrap();
+            }
+            let _ = client.kill_session(&session);
+            (outcome, fs::read_to_string(&spool).unwrap_or_default())
+        };
+
+        // Unanswered for several retry periods, printing all along.
+        let (outcome, delivered) = run(
+            "working",
+            "while :; do date +%N; sleep 0.2; done",
+            Some(Duration::from_millis(3500)),
+        );
+        assert_eq!(outcome.unwrap()["verdict"], json!("ship"));
+        assert!(!delivered.contains("OMAR REMINDER"), "{delivered}");
+
+        // Silent: told again after one period, restarted after the next.
+        let (outcome, delivered) = run("silent", "sleep 60", None);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("could not restart it"), "{error}");
+        assert!(delivered.contains("OMAR REMINDER"), "{delivered}");
+    }
+
     #[test]
     fn a_web_agent_is_answered_through_the_registry() {
         // Nothing is spawned for a web agent, so the registration is the whole
@@ -9253,7 +9441,7 @@ mod tests {
                 {{"op":"begin_plan","team":"Desk"}},
                 {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
                 {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
-                {{"op":"define_port","kind":"action","name":"staged","type":"string"}},
+                {{"op":"define_port","kind":"output","name":"staged","type":"string"}},
                 {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
                 {{"op":"connect_ports","source":"staged","target":"memo","delay":{delay}}},
                 {{"op":"install_reaction","id":"reaction.0","agent":"clerk",

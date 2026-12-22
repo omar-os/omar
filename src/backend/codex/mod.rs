@@ -1,6 +1,10 @@
 //! Codex: a per-agent app-server the TUI attaches to, or a native exec
 //! runner when the TUI would refuse the flags.
 
+pub(crate) mod driver;
+pub(crate) mod events;
+pub(crate) mod exec;
+
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
@@ -198,11 +202,10 @@ impl Backend for Codex {
     fn model_flag(&self, model: &str) -> Option<String> {
         Some(format!("-m {}", crate::manager::shell_single_quote(model)))
     }
-    /// A workflow agent, which nobody types into, runs under OMAR's protocol
-    /// runner on an app-server of its own, with no TUI in front. Everyone
-    /// else gets the TUI.
+    /// Every agent runs under OMAR's protocol runner on an app-server of its
+    /// own, with no TUI in front. The TUI is the fallback (`protocol_agents`).
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        if launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Codex) {
+        if super::protocol_agents(Kind::Codex, launch.context) {
             if let Some(command) = app_server_command(launch.base_command, launch.context) {
                 let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
                 return managed_agent_command("codex", &command, &rendered, launch.context, None)
@@ -293,7 +296,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
 /// It runs whatever the workspace's `setup` installed, which is already code
 /// the program's author chose to run, and OMAR's workers are launched with
 /// `--dangerously-bypass-approvals-and-sandbox` anyway.
-const HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
+pub(crate) const HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
 
 /// `command` with Codex told to run its project's hooks, right after the
 /// executable: the flag belongs to the top-level `codex`, before a subcommand.
@@ -574,11 +577,15 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     // Codex aborts an MCP tool call after 60 s by default. omar_complete runs the
     // task's check and get_task can wait up to 600 s, so Codex's bound must not
     // cut in first: OMAR's own bound is the task's within(...) or the run timeout.
+    // Under `approval_policy="never"` (every OMAR launch) Codex fails an MCP
+    // call that would need approval ("MCP tool call requires approval",
+    // codex-cli 0.163) unless the server's tools are approved up front.
     Some(format!(
-        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={}",
+        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {}",
         shell_single_quote(&command_arg),
         shell_single_quote(&args_arg),
-        MCP_TOOL_TIMEOUT_SEC
+        MCP_TOOL_TIMEOUT_SEC,
+        shell_single_quote(r#"mcp_servers.omar.default_tools_approval_mode="approve""#),
     ))
 }
 
@@ -731,7 +738,7 @@ const NO_APPROVALS: &str =
     "-c 'approval_policy=\"never\"' -c 'sandbox_mode=\"danger-full-access\"'";
 
 /// A workflow agent's app-server line, for the protocol runner
-/// (`backend_runner::codex`): the worker's flags in the form the server takes
+/// (`backend::codex::driver`): the worker's flags in the form the server takes
 /// them, OMAR's MCP server, and for an attempt no memories. The runner adds
 /// the vault key's provider and opens the thread with the instructions.
 /// `None` for a word the server has no form of (a profile, `--search`, a
@@ -1217,6 +1224,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
         assert!(overrides.contains("mcp_servers.omar.tool_timeout_sec=86400"));
+        assert!(overrides.contains(r#"mcp_servers.omar.default_tools_approval_mode="approve""#));
     }
 
     /// Codex 0.178 rejects any `-c` key it does not know and the app-server
@@ -1291,6 +1299,8 @@ mod tests {
 
     #[test]
     fn deep_state_paths_keep_a_short_native_codex_socket() {
+        // The terminal-UI fallback's app-server socket.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = short_tempdir();
         let deep = dir.path().join("d".repeat(90));
         std::fs::create_dir_all(&deep).unwrap();
@@ -1861,8 +1871,13 @@ mod tests {
         let launch = |context: &McpLaunchContext, base: &str| {
             build_agent_command(&format!("{base} -m 'gpt-x'"), &prompt, &[], context)
         };
-        // An agent a person may chat with keeps the TUI.
-        assert!(!launch(&context, "codex").contains("backend-runner"));
+        // An agent a person may chat with runs under the runner too; only
+        // the fallback keeps the terminal UI.
+        assert!(launch(&context, "codex").contains("backend-runner"));
+        {
+            let _tui = crate::backend::TuiForTest::new();
+            assert!(!launch(&context, "codex").contains("backend-runner"));
+        }
         context.topology = Some(crate::manager::TopologyMcpContext {
             team: "Scoped".into(),
             agent: "t.coder".into(),
@@ -1884,7 +1899,7 @@ mod tests {
         assert_eq!(Codex.readiness(&line), super::super::Readiness::Channel);
         let config = line.rsplit_once("--config-file ").unwrap().1;
         let config = managed::unquote_single(config).unwrap();
-        let config: crate::backend_runner::Config =
+        let config: crate::backend::runner::Config =
             serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
         assert_eq!(config.backend, "codex");
         assert_eq!(config.socket, socket);
@@ -1912,7 +1927,7 @@ mod tests {
             stamp: Some(&stamp),
         };
         assert_eq!(Codex.conversation_id(&target), None);
-        std::fs::write(crate::backend_runner::session_file(&socket), "thread-1").unwrap();
+        std::fs::write(crate::backend::runner::session_file(&socket), "thread-1").unwrap();
         assert_eq!(Codex.conversation_id(&target).as_deref(), Some("thread-1"));
         // Shown new from what `thread/start` said of it, as a TUI's thread
         // is from `thread/read`.

@@ -153,7 +153,10 @@ def main():
         ea = "omar-agent-ea-0"
         deadline = time.time() + DEADLINE_S
 
-        wait_for(time.time() + 120, lambda: claude_ready(tmux_server, ea), "the OMAR agent prompt")
+        # The OMAR agent runs under OMAR's protocol runner: a line typed into
+        # its pane is an operator message, as one sent from Mission Control.
+        wait_for(time.time() + 120, lambda: "protocol session ready" in pane(tmux_server, ea),
+                 "the OMAR agent's protocol runner")
         schema = "{type:'object', properties:{count:{type:'integer'}}, required:['count']}"
         task = (f"Count the .rs files directly in {ROOT}/src/backend (not in subdirectories) "
                 "and return {count: <integer>}.")
@@ -166,15 +169,10 @@ def main():
         time.sleep(1)
         send(tmux_server, ea, "Enter")
 
-        done_at = []
-
         def finished():
-            journal = find_journal(slug_dir)
-            if re.search(r"done \d+:\d\d", pane(tmux_server, ea)):
-                done_at.append(time.time())
-                # The OMAR agent may say "done" while the workflow still runs; allow it a grace period.
-                return len(journal_results(journal)) >= 2 or time.time() - done_at[0] > 30
-            return False
+            # The Workflow runs in the background; its results land in the
+            # journal whatever the OMAR agent says meanwhile.
+            return len(journal_results(find_journal(slug_dir))) >= 2
 
         try:
             wait_for(deadline, finished, "the OMAR agent to finish")

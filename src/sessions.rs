@@ -34,6 +34,9 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         // Backends whose workflow agents keep the terminal UI
         // (`backend::protocol_workflow_agents`).
         && key != "OMAR_TUI_WORKFLOW_AGENTS"
+        // Backends whose OMAR agent and chat agents keep the terminal UI
+        // (`backend::protocol_agents`).
+        && key != "OMAR_TUI_AGENTS"
         // Where omar upgrade gets builds, which Mission Control's upgrade
         // (src/upgrade.rs) starts from inside a session too.
         && key != "OMAR_RELEASES_URL"

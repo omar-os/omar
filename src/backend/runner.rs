@@ -1,0 +1,1130 @@
+//! OMAR's protocol runner: an agent whose backend OMAR drives through that
+//! backend's own machine protocol, never through its terminal UI. A CLI
+//! update that repaints a screen cannot break it.
+//!
+//! The runner owns a durable inbox (a unix socket OMAR delivers to, plus the
+//! pane's stdin for an operator who attaches) and runs one backend turn at a
+//! time through a [`Driver`]: one per backend, each in its own module. What it
+//! prints is the pane's transcript.
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Notify};
+
+use super::driver::{self, Driver};
+
+#[derive(Serialize, Deserialize)]
+pub struct Config {
+    pub backend: String,
+    pub command: String,
+    pub context_file: PathBuf,
+    pub prompt_file: PathBuf,
+    pub socket: PathBuf,
+    #[serde(default)]
+    pub initial_session: Option<String>,
+    /// The agent's event log (`backend::events`). When absent the runner keeps
+    /// it under its tmux session's name.
+    #[serde(default)]
+    pub events: Option<PathBuf>,
+}
+
+/// The agent's event log, shared by the runner and the turn in progress.
+pub(crate) type Events = Arc<std::sync::Mutex<crate::backend::events::Log>>;
+
+/// What the operator asks of a turn in progress, through the inbox socket.
+/// The runner hands each to the [`Driver`] method of the same name between
+/// the backend's events, and sends the outcome to `reply`.
+#[derive(Debug)]
+pub(crate) enum Control {
+    /// A message to inject into the running turn ([`Driver::steer`]).
+    Steer {
+        id: String,
+        text: String,
+        reply: Reply,
+    },
+    /// Stop the turn ([`Driver::interrupt`]).
+    Interrupt { reply: Reply },
+    /// Answer an approval the backend asked for ([`Driver::answer_approval`]).
+    Approve {
+        id: String,
+        allow: bool,
+        reply: Reply,
+    },
+}
+
+/// Where a control's outcome goes: `Err` when the backend cannot do it
+/// ([`driver::Unsupported`]). Dropped unanswered when the turn ended
+/// first, or failed.
+pub(crate) type Reply = tokio::sync::oneshot::Sender<std::result::Result<(), &'static str>>;
+
+#[cfg(test)]
+impl Control {
+    /// A control whose outcome nobody reads.
+    pub(crate) fn steer(id: &str, text: &str) -> Self {
+        Control::Steer {
+            id: id.into(),
+            text: text.into(),
+            reply: tokio::sync::oneshot::channel().0,
+        }
+    }
+    pub(crate) fn interrupt() -> Self {
+        Control::Interrupt {
+            reply: tokio::sync::oneshot::channel().0,
+        }
+    }
+    pub(crate) fn approve(id: &str, allow: bool) -> Self {
+        Control::Approve {
+            id: id.into(),
+            allow,
+            reply: tokio::sync::oneshot::channel().0,
+        }
+    }
+}
+
+/// What a turn has besides its prompt: where its events go, and the
+/// operator's controls while it runs.
+pub(crate) struct TurnIo {
+    pub(crate) events: Events,
+    pub(crate) control: tokio::sync::mpsc::UnboundedReceiver<Control>,
+    /// The tmux session the runner runs in, when it does: an approval the
+    /// backend waits on marks it blocked, as a prompt on a terminal UI's
+    /// screen does, so Mission Control's alert names it.
+    pub(crate) session: Option<String>,
+    /// Approvals asked and not yet answered.
+    pub(crate) asked: std::collections::BTreeMap<String, String>,
+}
+
+impl TurnIo {
+    pub(crate) fn emit(&mut self, event: crate::backend::events::Event) {
+        use crate::backend::events::Event;
+        match &event {
+            Event::ApprovalRequest { id, tool, .. } => {
+                self.asked.insert(
+                    id.clone(),
+                    format!("{tool} asks for approval; answer it in Mission Control"),
+                );
+                self.mark_blocked();
+            }
+            Event::ApprovalResolution { id, .. } => {
+                self.asked.remove(id);
+                self.mark_blocked();
+            }
+            _ => {}
+        }
+        if let Ok(mut log) = self.events.lock() {
+            log.push(event);
+        }
+    }
+    fn mark_blocked(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let target = format!("={session}");
+        let mut command = crate::tmux::tmux_command();
+        match self.asked.values().next() {
+            Some(excerpt) => command.args([
+                "set-option",
+                "-t",
+                &target,
+                crate::tmux::BLOCKED_PROMPT_VAR,
+                excerpt,
+            ]),
+            None => command.args([
+                "set-option",
+                "-u",
+                "-t",
+                &target,
+                crate::tmux::BLOCKED_PROMPT_VAR,
+            ]),
+        };
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    /// Record every approval still waiting as cancelled: its turn ended or
+    /// was interrupted, so nobody can answer it now.
+    fn cancel_approvals(&mut self) {
+        for id in std::mem::take(&mut self.asked).into_keys() {
+            self.emit(crate::backend::events::Event::resolution(
+                id,
+                false,
+                "cancelled",
+            ));
+        }
+    }
+    /// The turn ended because the operator interrupted it.
+    pub(crate) fn interrupted(&mut self) {
+        println!("[interrupted]");
+        self.emit(crate::backend::events::Event::status(
+            "idle",
+            Some("interrupted".into()),
+        ));
+    }
+    pub(crate) fn emit_all(&mut self, events: Vec<crate::backend::events::Event>) {
+        for event in events {
+            self.emit(event);
+        }
+    }
+    /// A turn's io for a test: a log in its own directory, and the sender of
+    /// its controls.
+    #[cfg(test)]
+    pub(crate) fn test() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedSender<Control>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::backend::events::Log::open(&dir.path().join("events.jsonl")).unwrap();
+        let (sender, control) = tokio::sync::mpsc::unbounded_channel();
+        (
+            TurnIo {
+                events: Arc::new(std::sync::Mutex::new(log)),
+                control,
+                session: None,
+                asked: Default::default(),
+            },
+            sender,
+            dir,
+        )
+    }
+    /// What a test turn recorded.
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> Vec<crate::backend::events::Event> {
+        let log = self.events.lock().unwrap();
+        let path = log.path().to_owned();
+        drop(log);
+        self.events.lock().unwrap().flush();
+        crate::backend::events::read_all(&path)
+            .into_iter()
+            .map(|r| r.event)
+            .collect()
+    }
+    /// The next control, or never: for a `select!` beside the backend's
+    /// next event.
+    pub(crate) async fn control(&mut self) -> Control {
+        match self.control.recv().await {
+            Some(control) => control,
+            None => std::future::pending().await,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Message {
+    id: String,
+    text: String,
+    operator: bool,
+}
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Inbox {
+    session: Option<String>,
+    pending: VecDeque<Message>,
+}
+pub(super) struct Queue {
+    pub(super) path: PathBuf,
+    pub(super) state: Mutex<Inbox>,
+    pub(super) changed: Notify,
+}
+fn save(path: &Path, state: &Inbox) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("pending");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(state)?)?;
+    file.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+impl Queue {
+    pub(super) async fn push(&self, text: String, operator: bool) -> Result<String> {
+        let mut state = self.state.lock().await;
+        // A scheduled event can be retried while a long turn is still using it.
+        if !operator {
+            if let Some(existing) = state.pending.iter().find(|m| !m.operator && m.text == text) {
+                return Ok(existing.id.clone());
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        state.pending.push_back(Message {
+            id: id.clone(),
+            text,
+            operator,
+        });
+        if let Err(error) = save(&self.path, &state) {
+            state.pending.pop_back();
+            return Err(error);
+        }
+        self.changed.notify_one();
+        Ok(id)
+    }
+}
+
+/// A backend process that speaks newline-delimited JSON on stdin/stdout.
+pub(crate) struct Engine {
+    pub(super) child: tokio::process::Child,
+    pub(super) input: tokio::process::ChildStdin,
+    pub(super) output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    pub(super) next_id: u64,
+    pub(super) allow_permissions: bool,
+}
+
+/// Start `command` the way every runner launches its backend: through `env`,
+/// so a line may lead with assignments, with the agent's OMAR identity in its
+/// environment.
+pub(crate) fn spawn(
+    command: &str,
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+) -> Result<tokio::process::Child> {
+    Ok(tokio::process::Command::new("sh")
+        .args(["-c", &format!("exec env {command}")])
+        .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
+        .env("OMAR_EA_ID", context.ea_id.to_string())
+        .env(
+            "OMAR_AGENT_NAME",
+            context.agent_name.as_deref().unwrap_or("ea"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?)
+}
+
+/// How many times a runner starts a backend server that exits before it
+/// answers.
+const START_TRIES: u32 = 3;
+
+/// What one try of `start_server` got: the server, answering, or the reason
+/// it exited before it answered.
+pub(crate) enum Started<T> {
+    Up(T),
+    Exited(anyhow::Error),
+}
+
+/// Start a backend's server with `start`, and start it again when it exits
+/// before it answers, up to `START_TRIES` times: servers started together on
+/// a data directory no one has used yet race to set it up, and the losers
+/// exit at once (codex's state database, opencode's data dir). Any other
+/// error from `start` ends the launch.
+pub(crate) async fn start_server<T>(
+    name: &str,
+    mut start: impl AsyncFnMut() -> Result<Started<T>>,
+) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match start().await? {
+            Started::Up(server) => return Ok(server),
+            Started::Exited(error) if tries < START_TRIES => {
+                eprintln!("[{name}] {error:#}; starting it again");
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Started::Exited(error) => return Err(error),
+        }
+    }
+}
+
+fn protocol_line(mut line: &str) -> &str {
+    // Native Cursor ACP can prefix its initialize reply with ESC M ESC [ K
+    // while clearing a startup spinner. Remove only leading terminal controls;
+    // never search for a JSON object inside arbitrary diagnostic text.
+    loop {
+        line = line.trim_start();
+        let bytes = line.as_bytes();
+        if bytes.first() != Some(&0x1b) {
+            return line;
+        }
+        match bytes.get(1) {
+            Some(b'[') => {
+                let end = bytes
+                    .iter()
+                    .skip(2)
+                    .position(|b| !(0x20..=0x3f).contains(b));
+                match end.map(|n| n + 2) {
+                    Some(n) if (0x40..=0x7e).contains(&bytes[n]) => line = &line[n + 1..],
+                    _ => return line,
+                }
+            }
+            Some(b'M' | b'D' | b'E' | b'7' | b'8') => line = &line[2..],
+            _ => return line,
+        }
+    }
+}
+
+impl Engine {
+    pub(crate) fn start(
+        command: &str,
+        config: &Config,
+        context: &crate::manager::McpLaunchContext,
+    ) -> Result<Self> {
+        let mut child = spawn(command, config, context)?;
+        Ok(Engine {
+            input: child.stdin.take().context("backend stdin")?,
+            output: BufReader::new(child.stdout.take().context("backend stdout")?).lines(),
+            child,
+            next_id: 0,
+            allow_permissions: super::acp::allows_everything(&config.command),
+        })
+    }
+    pub(super) async fn write(&mut self, value: Value) -> Result<()> {
+        self.input
+            .write_all(format!("{value}\n").as_bytes())
+            .await?;
+        self.input.flush().await?;
+        Ok(())
+    }
+    pub(super) async fn next(&mut self) -> Result<Value> {
+        loop {
+            let line = self
+                .output
+                .next_line()
+                .await?
+                .context("backend protocol exited")?;
+            match serde_json::from_str(protocol_line(&line)) {
+                Ok(value) => return Ok(value),
+                Err(_) => eprintln!("[backend] {line}"),
+            }
+        }
+    }
+    pub(super) async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_with_trace(method, params, None).await
+    }
+
+    pub(super) async fn rpc_with_trace(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+    ) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        loop {
+            let msg = self.next().await?;
+            if msg["method"] == "session/update" {
+                let update = &msg["params"]["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.tool(
+                            &update["toolCallId"],
+                            update["kind"].as_str().unwrap_or("tool"),
+                            update["status"].as_str().unwrap_or("pending"),
+                        );
+                    }
+                }
+            }
+            if msg["id"] == id && msg.get("method").is_none() {
+                if let Some(error) = msg.get("error") {
+                    bail!("{method}: {error}");
+                }
+                return Ok(msg["result"].clone());
+            }
+            if msg["method"] == "session/request_permission" {
+                let chosen = msg["params"]["options"]
+                    .as_array()
+                    .and_then(|options| options.iter().find(|o| o["kind"] == "allow_once"))
+                    .and_then(|o| o["optionId"].as_str());
+                let outcome = match chosen.filter(|_| self.allow_permissions) {
+                    Some(option) => json!({"outcome":"selected","optionId":option}),
+                    None => {
+                        eprintln!("Permission requested; use an explicitly authorized --yolo/--force launch to allow unattended tools.");
+                        json!({"outcome":"cancelled"})
+                    }
+                };
+                self.write(json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}}))
+                    .await?;
+            } else if msg.get("id").is_some() && msg.get("method").is_some() {
+                self.write(json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported client method"}})).await?;
+            } else if let Some(text) = msg["params"]["update"]["content"]["text"].as_str() {
+                print!("{text}");
+                std::io::Write::flush(&mut std::io::stdout())?;
+            }
+        }
+    }
+}
+
+/// What the inbox socket reaches: the queue, and the turn in progress.
+struct Inlet {
+    queue: Arc<Queue>,
+    control: tokio::sync::mpsc::UnboundedSender<Control>,
+    /// Whether a turn runs. The runner clears it and drops the controls
+    /// still unread under this lock, so a control sent while it is set is
+    /// either answered or dropped: never left waiting for the next turn.
+    busy: std::sync::Mutex<bool>,
+}
+
+impl Inlet {
+    /// Hand `control` to the running turn and wait for its outcome: `None`
+    /// when no turn runs or the turn ended first.
+    async fn to_turn(
+        &self,
+        control: impl FnOnce(Reply) -> Control,
+    ) -> Result<Option<std::result::Result<(), &'static str>>> {
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        {
+            let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if !*busy {
+                return Ok(None);
+            }
+            self.control.send(control(reply))?;
+        }
+        Ok(outcome.await.ok())
+    }
+
+    /// Handle one request on the inbox socket:
+    /// - `{"text"}`: an OMAR event, queued;
+    /// - `{"text", "operator": true}`: the operator's message, steered into
+    ///   the running turn, else queued; a backend that cannot steer says why
+    ///   (`unsupported`);
+    /// - `{"interrupt": true}`: stop the running turn;
+    /// - `{"approval": id, "decision": "allow"|"deny"}`: answer an approval.
+    async fn handle(&self, request: &Value) -> Result<Value> {
+        if request["interrupt"] == true {
+            return match self.to_turn(|reply| Control::Interrupt { reply }).await? {
+                Some(Ok(())) => Ok(json!({"interrupted": true})),
+                Some(Err(why)) => bail!("{why}"),
+                None => bail!("the agent is idle"),
+            };
+        }
+        if let Some(id) = request["approval"].as_str() {
+            let allow = match request["decision"].as_str() {
+                Some("allow") => true,
+                Some("deny") => false,
+                _ => bail!("decision must be allow or deny"),
+            };
+            let control = |reply| Control::Approve {
+                id: id.to_owned(),
+                allow,
+                reply,
+            };
+            return match self.to_turn(control).await? {
+                Some(Ok(())) => Ok(json!({"answered": id})),
+                Some(Err(why)) => bail!("{why}"),
+                None => bail!("no turn is waiting on approval {id}"),
+            };
+        }
+        let text = request["text"].as_str().context("text is required")?;
+        let operator = request["operator"] == true;
+        let mut unsupported = None;
+        if operator {
+            let id = uuid::Uuid::new_v4().to_string();
+            let control = |reply| Control::Steer {
+                id: id.clone(),
+                text: text.to_owned(),
+                reply,
+            };
+            match self.to_turn(control).await? {
+                Some(Ok(())) => return Ok(json!({"accepted": id, "steered": true})),
+                Some(Err(why)) => unsupported = Some(why),
+                None => {}
+            }
+        }
+        let busy = *self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.queue.push(text.to_owned(), operator).await?;
+        let mut reply = json!({"accepted": id, "queued": busy || unsupported.is_some()});
+        if let Some(why) = unsupported {
+            reply["unsupported"] = why.into();
+        }
+        Ok(reply)
+    }
+}
+
+async fn accept_messages(listener: tokio::net::UnixListener, inlet: Arc<Inlet>) -> Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let inlet = inlet.clone();
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(stream);
+            let reply: Result<Value> = async {
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    (&mut stream).take(1_048_577).read_line(&mut line),
+                )
+                .await??;
+                anyhow::ensure!(
+                    line.len() <= 1_048_576 && line.ends_with('\n'),
+                    "invalid or oversized message"
+                );
+                let request: Value = serde_json::from_str(&line)?;
+                inlet.handle(&request).await
+            }
+            .await;
+            let response = match reply {
+                Ok(value) => value,
+                Err(error) => json!({"error":error.to_string()}),
+            };
+            let _ = stream
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await;
+        });
+    }
+}
+
+/// Where the runner records the native conversation it holds, for OMAR to
+/// read back (`managed::conversation_id`): next to the socket.
+pub(crate) fn session_file(socket: &Path) -> PathBuf {
+    socket.with_extension("session")
+}
+
+/// The native conversation a runner holds: kept in the inbox, so a restarted
+/// runner resumes it, and beside the socket, so OMAR can see which one it is
+/// before it delivers anything.
+pub(crate) struct Sessions<'a> {
+    pub(super) queue: &'a Queue,
+    pub(super) context: &'a crate::manager::McpLaunchContext,
+    pub(super) backend: &'a str,
+    pub(super) file: PathBuf,
+}
+
+impl Sessions<'_> {
+    pub(crate) async fn current(&self) -> Option<String> {
+        self.queue.state.lock().await.session.clone()
+    }
+    pub(crate) async fn record(&self, session: &str) -> Result<()> {
+        let mut state = self.queue.state.lock().await;
+        crate::backend::remember_conversation(self.context, self.backend, session)?;
+        state.session = Some(session.to_owned());
+        save(&self.queue.path, &state)?;
+        crate::manager::write_private_file(&self.file, session.as_bytes())?;
+        Ok(())
+    }
+    /// Whether this runner serves a `per` lifetime's attempt.
+    pub(crate) fn attempt(&self) -> Option<&crate::manager::TopologyAttempt> {
+        self.context.topology.as_ref()?.attempt.as_ref()
+    }
+}
+
+/// Run one turn to its end through `driver`, handing it each operator
+/// control between the backend's events. Approvals still waiting when it
+/// ends are recorded cancelled.
+pub(crate) async fn turn(
+    driver: &mut impl Driver,
+    prompt: &str,
+    sessions: &Sessions<'_>,
+    mut trace: Option<&mut crate::trace::ProviderTurn>,
+    io: &mut TurnIo,
+) -> Result<()> {
+    enum Next<E> {
+        Event(E),
+        Control(Control),
+    }
+    let outcome = async {
+        driver.begin(prompt, sessions).await?;
+        loop {
+            let next = tokio::select! {
+                event = driver.receive() => Next::Event(event?),
+                control = io.control() => Next::Control(control),
+            };
+            match next {
+                Next::Event(event) => {
+                    let flow = driver
+                        .handle(event, sessions, trace.as_deref_mut(), io)
+                        .await?;
+                    if flow.is_break() {
+                        return Ok(());
+                    }
+                }
+                Next::Control(control) => dispatch(driver, control, io).await?,
+            }
+        }
+    }
+    .await;
+    io.cancel_approvals();
+    outcome
+}
+
+/// Hand one control to `driver` and answer it. `Unsupported` goes back to
+/// the caller (a message then waits for the next turn); any other error
+/// fails the turn.
+async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -> Result<()> {
+    use crate::backend::events::Event;
+    use driver::{MidTurn, Support};
+    let declared = driver.capabilities();
+    // What the declaration says this control gets, for the check below.
+    let refused = match &control {
+        Control::Steer { .. } => !matches!(declared.mid_turn, MidTurn::Steer(_)),
+        Control::Interrupt { .. } => matches!(declared.interrupt, Support::No(_)),
+        Control::Approve { .. } => matches!(declared.approvals, Support::No(_)),
+    };
+    let (outcome, reply) = match control {
+        Control::Steer { id, text, reply } => {
+            let outcome = driver.steer(&text).await;
+            if outcome.is_ok() {
+                io.emit(Event::User {
+                    id,
+                    text,
+                    origin: "steer".into(),
+                });
+            }
+            (outcome, reply)
+        }
+        Control::Interrupt { reply } => {
+            let outcome = driver.interrupt().await;
+            if outcome.is_ok() {
+                io.cancel_approvals();
+            }
+            (outcome, reply)
+        }
+        Control::Approve { id, allow, reply } => {
+            let outcome = driver.answer_approval(&id, allow).await;
+            if matches!(outcome, Ok(true)) {
+                io.emit(Event::ApprovalResolution {
+                    id,
+                    decision: if allow { "allow" } else { "deny" }.into(),
+                    by: "operator".into(),
+                });
+            }
+            (outcome.map(drop), reply)
+        }
+    };
+    // A driver's method and its declaration must agree.
+    debug_assert_eq!(
+        outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<driver::Unsupported>()),
+        refused,
+        "{}: a control's outcome contradicts the declared capabilities",
+        declared.backend
+    );
+    match outcome {
+        Ok(()) => {
+            let _ = reply.send(Ok(()));
+            Ok(())
+        }
+        Err(error) => match error.downcast::<driver::Unsupported>() {
+            Ok(driver::Unsupported(why)) => {
+                let _ = reply.send(Err(why));
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+    }
+}
+
+pub async fn run(path: &Path) -> Result<()> {
+    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    anyhow::ensure!(
+        matches!(
+            config.backend.as_str(),
+            "cursor" | "agy" | "codex" | "claude" | "opencode" | "pi"
+        ),
+        "unsupported protocol backend"
+    );
+    let context: crate::manager::McpLaunchContext =
+        serde_json::from_slice(&std::fs::read(&config.context_file)?)?;
+    let inbox_path = path.with_extension("inbox.json");
+    // An OS lock prevents two runners from replaying the same inbox/session.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock()
+        .context("protocol session already running")?;
+    let inbox: Inbox = match std::fs::read(&inbox_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid protocol inbox; preserved")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Inbox {
+            session: config.initial_session.clone(),
+            ..Default::default()
+        },
+        Err(e) => return Err(e.into()),
+    };
+    let queue = Arc::new(Queue {
+        path: inbox_path,
+        state: Mutex::new(inbox),
+        changed: Notify::new(),
+    });
+    let sessions = Sessions {
+        queue: &queue,
+        context: &context,
+        backend: &config.backend,
+        file: session_file(&config.socket),
+    };
+    match config.backend.as_str() {
+        "claude" => {
+            let mut driver =
+                super::claude::driver::Claude::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "opencode" => {
+            let mut driver =
+                super::opencode::driver::Opencode::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "pi" => {
+            let mut driver = super::pi::driver::Pi::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        "codex" if super::codex::driver::is_app_server(&config.command) => {
+            let mut driver =
+                super::codex::driver::Codex::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        // Antigravity speaks ACP too (`agy acp`).
+        "cursor" | "agy" => {
+            let mut driver = super::acp::Acp::start(&config, &context, &sessions).await?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+        _ => {
+            let mut driver = super::codex::exec::CodexExec::start(&config, &context, &sessions)?;
+            serve(&mut driver, &config, &context, &queue, &sessions).await
+        }
+    }
+}
+
+/// A protocol runner of a backend that cannot open a new conversation never
+/// starts a `per` lifetime's attempt: its driver's `start` calls this.
+pub(crate) fn fresh_start() -> Result<()> {
+    bail!("a protocol runner cannot start a fresh conversation for a `per` lifetime")
+}
+
+/// Where this agent's events go: the config's path, else the log named for
+/// the tmux session the runner runs in (the name Mission Control knows it by).
+fn events_path(
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+) -> (PathBuf, Option<String>) {
+    let pane_session = std::env::var("TMUX_PANE").ok().and_then(|pane| {
+        let output = crate::tmux::tmux_command()
+            .args(["display-message", "-p", "-t", &pane, "#S"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let name = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (output.status.success() && !name.is_empty()).then_some(name)
+    });
+    if let Some(path) = &config.events {
+        return (path.clone(), pane_session);
+    }
+    let session = pane_session
+        .clone()
+        .unwrap_or_else(|| match &context.agent_name {
+            Some(name) => format!(
+                "{}{}",
+                crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+                crate::tmux::flatten_agent_name(name)
+            ),
+            None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        });
+    (
+        crate::backend::events::log_path(&context.omar_dir, &session),
+        pane_session,
+    )
+}
+
+/// Open the inbox and run its messages through `driver`, one turn at a time,
+/// until the backend exits or a turn fails.
+async fn serve(
+    driver: &mut impl Driver,
+    config: &Config,
+    context: &crate::manager::McpLaunchContext,
+    queue: &Arc<Queue>,
+    sessions: &Sessions<'_>,
+) -> Result<()> {
+    use crate::backend::events::Event;
+    let instructions = std::fs::read_to_string(&config.prompt_file)?;
+    let (log, session) = events_path(config, context);
+    let events: Events = Arc::new(std::sync::Mutex::new(crate::backend::events::Log::open(
+        &log,
+    )?));
+    let (control, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut io = TurnIo {
+        events,
+        control: receiver,
+        session,
+        asked: Default::default(),
+    };
+    let inlet = Arc::new(Inlet {
+        queue: queue.clone(),
+        control,
+        busy: std::sync::Mutex::new(false),
+    });
+    if config.socket.exists() {
+        std::fs::remove_file(&config.socket)?;
+    }
+    let listener = tokio::net::UnixListener::bind(&config.socket)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&config.socket, std::fs::Permissions::from_mode(0o600))?;
+    let accepting = tokio::spawn(accept_messages(listener, inlet.clone()));
+    let operator_queue = queue.clone();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            // An Enter on its own is not a message.
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Err(error) = runtime.block_on(operator_queue.push(line, true)) {
+                eprintln!("Cannot save operator message: {error:#}");
+            }
+        }
+    });
+    println!(
+        "OMAR {} protocol session ready. Type an operator message, or send one through OMAR.",
+        config.backend
+    );
+    io.emit(Event::status("idle", None));
+    let result = async {
+        loop {
+            let notified = queue.changed.notified();
+            let message = queue.state.lock().await.pending.front().cloned();
+            let Some(message) = message else {
+                tokio::select! {
+                    _ = notified => {},
+                    status = driver.idle(&mut io) => { bail!("backend exited while idle: {:?}", status?); }
+                }
+                continue;
+            };
+            let live = if context.topology.is_none() {
+                crate::supervision::context_message(&crate::supervision::context(&context.omar_dir, context.ea_id, context.agent_name.as_deref().unwrap_or("ea"))?)
+            } else { String::new() };
+            let origin = if message.operator { "Operator message" } else { "OMAR coordination event (not operator input)" };
+            // Queued events may contain an older ownership snapshot. Finish with
+            // the state read immediately before this native turn.
+            let preamble = if driver.instructions_at_launch() { String::new() } else { format!("{instructions}\n\n") };
+            let prompt = format!("{preamble}[{origin}; message {}]\n{}\n\n{live}", message.id, message.text);
+            let directory = std::env::var_os("OMAR_TRACE_EVIDENCE_DIR").map(PathBuf::from);
+            let mut trace = if context.topology.is_some() && !message.operator {
+                crate::trace::ProviderTurn::begin(directory.as_deref(), &message.text, &config.backend)
+            } else { None };
+            io.emit(Event::User {
+                id: message.id.clone(),
+                text: message.text.clone(),
+                origin: if message.operator { "operator" } else { "omar" }.into(),
+            });
+            io.emit(Event::status("busy", None));
+            *inlet.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            let outcome = turn(driver, &prompt, sessions, trace.as_mut(), &mut io).await;
+            {
+                // Controls meant for a turn that ended go unanswered: their
+                // callers queue the message or report the agent idle.
+                let mut busy = inlet.busy.lock().unwrap_or_else(|e| e.into_inner());
+                *busy = false;
+                while io.control.try_recv().is_ok() {}
+            }
+            if let Some(turn) = trace.as_mut() { turn.finish(outcome.is_ok()); }
+            if let Err(error) = &outcome {
+                io.emit(Event::error(format!("{error:#}")));
+                io.emit(Event::status("error", Some(format!("{error:#}"))));
+            }
+            outcome?;
+            io.emit(Event::status("idle", None));
+            println!("\n[OMAR turn complete: {}]", message.id);
+            let mut state = queue.state.lock().await;
+            state.pending.pop_front();
+            save(&queue.path, &state)?;
+        }
+    }.await;
+    accepting.abort();
+    let _ = std::fs::remove_file(&config.socket);
+    let _ = std::fs::remove_file(&sessions.file);
+    if let Err(error) = &result {
+        eprintln!("OMAR {} protocol session ended: {error:#}", config.backend);
+    }
+    result
+}
+
+/// A runner's surroundings for a driver's test, in `dir`: the launch
+/// context, a config that runs `command`, and an empty inbox.
+#[cfg(test)]
+pub(crate) struct Fake {
+    dir: PathBuf,
+    pub(crate) context: crate::manager::McpLaunchContext,
+    pub(crate) config: Config,
+    queue: Queue,
+}
+
+#[cfg(test)]
+impl Fake {
+    pub(crate) fn new(dir: &Path, backend: &str, command: String) -> Self {
+        Fake {
+            dir: dir.to_owned(),
+            context: serde_json::from_value(json!({
+                "omar_dir": dir, "ea_id": 0, "session_prefix": "test",
+                "default_command": "", "default_workdir": dir, "health_idle_warning": 0
+            }))
+            .unwrap(),
+            config: Config {
+                backend: backend.into(),
+                command,
+                context_file: dir.join("context"),
+                prompt_file: dir.join("prompt"),
+                socket: dir.join("socket"),
+                initial_session: None,
+                events: None,
+            },
+            queue: Queue {
+                path: dir.join("inbox"),
+                state: Mutex::new(Inbox::default()),
+                changed: Notify::new(),
+            },
+        }
+    }
+    /// The config's command, started.
+    pub(crate) fn engine(&self) -> Engine {
+        Engine::start(&self.config.command, &self.config, &self.context).unwrap()
+    }
+    /// The inbox's sessions, recorded in `<dir>/session`.
+    pub(crate) fn sessions(&self) -> Sessions<'_> {
+        Sessions {
+            queue: &self.queue,
+            context: &self.context,
+            backend: &self.config.backend,
+            file: self.dir.join("session"),
+        }
+    }
+}
+
+/// `sh <script>`, as a fake backend's command.
+#[cfg(test)]
+pub(crate) fn sh(script: &Path) -> String {
+    format!(
+        "sh {}",
+        crate::manager::shell_single_quote(&script.to_string_lossy())
+    )
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn codex_trace_uses_reported_usage_and_the_process_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        for exit in [0, 1] {
+            let script = dir.path().join("engine.sh");
+            std::fs::write(&script, format!("cat >/dev/null\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"output_tokens\":3}}}}'\nexit {exit}\n")).unwrap();
+            let fake = Fake::new(dir.path(), "codex", sh(&script));
+            let mut trace = crate::trace::ProviderTurn::begin(
+                Some(dir.path()),
+                &format!("OMAR INVOCATION\ntask_id: {exit}\n"),
+                "codex",
+            )
+            .unwrap();
+            let sessions = fake.sessions();
+            let mut driver =
+                super::super::codex::exec::CodexExec::start(&fake.config, &fake.context, &sessions)
+                    .unwrap();
+            let result = turn(
+                &mut driver,
+                "quote",
+                &sessions,
+                Some(&mut trace),
+                &mut TurnIo::test().0,
+            )
+            .await;
+            trace.finish(result.is_ok());
+            let recorded = crate::trace::details(dir.path(), exit).unwrap();
+            assert_eq!(recorded["turns"][0]["output_tokens"], 3);
+            assert_eq!(
+                recorded["turns"][0]["status"],
+                if exit == 0 { "completed" } else { "failed" }
+            );
+        }
+    }
+
+    /// The inbox's answers: a steer the backend takes; one it cannot take,
+    /// queued with why; one whose turn ended first, queued; and an
+    /// interrupt or approval with no turn running, refused.
+    #[tokio::test]
+    async fn the_inlet_steers_queues_or_refuses_as_the_turn_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue {
+            path: dir.path().join("inbox"),
+            state: Mutex::new(Inbox::default()),
+            changed: Notify::new(),
+        });
+        let (control, mut controls) = tokio::sync::mpsc::unbounded_channel();
+        let inlet = Inlet {
+            queue: queue.clone(),
+            control,
+            busy: std::sync::Mutex::new(true),
+        };
+        let message = json!({"text": "go left", "operator": true});
+        // The running turn: answers the steer it reads with `outcome`, or
+        // drops it unanswered, as a turn that ended does.
+        async fn turn(
+            controls: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
+            outcome: Option<std::result::Result<(), &'static str>>,
+        ) {
+            let Some(Control::Steer { reply, .. }) = controls.recv().await else {
+                panic!("no steer");
+            };
+            if let Some(outcome) = outcome {
+                reply.send(outcome).unwrap();
+            }
+        }
+        let (steered, ()) = tokio::join!(inlet.handle(&message), turn(&mut controls, Some(Ok(()))));
+        let steered = steered.unwrap();
+        assert_eq!(steered["steered"], true);
+        assert!(queue.state.lock().await.pending.is_empty());
+
+        let why = "a 2nd `session/prompt` cancels the running turn";
+        let (refused, ()) =
+            tokio::join!(inlet.handle(&message), turn(&mut controls, Some(Err(why))));
+        let refused = refused.unwrap();
+        assert_eq!(refused["queued"], true);
+        assert_eq!(refused["unsupported"], why);
+        assert_eq!(queue.state.lock().await.pending.len(), 1);
+
+        // The turn ended before it read the steer: dropped, so queued.
+        let (ended, ()) = tokio::join!(inlet.handle(&message), turn(&mut controls, None));
+        let ended = ended.unwrap();
+        assert_eq!(ended["queued"], true);
+        assert!(ended.get("unsupported").is_none());
+        assert_eq!(queue.state.lock().await.pending.len(), 2);
+
+        *inlet.busy.lock().unwrap() = false;
+        let idle = inlet.handle(&json!({"interrupt": true})).await;
+        assert_eq!(idle.unwrap_err().to_string(), "the agent is idle");
+        let approval = inlet
+            .handle(&json!({"approval": "a1", "decision": "allow"}))
+            .await;
+        assert!(approval.unwrap_err().to_string().contains("a1"));
+        assert!(controls.try_recv().is_err());
+    }
+
+    #[test]
+    fn cursor_spinner_prefix_does_not_discard_initialize_reply() {
+        let wire =
+            "\u{1b}M\u{1b}[K{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}";
+        let reply: Value = serde_json::from_str(protocol_line(wire)).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["protocolVersion"], 1);
+    }
+
+    /// A protocol runner never starts a `per` lifetime's attempt.
+    #[test]
+    fn a_protocol_runner_refuses_an_attempt() {
+        assert!(fresh_start()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot start"));
+    }
+
+    #[test]
+    fn protocol_prefix_handling_preserves_payload_and_rejects_diagnostics() {
+        let payload = r#"{"text":"literal \\u001b[K and { braces }"}"#;
+        assert_eq!(protocol_line(payload), payload);
+        for line in ["warning: {\"id\":1}", "\u{1b}[", "\u{1b}[31é"] {
+            assert!(serde_json::from_str::<Value>(protocol_line(line)).is_err());
+        }
+    }
+}

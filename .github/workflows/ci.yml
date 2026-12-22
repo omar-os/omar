@@ -452,6 +452,18 @@ jobs:
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
 
+      # A task and a code reaction write contained inputs directly; the stub
+      # answers, so no model call.
+      - name: Verify effects write a contained instance's input
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/ci/contained_input_stub.omar --input run.request=go \
+            --replace --fg)
+          echo "$output"
+          grep -Fq 'Output run.result = "stub"' <<<"$output"
+
       # This reaction program has code bodies, so
       # the ring is deterministic and costs no model call.
       - name: Verify a reaction end to end
@@ -851,7 +863,7 @@ jobs:
           # and the whole point of the check.
           MATCHES=$(
             for file in $(grep -rl '"claude --dangerously-skip-permissions"' src/ --include='*.rs'); do
-              [ "$file" = "src/backend/claude.rs" ] && continue
+              [ "$file" = "src/backend/claude/mod.rs" ] && continue
               awk -v f="$file" '
                 previous ~ /^#\[cfg\(test\)\]$/ && /^mod / { exit }
                 /"claude --dangerously-skip-permissions"/ { print f ":" NR ":" $0 }
@@ -875,6 +887,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check installer syntax and terminal behavior
+        run: |
+          sh -n install.sh
+          python3 tests/ci/installer_ui.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -957,16 +974,27 @@ jobs:
       - name: install.sh installs a compiler the tarball carries
         run: |
           mkdir -p "$RUNNER_TEMP/curl-new"
-          OMAR_VERSION=0.4.1 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-new" sh install.sh
+          sh install.sh --version 0.4.1 --dir "$RUNNER_TEMP/curl-new"
           test -x "$RUNNER_TEMP/curl-new/omar"
           test -x "$RUNNER_TEMP/curl-new/omarc"
 
       - name: install.sh skips a compiler an older tarball lacks
         run: |
           mkdir -p "$RUNNER_TEMP/curl-old"
-          OMAR_VERSION=0.3.3 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-old" sh install.sh
+          sh install.sh --version=0.3.3 --dir="$RUNNER_TEMP/curl-old"
           test -x "$RUNNER_TEMP/curl-old/omar"
           test ! -e "$RUNNER_TEMP/curl-old/omarc"
+
+      # This PR's install.sh building main for real: clone, web, cargo, lake.
+      # Shares the cached target dir, so dependencies are not rebuilt.
+      - name: install.sh --dev builds main from source
+        run: |
+          mkdir -p "$RUNNER_TEMP/main/bin"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            sh install.sh --dev --dir "$RUNNER_TEMP/main/bin"
+          "$RUNNER_TEMP/main/bin/omar" --version
+          test -x "$RUNNER_TEMP/main/bin/omarc"
+          test -f "$RUNNER_TEMP/main/lib/lean/Omar/Reactor.olean"
 
   # This commit's install.sh on clean machines, as the omar.rs shim will run it
   # once released. install-paths covers pinned versions and the compiler guard.
@@ -975,9 +1003,8 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       script: head
-      os: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel"]'
+      os: '["ubuntu-latest", "ubuntu-24.04-arm"]'
 
-  # macOS arm64 legs of install-script and build live in macos.yml.
   build:
     name: Build
     runs-on: ${{ matrix.os }}

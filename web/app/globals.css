@@ -249,6 +249,17 @@ button {
   color: var(--text-2);
 }
 .agents-popover header span { color: var(--text-3); font-size: 0.8rem; }
+.agents-close {
+  flex: none;
+  margin-left: auto;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+.agents-close:hover { color: var(--text); }
 .agents-popover ul { margin: 0; padding: 4px 0; overflow-y: auto; list-style: none; }
 .agents-empty { margin: 0; padding: 12px; color: var(--text-3); font-size: 0.9rem; }
 .agent-row {
@@ -617,8 +628,20 @@ h2 {
 
 .messages {
   flex: 1;
-  overflow: auto;
+  /* A thread never pans sideways; wide content scrolls in its own box. */
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 22px 20px;
+}
+
+/* Where older messages page in; holds its height so the thread stays put. */
+.history-older {
+  height: 1.2em;
+  line-height: 1.2em;
+  margin-bottom: 30px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  text-align: center;
 }
 
 .message {
@@ -659,9 +682,11 @@ h2 {
   line-height: 1.75;
 }
 
-/* Chat messages are rendered markdown. */
+/* Chat messages are rendered markdown. Paths, URLs and inline code have no
+   break opportunity, so they break anywhere rather than widen the thread. */
 .message-body {
   min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--text-2);
   font-size: 1.125rem;
   line-height: 1.75;
@@ -764,7 +789,14 @@ h2 {
   letter-spacing: 0;
 }
 
+/* Too wide for the thread, a table scrolls inside its own box. Cells wrap at
+   spaces only, so the table does not squeeze words to a letter a line. */
 .message-body table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
   margin-bottom: 10px;
   border-collapse: collapse;
   font-size: 1rem;
@@ -1949,6 +1981,24 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
+}
+
+/* Floats over the thread's bottom edge while the operator reads further up.
+   As specific as the column rule above, so it keeps its own width. */
+.builder-panel .messages > .jump-latest {
+  position: sticky;
+  bottom: 0;
+  display: block;
+  width: auto;
+  margin: 0 auto;
+  padding: 6px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--bubble);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
 }
 
 /* Opening screen: nothing said yet and no topology, so the prompt is the whole
@@ -3557,6 +3607,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .history-drawer:not([open]) { display: none; }
 .history-drawer::backdrop { background: rgba(0, 0, 0, 0.65); }
 .history-content { display: flex; flex-direction: column; height: 100%; padding: 18px 12px 12px; }
+/* Focused on opening, so no field is and no keyboard pops up; not a control. */
+.history-content:focus { outline: none; }
 
 @media (max-width: 900px) {
   .chat-history:not(.history-drawer) { display: none; }
@@ -3585,7 +3637,6 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-.sidebar-icon { width: 21px; height: 21px; }
 .history-rail button:hover,
 .chat-history header .history-fold:hover {
   border-color: var(--purple);
@@ -4197,4 +4248,367 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   fill: #1b1405;
   font-size: 11px;
   font-weight: 600;
+}
+
+/* The composer's popovers on a phone: the buttons sit mid-row, so one hung off
+   a button's left edge runs off the screen. They hang off the composer instead,
+   spanning its width, and the agents list scrolls inside. */
+@media (max-width: 760px) {
+  .prompt-box { position: relative; }
+  .composer-tools .agents-menu,
+  .composer-tools .backend-menu { position: static; }
+  .agents-popover,
+  .backend-options {
+    left: 0;
+    right: 0;
+    width: auto;
+    min-width: 0;
+  }
+  .agents-popover header { align-items: center; padding: 0 0 0 12px; }
+  .agents-popover header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agents-close { min-width: 44px; min-height: 44px; }
+  .agent-row-head button { min-height: 44px; padding: 0 14px; }
+  .agent-task {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+  .backend-options > button { min-height: 44px; }
+  .backend-note code { white-space: normal; overflow-wrap: anywhere; }
+}
+
+/* An agent's terminal on a phone: the name gives way before Close does, Close
+   takes a finger, and the help note keeps to two lines of the screen. */
+@media (max-width: 760px) {
+  .terminal-heading { gap: 8px; padding: 0 4px 0 12px; }
+  .terminal-heading h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }
+  .terminal-heading span { flex: 1 1 0; }
+  .terminal-heading button { flex: none; height: 44px; }
+  .terminal-note:last-child {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    /* Margin, not padding: a clamped third line shows through padding. */
+    margin-bottom: 8px;
+    padding-bottom: 0;
+  }
+}
+
+/* ---- An agent's chat: its event log as messages, tool cards, diffs,
+   thinking and approvals. The same cards sit between the main chat's
+   messages for the assistant's own actions. ---- */
+.agent-actions {
+  display: grid;
+  gap: 6px;
+  margin: -10px 0 22px 38px;
+  min-width: 0;
+}
+
+.agent-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 0.875rem;
+}
+
+.agent-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-2);
+}
+
+.agent-card > summary::-webkit-details-marker { display: none; }
+.agent-card > summary::before {
+  content: "▸";
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.12s;
+}
+.agent-card[open] > summary::before { transform: rotate(90deg); }
+.agent-card > summary:hover { color: var(--text); }
+
+.agent-tool-name {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.agent-tool-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  color: var(--text-3);
+}
+
+.agent-tool-summary.block {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-badge {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.agent-badge.done { color: #8fcaa8; border-color: rgba(143, 202, 168, 0.4); }
+.agent-badge.failed { color: var(--danger); border-color: var(--danger-line); }
+.agent-badge.running { color: var(--accent-text); border-color: var(--purple); }
+.agent-user-from .agent-badge { margin-left: 8px; }
+
+.agent-card-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 10px 10px;
+}
+
+.agent-card-label {
+  font-size: 0.75rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.agent-pre {
+  max-width: 100%;
+  max-height: 360px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--pre-bg);
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.agent-pre.diff .diff-add, .diff-stat .diff-add { color: #8fcaa8; }
+.agent-pre.diff .diff-del, .diff-stat .diff-del { color: var(--danger); }
+.agent-pre.diff .diff-add { background: rgba(143, 202, 168, 0.1); }
+.agent-pre.diff .diff-del { background: rgba(248, 113, 113, 0.1); }
+.agent-pre.diff .diff-hunk { color: var(--link); }
+.agent-pre.diff .diff-file { color: var(--muted); }
+.diff-stat { flex: none; margin-left: auto; font-size: 0.8125rem; }
+
+.agent-thinking .agent-tool-name { font-weight: 500; font-style: italic; color: var(--text-3); }
+.agent-thinking-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-3);
+  font-style: italic;
+}
+
+.agent-note { margin: 0; color: var(--muted); font-size: 0.8125rem; }
+
+.agent-error {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--danger-line);
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.agent-approval {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+}
+.agent-approval[data-state="allow"], .agent-approval[data-state="deny"] {
+  border-color: var(--line);
+  background: var(--panel-2);
+}
+.agent-approval-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.agent-approval-head strong { color: var(--warn-text); }
+.agent-approval[data-state="allow"] .agent-approval-head strong { color: #8fcaa8; }
+.agent-approval[data-state="deny"] .agent-approval-head strong { color: var(--danger); }
+.agent-approval-reason { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
+.agent-approval-input > summary { cursor: pointer; color: var(--muted); font-size: 0.8125rem; }
+.agent-approval-actions { display: flex; gap: 8px; }
+.agent-approval-actions button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+}
+.agent-approval-actions button.approve { border-color: var(--purple); background: var(--purple); color: #fff; }
+.agent-approval-actions button:disabled { opacity: 0.6; }
+
+.agent-user {
+  justify-self: end;
+  max-width: 85%;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bubble);
+}
+.agent-user p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.agent-user-from { display: flex; align-items: center; font-size: 0.75rem; color: var(--muted); }
+.agent-user[data-origin="omar"] { justify-self: stretch; max-width: none; background: transparent; border: 1px dashed var(--line); }
+
+.agent-message { min-width: 0; overflow-wrap: anywhere; }
+
+.agent-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.8125rem;
+  color: var(--text-3);
+  min-width: 0;
+}
+.agent-status i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.agent-status[data-state="busy"] i { background: var(--purple); animation: agent-pulse 1.2s ease-in-out infinite; }
+.agent-status[data-state="blocked"] i { background: var(--warn); }
+.agent-status[data-state="error"] i { background: var(--danger); }
+.agent-status strong { color: var(--text); font-weight: 600; }
+.agent-status-detail { min-width: 0; overflow-wrap: anywhere; }
+.agent-usage { margin-left: auto; color: var(--muted); }
+@keyframes agent-pulse { 50% { opacity: 0.35; } }
+
+/* The nested chat: a sheet at the window's right, the page dimmed behind. */
+.agent-chat-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(6, 6, 9, 0.6);
+}
+
+.agent-chat {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  height: 100%;
+  min-width: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.35);
+}
+
+.agent-chat-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.agent-chat-head h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9375rem;
+}
+.agent-chat-head button {
+  flex: none;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+}
+.agent-chat-head .agent-stop { border-color: var(--danger-line); color: var(--danger); font-weight: 600; }
+.agent-chat-head .agent-close { padding: 0; font-size: 1.25rem; }
+
+.agent-chat-thread {
+  flex: 1 1 auto;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-height: 0;
+  padding: 14px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.agent-chat-thread > * { min-width: 0; }
+.history-note { text-align: center; }
+
+.agent-chat > .agent-error { margin: 0 14px 8px; }
+
+.agent-chat-composer {
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px 6px;
+  border-top: 1px solid var(--line);
+}
+.agent-chat-composer textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  resize: none;
+}
+.agent-chat-composer .agent-send {
+  flex: none;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--purple);
+  color: #fff;
+  font-weight: 600;
+}
+.agent-chat-composer .agent-send:disabled { opacity: 0.5; }
+.agent-chat-note { padding: 0 14px 10px; }
+
+/* A phone: the chat fills the screen, and every control takes a finger. */
+@media (max-width: 760px) {
+  .agent-chat { width: 100%; border-left: 0; box-shadow: none; }
+  .agent-chat-overlay { background: var(--panel); }
+  .agent-chat-head button { min-height: 44px; min-width: 44px; }
+  .agent-card > summary { min-height: 44px; }
+  .agent-approval-actions button { flex: 1; min-height: 44px; }
+  .agent-approval-input > summary { min-height: 44px; display: flex; align-items: center; }
+  .agent-actions { margin-left: 0; }
+  .agent-usage { margin-left: 0; }
+  /* Where Show terminal is switched, with the rest of the menu. */
+  .settings-options > button { min-height: 44px; }
 }

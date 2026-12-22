@@ -3,6 +3,7 @@ import {
   assertChatMessage,
   assertDiagramSnapshot,
   assertRunRecord,
+  type ChatFile,
   type ChatMessage,
   type ConversationSummary,
   type DiagramEvent,
@@ -16,6 +17,7 @@ import {
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
 import { parseChatAgents, type ChatAgent } from "./agents.ts";
+import { parseRecord, type AgentRecord } from "./agent-events.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -34,12 +36,17 @@ export function normalizeRuntimeUrl(value: string): string {
 export function terminalUrlFor(serveUrl: string, agent: string): string {
   const base = new URL(normalizeRuntimeUrl(serveUrl));
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  const root = base.toString().replace(/\/$/, "");
-  // The assistant is not one of the agents — its tmux session is named
-  // differently — so it has a route of its own.
-  if (agent === ASSISTANT) return `${root}/v1/agent/terminal`;
-  // An agent name is instance-qualified, so it has to survive the path.
-  return `${root}/v1/agents/${encodeURIComponent(agent)}/terminal`;
+  return `${agentRoutes(base.toString(), agent)}/terminal`;
+}
+
+/**
+ * Where `agent`'s routes live under `root`. The assistant is not one of the
+ * agents — its tmux session is named differently — so it has routes of its
+ * own; an agent name is instance-qualified, so it has to survive the path.
+ */
+function agentRoutes(root: string, agent: string): string {
+  root = root.replace(/\/$/, "");
+  return agent === ASSISTANT ? `${root}/v1/agent` : `${root}/v1/agents/${encodeURIComponent(agent)}`;
 }
 
 /** The terminal a backend's sign-in runs in. */
@@ -301,21 +308,63 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Subscribe to the operator/OMAR agent conversation. The stream replays history on
- * connect, so a reload does not lose the thread.
+ * Messages a chat opens with: about a screen, so a switch replays ~5 KB and
+ * renders only what is in view, against ~870 KB and ~1 s for a
+ * 1,200-message chat replayed whole.
  */
+export const CHAT_OPEN = 7;
+
+/**
+ * Messages each older page adds as the operator scrolls up: a few screens,
+ * so scrolling rarely waits and a long chat takes few requests (24 for
+ * 1,200 messages, where pages of 7 would take ~170).
+ */
+export const CHAT_PAGE = 50;
+
+/**
+ * Subscribe to the operator/OMAR agent conversation. The stream replays the
+ * newest `CHAT_OPEN` messages on connect, so a reload does not lose the
+ * thread; `fetchChatPage` pages in older ones. `onProposal` gets the newest
+ * proposal when it is older than that replay, to restore without showing.
+ */
+/**
+ * The assistant's event records ride the chat stream, so a tab holds one
+ * connection rather than two (a browser allows six per host, shared by every
+ * tab). `seq` is the last one seen: a stream reopened after hiding resumes there.
+ */
+const assistantListeners = new Set<(data: string) => void>();
+let assistantSeq: number | undefined;
+
+/** Hears the assistant's records from the chat stream; `after`, the last one already held. */
+export function followAssistant(listener: (data: string) => void, after: number | undefined): () => void {
+  if (after !== undefined) assistantSeq = Math.max(assistantSeq ?? after, after);
+  assistantListeners.add(listener);
+  return () => assistantListeners.delete(listener);
+}
+
 export function subscribeToChat(
   serveUrl: string,
   onMessage: (message: ChatMessage) => void,
   onConnectionChange: (connected: boolean) => void,
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
+  onProposal?: (message: ChatMessage) => void,
 ): () => void {
   // Every tab holds this stream; a hidden one gives its connection back.
   return whileVisible(() => {
+    const assistant = assistantSeq === undefined ? "agent=1" : `agent_after=${assistantSeq}`;
     const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}&${assistant}`,
     );
+    stream.addEventListener("agent_event", (raw) => {
+      const data = (raw as MessageEvent<string>).data;
+      const seq = Number((raw as MessageEvent<string>).lastEventId);
+      if (Number.isFinite(seq) && seq > 0) assistantSeq = Math.max(assistantSeq ?? seq, seq);
+      for (const listener of assistantListeners) listener(data);
+    });
+    stream.addEventListener("latest_proposal", (raw) => {
+      onProposal?.(assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)));
+    });
     stream.addEventListener("conversation", (raw) => {
       onConversation?.(
         JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
@@ -337,6 +386,24 @@ export function subscribeToChat(
     }
     return () => stream.close();
   }, () => onConnectionChange(false));
+}
+
+/** Older messages of a chat, oldest first, and whether there are more. */
+export type ChatPage = { conversation_id: string; messages: ChatMessage[]; more: boolean };
+
+/** Up to `CHAT_PAGE` messages sent before sequence `before`. */
+export async function fetchChatPage(serveUrl: string, before: number, signal?: AbortSignal): Promise<ChatPage> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/messages?before=${before}&limit=${CHAT_PAGE}`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const body = (await response.json()) as { conversation_id: string; messages: unknown[]; more: boolean };
+  return { conversation_id: body.conversation_id, messages: body.messages.map(assertChatMessage), more: body.more };
+}
+
+/** Every file the assistant attached in this chat, including pages not loaded. */
+export async function fetchChatFiles(serveUrl: string, signal?: AbortSignal): Promise<ChatFile[]> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/files`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return ((await response.json()) as { files: ChatFile[] }).files;
 }
 
 /** A view port serves the same pages but refuses every write. */
@@ -1020,6 +1087,57 @@ export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | n
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
   return parseChatAgents(await response.json());
+}
+
+/** Where `agent`'s event log and controls are served; `ASSISTANT` is the chat's own. */
+export function agentEventsBase(serveUrl: string, agent: string): string {
+  return agentRoutes(normalizeRuntimeUrl(serveUrl), agent);
+}
+
+/** The newest `limit` events of an agent before `before`, oldest first; `null` where the runtime has no event log. */
+export async function fetchAgentEvents(
+  serveUrl: string,
+  agent: string,
+  { before, limit = 100 }: { before?: number; limit?: number } = {},
+): Promise<{ events: AgentRecord[]; more: boolean } | null> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (before !== undefined) query.set("before", String(before));
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/events?${query}`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { events?: unknown[]; more?: unknown };
+  const events = (body.events ?? []).map(parseRecord).filter((record): record is AgentRecord => record !== null);
+  return { events, more: body.more === true };
+}
+
+/** What became of a message sent to a running agent: `unsupported` says why
+ * its backend could not take it mid-turn (from the backend's declared
+ * capabilities), so it waits for the next turn. */
+export type SteerReply = { accepted?: string; steered?: boolean; queued?: boolean; unsupported?: string };
+
+async function postAgent<T>(serveUrl: string, agent: string, action: string, body: object): Promise<T> {
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as T;
+}
+
+/** Send the operator's message: into the running turn (`steered`) or for the next (`queued`). */
+export function steerAgent(serveUrl: string, agent: string, text: string): Promise<SteerReply> {
+  return postAgent(serveUrl, agent, "message", { text });
+}
+
+/** Stop the agent's running turn; throws when it is idle or not under the protocol runner. */
+export async function interruptAgent(serveUrl: string, agent: string): Promise<void> {
+  await postAgent(serveUrl, agent, "interrupt", {});
+}
+
+/** Answer an approval the agent asked for. */
+export async function answerApproval(serveUrl: string, agent: string, id: string, decision: "allow" | "deny"): Promise<void> {
+  await postAgent(serveUrl, agent, "approval", { id, decision });
 }
 
 /** How an agent's name is spelled in its tmux session, as serve flattens it. */

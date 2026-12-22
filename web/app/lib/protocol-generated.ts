@@ -243,7 +243,13 @@ selection: Array<string>,
  * Files the assistant attached to this reply, for the operator to download.
  * Optional, like `runtime`, so older saved chats still load.
  */
-files?: Array<ChatFile>, };
+files?: Array<ChatFile>,
+/**
+ * The assistant's last event (`backend::events`) when this message was
+ * added, so Mission Control can show the assistant's own actions
+ * between the messages they came between. Optional, like `runtime`.
+ */
+agent_seq?: number, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**

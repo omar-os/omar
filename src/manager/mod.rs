@@ -424,7 +424,7 @@ pub(crate) fn managed_agent_command(
         materialize_mcp_context_file(context).context("cannot write agent context")?;
     let directory = short_protocol_dir()?;
     let socket = directory.join("agent.sock");
-    let config = crate::backend_runner::Config {
+    let config = crate::backend::runner::Config {
         backend: backend.into(),
         command: command.into(),
         context_file,
@@ -432,6 +432,7 @@ pub(crate) fn managed_agent_command(
         socket: socket.clone(),
         initial_session: initial_session
             .or_else(|| crate::backend::saved_conversation(context, backend)),
+        events: None,
     };
     let config_path = mcp_ea_dir(context)
         .context("missing OMAR agent context directory")?
@@ -840,6 +841,8 @@ pub(crate) mod tests {
 
     #[test]
     fn ensure_manager_replaces_stamped_pi_shell_wrappers() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         for shell in ["bash", "sh"] {
             check_stamped_pi_manager(shell, true);
         }
@@ -1002,6 +1005,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_claude() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         let cmd = build_agent_command(
             "claude --some-flag",
@@ -1041,6 +1046,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_codex() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = short_tempdir();
         let prompt = dir.path().join("ea.md");
         std::fs::write(&prompt, "be helpful, {{EA_NAME}}").unwrap();
@@ -1077,7 +1084,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn managed_config(command: &str) -> crate::backend_runner::Config {
+    fn managed_config(command: &str) -> crate::backend::runner::Config {
         let words = shlex::split(command).unwrap();
         let index = words.iter().position(|v| v == "--config-file").unwrap();
         serde_json::from_slice(&std::fs::read(&words[index + 1]).unwrap()).unwrap()
@@ -1085,6 +1092,8 @@ pub(crate) mod tests {
 
     #[test]
     fn codex_custom_flags_use_a_wake_capable_native_runner() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = short_tempdir();
         let prompt = dir.path().join("agent.md");
         std::fs::write(&prompt, "be helpful").unwrap();
@@ -1123,6 +1132,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_ea_command_codex() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = short_tempdir();
         let omar_dir = dir.path();
         let state_dir = ea::ea_state_dir(3, omar_dir);
@@ -1211,6 +1222,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_opencode() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         let cmd = build_agent_command(
             "opencode",
@@ -1245,6 +1258,8 @@ pub(crate) mod tests {
 
     #[test]
     fn an_operators_own_opencode_port_is_left_alone() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         for base in ["opencode --port 4096", "opencode --hostname 0.0.0.0"] {
             let cmd = build_agent_command(
@@ -1263,6 +1278,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_env_wrapper_preserved() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         // Backend detection must look past shell-env prefixes like
         // `env FOO=bar <backend>` so per-backend flags still get added.
         let dir = tempfile::tempdir().unwrap();
@@ -1380,6 +1397,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_with_substitutions() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         let cmd = build_agent_command(
             "claude",
@@ -1394,6 +1413,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_agent_command_with_ea_id() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         let cmd = build_agent_command(
             "claude",
@@ -1421,6 +1442,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_build_ea_command_substitutes_ea_id() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         let dir = tempfile::tempdir().unwrap();
         let omar_dir = dir.path();
 
@@ -1554,10 +1577,24 @@ pub(crate) mod tests {
         let exe = omar_server_exe().unwrap().display().to_string();
         let hex32 = regex::Regex::new(r"[0-9a-f]{32}").unwrap();
         let hex12 = regex::Regex::new(r"codex-runtime/[0-9a-f]{12}").unwrap();
+        // A prompt rendered for a runner, in the runtime directory.
+        let rendered = regex::Regex::new(r"'[^' ]*/agent-[0-9a-f-]{36}\.md'").unwrap();
         let mask = |line: String| {
+            // A runner launch keeps the backend's own line in its config:
+            // shown after it, so a change to that line shows here too.
+            let line = match line.split("--config-file ").nth(1) {
+                Some(path) => {
+                    let path = crate::backend::managed::unquote_single(path).unwrap();
+                    let config: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    format!("{line}\n# runner: {}", config["command"].as_str().unwrap())
+                }
+                None => line,
+            };
             let line = line.replace(&exe, "<EXE>");
             let line = line.replace(dir.to_str().unwrap(), "<DIR>");
             let line = hex32.replace_all(&line, "<HEX32>").into_owned();
+            let line = rendered.replace_all(&line, "'<RENDERED>'").into_owned();
             hex12
                 .replace_all(&line, "codex-runtime/<HEX12>")
                 .into_owned()
@@ -1643,7 +1680,13 @@ pub(crate) mod tests {
             }
             let config: serde_json::Value = serde_json::from_str(&saved).unwrap();
             let command = config["command"].as_str().unwrap();
-            assert!(command.contains(&flag), "{name}: {command}");
+            // Codex's app-server takes the model as a config override.
+            assert!(
+                command.contains(&flag)
+                    || command.contains(&format!("model=\"{model}\""))
+                    || command.contains(&format!("\"model\":\"{model}\"")),
+                "{name}: {command}"
+            );
         }
         // The same names the model has in a pi launch.
         let pi = crate::backend::by_name("pi")

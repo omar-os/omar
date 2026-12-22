@@ -241,7 +241,9 @@ team Pipeline[reporter : Codex]
 Inside a team, reach what it instantiated as `instance.port` — the same
 spelling `main` uses. A reaction may read a contained instance's *output*
 (`reporter(refine.out)`), which is how a team observes what it contains; to
-send data the other way, connect to the contained input (`brief -> draft.inp`).
+send data the other way, connect to the contained input (`brief -> draft.inp`)
+or write it in a task's effects (`task lead(brief) -> draft.inp`); never relay
+through an action (`relay -> draft.inp` does not compile).
 Reach a nested port from outside with the full path: `run.draft.out`.
 
 Nest when it makes a program clearer — a team that is used twice is worth

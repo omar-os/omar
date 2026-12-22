@@ -61,6 +61,11 @@ async function dragDivider(
   await page.mouse.up();
 }
 
+/** Settings → Advanced → Show terminal, for the tests that drive a terminal. */
+async function showTerminal(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+}
+
 async function useFakeServe(page: import("@playwright/test").Page) {
   await page.goto("/");
   await expect(page.locator(".daemon")).toHaveClass(/live/);
@@ -1575,6 +1580,7 @@ test("dragging the canvas pans it rather than selecting what is under it", async
 test("double clicking a running reaction opens its agent's terminal", async ({
   page,
 }) => {
+  await showTerminal(page);
   await useFakeServe(page);
 
   // Agents only exist once a run is going, so get there first.
@@ -2424,25 +2430,21 @@ test("a program wider than the panel still fits in it", async ({ page }) => {
   expect(scene.height).toBeLessThanOrEqual(panel.height + 1);
 });
 
-test("every edge at a task card ends on that card's own triangle", async ({ page }) => {
-  // A card used to have one dot per side and every line converged on its
-  // border near it, so three inputs read as one. Now each trigger and each
-  // effect has its own triangle, and its line has to land on it.
+test("every edge at a task card ends on that card's chevron, each at its own point", async ({ page }) => {
+  // A task has no ports, so no triangles: a trigger runs straight to the
+  // card's left notch and an effect leaves from its right point. Each still
+  // ends at its own height, so the fan-in's three inputs do not read as one.
   await showFanIn(page);
-  await expect(page.locator(".omar-card-port").first()).toBeVisible();
+  await expect(page.locator(".omar-reaction").first()).toBeVisible();
+  await expect(page.locator(".omar-reaction polygon")).toHaveCount(0);
 
-  // Shapes are placed by a transform that transitions, so a triangle and its
+  // Shapes are placed by a transform that transitions, so a card and its
   // line can be sampled mid-flight and read as a few pixels apart. Poll until
   // they agree: the transition is 320ms, and a real regression never converges.
   const strays = () =>
     page.evaluate(() => {
-      const screen = (element: SVGGraphicsElement, x: number, y: number) => {
-        const point = new DOMPoint(x, y).matrixTransform(element.getScreenCTM()!);
-        return { x: point.x, y: point.y };
-      };
-      const scale = document.querySelector<SVGGraphicsElement>(".omar-reactions")!.getScreenCTM()!.a;
       const found: string[] = [];
-      const claimed = new Set<Element>();
+      const heights = new Map<string, number[]>();
       for (const path of document.querySelectorAll<SVGPathElement>(".omar-edge.trigger, .omar-edge.effect")) {
         // `trigger::<port>::<task>` arrives at the task's left side;
         // `effect::<task>::<port>` leaves from its right.
@@ -2450,43 +2452,36 @@ test("every edge at a task card ends on that card's own triangle", async ({ page
         const trigger = path.classList.contains("trigger");
         const [, a, b] = id.split("::");
         const task = trigger ? b : a;
-        const side = trigger ? "in" : "out";
-        const triangle = document.querySelector<SVGPolygonElement>(
-          `.omar-card-port[data-port="card-${side}::${CSS.escape(id)}"]`,
+        const body = document.querySelector<SVGGeometryElement>(
+          `.omar-reaction[data-component="${CSS.escape(task)}"] .omar-reaction-body`,
         );
-        if (!triangle) {
-          found.push(`${id}: no triangle`);
+        if (!body) {
+          found.push(`${id}: no card for ${task}`);
           continue;
         }
-        claimed.add(triangle);
-        const card = triangle.closest(".omar-reaction");
-        if (card?.getAttribute("data-component") !== task || !triangle.classList.contains(side)) {
-          found.push(`${id}: triangle is on ${card?.getAttribute("data-component")}, not ${side} of ${task}`);
-          continue;
+        const raw = path.getPointAtLength(trigger ? path.getTotalLength() : 0);
+        const screen = new DOMPoint(raw.x, raw.y).matrixTransform(path.getScreenCTM()!);
+        const local = screen.matrixTransform(body.getScreenCTM()!.inverse());
+        // On the outline, within a pixel and a half.
+        const probe = body.cloneNode() as SVGGeometryElement;
+        probe.style.strokeWidth = "3";
+        body.parentNode!.appendChild(probe);
+        const onOutline = probe.isPointInStroke(new DOMPoint(local.x, local.y));
+        probe.remove();
+        const box = body.getBBox();
+        const rightSide = trigger ? local.x < box.width / 2 : local.x > box.width / 2;
+        if (!onOutline || !rightSide) {
+          found.push(`${id}: ends at ${local.x.toFixed(1)},${local.y.toFixed(1)} of ${task}, not on its ${trigger ? "notch" : "point"}`);
         }
-        // The triangle's centre: its back edge is 5 units behind it.
-        const [p, , q] = [...triangle.points];
-        const centre = screen(triangle, p.x + 5, (p.y + q.y) / 2);
-        const length = path.getTotalLength();
-        const raw = path.getPointAtLength(trigger ? length : 0);
-        const end = screen(path, raw.x, raw.y);
-        // Ends are pulled back from the glyph by a few units, along the line.
-        if (Math.abs(centre.y - end.y) > 1.5 || Math.abs(centre.x - end.x) > 11 * scale) {
-          found.push(`${id}: ends at ${end.x.toFixed(1)},${end.y.toFixed(1)}, triangle at ${centre.x.toFixed(1)},${centre.y.toFixed(1)}`);
-        }
+        const key = `${task}:${trigger}`;
+        heights.set(key, [...(heights.get(key) ?? []), Math.round(local.y)]);
       }
-      // And no triangle that no line uses.
-      for (const triangle of document.querySelectorAll(".omar-card-port")) {
-        if (!claimed.has(triangle)) found.push(`${triangle.getAttribute("data-port")}: no line`);
+      for (const [key, ys] of heights) {
+        if (new Set(ys).size !== ys.length) found.push(`${key}: lines share a height ${ys}`);
       }
       return found;
     });
   await expect.poll(strays, { timeout: 4000 }).toEqual([]);
-
-  // One triangle per trigger and per effect: the fan-in's last task reads
-  // several ports, so its card shows several on its left.
-  const triggers = await page.locator(".omar-edge.trigger, .omar-edge.effect").count();
-  await expect(page.locator(".omar-card-port")).toHaveCount(triggers);
 });
 
 test("the timeline projects a program before anything is deployed", async ({
@@ -2566,6 +2561,7 @@ test("the diagram follows the text", async ({ page }) => {
 });
 
 test("the assistant terminal remains available before and after a topology opens", async ({ page }) => {
+  await showTerminal(page);
   await useFakeServe(page);
   const inspect = page.getByRole("button", { name: "Inspect terminal" });
   await expect(inspect).toBeEnabled();
@@ -2661,6 +2657,7 @@ test("dragging the canvas does not select the diagram", async ({ page }) => {
 });
 
 test("Escape reaches the terminal and only the explicit close chord detaches", async ({ page }) => {
+  await showTerminal(page);
   await useFakeServe(page);
   const keys: Buffer[] = [];
   page.on("websocket", (socket) => socket.on("framesent", (frame) => {
@@ -2684,6 +2681,7 @@ test("Escape reaches the terminal and only the explicit close chord detaches", a
 });
 
 test("an alternate-screen terminal draws at the initial and resized geometry without duplicate or cutoff rows", async ({ page }) => {
+  await showTerminal(page);
   await fake.close();
   fake = (await startFakeServe({ port: FAKE_SERVE_PORT, terminalReflow: true })) as FakeServe;
   await useFakeServe(page);
@@ -2718,6 +2716,7 @@ test("an alternate-screen terminal draws at the initial and resized geometry wit
 test("a drag resizes the view every frame and the session once", async ({
   page,
 }) => {
+  await showTerminal(page);
   // Reflowing locally is cheap: xterm re-wraps its own buffer. Telling the
   // session is not — it resizes a tmux window and redraws the pane — so a drag
   // that sent one for every pixel would spend the whole drag redrawing.
@@ -2778,6 +2777,7 @@ test("a drag resizes the view every frame and the session once", async ({
 });
 
 test("the terminal fits the panel and reflows to it", async ({ page }) => {
+  await showTerminal(page);
   // Scaling a fixed-size terminal to the panel meant getting a placement right
   // as well as a size, and the placement is what kept spilling off the edge. A
   // terminal that reflows has nothing to place: it is the panel.
