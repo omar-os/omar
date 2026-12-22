@@ -4,7 +4,7 @@ import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, us
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
 import { ComposerQuotes } from "./composer-quotes";
-import { attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
+import { attachmentRefusal, enterSends, TOUCH_TYPING, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -358,6 +358,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // picked; on a phone one pane fills the screen. A tab bar switches them.
   const compact = useMediaQuery("(max-width: 1100px)");
   const phone = useMediaQuery("(max-width: 760px)");
+  const touch = useMediaQuery(TOUCH_TYPING);
   const [pane, setPane] = useState<"chat" | "workflow" | "source">("chat");
   // Errors (a refused deploy, say) are reported in the conversation, so a
   // phone showing another pane brings it forward.
@@ -2279,15 +2280,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 attach(files);
               }}
               onKeyDown={(event) => {
-                if (event.key !== "Enter") return;
-                // Plain Enter sends; Shift+Enter is a newline. A modified Enter
-                // never sends, nor does Enter mid-IME composition, where it
-                // picks a candidate.
-                if (event.shiftKey || event.ctrlKey || event.metaKey) return;
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                // On a touch screen Enter is a new line and the Send button sends.
+                if (!enterSends(event.nativeEvent, touch)) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
+              enterKeyHint={touch ? "enter" : "send"}
               placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
               title="Enter to send, Shift+Enter for a new line"
               aria-label="Describe a workflow"

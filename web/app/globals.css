@@ -2282,6 +2282,20 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   line-height: 1.5;
 }
 
+/* On a touch screen Enter is a newline, so the comment is added from here. */
+.quote-comment-add {
+  display: block;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 6px 0 0 auto;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--purple);
+  color: #fff;
+  font-weight: 600;
+}
+
 ::highlight(quote-pending) {
   background-color: var(--purple-soft);
 }
@@ -4251,8 +4265,9 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 
 /* The composer's popovers on a phone: the buttons sit mid-row, so one hung off
    a button's left edge runs off the screen. They hang off the composer instead,
-   spanning its width, and the agents list scrolls inside. */
-@media (max-width: 760px) {
+   spanning its width, and the agents list scrolls inside. A phone on its
+   side gets the same: its chat column is as narrow. */
+@media (max-width: 760px), (max-height: 500px) {
   .prompt-box { position: relative; }
   .composer-tools .agents-menu,
   .composer-tools .backend-menu { position: static; }

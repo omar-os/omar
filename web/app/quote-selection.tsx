@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import type { QuoteItem } from "./lib/composer";
+import { enterSends, TOUCH_TYPING, type QuoteItem } from "./lib/composer";
+import { useMediaQuery } from "./chat-history";
 
 /** Text the operator highlighted in a message, and the range it spans. */
 type Highlight = { text: string; range: Range; top: number; left: number };
@@ -43,6 +44,7 @@ export function QuoteSelection({ threadRef, onQuote }: {
   const [highlight, setHighlight] = useState<Highlight | null>(null);
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState("");
+  const touch = useMediaQuery(TOUCH_TYPING);
   const popoverRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // Read by the listeners below without re-subscribing them.
@@ -115,6 +117,10 @@ export function QuoteSelection({ threadRef, onQuote }: {
   }, [comment, commenting]);
 
   if (!highlight) return null;
+  const add = () => {
+    onQuote({ quote: highlight.text, comment: comment.trim() });
+    close();
+  };
   if (commenting) {
     return (
       <div ref={popoverRef} className="quote-comment" style={{ top: highlight.top, left: highlight.left }}>
@@ -128,17 +134,19 @@ export function QuoteSelection({ threadRef, onQuote }: {
             if (event.key === "Escape") {
               event.preventDefault();
               close();
-            } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-              // Enter adds it, as Enter sends from the composer; Shift+Enter is a newline.
+            } else if (enterSends(event.nativeEvent, touch)) {
+              // Enter adds it, as Enter sends from the composer; on a touch
+              // screen it is a newline there too, and Add adds.
               event.preventDefault();
-              onQuote({ quote: highlight.text, comment: comment.trim() });
-              close();
+              add();
             }
           }}
+          enterKeyHint={touch ? "enter" : "done"}
           placeholder="Comment on this…"
           aria-label="Comment on the quote"
           title="Enter to add to your message, Shift+Enter for a new line, Escape to cancel"
         />
+        {touch ? <button type="button" className="quote-comment-add" onClick={add}>Add</button> : null}
       </div>
     );
   }

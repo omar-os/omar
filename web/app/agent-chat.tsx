@@ -26,6 +26,8 @@ import {
   steerAgent,
 } from "./lib/runtime-client";
 import { whileVisible } from "./lib/while-visible";
+import { enterSends, TOUCH_TYPING } from "./lib/composer";
+import { useMediaQuery } from "./chat-history";
 
 /** Records the first page of history holds, and each older page. */
 const PAGE = 100;
@@ -380,6 +382,7 @@ export function AgentChat({
   const name = agent === ASSISTANT ? "assistant" : agent;
   const composer = !readOnly && agent !== ASSISTANT;
   const busy = status?.state === "busy" || status?.state === "blocked";
+  const touch = useMediaQuery(TOUCH_TYPING);
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -510,10 +513,11 @@ export function AgentChat({
               value={text}
               onChange={(event) => setText(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                if (!enterSends(event.nativeEvent, touch)) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
+              enterKeyHint={touch ? "enter" : "send"}
               placeholder={busy ? "Steer the running turn…" : `Message ${name}…`}
               aria-label={`Message ${name}`}
               rows={2}

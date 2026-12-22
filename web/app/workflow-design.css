@@ -552,3 +552,42 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .backend-trigger svg { flex-shrink: 0; }
 @media (pointer: coarse) { .composer-tools .terminal-button { min-width: 44px; } }
 @media (pointer: coarse) { .composer-actions { gap: 14px; } }
+
+/* A composer column too narrow for every tool wraps the row instead of
+   drawing one button over the next; the send button stays at the right. */
+.composer-tools > :not(.composer-status) { flex-shrink: 0; }
+.prompt-box > div { flex-wrap: wrap; }
+.composer-actions { margin-left: auto; }
+
+/* Little height: a phone on its side, or the keyboard up. Headers and padding
+   give way so the thread and the canvas keep some of it. */
+@media (max-height: 500px) {
+  .conversation-header { min-height: 0; padding-top: 4px; padding-bottom: 4px; }
+  .messages { padding-top: 12px; }
+  .prompt-box { margin-top: 6px; padding-top: 8px; }
+  .prompt-box textarea { min-height: 26px; max-height: 30dvh; }
+  .prompt-box > div { padding-top: 4px; padding-bottom: 6px; }
+  .composer-footnote { margin: 4px 12px 6px; }
+  .pane-tabs { padding: 2px 8px; }
+  .pane-tabs button { min-height: 44px; }
+  .workspace .trace-switch { padding-block: 2px; }
+  .diagram-heading { grid-template-columns: minmax(0, 1fr) auto; min-height: 0; padding: 8px 16px; }
+  .diagram-heading h2 { margin-top: 2px; }
+  .diagram-heading .workflow-actions { grid-column: 2; grid-row: 1 / 3; flex-wrap: nowrap; }
+  .diagram-legend { right: 170px; overflow-x: auto; flex-wrap: nowrap; white-space: nowrap; scrollbar-width: none; }
+  .history-content { padding-top: 8px; }
+  .chat-history .sidebar-heading { margin: 6px 7px 8px; }
+  .chat-history .history-label { margin: 10px 8px 4px; }
+}
+/* Typing on a touch screen with little height: the keyboard has the rest, so
+   only the thread and the composer stay. */
+@media (max-height: 500px) and (pointer: coarse) {
+  .studio-shell:has(.prompt-box textarea:focus) :is(.conversation-header, .pane-tabs, .composer-footnote) { display: none; }
+  /* The box and its send button share one row; the tools wait for the
+     keyboard to go. */
+  .prompt-box:has(> textarea:focus) { display: flex; flex-wrap: wrap; align-items: flex-end; column-gap: 8px; }
+  .prompt-box:has(> textarea:focus) > :not(textarea, div) { flex: 1 0 100%; }
+  .prompt-box:has(> textarea:focus) > textarea { flex: 1 1 0; min-width: 0; }
+  .prompt-box:has(> textarea:focus) > div { padding: 0; }
+  .prompt-box:has(> textarea:focus) .composer-tools { display: none; }
+}

@@ -112,6 +112,21 @@ test.describe("phone", () => {
     expect(await page.evaluate(() => (window as unknown as { blurOnSend?: boolean }).blurOnSend)).toBe(true);
   });
 
+  test("Enter is a new line on a touch screen; the Send button sends", async ({ page }) => {
+    await page.goto("/");
+    const composer = page.getByLabel("Describe a workflow");
+    await composer.fill("Review the release plan");
+    await composer.press("Enter");
+    await composer.pressSequentially("for the team");
+    await expect(composer).toHaveValue("Review the release plan\nfor the team");
+    await expect(page.locator(".message.operator")).toHaveCount(0);
+    // The on-screen keyboard shows a return key, not a send key.
+    await expect(composer).toHaveAttribute("enterkeyhint", "enter");
+    await page.getByLabel("Draft workflow").tap();
+    await expect(page.locator(".messages")).toContainText("Which agent should own");
+    await expect(composer).toHaveValue("");
+  });
+
   test("opening the workflow drawer leaves the search box alone, so no keyboard pops up", async ({ page }) => {
     await page.goto("/");
     const toggle = page.getByRole("button", { name: "Open chat history" });
@@ -159,6 +174,62 @@ test.describe("phone", () => {
     await expect.poll(scale).toBeGreaterThan(before * 2);
   });
 });
+
+// A phone on its side: little height, and less with the keyboard up.
+for (const [width, height] of [[844, 390], [667, 375]] as const) {
+  test.describe(`phone landscape ${width}x${height}`, () => {
+    test.use({ viewport: { width, height }, hasTouch: true, isMobile: true });
+
+    test("the thread, composer and popovers fit, keyboard up or not", async ({ page }) => {
+      await propose(page);
+      await noHorizontalScroll(page);
+      const composer = page.getByLabel("Describe a workflow");
+      const send = page.getByLabel("Draft workflow");
+      const box = page.locator(".prompt-box");
+      const thread = page.locator(".messages");
+      // The composer leaves the thread at least half the screen.
+      expect((await box.boundingBox())!.height).toBeLessThanOrEqual(height * 0.5);
+      expect((await send.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+      // Popovers fit the screen and the chat column they open from.
+      const column = (await page.locator(".builder-panel").boundingBox())!;
+      for (const [trigger, popover] of [
+        [page.getByRole("button", { name: /^Agents/ }), page.getByRole("dialog", { name: "Agents" })],
+        [page.getByRole("button", { name: /^Assistant:/ }), page.getByRole("menu")],
+      ] as const) {
+        await trigger.tap();
+        const shown = (await popover.boundingBox())!;
+        expect(shown.x).toBeGreaterThanOrEqual(column.x);
+        expect(shown.x + shown.width).toBeLessThanOrEqual(column.x + column.width);
+        expect(shown.y).toBeGreaterThanOrEqual(0);
+        await trigger.tap();
+        await expect(popover).toBeHidden();
+      }
+
+      // The keyboard up, as Android resizes the page for it: about half the
+      // height is left, and the thread keeps some of it.
+      await composer.tap();
+      await composer.fill("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
+      await page.setViewportSize({ width, height: Math.round(height / 2) });
+      await expect.poll(async () => (await box.boundingBox())!.height).toBeLessThanOrEqual(height / 4);
+      await expect(send).toBeInViewport();
+      await expect(thread).toBeInViewport();
+      expect((await thread.boundingBox())!.height).toBeGreaterThanOrEqual(height / 4 - 20);
+      await noHorizontalScroll(page);
+      await page.setViewportSize({ width, height });
+      await composer.blur();
+
+      for (const name of [/^Workflow/, "Source"]) {
+        await panes(page).getByRole("button", { name }).tap();
+        await noHorizontalScroll(page);
+      }
+      // The canvas keeps a usable share of the screen.
+      await panes(page).getByRole("button", { name: /^Workflow/ }).tap();
+      const canvas = (await page.getByRole("group", { name: /Live topology diagram/ }).boundingBox())!;
+      expect(canvas.height).toBeGreaterThanOrEqual(height * 0.33);
+    });
+  });
+}
 
 test.describe("tablet", () => {
   test.use({ viewport: { width: 768, height: 1024 }, hasTouch: true, isMobile: true });

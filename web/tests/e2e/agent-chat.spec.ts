@@ -176,6 +176,12 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       fake.setAgentSteers(WORKER, false, "a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)");
       await box.fill("Then open a PR");
       await box.press("Enter");
+      if (phone) {
+        // On a touch screen Enter is a new line, and Send sends.
+        await expect(box).toHaveValue("Then open a PR\n");
+        await expect(box).toHaveAttribute("enterkeyhint", "enter");
+        await chat.getByRole("button", { name: "Send" }).tap();
+      }
       await expect(
         chat.getByRole("status").filter({
           hasText: "Queued for the next turn: this backend cannot steer (a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)).",
@@ -298,7 +304,7 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       fake.pushAgentEvent("", { kind: "status", state: "idle" });
       await page.reload();
       await page.getByLabel("Describe a workflow").fill(`Wait on this ${STALLED_MARKER}`);
-      await page.getByLabel("Describe a workflow").press("Enter");
+      await page.getByLabel("Draft workflow").click();
       fake.pushAgentEvent("", { kind: "status", state: "busy" });
       await expect(page.locator(".messages")).toContainText("Wait on this");
       await page.locator(".messages").click({ position: { x: 5, y: 5 } });

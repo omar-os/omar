@@ -387,6 +387,7 @@ test("Enter sends, Shift+Enter writes a new line, IME composition never sends", 
   const composer = page.getByLabel("Describe a workflow");
   await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
   await expect(composer).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
+  await expect(composer).toHaveAttribute("enterkeyhint", "send");
 
   await composer.fill("first line");
   await composer.press("Shift+Enter");
