@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from
 import { OmarLogo } from "./chat-history";
 import { Studio } from "./studio";
 import { fetchGate, fetchNotice, signIn, signOut, type Gate as GateState } from "./lib/login-client";
+import { reconnectNow } from "./lib/runtime-client";
 
 /** How often an open page checks it is still signed in. */
 const RECHECK_MS = 5000;
@@ -33,11 +34,14 @@ export function Gate({ origin }: { origin: string }) {
 
 function GatedPage({ origin }: { origin: string }) {
   const [gate, setGate] = useState<GateState | null>(null);
+  /** The last way in the studio was shown, which it keeps through a lost sign-in. */
+  const [shown, setShown] = useState<GateState | null>(null);
   const [error, setError] = useState("");
   const refresh = useCallback(() => {
     fetchGate(origin)
       .then((next) => {
         setGate((current) => (current?.kind === next.kind ? current : next));
+        if (next.kind !== "signed-out") setShown((current) => (current?.kind === next.kind ? current : next));
         setError("");
       })
       .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)));
@@ -50,18 +54,31 @@ function GatedPage({ origin }: { origin: string }) {
 
   if (error && gate === null) return <Card title="Can't reach OMAR"><p role="alert" className="gate-error">{error}</p></Card>;
   if (gate === null) return <main className="studio-shell"><p className="workspace-loading" role="status">Opening OMAR…</p></main>;
-  if (gate.kind === "open") return <Studio serveUrl={origin} />;
-  if (gate.kind === "signed-out") return <SignIn origin={origin} onSignedIn={refresh} />;
-  const account = {
-    user: gate.user,
-    onSignOut: () => void signOut(origin).then(refresh),
+  const signedIn = () => {
+    refresh();
+    // Streams refused while signed out reopen now, not at their next retry.
+    reconnectNow();
   };
-  return <Studio serveUrl={origin} account={account} />;
+  if (shown === null) return <SignIn origin={origin} onSignedIn={signedIn} />;
+  // Once shown, the studio stays mounted: a restart signs every browser out,
+  // and replacing the page with the login screen would lose the draft, the
+  // thread and what is open. The sign-in asks over it instead.
+  const signedOut = gate.kind === "signed-out";
+  const account = shown.kind === "signed-in"
+    // Signing out on purpose leaves the studio, unlike a restart.
+    ? { user: shown.user, onSignOut: () => void signOut(origin).then(() => { setShown(null); refresh(); }) }
+    : undefined;
+  return (
+    <>
+      <div className="gate-studio" inert={signedOut}><Studio serveUrl={origin} account={account} /></div>
+      {signedOut ? <SignIn origin={origin} onSignedIn={signedIn} overlay /> : null}
+    </>
+  );
 }
 
-function Card({ title, children }: { title: string; children: ReactNode }) {
+function Card({ title, children, overlay = false }: { title: string; children: ReactNode; overlay?: boolean }) {
   return (
-    <main className="gate">
+    <main className={overlay ? "gate gate-overlay" : "gate"}>
       <section className="gate-card">
         <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
         <h1>{title}</h1>
@@ -71,8 +88,11 @@ function Card({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-/** Nothing here names the user: `omar passwd` tells it when the password is set. */
-function SignIn({ origin, onSignedIn }: { origin: string; onSignedIn: () => void }) {
+/**
+ * Nothing here names the user: `omar passwd` tells it when the password is set.
+ * `overlay`: over a studio whose sign-in lapsed, which stays as it was behind.
+ */
+function SignIn({ origin, onSignedIn, overlay = false }: { origin: string; onSignedIn: () => void; overlay?: boolean }) {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -92,14 +112,14 @@ function SignIn({ origin, onSignedIn }: { origin: string; onSignedIn: () => void
     }
   }
   return (
-    <Card title="Sign in">
+    <Card title="Sign in" overlay={overlay}>
       <form className="gate-form" onSubmit={(event) => void submit(event)}>
         <label>Username<input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} autoFocus value={user} onChange={(event) => setUser(event.target.value)} /></label>
         <label>Password<input name="password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error ? <p role="alert" className="gate-error">{error}</p> : null}
         <button type="submit" disabled={busy || !user || !password}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
-      <p className="gate-note">Signing in also unlocks the vault.</p>
+      <p className="gate-note">{overlay ? "Signed out by a restart or a new password. This page and your draft are kept." : "Signing in also unlocks the vault."}</p>
     </Card>
   );
 }

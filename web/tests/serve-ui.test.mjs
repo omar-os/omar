@@ -51,10 +51,10 @@ function bundled() {
 const AVAILABLE = bundled();
 
 /** A GET returning exactly what came over the wire, undecoded. */
-function get(path) {
+function get(path, headers = {}) {
   return new Promise((settle, fail) => {
     const call = httpRequest(
-      { host: "127.0.0.1", port: PORT, path, method: "GET" },
+      { host: "127.0.0.1", port: PORT, path, method: "GET", headers },
       (response) => {
         const chunks = [];
         response.on("data", (chunk) => chunks.push(chunk));
@@ -130,6 +130,20 @@ describe("omar up --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () 
     const script = gunzipSync(body);
     assert.ok(script.length > 1_000_000, `suspiciously small: ${script.length} bytes`);
     assert.match(script.subarray(0, 4096).toString("utf8"), /function|const|var/);
+  });
+
+  test("a reload revalidates the bundle rather than downloading it again", async () => {
+    // A phone reloading over a slow link spent seconds on the 0.8 MB bundle.
+    const first = await get("/app.js");
+    assert.equal(first.headers["cache-control"], "no-cache");
+    const etag = first.headers.etag;
+    assert.match(etag, /^"[0-9a-f]{24}"$/);
+    const again = await get("/app.js", { "if-none-match": etag });
+    assert.equal(again.statusCode, 304);
+    assert.equal(again.body.length, 0);
+    // Each file has its own; another build's copy is sent anew.
+    assert.notEqual((await get("/app.css")).headers.etag, etag);
+    assert.equal((await get("/app.js", { "if-none-match": '"0000"' })).statusCode, 200);
   });
 
   test("an unknown path is the shell, not a 404", async () => {

@@ -156,18 +156,16 @@ test("a long chat opens on its newest 7 messages and pages older ones in on scro
     await expect(shown(page).last()).toBeInViewport();
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeHidden();
 
-    // A hidden tab gives its stream back; more than the 7 it opens with sent
-    // meanwhile leaves a gap, so showing it again opens on the newest 7, and
-    // scrolling up reaches what was sent while hidden.
+    // A hidden tab gives its stream back; showing it again resumes after the
+    // last message it holds, so more than the 7 a stream opens with, sent
+    // meanwhile, follow on: none missed or repeated, the thread kept.
     await setVisibility(page, "hidden");
     await page.waitForTimeout(500);
     for (let n = 1; n <= OPEN + 10; n += 1) await reply(`Sent while hidden ${n}.`);
     await setVisibility(page, "visible");
     await expect(shown(page).last()).toContainText(`Sent while hidden ${OPEN + 10}.`);
-    await expect(shown(page)).toHaveCount(OPEN);
+    await expect(shown(page)).toHaveCount(TOTAL + 1 + OPEN + 10);
     await expect(shown(page).last()).toBeInViewport();
-    await thread.evaluate((box) => { box.scrollTop = 0; });
-    await expect(shown(page)).toHaveCount(OPEN + OLDER);
     await expect(page.locator(".messages")).toContainText("Sent while hidden 1.");
   } finally {
     await context.close();

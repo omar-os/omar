@@ -1453,6 +1453,29 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 @keyframes offline-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .runtime-offline > i { animation: none; } }
 
+/* The chat's stream is reopening: small, since it clears by itself. */
+.stream-reconnecting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: center;
+  margin: 4px auto 0;
+  padding: 2px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.75rem;
+}
+.stream-reconnecting > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  animation: offline-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) { .stream-reconnecting > i { animation: none; } }
+
 .diagram-error {
   position: absolute;
   top: 16px;
@@ -4096,6 +4119,20 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   color: var(--text-2);
 }
 
+/* Lays out as if absent: the studio inside sizes against the page. Hidden,
+   not removed, while signed out, dialogs in the top layer too; it keeps
+   its scroll and state. */
+.gate-studio { display: contents; }
+.gate-studio[inert] { visibility: hidden; }
+
+/* A lapsed sign-in, asked over the studio it keeps. */
+.gate-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  overflow: auto;
+}
+
 .gate-card {
   width: min(420px, 100%);
   display: grid;
@@ -4181,10 +4218,17 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   flex: 1;
   min-height: 0;
   overflow: auto;
+  position: relative;
 }
 
-.noticed-page > .studio-shell {
+.noticed-page > .studio-shell,
+.noticed-page > .gate-studio > .studio-shell {
   height: 100%;
+}
+
+/* A lapsed sign-in asks below the notice, not over it. */
+.noticed-page > .gate-overlay {
+  position: absolute;
 }
 
 .noticed-page > .gate {

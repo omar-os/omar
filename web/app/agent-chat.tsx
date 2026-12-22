@@ -17,6 +17,7 @@ import {
 } from "./lib/agent-events";
 import {
   agentEventsBase,
+  keepOpen,
   answerApproval,
   ASSISTANT,
   describeError,
@@ -94,12 +95,12 @@ export function useAgentEvents(serveUrl: string, agent: string, enabled: boolean
       }
       // Like the chat's own stream, a hidden tab gives its connection back;
       // on return it picks up after the last record it saw.
-      stop = whileVisible(() => {
-        const after = last === undefined ? "" : `?after=${last}`;
-        const source = new EventSource(`${agentEventsBase(serveUrl, agent)}/events/stream${after}`);
-        source.addEventListener("agent_event", (event) => receive((event as MessageEvent<string>).data));
-        return () => source.close();
-      });
+      // A dropped stream reopens in place, after the last record too.
+      stop = whileVisible(() => keepOpen(
+        () => `${agentEventsBase(serveUrl, agent)}/events/stream${last === undefined ? "" : `?after=${last}`}`,
+        (source) => source.addEventListener("agent_event", (event) => receive((event as MessageEvent<string>).data)),
+        () => {},
+      ));
     })();
     return () => {
       cancelled = true;
