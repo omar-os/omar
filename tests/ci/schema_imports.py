@@ -123,6 +123,9 @@ class SchemaImports(unittest.TestCase):
         result = self.compile()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot use port", result.stderr)
+        # The name the program used, not the contract it expands to.
+        self.assertIn("of type Report", result.stderr)
+        self.assertNotIn("json schema {", result.stderr)
 
     def test_nested_unsupported_keywords_and_bad_fields_fail(self):
         for schema in [

@@ -1020,7 +1020,10 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         .map(|(name, defined)| (name.clone(), defined.ty.clone()))
                         .collect();
                     if rename_type(declared, &definitions) != *ty {
-                        bail!("port '{name}' is declared as '{declared}', which is not {ty}");
+                        bail!(
+                            "port '{name}' is declared as '{declared}', which is not {}",
+                            shown_type(ty)
+                        );
                     }
                 }
                 if delay.is_some() && *kind != PortKind::Action {
@@ -1452,7 +1455,8 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
             if !crate::reaction::supports_type(ty) {
                 bail!(
                     "reaction '{id}' {what} and reaches '{name}', which is \
-                     {ty}; a body carries int, float, bool, string, path or bytes"
+                     {}; a body carries int, float, bool, string, path or bytes",
+                    shown_type(ty)
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
@@ -2584,6 +2588,39 @@ pub(crate) fn rename_type(ty: &str, names: &BTreeMap<String, String>) -> String 
 }
 
 fn validate_value(ty: &str, value: &Value) -> Result<()> {
+    validate_as(ty, &shown_type(ty), value)
+}
+
+/// `ty` as an error may show it: a JSON Schema leaf is the whole schema, which
+/// buries the message, so it is named by its kind. `list` and `option` stay.
+fn shown_type(ty: &str) -> String {
+    for outer in ["list", "option"] {
+        if let Some(inner) = generic_inner(ty, outer) {
+            return format!("{outer}<{}>", shown_type(inner));
+        }
+    }
+    match ty.strip_prefix("json schema ") {
+        Some(schema) => match serde_json::from_str::<Value>(schema)
+            .ok()
+            .and_then(|schema| schema["type"].as_str().map(str::to_owned))
+        {
+            Some(kind) => format!("JSON Schema {kind}"),
+            None => "JSON Schema value".into(),
+        },
+        None => ty.to_string(),
+    }
+}
+
+/// `validate_value`, with errors naming the type `shown`: the program's
+/// spelling (`list<Report>`) where the port has one.
+fn validate_declared(ty: &str, declared: Option<&str>, value: &Value) -> Result<()> {
+    match declared {
+        Some(declared) => validate_as(ty, declared, value),
+        None => validate_value(ty, value),
+    }
+}
+
+fn validate_as(ty: &str, shown: &str, value: &Value) -> Result<()> {
     if let Some(schema) = ty.strip_prefix("json schema ") {
         return crate::schema::validate(schema, value);
     }
@@ -2592,12 +2629,12 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         // rather than only reporting that this one was wrong.
         let text = value
             .as_str()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
         // `omarc` rejects an empty refinement, so this is reachable only from
         // hand-written bytecode. Say what is wrong with the port rather than
         // offering the agent a choice of nothing.
         if allowed.is_empty() {
-            bail!("port type {ty} admits no value");
+            bail!("port type {shown} admits no value");
         }
         if !allowed.iter().any(|option| option == text) {
             // Quoted by serde rather than by hand: an admitted value may itself
@@ -2610,10 +2647,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
     if let Some(inner) = generic_inner(ty, "list") {
         let values = value
             .as_array()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
+        let element = generic_inner(shown, "list").map_or_else(|| shown_type(inner), str::to_owned);
         for (index, item) in values.iter().enumerate() {
-            validate_value(inner, item)
-                .with_context(|| format!("invalid element {index} of {ty}"))?;
+            validate_as(inner, &element, item)
+                .with_context(|| format!("invalid element {index} of {shown}"))?;
         }
         return Ok(());
     }
@@ -2621,7 +2659,9 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         return if value.is_null() {
             Ok(())
         } else {
-            validate_value(inner, value).with_context(|| format!("invalid value for {ty}"))
+            let some =
+                generic_inner(shown, "option").map_or_else(|| shown_type(inner), str::to_owned);
+            validate_as(inner, &some, value).with_context(|| format!("invalid value for {shown}"))
         };
     }
 
@@ -2634,7 +2674,7 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         _ => false,
     };
     if !valid {
-        bail!("expected {ty}, got {value}");
+        bail!("expected {shown}, got {value}");
     }
     Ok(())
 }
@@ -4080,7 +4120,8 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
         // A handler may write an enum port, which its Rust `String` does not
         // enforce, so each value is checked here.
         for (port, value) in &effects {
-            validate_value(&self.state.ports[port].ty, value)
+            let port_type = &self.state.ports[port];
+            validate_declared(&port_type.ty, port_type.declared.as_deref(), value)
                 .with_context(|| format!("deadline handler wrote '{port}'"))?;
         }
         validate_contract(&invocation.contract, &effects).with_context(|| {
@@ -4123,7 +4164,7 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
                     .ports
                     .get(port)
                     .context("backend wrote an unknown port")?;
-                validate_value(&port_type.ty, value)?;
+                validate_declared(&port_type.ty, port_type.declared.as_deref(), value)?;
             }
             return Ok(writes);
         }
@@ -6132,7 +6173,7 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         } else {
             parse_input_value(&port.ty, raw_value)?
         };
-        validate_value(&port.ty, &value)?;
+        validate_declared(&port.ty, port.declared.as_deref(), &value)?;
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
@@ -11446,6 +11487,36 @@ mod tests {
             r#"json schema {"type":"object","$ref":"file:///etc/passwd"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_schema_port_error_names_the_declared_type_not_the_schema() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        let list = format!("list<{ty}>");
+        let bytecode: Bytecode = serde_json::from_value(json!({
+            "version": 1,
+            "team": "Desk",
+            "instructions": [
+                {"op":"begin_plan","team":"Desk"},
+                {"op":"define_type","name":"Report","type":ty},
+                {"op":"define_port","kind":"input","name":"reports","type":list,
+                 "declared":"list<Report>"},
+                // Hand-written bytecode may leave the spelling out.
+                {"op":"define_port","kind":"input","name":"raw","type":list},
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap();
+        let state = verify(&bytecode).unwrap();
+        for (input, shown) in [
+            ("reports=5", "expected list<Report>"),
+            ("reports=[5]", "invalid element 0 of list<Report>"),
+            ("raw=5", "expected list<JSON Schema object>"),
+        ] {
+            let error = format!("{:#}", parse_inputs(&state, &[input.into()]).unwrap_err());
+            assert!(error.contains(shown), "{input} gave {error}");
+            assert!(!error.contains("json schema {"), "{input} gave {error}");
+        }
     }
 
     #[test]
