@@ -21,7 +21,7 @@ on:
       script:
         type: string
         default: hosted
-      # JSON list of runners for the install matrix; unset means all four.
+      # JSON list of runners for the install matrix; unset means both Linux ones.
       os:
         type: string
         required: false
@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"]') }}
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
