@@ -116,10 +116,11 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(chat.locator(".agent-usage")).toHaveText("claude-opus-5-5 · 23k in · 1.3k out · $0.083");
 
       // Thinking is folded away until opened.
+      // Thinking shows open; its summary folds it.
       const thinking = chat.locator(".agent-thinking");
-      await expect(thinking.getByText("The test reads the wall clock.")).toBeHidden();
-      await thinking.locator("summary").click();
       await expect(thinking.getByText("The test reads the wall clock.")).toBeVisible();
+      await thinking.locator("summary").click();
+      await expect(thinking.getByText("The test reads the wall clock.")).toBeHidden();
 
       // A tool card says what it ran in one line, and opens to input and output.
       const run = chat.locator(".agent-tool").filter({ hasText: "cargo test scheduler" });
@@ -176,6 +177,12 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       fake.setAgentSteers(WORKER, false, "a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)");
       await box.fill("Then open a PR");
       await box.press("Enter");
+      if (phone) {
+        // On a touch screen Enter is a new line, and Send sends.
+        await expect(box).toHaveValue("Then open a PR\n");
+        await expect(box).toHaveAttribute("enterkeyhint", "enter");
+        await chat.getByRole("button", { name: "Send" }).tap();
+      }
       await expect(
         chat.getByRole("status").filter({
           hasText: "Queued for the next turn: this backend cannot steer (a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)).",
@@ -231,7 +238,7 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(chat).toBeHidden();
     });
 
-    test("the assistant's own actions show between chat messages, its narration only in Details", async ({ page }) => {
+    test("the assistant's own actions show between chat messages, thinking open, with no Details view", async ({ page }) => {
       const ASSISTANT = "";
       fake.say("operator", "Why does CI fail?");
       fake.pushAgentEvent(ASSISTANT, { kind: "user", id: "u1", text: "Why does CI fail?", origin: "operator" });
@@ -255,6 +262,7 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(actions.locator(".agent-tool summary")).toContainText("gh run view --log-failed");
       await expect(actions.locator(".agent-diff summary")).toContainText("ci.yml");
       await expect(actions.locator(".agent-thinking")).toHaveCount(1);
+      await expect(actions.getByText("Check the CI log first.")).toBeVisible();
       await expect(thread).not.toContainText("Narration for the terminal");
       await expect(thread.locator(".agent-tool").filter({ hasText: "omar_reply" })).toHaveCount(0);
       // Between the question and the answer.
@@ -282,23 +290,15 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(approval).toContainText("Allowed");
       expect(controls(ASSISTANT, "approval").map((control) => control.body)).toEqual([{ id: "a1", decision: "allow" }]);
 
-      // Details: everything, the narration included, and no composer of its own.
-      await page.getByRole("button", { name: "Assistant details" }).click();
-      const details = page.getByRole("dialog", { name: "Chat with assistant" });
-      await expect(details).toContainText("Narration for the terminal");
-      await expect(details.locator(".agent-tool").filter({ hasText: "omar_reply" })).toHaveCount(1);
-      await expect(details.locator(".agent-user")).toContainText("Why does CI fail?");
-      await expect(details.getByRole("textbox")).toHaveCount(0);
-      await noHorizontalOverflow(page, details.locator(".agent-chat-thread"));
-      await details.getByRole("button", { name: "Close chat" }).click();
-      await expect(details).toBeHidden();
+      // The chat has it all, so the assistant has no Details view of its own.
+      await expect(page.getByRole("button", { name: "Assistant details" })).toHaveCount(0);
     });
 
     test("Esc in the main chat stops the assistant's turn through the runtime", async ({ page }) => {
       fake.pushAgentEvent("", { kind: "status", state: "idle" });
       await page.reload();
       await page.getByLabel("Describe a workflow").fill(`Wait on this ${STALLED_MARKER}`);
-      await page.getByLabel("Describe a workflow").press("Enter");
+      await page.getByLabel("Draft workflow").click();
       fake.pushAgentEvent("", { kind: "status", state: "busy" });
       await expect(page.locator(".messages")).toContainText("Wait on this");
       await page.locator(".messages").click({ position: { x: 5, y: 5 } });

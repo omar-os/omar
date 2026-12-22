@@ -1,7 +1,8 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { QuoteItem } from "./lib/composer";
+import { enterSends, TOUCH_TYPING, type QuoteItem } from "./lib/composer";
+import { useMediaQuery } from "./chat-history";
 
 function QuoteIcon() {
   return (
@@ -21,6 +22,7 @@ export function ComposerQuotes({ quotes, onChange }: {
   onChange: (quotes: QuoteItem[]) => void;
 }) {
   const [editing, setEditing] = useState<number | null>(null);
+  const touch = useMediaQuery(TOUCH_TYPING);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const editedComment = editing === null ? null : quotes[editing]?.comment;
   // Grows with the comment up to the stylesheet's max-height, then scrolls.
@@ -38,11 +40,10 @@ export function ComposerQuotes({ quotes, onChange }: {
     setEditing(null);
     onChange(quotes.filter((_, at) => at !== index));
   };
-  // Enter or Escape closes the editor and returns to the chip; Shift+Enter is
-  // a newline, and Enter mid-IME composition picks a candidate.
+  // Enter or Escape closes the editor and returns to the chip; Enter follows
+  // the composer's rule, so on a touch screen it is a newline.
   const closeOn = (event: KeyboardEvent<HTMLTextAreaElement>, index: number) => {
-    const enter = event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229;
-    if (event.key !== "Escape" && !enter) return;
+    if (event.key !== "Escape" && !enterSends(event.nativeEvent, touch)) return;
     event.preventDefault();
     event.stopPropagation();
     setEditing(null);
@@ -85,6 +86,7 @@ export function ComposerQuotes({ quotes, onChange }: {
                   value={comment}
                   onChange={(event) => setComment(index, event.target.value)}
                   onKeyDown={(event) => closeOn(event, index)}
+                  enterKeyHint={touch ? "enter" : "done"}
                 />
               ) : comment ? <p>{comment}</p> : <p className="quote-no-comment">No comment. Click to add one.</p>}
             </div>

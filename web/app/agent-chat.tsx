@@ -26,6 +26,8 @@ import {
   steerAgent,
 } from "./lib/runtime-client";
 import { whileVisible } from "./lib/while-visible";
+import { enterSends, TOUCH_TYPING } from "./lib/composer";
+import { useMediaQuery } from "./chat-history";
 
 /** Records the first page of history holds, and each older page. */
 const PAGE = 100;
@@ -291,8 +293,8 @@ function ApprovalCard({
 
 /**
  * An agent's items as its chat shows them: messages as markdown, tools and
- * diffs as cards that open, thinking folded away, approvals with their
- * buttons when `onAnswer` is given.
+ * diffs as cards that open, thinking open (its summary folds it), approvals
+ * with their buttons when `onAnswer` is given.
  */
 export function AgentItems({
   items,
@@ -327,7 +329,7 @@ export function AgentItems({
             );
           case "thinking":
             return (
-              <details key={key} className="agent-card agent-thinking">
+              <details key={key} className="agent-card agent-thinking" open>
                 <summary>
                   <span className="agent-tool-name">{item.streaming ? "Thinking…" : "Thought"}</span>
                 </summary>
@@ -361,8 +363,7 @@ const FOLLOW_SLACK = 80;
  * An agent's chat, over the page (full screen on a phone): its event log
  * rendered with history paging on scroll-up, a composer that steers the
  * running turn or queues for the next, Stop and Esc to interrupt, and
- * approvals answered inline. A read-only view only watches. The assistant's
- * own view (`ASSISTANT`) has no composer: its messages go through the chat.
+ * approvals answered inline. A read-only view only watches.
  */
 export function AgentChat({
   serveUrl,
@@ -377,9 +378,8 @@ export function AgentChat({
 }) {
   const events = useAgentEvents(serveUrl, agent, true);
   const { items, status, usage, more, available, loadingOlder, loadOlder } = events;
-  const name = agent === ASSISTANT ? "assistant" : agent;
-  const composer = !readOnly && agent !== ASSISTANT;
   const busy = status?.state === "busy" || status?.state === "blocked";
+  const touch = useMediaQuery(TOUCH_TYPING);
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -479,9 +479,9 @@ export function AgentChat({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <section className="agent-chat" role="dialog" aria-label={`Chat with ${name}`}>
+      <section className="agent-chat" role="dialog" aria-label={`Chat with ${agent}`}>
         <header className="agent-chat-head">
-          <h2 title={name}>{name}</h2>
+          <h2 title={agent}>{agent}</h2>
           {busy && !readOnly ? (
             <button type="button" className="agent-stop" onClick={() => void interrupt()} aria-keyshortcuts="Escape" title="Stop the running turn (Esc)">
               Stop
@@ -504,18 +504,19 @@ export function AgentChat({
           <AgentItems items={items} settled={status !== null && !busy} onAnswer={readOnly ? undefined : answer} />
         </div>
         {error ? <p className="agent-error" role="alert">{error}</p> : null}
-        {composer ? (
+        {!readOnly ? (
           <form className="agent-chat-composer" onSubmit={(event) => void send(event)}>
             <textarea
               value={text}
               onChange={(event) => setText(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                if (!enterSends(event.nativeEvent, touch)) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
-              placeholder={busy ? "Steer the running turn…" : `Message ${name}…`}
-              aria-label={`Message ${name}`}
+              enterKeyHint={touch ? "enter" : "send"}
+              placeholder={busy ? "Steer the running turn…" : `Message ${agent}…`}
+              aria-label={`Message ${agent}`}
               rows={2}
             />
             <button type="submit" className="agent-send" disabled={sending || !text.trim()}>

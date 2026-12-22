@@ -387,6 +387,7 @@ test("Enter sends, Shift+Enter writes a new line, IME composition never sends", 
   const composer = page.getByLabel("Describe a workflow");
   await expect(page.getByLabel("Draft workflow")).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
   await expect(composer).toHaveAttribute("title", "Enter to send, Shift+Enter for a new line");
+  await expect(composer).toHaveAttribute("enterkeyhint", "send");
 
   await composer.fill("first line");
   await composer.press("Shift+Enter");
@@ -1624,6 +1625,16 @@ test("an edge inside a container is drawn inside it", async ({ page }) => {
       box.y + box.height > title.y;
     expect(overlaps).toBe(false);
   }
+});
+
+test("with no assistant to switch between, the composer says nothing of a draft mode", async ({ page }) => {
+  await page.route("**/v1/agent", (route) =>
+    route.request().method() === "GET" ? route.fulfill({ json: { backend: null, available: [] } }) : route.fallback(),
+  );
+  await useFakeServe(page);
+  await expect(page.getByLabel("Describe a workflow")).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^Assistant:/ })).toHaveCount(0);
+  await expect(page.locator(".prompt-box")).not.toContainText("Draft mode");
 });
 
 test("the composer says which assistant is answering, and can change it", async ({

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { attachmentName, attachmentRefusal, splitAttachments, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
+import { attachmentName, attachmentRefusal, enterSends, splitAttachments, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
 
 test("a quote without a comment is a single blockquote ahead of the message", () => {
   assert.equal(withQuotes([{ quote: "Which agent", comment: "" }], "The planner"), "> Which agent\n\nThe planner");
@@ -90,4 +90,21 @@ test("all file types share the runtime size cap", () => {
   // A desktop drag may carry no type; the name decides.
   assert.equal(attachmentRefusal({ name: "Shot.JPG", type: "", size: 10 }), null);
   assert.equal(attachmentRefusal({ name: "notes", type: "", size: 10 }), null);
+});
+
+test("Enter sends on a desktop and is a new line on a touch screen", () => {
+  const key = (init = {}) => ({ key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, isComposing: false, keyCode: 13, ...init });
+  assert.equal(enterSends(key(), false), true);
+  assert.equal(enterSends(key(), true), false);
+  // Shift+Enter is a new line everywhere; Ctrl/Cmd+Enter sends everywhere,
+  // which is how an iPad's hardware keyboard sends.
+  for (const touch of [false, true]) {
+    assert.equal(enterSends(key({ shiftKey: true }), touch), false);
+    assert.equal(enterSends(key({ metaKey: true }), touch), true);
+    assert.equal(enterSends(key({ ctrlKey: true }), touch), true);
+    // Mid-IME composition Enter picks a candidate.
+    assert.equal(enterSends(key({ isComposing: true }), touch), false);
+    assert.equal(enterSends(key({ keyCode: 229 }), touch), false);
+    assert.equal(enterSends(key({ key: "a" }), touch), false);
+  }
 });

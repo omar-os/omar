@@ -157,9 +157,8 @@ export function BackendMenu({
     setOpen(false);
   }
 
-  if (!live || available.length === 0) {
-    return <span className="composer-status">Draft mode</span>;
-  }
+  // Nothing to switch between: offline, a demo, or the list still loading.
+  if (!live || available.length === 0) return null;
 
   return (
     <div className="backend-menu" ref={rootRef}>

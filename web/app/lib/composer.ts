@@ -92,3 +92,27 @@ export function attachmentName(path: string): string | null {
   const name = path.split(/[\\/]/).pop() ?? "";
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,20}$/.test(name) ? name : null;
 }
+
+/**
+ * Screens typed on by touch: no hovering pointer, a coarse one. There Enter
+ * writes a new line, since an on-screen keyboard has no Shift+Enter worth
+ * reaching for, and the Send button sends. A mouse or trackpad as the primary
+ * pointer means a desktop (touchscreen laptops included), where Enter sends.
+ * No media query can see a hardware keyboard, so an iPad with one still counts
+ * as touch; Cmd+Enter sends there, as Ctrl/Cmd+Enter does everywhere.
+ */
+export const TOUCH_TYPING = "(hover: none) and (pointer: coarse)";
+
+/**
+ * Whether this keydown sends the message (or adds the comment) rather than
+ * being left to the textarea. Plain Enter sends except on a touch screen;
+ * Ctrl/Cmd+Enter always sends; Shift+Enter never does, nor Enter mid-IME
+ * composition, where it picks a candidate.
+ */
+export function enterSends(
+  event: { key: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; isComposing: boolean; keyCode: number },
+  touch: boolean,
+): boolean {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.shiftKey) return false;
+  return event.ctrlKey || event.metaKey || !touch;
+}

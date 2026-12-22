@@ -2282,6 +2282,20 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   line-height: 1.5;
 }
 
+/* On a touch screen Enter is a newline, so the comment is added from here. */
+.quote-comment-add {
+  display: block;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 6px 0 0 auto;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--purple);
+  color: #fff;
+  font-weight: 600;
+}
+
 ::highlight(quote-pending) {
   background-color: var(--purple-soft);
 }
@@ -3535,9 +3549,9 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   gap: 6px;
   padding: 7px 10px;
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 8px;
-  background: var(--panel);
+  background: transparent;
   font-size: 0.875rem;
   white-space: nowrap;
 }
@@ -3567,7 +3581,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 }
 .chat-history header button { padding: 4px 10px; font-size: 1.25rem; }
 .chat-history button:disabled { opacity: 0.5; cursor: default; }
-.chat-history button:hover:not(:disabled), .history-button:hover { border-color: var(--purple); }
+.chat-history button:hover:not(:disabled) { border-color: var(--purple); }
 .history-actions { display: grid; gap: 10px; }
 .history-actions input { width: 100%; min-width: 0; font-size: 1rem; }
 .history-actions button { text-align: left; font-size: 1rem; }
@@ -3711,13 +3725,13 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   width: 34px;
   height: 34px;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 8px;
-  background: var(--panel-2);
+  background: transparent;
   color: var(--text-3);
 }
 .settings-trigger:hover,
-.settings-trigger[aria-expanded="true"] { border-color: var(--purple); color: var(--accent-text); }
+.settings-trigger[aria-expanded="true"] { color: var(--accent-text); }
 .settings-options {
   position: absolute;
   top: calc(100% + 6px);
@@ -4251,8 +4265,9 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 
 /* The composer's popovers on a phone: the buttons sit mid-row, so one hung off
    a button's left edge runs off the screen. They hang off the composer instead,
-   spanning its width, and the agents list scrolls inside. */
-@media (max-width: 760px) {
+   spanning its width, and the agents list scrolls inside. A phone on its
+   side gets the same: its chat column is as narrow. */
+@media (max-width: 760px), (max-height: 500px) {
   .prompt-box { position: relative; }
   .composer-tools .agents-menu,
   .composer-tools .backend-menu { position: static; }
@@ -4409,7 +4424,10 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .diff-stat { flex: none; margin-left: auto; font-size: 0.8125rem; }
 
 .agent-thinking .agent-tool-name { font-weight: 500; font-style: italic; color: var(--text-3); }
+/* Open by default, so a long one scrolls rather than pushing the reply away. */
 .agent-thinking-text {
+  max-height: min(40vh, 24em);
+  overflow-y: auto;
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

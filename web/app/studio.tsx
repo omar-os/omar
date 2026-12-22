@@ -4,7 +4,7 @@ import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, us
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
 import { ComposerQuotes } from "./composer-quotes";
-import { attachmentRefusal, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
+import { attachmentRefusal, enterSends, TOUCH_TYPING, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -118,6 +118,47 @@ type Daemon =
 const HEALTH_POLL_MS = 5000;
 /** Scrolled this close to the top of the thread, older messages are paged in. */
 const NEAR_TOP = 600;
+/** How long "Jump to latest" glides. */
+const JUMP_MS = 420;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+/**
+ * Scrolls `thread` to its end with an iOS-like ease-out: fast, then settling.
+ * A far jump starts a screen above the end, so the glide stays short; reduced
+ * motion jumps at once. The operator's wheel, touch or scroll key stops it.
+ * Returns what stops it.
+ */
+function glideToEnd(thread: HTMLElement): () => void {
+  const end = () => thread.scrollHeight - thread.clientHeight;
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    thread.scrollTop = end();
+    return () => {};
+  }
+  thread.scrollTop = Math.max(thread.scrollTop, end() - thread.clientHeight);
+  // Measured from the end, which moves when messages arrive or older ones
+  // are added above.
+  const distance = end() - thread.scrollTop;
+  const start = performance.now();
+  let frame = 0;
+  const onKey = (event: KeyboardEvent) => { if (SCROLL_KEYS.has(event.key)) stop(); };
+  const stop = () => {
+    cancelAnimationFrame(frame);
+    thread.removeEventListener("wheel", stop);
+    thread.removeEventListener("touchstart", stop);
+    window.removeEventListener("keydown", onKey);
+  };
+  const step = (now: number) => {
+    const t = Math.min(1, (now - start) / JUMP_MS);
+    thread.scrollTop = end() - distance * (1 - t) ** 4;
+    if (t < 1) frame = requestAnimationFrame(step);
+    else stop();
+  };
+  thread.addEventListener("wheel", stop, { passive: true });
+  thread.addEventListener("touchstart", stop, { passive: true });
+  window.addEventListener("keydown", onKey);
+  frame = requestAnimationFrame(step);
+  return stop;
+}
 /** How often the runtime is asked which agents wait on a terminal prompt. */
 const BLOCKED_POLL_MS = 3000;
 /** How often a live run's snapshot and panel are refetched, at most. */
@@ -358,6 +399,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // picked; on a phone one pane fills the screen. A tab bar switches them.
   const compact = useMediaQuery("(max-width: 1100px)");
   const phone = useMediaQuery("(max-width: 760px)");
+  const touch = useMediaQuery(TOUCH_TYPING);
   const [pane, setPane] = useState<"chat" | "workflow" | "source">("chat");
   // Errors (a refused deploy, say) are reported in the conversation, so a
   // phone showing another pane brings it forward.
@@ -366,9 +408,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setShownError(error);
     if (error && phone) setPane("chat");
   }
+  /** Whether the drawer's toggle has seen a chat open, so the next is a switch. */
+  const chatShownRef = useRef(false);
   useEffect(() => {
+    if (!historyDrawer || switchingChat || serveUrl === historyUrl) return;
+    // Not for the chat the page opens on: focus moved before any tap or key
+    // draws a focus ring on the toggle.
+    const switched = chatShownRef.current;
+    chatShownRef.current = true;
     // Not from the composer: the operator may have started typing while the chat loaded.
-    if (historyDrawer && !switchingChat && serveUrl !== historyUrl && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();
+    if (switched && document.activeElement !== composerRef.current) historyButtonRef.current?.focus();
   }, [historyDrawer, serveUrl, historyUrl, switchingChat]);
   const historyVisible = !isDemo && (historyDrawer ? drawerOpen : historyOpen);
   function closeHistory() {
@@ -556,6 +605,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   /** A message on screen before older ones were added, and where it was. */
   const anchorRef = useRef<{ element: Element; top: number } | null>(null);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
+  /** Stops a "Jump to latest" glide in progress. */
+  const stopGlideRef = useRef(() => {});
+  useEffect(() => () => stopGlideRef.current(), []);
   /** The newest proposal, which may be older than the messages loaded. */
   const latestDesignRef = useRef<ProposedDesign | null>(null);
   /** Files shared in this chat, including in messages not loaded. */
@@ -650,6 +702,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     olderRef.current = "done";
     setOlder("done");
     pinnedRef.current = true;
+    stopGlideRef.current();
     setAwayFromLatest(false);
     latestDesignRef.current = null;
     setSharedFiles([]);
@@ -2029,36 +2082,20 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setPane("source");
   }
 
-  // The assistant's own activity, its narration included, which the chat
-  // leaves out. With Show terminal on, its terminal is beside it.
-  const assistantTerminal = (
-    <>
-      {showTerminal ? (
-        <button
-          type="button"
-          className="terminal-button"
-          onClick={() => setTerminalAgent(ASSISTANT)}
-          disabled={daemon.state !== "live" || switchingChat || !conversationId}
-          aria-haspopup="dialog"
-          aria-label="Inspect terminal"
-          title="Inspect terminal"
-        >
-          <WorkflowIcon name="terminal" size={18} />
-        </button>
-      ) : null}
-      <button
-        type="button"
-        className="terminal-button"
-        onClick={() => setChatAgent(ASSISTANT)}
-        disabled={daemon.state !== "live" || switchingChat || !conversationId}
-        aria-haspopup="dialog"
-        aria-label="Assistant details"
-        title="Assistant details: everything it says and does"
-      >
-        <WorkflowIcon name="robot" size={18} />
-      </button>
-    </>
-  );
+  // With Show terminal on, the assistant's terminal. Its actions are in the chat.
+  const assistantTerminal = showTerminal ? (
+    <button
+      type="button"
+      className="terminal-button"
+      onClick={() => setTerminalAgent(ASSISTANT)}
+      disabled={daemon.state !== "live" || switchingChat || !conversationId}
+      aria-haspopup="dialog"
+      aria-label="Inspect terminal"
+      title="Inspect terminal"
+    >
+      <WorkflowIcon name="terminal" size={18} />
+    </button>
+  ) : null;
 
   // The workers the chat's OMAR agent spawned, each attached like the assistant.
   const agentsPanel = (
@@ -2205,7 +2242,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
             {awayFromLatest ? (
-              <button type="button" className="jump-latest" onClick={() => { const thread = threadRef.current; if (thread) thread.scrollTop = thread.scrollHeight; }}>
+              <button type="button" className="jump-latest" onClick={() => { const thread = threadRef.current; if (!thread) return; stopGlideRef.current(); stopGlideRef.current = glideToEnd(thread); }}>
                 Jump to latest ↓
               </button>
             ) : null}
@@ -2279,15 +2316,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 attach(files);
               }}
               onKeyDown={(event) => {
-                if (event.key !== "Enter") return;
-                // Plain Enter sends; Shift+Enter is a newline. A modified Enter
-                // never sends, nor does Enter mid-IME composition, where it
-                // picks a candidate.
-                if (event.shiftKey || event.ctrlKey || event.metaKey) return;
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                // On a touch screen Enter is a new line and the Send button sends.
+                if (!enterSends(event.nativeEvent, touch)) return;
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }}
+              enterKeyHint={touch ? "enter" : "send"}
               placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
               title="Enter to send, Shift+Enter for a new line"
               aria-label="Describe a workflow"
