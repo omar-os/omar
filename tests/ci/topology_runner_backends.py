@@ -72,7 +72,7 @@ def main():
             requests = root / 'requests.jsonl'
             assert requests.exists(), f'{backend}: the runner never started the peer'
             seen = [json.loads(line) for line in requests.read_text().splitlines()]
-            prompts = [r for r in seen if r.get('method') == 'session/prompt' or r.get('event') == 'user']
+            prompts = [r for r in seen if r.get('method') == 'session/prompt']
             assert prompts, f'{backend}: no invocation reached the peer: {seen}'
             assert 'OMAR INVOCATION' in json.dumps(prompts[0]), f'{backend}: {prompts[0]}'
             # The gate this guards against waited 60s for a banner and failed.

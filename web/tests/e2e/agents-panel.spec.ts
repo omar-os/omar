@@ -2,6 +2,11 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
 
+// These drive agents' terminals, which Settings → Advanced → Show terminal turns on.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+});
+
 type FakeServe = Awaited<ReturnType<typeof startFakeServe>>;
 
 let fake: FakeServe;

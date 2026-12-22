@@ -3,17 +3,20 @@
 //! read off the `/event` stream and ended by `session.idle`. The server paints
 //! no screen, so no banner or dialog can hold a workflow agent.
 
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::tool_line::{first_line, summary, Calls};
-use super::{start_server, Config, Driver, Sessions, Started};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
 use crate::backend::opencode::{
     create_session, free_port, http_json, served_by_worker, PROVISION_TIMEOUT,
 };
+use crate::backend::runner::{start_server, Config, Sessions, Started};
+use crate::backend::tool_line::{first_line, summary, Calls};
 use crate::manager::McpLaunchContext;
 
 pub(crate) struct Opencode {
@@ -23,7 +26,42 @@ pub(crate) struct Opencode {
     session: String,
     /// The agent's instructions, sent as each message's system prompt.
     instructions: String,
+    /// Whether permission prompts go to Mission Control: only for agents
+    /// an operator chats with. A workflow agent's are refused, as always
+    /// (its config leaves none at `ask`).
+    host_approvals: bool,
+    /// The turn in progress.
+    turn: Option<Turn>,
 }
+
+/// One turn: its event stream, and what it has seen so far.
+struct Turn {
+    events: Events,
+    mapper: super::events::Mapper,
+    /// Whether the session went busy with this message.
+    busy: bool,
+    /// The first error opencode reported.
+    error: Option<Value>,
+    interrupted: bool,
+    calls: Calls,
+    /// Permissions waiting for the operator.
+    asked: std::collections::HashSet<String>,
+}
+
+/// `opencode serve`, as audited.
+pub(crate) const OPENCODE: Capabilities = Capabilities {
+    backend: "opencode",
+    audited: "1.19.5, 1.18.31",
+    stream: &Kind::ALL,
+    stream_gaps: "reasoning needs `reasoningSummary`; 1.18.31 showed no reasoning",
+    mid_turn: MidTurn::Steer("a message posted while the session is busy (`prompt_async`) joins the running turn at its next step (1.19.5)"),
+    interrupt: Support::Yes("`POST /session/:id/abort`"),
+    approvals: Support::Yes("`permission.asked` (with `ask` rules), answered at `/permission/:id/reply`"),
+    resume: Support::Yes("the session id"),
+    mcp: Support::Yes(""),
+    hooks: Support::No("no command hooks: JS plugins only"),
+    sign_in: Support::Partial("`opencode auth login` is a TTY prompt; the server's `/auth` and OAuth endpoints, and env keys, work"),
+};
 
 /// The runner's whole command: the worker's `opencode serve` line, on a
 /// loopback port the runner picked.
@@ -89,7 +127,11 @@ impl Opencode {
         // error"): one that exits before it answers is started again.
         let (child, port) = start_server("opencode", async || {
             let port = free_port().context("no free loopback port for opencode serve")?;
-            let mut child = super::spawn(&launch_line(&config.command, port), config, context)?;
+            let mut child = crate::backend::runner::spawn(
+                &launch_line(&config.command, port),
+                config,
+                context,
+            )?;
             match answered(&mut child, port).await {
                 Ok(()) => Ok(Started::Up((child, port))),
                 Err(Exited(status)) => Ok(Started::Exited(anyhow::anyhow!(
@@ -157,6 +199,8 @@ impl Opencode {
             port,
             session,
             instructions: std::fs::read_to_string(&config.prompt_file)?,
+            host_approvals: context.topology.is_none(),
+            turn: None,
         })
     }
 }
@@ -323,24 +367,17 @@ pub(crate) fn failure(error: &Value) -> String {
     }
 }
 
-impl Driver for Opencode {
-    fn instructions_at_launch(&self) -> bool {
-        true
-    }
-    async fn turn(
-        &mut self,
-        prompt: &str,
-        _sessions: &Sessions<'_>,
-        mut trace: Option<&mut crate::trace::ProviderTurn>,
-    ) -> Result<()> {
-        let mut events = Events::connect(self.port).await?;
+impl Opencode {
+    /// Post `text` to the session: a new turn when it is idle, joined to the
+    /// running turn at its next step when it is busy.
+    async fn post(&self, text: &str) -> Result<()> {
         let (status, said) = http(
             self.port,
             "POST",
             format!("/session/{}/prompt_async", self.session),
             Some(json!({
                 "system": self.instructions,
-                "parts": [{"type": "text", "text": prompt}],
+                "parts": [{"type": "text", "text": text}],
             })),
         )
         .await?;
@@ -348,75 +385,180 @@ impl Driver for Opencode {
             status == 204,
             "opencode refused the message (HTTP {status}): {said}"
         );
-        let mut busy = false;
-        let mut error = None;
-        let mut calls = Calls::default();
-        loop {
-            let event = events
-                .next()
-                .await
-                .context("opencode serve stopped mid-turn")?;
-            for step in steps(&event, &self.session) {
-                match step {
-                    Step::Busy => busy = true,
-                    Step::Say(text) => println!("{text}"),
-                    Step::Tool {
-                        id,
-                        name,
-                        status,
-                        input,
-                        error,
-                    } => {
-                        // A pending call's input is still empty.
-                        if status != "pending" {
-                            calls.start(&id, &name, &input, trace.as_deref_mut());
-                        }
-                        match status.as_str() {
-                            "completed" => calls.end(&id, &name, Ok(()), trace.as_deref_mut()),
-                            "error" => calls.end(&id, &name, Err(error), trace.as_deref_mut()),
-                            _ => {}
-                        }
+        Ok(())
+    }
+
+    async fn reply(&self, id: &str, allow: bool) -> Result<()> {
+        let body = if allow {
+            json!({"reply": "once"})
+        } else {
+            // With a message the model is told and goes on; without one the
+            // rejection ends the turn.
+            json!({"reply": "reject", "message": "The operator denied this in Mission Control."})
+        };
+        http(
+            self.port,
+            "POST",
+            format!("/permission/{id}/reply"),
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl Driver for Opencode {
+    type Event = Value;
+    fn capabilities(&self) -> &'static Capabilities {
+        &OPENCODE
+    }
+    fn instructions_at_launch(&self) -> bool {
+        true
+    }
+    async fn begin(&mut self, prompt: &str, _sessions: &Sessions<'_>) -> Result<()> {
+        let events = Events::connect(self.port).await?;
+        self.post(prompt).await?;
+        self.turn = Some(Turn {
+            events,
+            mapper: super::events::Mapper::new(&self.session),
+            busy: false,
+            error: None,
+            interrupted: false,
+            calls: Calls::default(),
+            asked: Default::default(),
+        });
+        Ok(())
+    }
+    async fn receive(&mut self) -> Result<Value> {
+        let turn = self.turn.as_mut().context("no turn runs")?;
+        turn.events
+            .next()
+            .await
+            .context("opencode serve stopped mid-turn")
+    }
+    async fn handle(
+        &mut self,
+        event: Value,
+        _sessions: &Sessions<'_>,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<ControlFlow<()>> {
+        use crate::backend::events::Event;
+        let turn = self.turn.as_mut().context("no turn runs")?;
+        // An idle from before this message took is not its end, nor are
+        // its events this turn's.
+        if turn.busy || event["type"] != "session.idle" {
+            io.emit_all(turn.mapper.map(&event));
+        }
+        for step in steps(&event, &self.session) {
+            match step {
+                Step::Busy => turn.busy = true,
+                Step::Say(text) => println!("{text}"),
+                Step::Tool {
+                    id,
+                    name,
+                    status,
+                    input,
+                    error,
+                } => {
+                    // A pending call's input is still empty.
+                    if status != "pending" {
+                        turn.calls.start(&id, &name, &input, trace.as_deref_mut());
                     }
-                    Step::Usage(usage) => {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.usage(&usage);
-                        }
+                    match status.as_str() {
+                        "completed" => turn.calls.end(&id, &name, Ok(()), trace.as_deref_mut()),
+                        "error" => turn.calls.end(&id, &name, Err(error), trace.as_deref_mut()),
+                        _ => {}
                     }
-                    // OMAR leaves no permission at `ask`; one that comes
-                    // anyway is refused, so the model is told and the turn
-                    // goes on rather than waiting on nobody.
-                    Step::Ask { id, question } => {
-                        let (path, body) = if question {
-                            (format!("/question/{id}/reject"), json!({}))
-                        } else {
-                            (
-                                format!("/permission/{id}/reply"),
-                                json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
-                            )
-                        };
-                        println!(
-                            "› refused {} {id}",
-                            if question { "question" } else { "permission" }
-                        );
-                        http(self.port, "POST", path, Some(body)).await?;
-                    }
-                    // The first error is the cause; opencode may repeat it.
-                    Step::Error(said) => {
-                        error.get_or_insert(said);
-                    }
-                    // An idle from before this message took is not its end.
-                    Step::Idle if busy || error.is_some() => {
-                        return match error {
-                            Some(error) => bail!(failure(&error)),
-                            None => Ok(()),
-                        };
-                    }
-                    Step::Idle => {}
                 }
+                Step::Usage(usage) => {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.usage(&usage);
+                    }
+                }
+                Step::Ask {
+                    id,
+                    question: false,
+                } if self.host_approvals && !turn.interrupted => {
+                    println!("? opencode asks for permission; answer it in Mission Control");
+                    turn.asked.insert(id);
+                }
+                // OMAR leaves no permission at `ask` for a workflow agent;
+                // one that comes anyway is refused, so the model is told
+                // and the turn goes on rather than waiting on nobody. A
+                // question is not a yes or no, and is refused too.
+                Step::Ask { id, question } => {
+                    let (path, body) = if question {
+                        (format!("/question/{id}/reject"), json!({}))
+                    } else {
+                        io.emit(Event::resolution(id.clone(), false, "policy"));
+                        (
+                            format!("/permission/{id}/reply"),
+                            json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
+                        )
+                    };
+                    println!(
+                        "› refused {} {id}",
+                        if question { "question" } else { "permission" }
+                    );
+                    http(self.port, "POST", path, Some(body)).await?;
+                }
+                // The first error is the cause; opencode may repeat it.
+                Step::Error(said) => {
+                    if said["name"] != "MessageAbortedError" {
+                        turn.error.get_or_insert(said);
+                    }
+                }
+                Step::Idle if turn.busy || turn.error.is_some() => {
+                    let turn = self.turn.take().context("no turn runs")?;
+                    if turn.interrupted {
+                        io.interrupted();
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    return match turn.error {
+                        Some(error) => bail!(failure(&error)),
+                        None => Ok(ControlFlow::Break(())),
+                    };
+                }
+                Step::Idle => {}
             }
         }
+        Ok(ControlFlow::Continue(()))
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
+    async fn steer(&mut self, text: &str) -> Result<()> {
+        self.post(text).await
+    }
+    async fn interrupt(&mut self) -> Result<()> {
+        let asked = match self.turn.as_mut() {
+            Some(turn) => {
+                turn.interrupted = true;
+                std::mem::take(&mut turn.asked)
+            }
+            None => Default::default(),
+        };
+        for id in asked {
+            self.reply(&id, false).await?;
+        }
+        http(
+            self.port,
+            "POST",
+            format!("/session/{}/abort", self.session),
+            Some(json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool> {
+        if !self.turn.as_mut().is_some_and(|turn| turn.asked.remove(id)) {
+            return Ok(false);
+        }
+        self.reply(id, allow).await?;
+        Ok(true)
+    }
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         Ok(self.child.wait().await?)
     }
 }
@@ -454,7 +596,7 @@ mod tests {
     #[test]
     fn two_turns_say_the_text_and_end_idle_each() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/two_turns.sse"
+            "../../../tests/fixtures/protocol/opencode/two_turns.sse"
         ));
         assert_eq!(
             said(&steps),
@@ -476,7 +618,7 @@ mod tests {
     #[test]
     fn a_tool_call_is_reported_through_to_its_end() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/tool_call.sse"
+            "../../../tests/fixtures/protocol/opencode/tool_call.sse"
         ));
         let tool: Vec<_> = steps
             .iter()
@@ -504,7 +646,7 @@ mod tests {
     #[test]
     fn a_permission_request_is_reported_for_refusal() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/permission_rejected.sse"
+            "../../../tests/fixtures/protocol/opencode/permission_rejected.sse"
         ));
         assert!(steps.contains(&Step::Ask {
             id: "per_2916c3bca001TA4Trzt2pGGmGi".into(),
@@ -524,7 +666,7 @@ mod tests {
     #[test]
     fn a_refused_key_fails_the_turn_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/unauthorized.sse"
+            "../../../tests/fixtures/protocol/opencode/unauthorized.sse"
         ));
         let Some(Step::Error(error)) = steps.iter().find(|s| matches!(s, Step::Error(_))) else {
             panic!("no error in {steps:?}");
@@ -541,7 +683,7 @@ mod tests {
     #[test]
     fn a_model_without_a_signed_in_provider_fails_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/model_not_found.sse"
+            "../../../tests/fixtures/protocol/opencode/model_not_found.sse"
         ));
         let errors: Vec<_> = steps
             .iter()
@@ -566,11 +708,11 @@ mod tests {
     #[test]
     fn a_model_no_loaded_provider_offers_is_caught_before_any_turn() {
         let signed_in: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/protocol/opencode/providers_signed_in.json"
+            "../../../tests/fixtures/protocol/opencode/providers_signed_in.json"
         ))
         .unwrap();
         let signed_out: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/protocol/opencode/providers_signed_out.json"
+            "../../../tests/fixtures/protocol/opencode/providers_signed_out.json"
         ))
         .unwrap();
         assert_eq!(unavailable(Some("omar_mock/mock"), &signed_in), None);

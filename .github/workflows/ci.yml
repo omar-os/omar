@@ -863,7 +863,7 @@ jobs:
           # and the whole point of the check.
           MATCHES=$(
             for file in $(grep -rl '"claude --dangerously-skip-permissions"' src/ --include='*.rs'); do
-              [ "$file" = "src/backend/claude.rs" ] && continue
+              [ "$file" = "src/backend/claude/mod.rs" ] && continue
               awk -v f="$file" '
                 previous ~ /^#\[cfg\(test\)\]$/ && /^mod / { exit }
                 /"claude --dangerously-skip-permissions"/ { print f ":" NR ":" $0 }

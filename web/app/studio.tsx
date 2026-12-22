@@ -11,6 +11,8 @@ import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
 import { responseGuide } from "./lib/response-guide";
 import { describeRunFailure } from "./lib/run-feedback";
 import { AgentTerminal } from "./agent-terminal";
+import { AgentChat, AgentItems, useAgentEvents } from "./agent-chat";
+import { inMainChat, interleave } from "./lib/agent-events";
 import { TraceExplorer } from "./trace-explorer";
 import { firingComponents } from "./lib/run-trace";
 import { Timeline } from "./timeline";
@@ -19,7 +21,7 @@ import { BackendsPage } from "./backends-page";
 import { SecretsPage } from "./secrets-page";
 import { MemoryManager } from "./memory-manager";
 import { UpgradeDialog } from "./upgrade-dialog";
-import { SettingsMenu, type Account } from "./settings-menu";
+import { SettingsMenu, useShowTerminal, type Account } from "./settings-menu";
 import { DiagramCanvas } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
 import { PortPanel } from "./port-panel";
@@ -55,6 +57,7 @@ import {
 } from "./lib/protocol";
 import type { BlockedAgent, TimelineStep } from "./lib/runtime-client";
 import {
+  answerApproval,
   answerPanel,
   ASSISTANT,
   dismissBlocked,
@@ -330,6 +333,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [selection, setSelection] = useState<string[]>([]);
   /** The agent whose terminal is open, if any. */
   const [terminalAgent, setTerminalAgent] = useState<string | null>(null);
+  /** The agent whose chat is open, if any: `ASSISTANT` for the assistant's own activity. */
+  const [chatAgent, setChatAgent] = useState<string | null>(null);
+  /** Settings → Advanced → Show terminal: agents open as terminals, not chats. */
+  const showTerminal = useShowTerminal();
+  /** Open an agent the way this browser shows them. */
+  const openAgent = useCallback((agent: string) => (showTerminal ? setTerminalAgent : setChatAgent)(agent), [showTerminal]);
   const [backendsOpen, setBackendsOpen] = useState(false);
   const [secretsOpen, setSecretsOpen] = useState(false);
   // The assistant's Memory manager, opened from the Settings menu.
@@ -664,6 +673,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setPhase("idle");
     setError("");
     setTerminalAgent(null);
+    setChatAgent(null);
     setPanelAgent(null);
     setSteps([]);
     setStepIndex(0);
@@ -720,6 +730,23 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setOlder(next);
   }, [agent]);
 
+  // What the assistant does, as its event log records it: shown between the
+  // chat's messages. Empty where it does not run under the protocol runner.
+  const assistantEvents = useAgentEvents(serveUrl, ASSISTANT, !isDemo && daemon.state === "live");
+  const assistantActions = useMemo(() => assistantEvents.items.filter(inMainChat), [assistantEvents.items]);
+  const threadItems = useMemo(() => interleave(messages, assistantActions), [messages, assistantActions]);
+  const answerAssistant = useCallback(
+    (id: string, decision: "allow" | "deny") => answerApproval(serveUrl, ASSISTANT, id, decision),
+    [serveUrl],
+  );
+  // Older messages loaded: their actions too, while the log has older pages.
+  const oldestAgentSeq = messages[0]?.agent_seq;
+  const { more: olderActions, loadingOlder: loadingActions, records: assistantRecords, loadOlder: loadOlderActions } = assistantEvents;
+  useEffect(() => {
+    const first = assistantRecords[0]?.seq;
+    if (olderActions && !loadingActions && oldestAgentSeq !== undefined && first !== undefined && oldestAgentSeq < first) void loadOlderActions();
+  }, [olderActions, loadingActions, oldestAgentSeq, assistantRecords, loadOlderActions]);
+
   useLayoutEffect(() => {
     const thread = threadRef.current;
     if (!thread) return;
@@ -730,7 +757,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     else if (pinnedRef.current) thread.scrollTop = thread.scrollHeight;
     // A transcript too short to scroll would never ask for more.
     if (thread.scrollTop < NEAR_TOP) void loadOlder();
-  }, [messages, phase, older, loadOlder]);
+  }, [messages, threadItems, phase, older, loadOlder]);
 
   function followThread() {
     const thread = threadRef.current;
@@ -856,8 +883,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     interruptingRef.current = true;
     const scope = scopeRef.current;
     try {
-      // The runtime interrupts the assistant; its "Interrupted" line, arriving
-      // on the stream, ends the wait.
+      // The runtime stops the turn (through the backend's protocol when the
+      // assistant runs under it); its "Interrupted" line, arriving on the
+      // stream, ends the wait.
       await agent.stop?.();
     } catch (cause) {
       if (scope === scopeRef.current) setError(describeError(cause));
@@ -2001,18 +2029,35 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setPane("source");
   }
 
+  // The assistant's own activity, its narration included, which the chat
+  // leaves out. With Show terminal on, its terminal is beside it.
   const assistantTerminal = (
-    <button
-      type="button"
-      className="terminal-button"
-      onClick={() => setTerminalAgent(ASSISTANT)}
-      disabled={daemon.state !== "live" || switchingChat || !conversationId}
-      aria-haspopup="dialog"
-      aria-label="Inspect terminal"
-      title="Inspect terminal"
-    >
-      <WorkflowIcon name="terminal" size={18} />
-    </button>
+    <>
+      {showTerminal ? (
+        <button
+          type="button"
+          className="terminal-button"
+          onClick={() => setTerminalAgent(ASSISTANT)}
+          disabled={daemon.state !== "live" || switchingChat || !conversationId}
+          aria-haspopup="dialog"
+          aria-label="Inspect terminal"
+          title="Inspect terminal"
+        >
+          <WorkflowIcon name="terminal" size={18} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="terminal-button"
+        onClick={() => setChatAgent(ASSISTANT)}
+        disabled={daemon.state !== "live" || switchingChat || !conversationId}
+        aria-haspopup="dialog"
+        aria-label="Assistant details"
+        title="Assistant details: everything it says and does"
+      >
+        <WorkflowIcon name="robot" size={18} />
+      </button>
+    </>
   );
 
   // The workers the chat's OMAR agent spawned, each attached like the assistant.
@@ -2022,7 +2067,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       serveUrl={serveUrl}
       live={daemon.state === "live"}
       disabled={switchingChat || !conversationId}
-      onAttach={setTerminalAgent}
+      onAttach={openAgent}
     />
   );
 
@@ -2120,7 +2165,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><WorkflowIcon name="menu" size={21} /></button> : null}
             <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2144,11 +2189,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 for you to review and run.
               </p>
             ) : null}
-            {messages.map((message) => (
+            {threadItems.map((entry) => entry.kind === "actions" ? (
+              <div key={`actions:${entry.items[0].seq}`} className="agent-actions" aria-label="Assistant actions">
+                <AgentItems items={entry.items} settled={assistantEvents.status?.state === "idle"} onAnswer={readOnly ? undefined : answerAssistant} />
+              </div>
+            ) : (
               <ChatMessageView
-                key={message.sequence}
-                message={message}
-                queued={queued.includes(message.sequence)}
+                key={entry.message.sequence}
+                message={entry.message}
+                queued={queued.includes(entry.message.sequence)}
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
@@ -2163,7 +2212,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           </div>
           <BlockedPrompts
             blocked={blocked}
-            onAttach={readOnly ? undefined : setTerminalAgent}
+            onAttach={readOnly ? undefined : openAgent}
             onDismiss={readOnly ? undefined : (agent) => void dismissBlocked(serveUrl, agent).catch(() => {})}
           />
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
@@ -2407,7 +2456,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // still be opened; before a run there is nothing behind the node.
             highlight={traceHighlight ?? (timelineOpen ? highlighted : undefined)}
             focus={shownTab === "properties" ? propertyFocus : undefined}
-            onOpenTerminal={canRun && run ? setTerminalAgent : undefined}
+            onOpenTerminal={canRun && run ? openAgent : undefined}
             blocked={blockedAgents}
             agentKey={sessionAgentName}
             // A web agent has no pane; double-clicking it opens the panel it is
@@ -2642,6 +2691,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       ) : null}
       {secretsOpen && !readOnly ? (
         <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />
+      ) : null}
+      {chatAgent ? (
+        <AgentChat key={chatAgent} serveUrl={serveUrl} agent={chatAgent} readOnly={readOnly} onClose={() => setChatAgent(null)} />
       ) : null}
       {terminalAgent ? (
         <AgentTerminal

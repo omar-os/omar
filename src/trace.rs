@@ -290,7 +290,7 @@ impl ProviderTurn {
         self.save();
     }
 
-    /// A traced tool's input, as `backend_runner::tool_line::summary` shows it.
+    /// A traced tool's input, as `backend::tool_line::summary` shows it.
     pub fn tool_input(&mut self, id: &Value, input: &str) {
         if input.is_empty() {
             return;

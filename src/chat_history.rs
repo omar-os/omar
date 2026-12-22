@@ -818,6 +818,7 @@ mod tests {
             design: None,
             selection: vec!["flow.planner".into()],
             files: Vec::new(),
+            agent_seq: None,
         }
     }
 

@@ -1,6 +1,9 @@
 //! Pi's native TUI and extension API, with a private per-pane delivery socket;
 //! a workflow agent runs Pi in its RPC mode under OMAR's protocol runner
-//! instead (`backend_runner::pi`).
+//! instead (`backend::pi::driver`).
+
+pub(crate) mod driver;
+pub(crate) mod events;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -88,8 +91,7 @@ impl Backend for Pi {
     /// A workflow agent, which nobody types into, runs under OMAR's protocol
     /// runner in Pi's RPC mode; everyone else gets the terminal UI.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
-        let protocol =
-            launch.context.topology.is_some() && super::protocol_workflow_agents(Kind::Pi);
+        let protocol = super::protocol_agents(Kind::Pi, launch.context);
         let line = if protocol {
             launch_command(launch, false).and_then(|line| {
                 managed_agent_command("pi", &line, launch.prompt_file, launch.context, None)
@@ -196,10 +198,10 @@ fn launch_command(launch: &Launch<'_>, delivery: bool) -> Result<String> {
         .context("Pi extension directory")?
         .join("pi-extension");
     for (name, body) in [
-        ("index.js", include_str!("pi/index.js")),
-        ("omar-mcp.js", include_str!("pi/omar-mcp.js")),
-        ("delivery.js", include_str!("pi/delivery.js")),
-        ("package.json", include_str!("pi/package.json")),
+        ("index.js", include_str!("index.js")),
+        ("omar-mcp.js", include_str!("omar-mcp.js")),
+        ("delivery.js", include_str!("delivery.js")),
+        ("package.json", include_str!("package.json")),
     ] {
         write_private_file(&dir.join(name), body.as_bytes())?;
     }
@@ -335,6 +337,8 @@ mod tests {
     use super::*;
     #[test]
     fn pi_launch_materializes_scoped_bridge_and_resumes_only_saved_chat() {
+        // The terminal-UI fallback's launch.
+        let _tui = crate::backend::TuiForTest::new();
         // A worker's launch line reads OMAR_PERSIST_WORKER_SESSIONS, which
         // another test sets under this lock.
         let _lock = crate::test_env_lock();
@@ -384,7 +388,7 @@ mod tests {
         );
     }
     /// The command a protocol-runner launch line hands the runner.
-    fn runner_command(line: &str) -> crate::backend_runner::Config {
+    fn runner_command(line: &str) -> crate::backend::runner::Config {
         let config = line.rsplit_once("--config-file ").expect(line).1;
         let config = managed::unquote_single(config).unwrap();
         serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap()
@@ -442,7 +446,7 @@ mod tests {
             stamp: Some(&stamp),
         };
         assert_eq!(Pi.conversation_id(&target), None);
-        std::fs::write(crate::backend_runner::session_file(&socket), "abc").unwrap();
+        std::fs::write(crate::backend::runner::session_file(&socket), "abc").unwrap();
         assert_eq!(Pi.conversation_id(&target).as_deref(), Some("abc"));
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 

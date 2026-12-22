@@ -146,4 +146,4 @@ jobs:
           summary=$(jq -r '.[] | "- \(.backend) \(.version): incompatible"' broken.json)
           gh pr create --base main --head "$branch" \
             --title "Record backend CLI releases tested $(date -u +%F)" \
-            --body "$(printf 'Nightly %s tested each newly published backend CLI release on its own.\n\nThis updates tests/ci/backend_versions.json and raises each `max` in src/backend/<backend>.rs to its newest compatible release.\n%s\n\nNot merged automatically: review the ledger diff.' "$RUN_URL" "$summary")"
+            --body "$(printf 'Nightly %s tested each newly published backend CLI release on its own.\n\nThis updates tests/ci/backend_versions.json and raises each `max` in src/backend/<backend>/mod.rs (cursor.rs) to its newest compatible release.\n%s\n\nNot merged automatically: review the ledger diff.' "$RUN_URL" "$summary")"

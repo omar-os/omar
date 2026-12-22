@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 export type Theme = "dark" | "light";
 
@@ -15,6 +15,49 @@ function applyTheme(theme: Theme) {
   } catch {
     // Private windows may refuse storage; the choice still holds for the page.
   }
+}
+
+/** Where "Show terminal" is kept: off, agents open as chats. */
+export const SHOW_TERMINAL_KEY = "omar.showTerminal";
+
+const SHOW_TERMINAL_EVENT = "omar-show-terminal";
+/** Kept here too, for a browser that refuses storage. */
+let showTerminalFallback = false;
+
+function readShowTerminal(): boolean {
+  try {
+    return localStorage.getItem(SHOW_TERMINAL_KEY) === "on";
+  } catch {
+    return showTerminalFallback;
+  }
+}
+
+function storeShowTerminal(on: boolean) {
+  showTerminalFallback = on;
+  try {
+    if (on) localStorage.setItem(SHOW_TERMINAL_KEY, "on");
+    else localStorage.removeItem(SHOW_TERMINAL_KEY);
+  } catch {
+    // As for the theme: the choice still holds for the page.
+  }
+  window.dispatchEvent(new Event(SHOW_TERMINAL_EVENT));
+}
+
+function subscribeShowTerminal(onChange: () => void) {
+  window.addEventListener(SHOW_TERMINAL_EVENT, onChange);
+  window.addEventListener("storage", onChange);
+  return () => {
+    window.removeEventListener(SHOW_TERMINAL_EVENT, onChange);
+    window.removeEventListener("storage", onChange);
+  };
+}
+
+/**
+ * Whether this browser shows agents' terminals instead of their chats. Off
+ * in the server render, then this browser's choice.
+ */
+export function useShowTerminal(): boolean {
+  return useSyncExternalStore(subscribeShowTerminal, readShowTerminal, () => false);
 }
 
 /** Signed in on the login screen, as root. */
@@ -38,6 +81,7 @@ export function SettingsMenu({
   onOpenMemory,
   onOpenUpgrade,
   account,
+  advanced = false,
 }: {
   /** Opens the Backends page; absent where nothing can be connected. */
   onOpenBackends?: () => void;
@@ -48,7 +92,10 @@ export function SettingsMenu({
   /** Opens Upgrade OMAR; absent on a read-only view. */
   onOpenUpgrade?: () => void;
   account?: Account;
+  /** Offer the Advanced section's Show terminal toggle. */
+  advanced?: boolean;
 } = {}) {
+  const showTerminal = useShowTerminal();
   // Read off the document rather than storage: the layout script has already
   // applied the stored choice by the time this runs. Nothing visible depends
   // on it until the menu opens, so the server's "dark" never mismatches.
@@ -177,6 +224,24 @@ export function SettingsMenu({
                 }}
               >
                 Upgrade OMAR…
+              </button>
+            </>
+          ) : null}
+          {advanced ? (
+            <>
+              <span className="settings-heading">Advanced</span>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={showTerminal === true}
+                className={showTerminal ? "current" : undefined}
+                title="Attach to agents' terminals instead of opening their chats"
+                onClick={() => {
+                  storeShowTerminal(!showTerminal);
+                }}
+              >
+                Show terminal
+                {showTerminal ? <span aria-hidden="true">✓</span> : null}
               </button>
             </>
           ) : null}
