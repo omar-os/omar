@@ -269,23 +269,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // A stream update can arrive before the POST returns or while a refresh is in flight.
   const panelVersion = useRef(0);
   const accepted = useRef<{ runId: string; task: PendingInvocation } | null>(null);
-  const [receipt, setReceipt] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{
+    runId: string;
+    status: "checking" | "unavailable" | "received";
+    nextId?: number;
+  } | null>(null);
   useEffect(() => {
-    if (!receipt) return;
+    if (receipt?.status !== "received") return;
     const timer = setTimeout(() => setReceipt(null), 5000);
     return () => clearTimeout(timer);
   }, [receipt]);
 
   const refreshResponses = useCallback((runId: string, next: PendingInvocation[]) => {
     setPending(next);
-    if (next.length) setReceipt(null);
     const submitted = accepted.current;
-    if (!submitted || submitted.runId !== runId || next.some(item => item.task_id === submitted.task.task_id)) return;
+    if (submitted?.runId !== runId) return;
     accepted.current = null;
     const agent = submitted.task.agent;
     const following = next.find(item => item.agent === agent) ?? next[0];
     setPanelAgent(open => open === agent ? following?.agent ?? null : open);
-    if (!following) setReceipt(runId);
+    setReceipt({ runId, status: "received", nextId: following?.task_id });
   }, []);
 
   /** What the run's web agents are waiting to be given. */
@@ -826,13 +829,30 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       // A view port refuses the panel: what a web agent is owed is not public.
       if (readOnly) return;
       const version = ++panelVersion.current;
-      try {
-        const next = await fetchPanel(serveUrl, runId, signal);
-        if (version === panelVersion.current && runRef.current?.run_id === runId && !isRunFinished(runRef.current.status)) refreshResponses(runId, next);
-      } catch {
-        // A panel that cannot be read is not a run that has failed. The next
-        // event asks again.
+      const scope = scopeRef.current;
+      const current = () => !signal?.aborted && scope === scopeRef.current && version === panelVersion.current
+        && runRef.current?.run_id === runId && !isRunFinished(runRef.current.status);
+      // After acceptance another agent may be waiting indefinitely. Retry the
+      // read once instead of relying on another event or resending the answer.
+      for (const delay of [0, 500]) {
+        if (delay) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (!current()) return;
+        }
+        try {
+          const next = await fetchPanel(serveUrl, runId, signal);
+          if (!current()) return;
+          const submitted = accepted.current;
+          if (submitted?.runId !== runId || !next.some(item => item.task_id === submitted.task.task_id)) {
+            refreshResponses(runId, next);
+            return;
+          }
+        } catch {
+          // Ordinary background reads can wait for the next run event.
+          if (!current() || accepted.current?.runId !== runId) return;
+        }
       }
+      setReceipt({ runId, status: "unavailable" });
     },
     [serveUrl, readOnly, refreshResponses],
   );
@@ -858,7 +878,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (isRunFinished(current.status) && current.status !== "completed") return;
       accepted.current = { runId: run.run_id, task: invocation };
       if (current.status === "completed") refreshResponses(run.run_id, []);
-      else await loadPanel(run.run_id);
+      else {
+        setPending(items => items.filter(item => item.task_id !== invocation.task_id));
+        setReceipt({ runId: run.run_id, status: "checking" });
+        void loadPanel(run.run_id);
+      }
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -909,7 +933,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             setPhase(latest.status === "failed" ? "failed" : "finished");
             setPending([]);
             if (latest.status === "completed") refreshResponses(latest.run_id, []);
-            else setPanelAgent(null);
+            else {
+              accepted.current = null;
+              setReceipt(null);
+              setPanelAgent(null);
+            }
             if (latest.error) setError(latest.error);
             return;
           }
@@ -1643,6 +1671,18 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const failureDetails = failedRun ? (run.error || error || "The run failed.") : "";
   const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? []) : null;
   const waiting = phase === "observing" ? pending : [];
+  const response = receipt && receipt.runId === run?.run_id ? receipt : null;
+  const refreshNotice = response && response.status !== "received" && phase === "observing" ? (
+    <div className="response-refresh" role="status">
+      {response.status === "checking" ? "Response received. Checking for more questions…" : <>
+        Response received. Couldn’t refresh the questions.
+        <button type="button" className="secondary-button" onClick={() => {
+          setReceipt({ runId: response.runId, status: "checking" });
+          void loadPanel(response.runId);
+        }}>Retry</button>
+      </>}
+    </div>
+  ) : null;
   // The compiler answers on every pause in typing. Debounced because a check
   // compiles a real program on disk, and aborted on the next keystroke so a
   // stale answer cannot land after a newer one.
@@ -2509,7 +2549,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       ) : null}
 
       {/* Stays on top until every waiting step is answered; each row leaves once handled. */}
-      {waiting.length ? (
+      {refreshNotice && !panelAgent ? <aside className="response-notice">{refreshNotice}</aside> : waiting.length ? (
         <aside className="response-notice" role="status" aria-label="Responses needed">
           <strong>{waiting.length === 1 ? "A step needs your response" : `${waiting.length} steps need your response`}</strong>
           <ul>
@@ -2523,9 +2563,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         </aside>
       ) : null}
 
-      {receipt && receipt === run?.run_id && !pending.length ? (
+      {response?.status === "received" && response.nextId === undefined && !pending.length ? (
         <div className="response-receipt" role="status">
-          <span aria-hidden="true">✓</span> Response received. No more input needed right now.
+          <span aria-hidden="true">✓</span> Response received.
           <button type="button" aria-label="Dismiss confirmation" onClick={() => setReceipt(null)}>×</button>
         </div>
       ) : null}
@@ -2534,6 +2574,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           agent={panelAgent}
           snapshot={snapshot}
           pending={pending.filter((item) => item.agent === panelAgent)}
+          remaining={pending.length}
+          nextId={response?.nextId}
+          refreshNotice={refreshNotice}
           next={waiting.find((item) => item.agent !== panelAgent)}
           sending={answering}
           onAnswer={answer}

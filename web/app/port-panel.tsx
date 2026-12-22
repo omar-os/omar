@@ -1,12 +1,13 @@
 "use client";
 
-import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatDuration, parseInputValue, type DiagramSnapshot, type PendingInvocation } from "./lib/protocol";
 import { exclusiveOutputs, fieldLabel, prettyValue, responseGuide } from "./lib/response-guide";
 
 type Answer = (invocation: PendingInvocation, values: Record<string, unknown>) => Promise<void>;
-export function PortPanel({ agent, snapshot, pending, next, sending, onAnswer, onOpen, onClose }: {
+export function PortPanel({ agent, snapshot, pending, remaining, nextId, refreshNotice, next, sending, onAnswer, onOpen, onClose }: {
   agent: string; snapshot: DiagramSnapshot; pending: PendingInvocation[];
+  remaining: number; nextId?: number; refreshNotice: ReactNode;
   /** Another step still waiting, offered once this one is answered. */
   next?: PendingInvocation; sending: boolean;
   onAnswer: Answer; onOpen: (agent: string) => void; onClose: () => void;
@@ -26,16 +27,31 @@ export function PortPanel({ agent, snapshot, pending, next, sending, onAnswer, o
     return { reads: ports(mine.flatMap(r => r.triggers)), writes: ports(mine.flatMap(r => r.effects)) };
   }, [agent, snapshot]);
   const first = pending[0] ? responseGuide(pending[0]) : null;
+  // Focus once on advancement, never on a background refresh or rejected answer.
+  const advanced = nextId !== undefined && pending[0]?.task_id === nextId;
+  const focused = useRef<number | null>(null);
+  useEffect(() => {
+    if (!advanced || sending || focused.current === nextId) return;
+    focused.current = nextId;
+    dialog.current?.querySelector<HTMLElement>(".port-waiting :is(textarea, input):enabled")?.focus();
+  }, [advanced, nextId, sending]);
   return (
     <dialog ref={dialog} className="port-panel" aria-labelledby={titleId} onCancel={onClose}>
       <header className="port-panel-head">
-        <div><span className="eyebrow">{first ? "NEEDS YOUR RESPONSE" : "STEP DETAILS"}</span><h2 id={titleId}>{first?.title || "No response needed"}</h2></div>
+        <div>
+          <span className="response-progress" role="status">
+            {advanced && <span><span aria-hidden="true">✓</span> Response received</span>}
+            <span>{first ? `${remaining} ${remaining === 1 ? "response" : "responses"} remaining` : "Step details"}</span>
+          </span>
+          <h2 id={titleId}>{first?.title || (refreshNotice ? "Workflow responses" : "No response needed")}</h2>
+        </div>
         <button type="button" className="port-panel-close" onClick={onClose} autoFocus>Close</button>
       </header>
       <div className="port-panel-body">
-        {pending.map(invocation => <Waiting key={invocation.task_id} invocation={invocation} sending={sending} onAnswer={onAnswer} />)}
-        {!pending.length ? <p className="port-panel-idle">This step is not waiting for a response. You can close this panel.</p> : null}
-        {!pending.length && next ? <button type="button" className="primary-button port-panel-next" onClick={() => onOpen(next.agent)}>Next response: {responseGuide(next).title} · {next.agent}</button> : null}
+        {refreshNotice}
+        {pending.map(invocation => <Waiting key={invocation.task_id} invocation={invocation} sending={sending} refreshing={!!refreshNotice} onAnswer={onAnswer} />)}
+        {!refreshNotice && !pending.length ? <p className="port-panel-idle">This step is not waiting for a response. You can close this panel.</p> : null}
+        {!refreshNotice && !pending.length && next ? <button type="button" className="primary-button port-panel-next" onClick={() => onOpen(next.agent)}>Next response: {responseGuide(next).title} · {next.agent}</button> : null}
         <details className="port-details"><summary>Technical details</summary>
           <p>Step: <code>{agent}</code></p>
           <PortList label="Input values" ports={wiring.reads} /><PortList label="Output values" ports={wiring.writes} />
@@ -52,7 +68,7 @@ function PortList({ label, ports }: { label: string; ports: DiagramSnapshot["por
     <span className="port-row-tag">{port.last_tag ? `${formatDuration(port.last_tag.timestamp)}:${port.last_tag.microstep}` : ""}</span>
   </div>)}</div>;
 }
-function Waiting({ invocation, sending, onAnswer }: { invocation: PendingInvocation; sending: boolean; onAnswer: Answer }) {
+function Waiting({ invocation, sending, refreshing, onAnswer }: { invocation: PendingInvocation; sending: boolean; refreshing: boolean; onAnswer: Answer }) {
   const copy = responseGuide(invocation);
   const alternatives = exclusiveOutputs(invocation);
   const [selected, setSelected] = useState(alternatives?.[0] || "");
@@ -73,7 +89,7 @@ function Waiting({ invocation, sending, onAnswer }: { invocation: PendingInvocat
   const valid = !bad.length && (!alternatives || Object.keys(values).length === 1);
   const button = alternatives ? `Submit ${fieldLabel(selected).toLowerCase()} & continue` : "Submit response & continue";
   async function submit(event: FormEvent) {
-    event.preventDefault(); if (!valid || sending || submitted) return;
+    event.preventDefault(); if (!valid || sending || refreshing || submitted) return;
     setError("");
     try { await onAnswer(invocation, values); setSubmitted(true); setDraft({}); }
     catch (cause) {
@@ -99,7 +115,7 @@ function Waiting({ invocation, sending, onAnswer }: { invocation: PendingInvocat
     <div className="port-response-footer"><p>{copy.next}</p>
       {error ? <p role="alert" className="port-field-problem">{error}</p> : null}
       {submitted ? <p role="status">Response accepted.</p> : null}
-      <button className="primary-button" type="submit" disabled={sending || submitted || !valid}>{sending ? "Submitting…" : button}</button>
+      <button className="primary-button" type="submit" disabled={sending || refreshing || submitted || !valid}>{sending ? "Submitting…" : button}</button>
     </div>
     <details className="port-details"><summary>Connection rules</summary><p className="port-waiting-contract">{invocation.contract}</p></details>
   </form>;

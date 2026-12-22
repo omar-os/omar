@@ -553,6 +553,11 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 @media (pointer: coarse) { .composer-tools .terminal-button { min-width: 44px; } }
 @media (pointer: coarse) { .composer-actions { gap: 14px; } }
 
+.response-progress { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: .875rem; font-weight: 550; color: var(--text-2); }
+.response-progress [aria-hidden] { color: #15985b; font-weight: 700; }
+.response-refresh { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.response-refresh button { flex: none; }
+.port-panel-body .response-refresh { margin-bottom: 16px; }
 .response-receipt {
   position: fixed; z-index: 100; right: 16px; bottom: max(16px, env(safe-area-inset-bottom));
   display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 32px);

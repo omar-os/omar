@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
     view, so a test reads the whole program from here rather than the page. */
 const PROPOSED_PROGRAM = readFileSync(new URL("../fixtures/review-flow.omar", import.meta.url), "utf8");
 
-type FakeServe = { url: string; agentToken: string; close(): Promise<void> };
+type FakeServe = Awaited<ReturnType<typeof startFakeServe>>;
 
 let fake: FakeServe;
 
@@ -235,6 +235,7 @@ test("a web component's panel opens from the diagram, and answers it", async ({
     port: FAKE_SERVE_PORT,
     snapshot: "diagram-web.v1.json",
   })) as FakeServe;
+  fake.setBlocked({ assistant: "Allow this action?" });
   await useFakeServe(page);
   await draftUntilProposed(page);
   await deploy(page);
@@ -292,7 +293,10 @@ test("a web component's panel opens from the diagram, and answers it", async ({
 
   await expect(panel).toBeHidden();
   await expect(notice).toHaveCount(0);
-  await expect(page.locator(".response-receipt")).toContainText("Response received");
+  // A Web answer says nothing about an assistant waiting in its terminal.
+  await expect(page.getByRole("alert", { name: "The assistant is waiting on a prompt" })).toBeVisible();
+  await expect(page.locator(".response-receipt")).toContainText("Response received.");
+  await expect(page.locator(".response-receipt")).not.toContainText("No more input");
   await page.getByRole("button", { name: "Dismiss confirmation" }).click();
   await expect(page.locator(".response-receipt")).toHaveCount(0);
 });
@@ -320,6 +324,7 @@ test("every waiting step stays listed on top until answered, with a next respons
   await expect(notice.locator("li")).toHaveCount(3);
 
   await notice.locator("li", { hasText: "flow.reviewer" }).getByRole("button", { name: "Review" }).click();
+  await expect(panel).toContainText("3 responses remaining");
   await panel.locator(".port-waiting").getByRole("textbox").fill("looks fine");
   await panel.getByRole("button", { name: "Submit response & continue" }).click();
   await expect(notice.locator("li")).toHaveCount(2);
@@ -331,6 +336,8 @@ test("every waiting step stays listed on top until answered, with a next respons
   const forms = panel.locator(".port-waiting");
   await expect(forms).toHaveCount(2);
   for (let i = 0; i < 2; i++) {
+    await expect(panel).toContainText(i === 0 ? "2 responses remaining" : "1 response remaining");
+    await expect(forms.first().getByRole("textbox")).toBeFocused();
     await forms.first().getByRole("textbox").fill(`answer ${i}`);
     await forms.first().getByRole("button", { name: "Submit response & continue" }).click();
     await expect(forms).toHaveCount(1 - i);
@@ -339,6 +346,48 @@ test("every waiting step stays listed on top until answered, with a next respons
   await expect(page.locator(".response-receipt")).toBeVisible();
   await expect(notice).toHaveCount(0);
 });
+
+for (const manual of [false, true]) {
+  test(`an accepted response survives a failed refresh with ${manual ? "manual" : "automatic"} retry`, async ({ page }) => {
+    await fake.close();
+    fake = await startFakeServe({ stepMs: 30, port: FAKE_SERVE_PORT, snapshot: "diagram-web-two.v1.json" });
+    await useFakeServe(page);
+    await draftUntilProposed(page);
+    // No diagram events to incidentally refresh the panel after the answer.
+    await page.route("**/v1/events", route => route.fulfill({ status: 204 }));
+    await deploy(page);
+    const notice = page.locator(".response-notice");
+    const panel = page.locator("dialog.port-panel");
+    await notice.locator("li", { hasText: "flow.reviewer" }).getByRole("button", { name: "Review" }).click();
+    await panel.getByRole("textbox").fill("Ready");
+    let posts = 0;
+    let failedReads = 0;
+    let offline = manual;
+    await page.route("**/v1/runs/*/panel", route => {
+      if (route.request().method() === "POST") posts++;
+      else if (posts && (offline || !failedReads)) {
+        failedReads++;
+        return route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } });
+      }
+      return route.continue();
+    });
+    await panel.getByRole("button", { name: "Submit response & continue" }).click();
+    if (manual) {
+      const retry = panel.getByRole("button", { name: "Retry", exact: true });
+      await expect(retry).toBeVisible();
+      await expect(panel).toContainText("Response received.");
+      await expect(notice).not.toContainText("flow.reviewer");
+      expect(failedReads).toBe(2);
+      offline = false;
+      await retry.click();
+    }
+    await expect(panel.getByRole("heading")).toHaveText("Provide plan");
+    await expect(panel.getByRole("textbox").first()).toBeFocused();
+    await expect(panel).toContainText("2 responses remaining");
+    expect(failedReads).toBe(manual ? 2 : 1);
+    expect(posts).toBe(1);
+  });
+}
 
 test("a delayed connection is solid, with its delay in a break in the line", async ({
   page,
