@@ -2223,8 +2223,16 @@ fn handle_client(
     // `?tail=N` replays only the newest N messages; older ones are paged in
     // from `/v1/chat/messages` as the operator scrolls up.
     let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    // `agent=1`, or `agent_after=<seq>` to resume: the stream carries the
+    // assistant's own events too, so a tab holds one connection, not two.
+    let follow = match query_value(query, "agent_after").and_then(|after| after.parse().ok()) {
+        Some(after) => Some(Some(after)),
+        None => query_value(query, "agent")
+            .filter(|v| v == "1")
+            .map(|_| None),
+    };
     if access == Access::View && method == "GET" && route == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission, tail);
+        return stream_chat(stream, &context, None, admission, tail, follow);
     }
     // Streams for as long as the operator keeps Mission Control open.
     if method == "GET" && route == "/v1/chat/events" {
@@ -2257,7 +2265,7 @@ fn handle_client(
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission, tail);
+        return stream_chat(stream, &context, origin, admission, tail, follow);
     }
 
     if method == "GET" {
@@ -4999,6 +5007,8 @@ fn stream_chat(
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
     tail: Option<usize>,
+    // The assistant's events: from now on (`Some(None)`), or after a seq.
+    follow: Option<Option<u64>>,
 ) -> Result<()> {
     write!(
         stream,
@@ -5045,6 +5055,19 @@ fn stream_chat(
         "event: chat_state\ndata: {}\n",
         serde_json::to_string(&conversation)?
     )?;
+    let mut assistant = follow.map(|after| {
+        let log = crate::agent_events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let tail = crate::agent_stream::Tail::at_end(&log);
+        (log, tail, after)
+    });
+    if let Some((log, _, Some(after))) = &assistant {
+        for record in crate::agent_events::after(log, *after) {
+            crate::agent_stream::send(&mut stream, &record)?;
+        }
+    }
     stream.flush()?;
     // A read-side EOF notices a browser close immediately; write-side
     // keepalives alone can miss the FIN until a subsequent write.
@@ -5060,6 +5083,20 @@ fn stream_chat(
                 ) => {}
             Err(_) => break,
             Ok(_) => {}
+        }
+        if let Some((_, tail, _)) = &mut assistant {
+            let records = tail.read();
+            if !records.is_empty() {
+                if records
+                    .iter()
+                    .try_for_each(|record| crate::agent_stream::send(&mut stream, record))
+                    .and_then(|_| stream.flush().map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+                heartbeat = Instant::now();
+            }
         }
         match receiver.recv_timeout(WINDOW_POLL) {
             Ok(message) => {
@@ -8187,6 +8224,57 @@ mod tests {
         // The full history stays available to existing clients.
         let full = request(server.address(), "GET", "/v1/chat", None);
         assert!(full.contains("message 1\"") && full.contains("message 130\""));
+    }
+
+    #[test]
+    fn the_chat_stream_carries_the_assistants_events_when_asked() {
+        let server = test_server();
+        let context = &server.context;
+        let log = crate::agent_events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let mut events = crate::agent_events::Log::open(&log).unwrap();
+        events.push(crate::agent_events::Event::status("busy", None));
+        events.flush();
+        let open = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            browser
+        };
+        let read_until = |browser: &mut TcpStream, needle: &str| {
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains(needle) {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        // Resuming: what came after the seq the tab saw, then what follows.
+        let mut resumed = open("?agent_after=0");
+        let replay = read_until(&mut resumed, "\"state\":\"busy\"");
+        assert!(replay.contains("event: agent_event\nid: 1\n"), "{replay}");
+        // `agent=1`: only what happens from now on.
+        let mut live = open("?agent=1");
+        let start = read_until(&mut live, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+        events.push(crate::agent_events::Event::status("idle", None));
+        events.flush();
+        let next = read_until(&mut live, "\"state\":\"idle\"");
+        assert!(next.contains("event: agent_event\nid: 2\n"), "{next}");
+        // Without either, no assistant events, as before.
+        let mut plain = open("");
+        let start = read_until(&mut plain, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
     }
 
     #[test]

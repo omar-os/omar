@@ -322,6 +322,21 @@ export const CHAT_PAGE = 50;
  * thread; `fetchChatPage` pages in older ones. `onProposal` gets the newest
  * proposal when it is older than that replay, to restore without showing.
  */
+/**
+ * The assistant's event records ride the chat stream, so a tab holds one
+ * connection rather than two (a browser allows six per host, shared by every
+ * tab). `seq` is the last one seen: a stream reopened after hiding resumes there.
+ */
+const assistantListeners = new Set<(data: string) => void>();
+let assistantSeq: number | undefined;
+
+/** Hears the assistant's records from the chat stream; `after`, the last one already held. */
+export function followAssistant(listener: (data: string) => void, after: number | undefined): () => void {
+  if (after !== undefined) assistantSeq = Math.max(assistantSeq ?? after, after);
+  assistantListeners.add(listener);
+  return () => assistantListeners.delete(listener);
+}
+
 export function subscribeToChat(
   serveUrl: string,
   onMessage: (message: ChatMessage) => void,
@@ -332,9 +347,16 @@ export function subscribeToChat(
 ): () => void {
   // Every tab holds this stream; a hidden one gives its connection back.
   return whileVisible(() => {
+    const assistant = assistantSeq === undefined ? "agent=1" : `agent_after=${assistantSeq}`;
     const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}`,
+      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}&${assistant}`,
     );
+    stream.addEventListener("agent_event", (raw) => {
+      const data = (raw as MessageEvent<string>).data;
+      const seq = Number((raw as MessageEvent<string>).lastEventId);
+      if (Number.isFinite(seq) && seq > 0) assistantSeq = Math.max(assistantSeq ?? seq, seq);
+      for (const listener of assistantListeners) listener(data);
+    });
     stream.addEventListener("latest_proposal", (raw) => {
       onProposal?.(assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)));
     });

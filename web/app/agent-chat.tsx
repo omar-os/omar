@@ -21,9 +21,11 @@ import {
   ASSISTANT,
   describeError,
   fetchAgentEvents,
+  followAssistant,
   interruptAgent,
   steerAgent,
 } from "./lib/runtime-client";
+import { whileVisible } from "./lib/while-visible";
 
 /** Records the first page of history holds, and each older page. */
 const PAGE = 100;
@@ -49,7 +51,7 @@ export function useAgentEvents(serveUrl: string, agent: string, enabled: boolean
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    let source: EventSource | null = null;
+    let stop: (() => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let buffer: AgentRecord[] = [];
     const flush = () => {
@@ -70,23 +72,36 @@ export function useAgentEvents(serveUrl: string, agent: string, enabled: boolean
       setMore(page?.more ?? false);
       // Without a page, only what happens from now on: `after=0` would replay
       // the whole log.
-      const after = page ? `?after=${page.events.at(-1)?.seq ?? 0}` : "";
-      source = new EventSource(`${agentEventsBase(serveUrl, agent)}/events/stream${after}`);
-      source.addEventListener("agent_event", (event) => {
+      let last = page ? (page.events.at(-1)?.seq ?? 0) : undefined;
+      const receive = (data: string) => {
         let record: AgentRecord | null = null;
         try {
-          record = parseRecord(JSON.parse((event as MessageEvent<string>).data));
+          record = parseRecord(JSON.parse(data));
         } catch {
           return;
         }
         if (!record) return;
+        last = Math.max(last ?? 0, record.seq);
         buffer.push(record);
         timer ??= setTimeout(flush, BATCH_MS);
+      };
+      // The assistant's records come on the chat stream the page holds anyway.
+      if (agent === ASSISTANT) {
+        stop = followAssistant(receive, last);
+        return;
+      }
+      // Like the chat's own stream, a hidden tab gives its connection back;
+      // on return it picks up after the last record it saw.
+      stop = whileVisible(() => {
+        const after = last === undefined ? "" : `?after=${last}`;
+        const source = new EventSource(`${agentEventsBase(serveUrl, agent)}/events/stream${after}`);
+        source.addEventListener("agent_event", (event) => receive((event as MessageEvent<string>).data));
+        return () => source.close();
       });
     })();
     return () => {
       cancelled = true;
-      source?.close();
+      stop?.();
       clearTimeout(timer);
       setRecords([]);
       setMore(false);

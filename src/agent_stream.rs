@@ -146,7 +146,7 @@ pub fn stream(mut stream: TcpStream, log: &Path, after: Option<u64>, cors: &str)
     }
 }
 
-fn send(stream: &mut TcpStream, record: &Record) -> Result<()> {
+pub fn send(stream: &mut TcpStream, record: &Record) -> Result<()> {
     let data = serde_json::to_string(record)?;
     writeln!(
         stream,

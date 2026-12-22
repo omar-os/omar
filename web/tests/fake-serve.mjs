@@ -767,7 +767,19 @@ export async function startFakeServe({
       return sendFile(response, file.name, file.bytes, url.searchParams.has("download"));
     }
     if (request.method === "GET" && url.pathname === "/v1/chat/events") {
-      return subscribeChat(response, chat);
+      subscribeChat(response, chat);
+      // As the runtime does: asked for, the assistant's records ride the same
+      // stream, replayed after `agent_after` when given.
+      const after = url.searchParams.get("agent_after");
+      if (after !== null || url.searchParams.get("agent") === "1") {
+        const log = agentLog("");
+        for (const record of after === null ? [] : log.records) {
+          if (record.seq > Number(after)) response.write(`event: agent_event\nid: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
+        }
+        log.subscribers.add(response);
+        response.on("close", () => log.subscribers.delete(response));
+      }
+      return;
     }
     json(response, 404, { error: "not found" });
   };
