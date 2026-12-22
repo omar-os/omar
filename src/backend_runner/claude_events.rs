@@ -402,6 +402,7 @@ mod tests {
         let (events, unmapped) = map_all(include_str!(
             "../../tests/fixtures/protocol/claude/full_detail.jsonl"
         ));
+        super::super::capabilities::assert_stream(&super::super::claude::CLAUDE, &events);
         // A line that mapped to nothing must be a listed type: a content
         // block delta of a kind that carries no text (a signature) is fine.
         let unmapped: Vec<_> = unmapped

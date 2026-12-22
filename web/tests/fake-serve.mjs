@@ -612,7 +612,9 @@ export async function startFakeServe({
             return json(response, 200, { accepted: "s1", steered: true });
           }
           pushAgentEvent(agent, { kind: "user", id: randomUUID(), text: body.text, origin: "operator" });
-          return json(response, 200, { accepted: "q1", queued: busy });
+          // A busy backend that cannot steer says why, as the runner does.
+          const unsupported = busy && log.unsupported ? { unsupported: log.unsupported } : {};
+          return json(response, 200, { accepted: "q1", queued: busy, ...unsupported });
         }
         if (op === "interrupt") {
           if (!busy) return json(response, 409, { error: "the agent is idle" });
@@ -1518,9 +1520,13 @@ export async function startFakeServe({
      * the page's live tail. `event` is a record without its seq and ts.
      */
     pushAgentEvent,
-    /** Whether `agent` takes a message into its running turn (else queues it). */
-    setAgentSteers(agent, steers) {
+    /**
+     * Whether `agent` takes a message into its running turn; when not,
+     * `unsupported` is why its backend cannot, and the message is queued.
+     */
+    setAgentSteers(agent, steers, unsupported) {
       agentLog(agent).steers = steers;
+      agentLog(agent).unsupported = steers ? undefined : unsupported;
     },
     /** What the page posted to agents' controls. */
     get agentControls() {

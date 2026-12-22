@@ -3,13 +3,16 @@
 //! turn, `session/cancel` to stop it, `session/request_permission` asked of
 //! the host.
 //!
-//! Neither agent takes a message into a running turn: a second
-//! `session/prompt` cancels the first (verified on cursor-agent 2026.12.15
-//! and agy 1.6.1), so an operator's message waits for the next turn.
+//! Neither agent takes a message into a running turn ([`CURSOR`], [`AGY`]):
+//! `steer` refuses with `Unsupported`, and the message waits for the next
+//! turn.
+
+use std::ops::ControlFlow;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::capabilities::{Capabilities, Kind, MidTurn, Support};
 use super::{Config, Driver, Engine, Sessions};
 use crate::manager::McpLaunchContext;
 
@@ -24,7 +27,67 @@ pub(crate) struct Acp {
     /// launch allows every tool, as `--yolo`/`--force` or
     /// `--dangerously-skip-permissions` say).
     host_approvals: bool,
+    /// [`CURSOR`] or [`AGY`].
+    capabilities: &'static Capabilities,
+    /// The turn in progress.
+    turn: Turn,
 }
+
+/// What one turn has seen so far.
+#[derive(Default)]
+struct Turn {
+    /// `session/prompt`'s request id.
+    request: u64,
+    interrupted: bool,
+    /// Permission requests waiting for the operator: approval id → the
+    /// request's id and options.
+    asked: std::collections::HashMap<String, (Value, Value)>,
+}
+
+/// `cursor-agent acp`, as audited.
+pub(crate) const CURSOR: Capabilities = Capabilities {
+    backend: "cursor",
+    audited: "2026.12.15, 2026.10.22",
+    stream: &[
+        Kind::Message,
+        Kind::Thinking,
+        Kind::ToolCall,
+        Kind::ToolResult,
+        Kind::FileChange,
+    ],
+    stream_gaps: "MCP tool results are lost; an edit's input is its path only",
+    mid_turn: MidTurn::Preempt(
+        "a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)",
+    ),
+    interrupt: Support::Yes("`session/cancel`"),
+    approvals: Support::Yes("`session/request_permission`"),
+    resume: Support::Yes("`session/load`"),
+    mcp: Support::Yes("`mcpServers` on `session/new`"),
+    hooks: Support::No("hooks do not fire under `acp`"),
+    sign_in: Support::Yes("`cursor-agent login` prints a URL and polls; or an API key"),
+};
+
+/// `agy acp` (Antigravity), as audited. Its oldest version could not be
+/// tested: one self-updating binary.
+pub(crate) const AGY: Capabilities = Capabilities {
+    backend: "agy",
+    audited: "1.6.1",
+    stream: &[
+        Kind::Message,
+        Kind::ToolCall,
+        Kind::ToolResult,
+        Kind::FileChange,
+        Kind::Usage,
+    ],
+    stream_gaps: "",
+    mid_turn: MidTurn::Preempt("a 2nd `session/prompt` cancels the running turn (agy 1.6.1)"),
+    interrupt: Support::Yes("`session/cancel`"),
+    approvals: Support::Yes("`session/request_permission`"),
+    resume: Support::Yes("`session/load`"),
+    mcp: Support::Yes("`mcpServers` on `session/new`"),
+    hooks: Support::Unaudited("none observed under `acp`"),
+    sign_in: Support::Yes("`agy login --no-browser`"),
+};
 
 /// The flags that let an agent run every tool unasked.
 pub(crate) fn allows_everything(command: &str) -> bool {
@@ -54,10 +117,15 @@ impl Acp {
         context: &McpLaunchContext,
         sessions: &Sessions<'_>,
     ) -> Result<Self> {
-        let name = if config.backend == "agy" {
-            "Antigravity"
+        // ACP opens or loads a session; a `per` lifetime's attempt needs
+        // one shown fresh, which it cannot prove.
+        if sessions.attempt().is_some() {
+            super::fresh_start()?;
+        }
+        let (name, capabilities) = if config.backend == "agy" {
+            ("Antigravity", &AGY)
         } else {
-            "Cursor"
+            ("Cursor", &CURSOR)
         };
         let mut engine = Engine::start(
             &launch_line(&config.backend, &config.command),
@@ -94,6 +162,8 @@ impl Acp {
             session,
             name,
             host_approvals: context.topology.is_none(),
+            capabilities,
+            turn: Turn::default(),
         })
     }
 
@@ -115,142 +185,162 @@ impl Acp {
 }
 
 impl Driver for Acp {
-    async fn turn(
-        &mut self,
-        prompt: &str,
-        _sessions: &Sessions<'_>,
-        mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
-    ) -> Result<()> {
-        use crate::agent_events::Event;
+    type Event = Value;
+    fn capabilities(&self) -> &'static Capabilities {
+        self.capabilities
+    }
+    fn instructions_at_launch(&self) -> bool {
+        false
+    }
+    async fn begin(&mut self, prompt: &str, _sessions: &Sessions<'_>) -> Result<()> {
         self.engine.next_id += 1;
         let request = self.engine.next_id;
         self.engine
             .write(json!({"jsonrpc":"2.0","id":request,"method":"session/prompt","params":{"sessionId":self.session,"prompt":[{"type":"text","text":prompt}]}}))
             .await?;
-        let mut interrupted = false;
-        // Permission requests waiting for the operator: approval id → the
-        // request's id and options.
-        let mut asked: std::collections::HashMap<String, (Value, Value)> = Default::default();
-        loop {
-            let message = tokio::select! {
-                message = self.engine.next() => message.with_context(|| format!("{} exited mid-turn", self.name))?,
-                control = io.control() => {
-                    match control {
-                        // Not offered (`steers` is false): a steer never comes.
-                        super::Control::Steer { .. } => {}
-                        super::Control::Interrupt => {
-                            interrupted = true;
-                            for (id, (request, _)) in asked.drain() {
-                                self.engine.write(json!({"jsonrpc":"2.0","id":request,"result":{"outcome":{"outcome":"cancelled"}}})).await?;
-                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
-                            }
-                            self.engine
-                                .write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}))
-                                .await?;
-                        }
-                        super::Control::Approve { id, allow } => {
-                            if let Some((request, options)) = asked.remove(&id) {
-                                self.answer(&request, &options, if allow { "allow_once" } else { "reject_once" }).await?;
-                                io.emit(Event::ApprovalResolution {
-                                    id,
-                                    decision: if allow { "allow" } else { "deny" }.into(),
-                                    by: "operator".into(),
-                                });
-                            }
-                        }
+        self.turn = Turn {
+            request,
+            ..Default::default()
+        };
+        Ok(())
+    }
+    async fn receive(&mut self) -> Result<Value> {
+        self.engine
+            .next()
+            .await
+            .with_context(|| format!("{} exited mid-turn", self.name))
+    }
+    async fn handle(
+        &mut self,
+        message: Value,
+        _sessions: &Sessions<'_>,
+        trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut super::TurnIo,
+    ) -> Result<ControlFlow<()>> {
+        use crate::agent_events::Event;
+        let mapped = self.mapper.map(&message);
+        if message["id"] == self.turn.request && message.get("method").is_none() {
+            io.emit_all(mapped);
+            let turn = std::mem::take(&mut self.turn);
+            for (id, _) in turn.asked {
+                io.emit(Event::ApprovalResolution {
+                    id,
+                    decision: "deny".into(),
+                    by: "cancelled".into(),
+                });
+            }
+            if let Some(error) = message.get("error") {
+                bail!("{} refused the turn: {error}", self.name);
+            }
+            if turn.interrupted {
+                println!("\n[interrupted]");
+                io.emit(Event::status("idle", Some("interrupted".into())));
+                return Ok(ControlFlow::Break(()));
+            }
+            anyhow::ensure!(
+                message["result"]["stopReason"] != "cancelled",
+                "{} cancelled the turn; message remains pending",
+                self.name
+            );
+            return Ok(ControlFlow::Break(()));
+        }
+        match message["method"].as_str() {
+            Some("session/update") => {
+                let update = &message["params"]["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    if let Some(turn) = trace {
+                        turn.tool(
+                            &update["toolCallId"],
+                            update["kind"].as_str().unwrap_or("tool"),
+                            update["status"].as_str().unwrap_or("pending"),
+                        );
                     }
-                    continue;
                 }
-            };
-            let mapped = self.mapper.map(&message);
-            if message["id"] == request && message.get("method").is_none() {
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    if let Some(text) = update["content"]["text"].as_str() {
+                        print!("{text}");
+                        std::io::Write::flush(&mut std::io::stdout())?;
+                    }
+                }
                 io.emit_all(mapped);
-                for (id, _) in asked.drain() {
+            }
+            Some("session/request_permission") => {
+                let options = message["params"]["options"].clone();
+                let id = super::codex_events::request_id(&message["id"]);
+                io.emit_all(mapped);
+                if self.engine.allow_permissions {
+                    self.answer(&message["id"], &options, "allow_once").await?;
+                    io.emit(Event::ApprovalResolution {
+                        id,
+                        decision: "allow".into(),
+                        by: "policy".into(),
+                    });
+                } else if self.host_approvals && !self.turn.interrupted {
+                    println!(
+                        "\n? {} asks for permission; answer it in Mission Control",
+                        self.name
+                    );
+                    self.turn.asked.insert(id, (message["id"].clone(), options));
+                } else {
+                    eprintln!("Permission requested; use an explicitly authorized --yolo/--force launch to allow unattended tools.");
+                    self.engine
+                        .write(json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"cancelled"}}}))
+                        .await?;
                     io.emit(Event::ApprovalResolution {
                         id,
                         decision: "deny".into(),
-                        by: "cancelled".into(),
+                        by: "policy".into(),
                     });
                 }
-                if let Some(error) = message.get("error") {
-                    bail!("{} refused the turn: {error}", self.name);
-                }
-                if interrupted {
-                    println!("\n[interrupted]");
-                    io.emit(Event::status("idle", Some("interrupted".into())));
-                    return Ok(());
-                }
-                anyhow::ensure!(
-                    message["result"]["stopReason"] != "cancelled",
-                    "{} cancelled the turn; message remains pending",
-                    self.name
-                );
-                return Ok(());
             }
-            match message["method"].as_str() {
-                Some("session/update") => {
-                    let update = &message["params"]["update"];
-                    if matches!(
-                        update["sessionUpdate"].as_str(),
-                        Some("tool_call" | "tool_call_update")
-                    ) {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.tool(
-                                &update["toolCallId"],
-                                update["kind"].as_str().unwrap_or("tool"),
-                                update["status"].as_str().unwrap_or("pending"),
-                            );
-                        }
-                    }
-                    if update["sessionUpdate"] == "agent_message_chunk" {
-                        if let Some(text) = update["content"]["text"].as_str() {
-                            print!("{text}");
-                            std::io::Write::flush(&mut std::io::stdout())?;
-                        }
-                    }
-                    io.emit_all(mapped);
-                }
-                Some("session/request_permission") => {
-                    let options = message["params"]["options"].clone();
-                    let id = super::codex_events::request_id(&message["id"]);
-                    io.emit_all(mapped);
-                    if self.engine.allow_permissions {
-                        self.answer(&message["id"], &options, "allow_once").await?;
-                        io.emit(Event::ApprovalResolution {
-                            id,
-                            decision: "allow".into(),
-                            by: "policy".into(),
-                        });
-                    } else if self.host_approvals && !interrupted {
-                        println!(
-                            "\n? {} asks for permission; answer it in Mission Control",
-                            self.name
-                        );
-                        asked.insert(id, (message["id"].clone(), options));
-                    } else {
-                        eprintln!("Permission requested; use an explicitly authorized --yolo/--force launch to allow unattended tools.");
-                        self.engine
-                            .write(json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"cancelled"}}}))
-                            .await?;
-                        io.emit(Event::ApprovalResolution {
-                            id,
-                            decision: "deny".into(),
-                            by: "policy".into(),
-                        });
-                    }
-                }
-                Some(_) if message.get("id").is_some() => {
-                    self.engine
-                        .write(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Unsupported client method"}}))
-                        .await?;
-                }
-                _ => io.emit_all(mapped),
+            Some(_) if message.get("id").is_some() => {
+                self.engine
+                    .write(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Unsupported client method"}}))
+                    .await?;
             }
+            _ => io.emit_all(mapped),
         }
+        Ok(ControlFlow::Continue(()))
+    }
+    /// Cannot steer: a second `session/prompt` cancels the running turn
+    /// (the declaration's `mid_turn` says where this was seen), so the
+    /// runner queues the message for the next turn.
+    async fn steer(&mut self, _text: &str) -> Result<()> {
+        Err(self.capabilities.mid_turn.unsupported().into())
+    }
+    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
+        use crate::agent_events::Event;
+        self.turn.interrupted = true;
+        for (id, (request, _)) in std::mem::take(&mut self.turn.asked) {
+            self.engine
+                .write(json!({"jsonrpc":"2.0","id":request,"result":{"outcome":{"outcome":"cancelled"}}}))
+                .await?;
+            io.emit(Event::ApprovalResolution {
+                id,
+                decision: "deny".into(),
+                by: "cancelled".into(),
+            });
+        }
+        self.engine
+            .write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}))
+            .await
+    }
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool> {
+        let Some((request, options)) = self.turn.asked.remove(id) else {
+            return Ok(false);
+        };
+        let kind = if allow { "allow_once" } else { "reject_once" };
+        self.answer(&request, &options, kind).await?;
+        Ok(true)
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
+    }
+    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+        self.exited().await
     }
 }
 
@@ -277,8 +367,9 @@ mod tests {
         assert!(!allows_everything("cursor-agent --trust"));
     }
 
-    /// An operator's allow answers with the request's allow option, an
-    /// interrupt is `session/cancel`, and the cancelled turn ends cleanly.
+    /// A steer is refused as `Unsupported`, an operator's allow answers with
+    /// the request's allow option, an interrupt is `session/cancel`, and the
+    /// cancelled turn ends cleanly.
     #[tokio::test]
     async fn approval_and_interrupt_use_the_protocol() {
         use crate::agent_events::Event;
@@ -329,20 +420,33 @@ cat >/dev/null
             mapper: super::super::acp_events::Mapper::new("s"),
             name: "Cursor",
             host_approvals: true,
+            capabilities: &CURSOR,
+            turn: Turn::default(),
         };
         let (mut io, controls, _events) = super::super::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
-        let (result, ()) = tokio::join!(acp.turn("go", &sessions, None, &mut io), async {
-            pause().await;
-            controls
-                .send(super::super::Control::Approve {
-                    id: "0".into(),
-                    allow: true,
-                })
-                .unwrap();
-            pause().await;
-            controls.send(super::super::Control::Interrupt).unwrap();
-        });
+        let (steer, refusal) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(
+            super::super::turn(&mut acp, "go", &sessions, None, &mut io),
+            async {
+                pause().await;
+                // A steer is refused, why says so, and nothing reaches the
+                // backend: a second `session/prompt` would cancel the turn.
+                controls
+                    .send(super::super::Control::Steer {
+                        id: "s1".into(),
+                        text: "also X".into(),
+                        reply: steer,
+                    })
+                    .unwrap();
+                assert_eq!(refusal.await.unwrap(), Err(CURSOR.mid_turn.unsupported().0));
+                controls
+                    .send(super::super::Control::approve("0", true))
+                    .unwrap();
+                pause().await;
+                controls.send(super::super::Control::interrupt()).unwrap();
+            }
+        );
         let _ = acp.engine.child.kill().await;
         result.unwrap();
         let sent: Vec<Value> = std::fs::read_to_string(dir.path().join("log"))

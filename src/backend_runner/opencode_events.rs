@@ -432,6 +432,7 @@ mod tests {
             include_str!("../../tests/fixtures/protocol/opencode/full_detail.jsonl"),
             SESSION,
         );
+        super::super::capabilities::assert_stream(&super::super::opencode::OPENCODE, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "bash" && input["command"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,

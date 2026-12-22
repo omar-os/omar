@@ -4,11 +4,13 @@
 //! Print mode shows no dialog (workspace trust, bypass-permissions warning),
 //! so nothing on screen can hold a workflow agent.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::capabilities::{Capabilities, Kind, MidTurn, Support};
 use super::tool_line::{first_line, summary, text_of, Calls};
 use super::{Config, Driver, Engine, Sessions};
 use crate::manager::{shell_single_quote, McpLaunchContext};
@@ -30,7 +32,35 @@ pub(crate) struct Claude {
     session: String,
     /// Whether the conversation must stay the one OMAR chose: an attempt's.
     pinned: bool,
+    /// The turn in progress.
+    turn: Turn,
 }
+
+/// What one turn has seen so far.
+#[derive(Default)]
+struct Turn {
+    /// Claude Code's own error on an assistant message.
+    error: Option<String>,
+    calls: Calls,
+    interrupted: bool,
+    /// Approvals asked and not yet answered: request id → the tool input.
+    asked: std::collections::HashMap<String, Value>,
+}
+
+/// Claude Code in print mode's stream-json protocol, as audited.
+pub(crate) const CLAUDE: Capabilities = Capabilities {
+    backend: "claude",
+    audited: "2.1.353, 2.1.274",
+    stream: &[Kind::Message, Kind::ToolCall, Kind::ToolResult, Kind::FileChange, Kind::Usage],
+    stream_gaps: "thinking text only with `showThinkingSummaries`, which OMAR sets (seen live, not in the 2.1.353 recording); 2.1.274 gives thinking as token counts only",
+    mid_turn: MidTurn::Steer("a stream-json user message written mid-turn joins it at the next step (2.1.353)"),
+    interrupt: Support::Yes("`control_request` `interrupt`"),
+    approvals: Support::Yes("`--permission-prompt-tool stdio`: `can_use_tool` control requests"),
+    resume: Support::Yes("`--resume <session>`"),
+    mcp: Support::Yes(""),
+    hooks: Support::Yes("settings hooks run in print mode"),
+    sign_in: Support::Yes("`claude auth login` prints a URL and reads the code from stdin"),
+};
 
 impl Claude {
     pub(crate) async fn start(
@@ -70,6 +100,7 @@ impl Claude {
             mapper: Default::default(),
             session,
             pinned: sessions.attempt().is_some(),
+            turn: Turn::default(),
         })
     }
 }
@@ -221,115 +252,117 @@ impl Claude {
 }
 
 impl Driver for Claude {
+    type Event = Value;
+    fn capabilities(&self) -> &'static Capabilities {
+        &CLAUDE
+    }
     fn instructions_at_launch(&self) -> bool {
         true
     }
-    /// A user message written while a turn runs joins that turn: Claude Code
-    /// reads it at its next step (verified on 2.1.353).
-    fn steers(&self) -> bool {
-        true
+    async fn begin(&mut self, prompt: &str, _sessions: &Sessions<'_>) -> Result<()> {
+        self.turn = Turn::default();
+        self.engine
+            .write(json!({"type":"user","message":{"role":"user","content":prompt}}))
+            .await
     }
-    async fn turn(
+    async fn receive(&mut self) -> Result<Value> {
+        self.engine
+            .next()
+            .await
+            .context("Claude Code exited mid-turn")
+    }
+    async fn handle(
         &mut self,
-        prompt: &str,
+        event: Value,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
         io: &mut super::TurnIo,
-    ) -> Result<()> {
+    ) -> Result<ControlFlow<()>> {
         use crate::agent_events::Event;
-        self.engine
-            .write(json!({"type":"user","message":{"role":"user","content":prompt}}))
-            .await?;
-        let mut error = None;
-        let mut calls = Calls::default();
-        let mut interrupted = false;
-        // Approvals asked and not yet answered: request id → the tool input.
-        let mut asked: std::collections::HashMap<String, Value> = Default::default();
-        loop {
-            let event = tokio::select! {
-                event = self.engine.next() => event.context("Claude Code exited mid-turn")?,
-                control = io.control() => {
-                    match control {
-                        super::Control::Steer { id, text } => {
-                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
-                            self.engine
-                                .write(json!({"type":"user","message":{"role":"user","content":text}}))
-                                .await?;
-                        }
-                        super::Control::Interrupt => {
-                            interrupted = true;
-                            for (id, _) in asked.drain() {
-                                self.answer(&id, false, Value::Null).await?;
-                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
-                            }
-                            self.engine
-                                .write(json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))
-                                .await?;
-                        }
-                        super::Control::Approve { id, allow } => {
-                            if let Some(input) = asked.remove(&id) {
-                                self.answer(&id, allow, input).await?;
-                                io.emit(Event::ApprovalResolution {
-                                    id,
-                                    decision: if allow { "allow" } else { "deny" }.into(),
-                                    by: "operator".into(),
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-            };
-            for mapped in self.mapper.map(&event) {
-                if let Event::ApprovalRequest {
-                    id, input, tool, ..
-                } = &mapped
-                {
-                    println!("? {tool} asks for approval; answer it in Mission Control");
-                    asked.insert(id.clone(), input.clone());
-                }
-                io.emit(mapped);
+        for mapped in self.mapper.map(&event) {
+            if let Event::ApprovalRequest {
+                id, input, tool, ..
+            } = &mapped
+            {
+                println!("? {tool} asks for approval; answer it in Mission Control");
+                self.turn.asked.insert(id.clone(), input.clone());
             }
-            for step in steps(&event) {
-                match step {
-                    Step::Session { id, model } => {
-                        if id != self.session {
-                            anyhow::ensure!(
-                                !self.pinned,
-                                "Claude Code opened conversation {id}, not {}",
-                                self.session
-                            );
-                            sessions.record(&id).await?;
-                            self.session = id;
-                        }
-                        if let (Some(turn), Some(model)) = (trace.as_deref_mut(), model) {
-                            turn.usage(&json!({ "model": model }));
-                        }
+            io.emit(mapped);
+        }
+        for step in steps(&event) {
+            match step {
+                Step::Session { id, model } => {
+                    if id != self.session {
+                        anyhow::ensure!(
+                            !self.pinned,
+                            "Claude Code opened conversation {id}, not {}",
+                            self.session
+                        );
+                        sessions.record(&id).await?;
+                        self.session = id;
                     }
-                    Step::Say(text) => println!("{text}"),
-                    Step::Tool { id, name, input } => {
-                        calls.start(&id, &name, &input, trace.as_deref_mut());
+                    if let (Some(turn), Some(model)) = (trace.as_deref_mut(), model) {
+                        turn.usage(&json!({ "model": model }));
                     }
-                    // The name was recorded when the call started.
-                    Step::ToolDone { id, outcome } => {
-                        calls.end(&id, "tool", outcome, trace.as_deref_mut());
+                }
+                Step::Say(text) => println!("{text}"),
+                Step::Tool { id, name, input } => {
+                    self.turn
+                        .calls
+                        .start(&id, &name, &input, trace.as_deref_mut());
+                }
+                // The name was recorded when the call started.
+                Step::ToolDone { id, outcome } => {
+                    self.turn
+                        .calls
+                        .end(&id, "tool", outcome, trace.as_deref_mut());
+                }
+                Step::Error(kind) => self.turn.error = Some(kind),
+                Step::End(outcome) => {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.usage(&event);
                     }
-                    Step::Error(kind) => error = Some(kind),
-                    Step::End(outcome) => {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.usage(&event);
-                        }
-                        if interrupted {
-                            println!("[interrupted]");
-                            io.emit(Event::status("idle", Some("interrupted".into())));
-                            return Ok(());
-                        }
-                        return outcome
-                            .map_err(|said| anyhow::anyhow!(failure(error.as_deref(), &said)));
+                    if self.turn.interrupted {
+                        println!("[interrupted]");
+                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        return Ok(ControlFlow::Break(()));
                     }
+                    return outcome.map(ControlFlow::Break).map_err(|said| {
+                        anyhow::anyhow!(failure(self.turn.error.as_deref(), &said))
+                    });
                 }
             }
         }
+        Ok(ControlFlow::Continue(()))
+    }
+    /// A user message written while a turn runs joins that turn: Claude Code
+    /// reads it at its next step.
+    async fn steer(&mut self, text: &str) -> Result<()> {
+        self.engine
+            .write(json!({"type":"user","message":{"role":"user","content":text}}))
+            .await
+    }
+    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
+        use crate::agent_events::Event;
+        self.turn.interrupted = true;
+        for (id, _) in std::mem::take(&mut self.turn.asked) {
+            self.answer(&id, false, Value::Null).await?;
+            io.emit(Event::ApprovalResolution {
+                id,
+                decision: "deny".into(),
+                by: "cancelled".into(),
+            });
+        }
+        self.engine
+            .write(json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))
+            .await
+    }
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool> {
+        let Some(input) = self.turn.asked.remove(id) else {
+            return Ok(false);
+        };
+        self.answer(id, allow, input).await?;
+        Ok(true)
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
@@ -528,6 +561,7 @@ sleep 5
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: true,
+            turn: Turn::default(),
         };
         let (mut io, control, log_dir) = crate::backend_runner::TurnIo::test();
         let log = log_dir.path().join("events.jsonl");
@@ -546,27 +580,24 @@ sleep 5
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             control
-                .send(super::super::Control::Approve {
-                    id: "r1".into(),
-                    allow: true,
-                })
+                .send(super::super::Control::approve("r1", true))
                 .unwrap();
             while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "allowed")) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             control
-                .send(super::super::Control::Steer {
-                    id: "s1".into(),
-                    text: "go left".into(),
-                })
+                .send(super::super::Control::steer("s1", "go left"))
                 .unwrap();
             while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "steered")) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            control.send(super::super::Control::Interrupt).unwrap();
+            control.send(super::super::Control::interrupt()).unwrap();
         };
         let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::join!(claude.turn("hi", &sessions, None, &mut io), operator)
+            tokio::join!(
+                super::super::turn(&mut claude, "hi", &sessions, None, &mut io),
+                operator
+            )
         })
         .await
         .unwrap();
@@ -650,15 +681,20 @@ sleep 5
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: false,
+            turn: Turn::default(),
         };
         let (mut io, _control, _log) = crate::backend_runner::TurnIo::test();
-        claude.turn("one", &sessions, None, &mut io).await.unwrap();
+        super::super::turn(&mut claude, "one", &sessions, None, &mut io)
+            .await
+            .unwrap();
         // Idle for a while, as the runner is between messages.
         tokio::select! {
             _ = claude.idle(&mut io) => panic!("the backend exited"),
             _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {}
         }
-        claude.turn("two", &sessions, None, &mut io).await.unwrap();
+        super::super::turn(&mut claude, "two", &sessions, None, &mut io)
+            .await
+            .unwrap();
         let _ = claude.engine.child.kill().await;
         let texts: Vec<String> = io
             .recorded()
@@ -718,16 +754,17 @@ sleep 5
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: true,
+            turn: Turn::default(),
         };
-        let error = claude
-            .turn(
-                "hi",
-                &sessions,
-                None,
-                &mut crate::backend_runner::TurnIo::test().0,
-            )
-            .await
-            .unwrap_err();
+        let error = super::super::turn(
+            &mut claude,
+            "hi",
+            &sessions,
+            None,
+            &mut crate::backend_runner::TurnIo::test().0,
+        )
+        .await
+        .unwrap_err();
         // Reaped here, not left to tokio's orphan queue.
         let _ = claude.engine.child.kill().await;
         assert!(

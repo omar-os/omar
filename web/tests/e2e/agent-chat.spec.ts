@@ -172,10 +172,15 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
       await expect(steer.locator(".agent-badge")).toHaveText("steered");
       await expect(box).toHaveValue("");
 
-      fake.setAgentSteers(WORKER, false);
+      // A backend that cannot steer (cursor, agy) queues, and the note says why.
+      fake.setAgentSteers(WORKER, false, "a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)");
       await box.fill("Then open a PR");
       await box.press("Enter");
-      await expect(chat.getByRole("status").filter({ hasText: "Queued for the next turn." })).toBeVisible();
+      await expect(
+        chat.getByRole("status").filter({
+          hasText: "Queued for the next turn: this backend cannot steer (a 2nd `session/prompt` cancels the running turn (cursor-agent 2026.12.15)).",
+        }),
+      ).toBeVisible();
       await expect(chat.locator(".agent-user").filter({ hasText: "Then open a PR" })).toBeVisible();
       expect(controls(WORKER, "message").map((control) => control.body)).toEqual([
         { text: "Use the logical clock" },

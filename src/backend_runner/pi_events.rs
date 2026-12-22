@@ -406,6 +406,7 @@ mod tests {
         let events = map_all(include_str!(
             "../../tests/fixtures/protocol/pi/full_detail.jsonl"
         ));
+        super::super::capabilities::assert_stream(&super::super::pi::PI, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "bash" && input["command"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,

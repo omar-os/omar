@@ -322,6 +322,14 @@ enum Commands {
         /// exits 1 if one fails. Each check spends one prompt.
         #[arg(long)]
         check: bool,
+        /// Print what each backend can do under the protocol runner, as
+        /// declared next to its driver and checked against its recorded
+        /// stream: a Markdown table. Columns: (a) the event kinds its stream
+        /// carries, (b) a message sent mid-turn (steered into the turn, or
+        /// queued for the next), (c) interrupt, (d) approvals asked of the
+        /// host, (e) resume, MCP and hooks, (f) sign-in without the TUI
+        #[arg(long, conflicts_with_all = ["json", "check", "backends"])]
+        capabilities: bool,
         /// Only these backends; with --check, each must be signed in
         backends: Vec<String>,
     },
@@ -788,9 +796,16 @@ async fn async_main(mut cli: Cli) -> Result<()> {
         }
         Some(Commands::SetupTmux) => setup_tmux(),
         Some(Commands::Backends {
+            capabilities: true, ..
+        }) => {
+            print!("{}", backend_runner::capabilities::matrix());
+            Ok(())
+        }
+        Some(Commands::Backends {
             json,
             check,
             backends,
+            ..
         }) => check_backends(json, check, &backends),
         Some(Commands::Connect { backend: None, .. }) => {
             use std::io::IsTerminal;

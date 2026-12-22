@@ -451,7 +451,15 @@ export function AgentChat({
       const reply = await steerAgent(serveUrl, agent, message);
       setText("");
       followRef.current = true;
-      setNote(reply.steered ? "Steered into the running turn." : reply.queued ? "Queued for the next turn." : "Sent.");
+      setNote(
+        reply.steered
+          ? "Steered into the running turn."
+          : reply.unsupported
+            ? `Queued for the next turn: this backend cannot steer (${reply.unsupported}).`
+            : reply.queued
+              ? "Queued for the next turn."
+              : "Sent.",
+      );
     } catch (cause) {
       setError(describeError(cause));
     } finally {

@@ -608,6 +608,15 @@ mod tests {
             include_str!("../../tests/fixtures/protocol/codex/full_detail.jsonl"),
             THREAD,
         );
+        // Command output streams in the controls recording.
+        let controls = map_all(
+            include_str!("../../tests/fixtures/protocol/codex/controls.jsonl"),
+            "01a29abd-8d57-7473-8de1-2862eeb030da",
+        );
+        super::super::capabilities::assert_stream(
+            &super::super::codex::CODEX,
+            &[events.as_slice(), &controls].concat(),
+        );
         let call = events.iter().find_map(|e| match e {
             Event::ToolCall { id, name, input } if name == "commandExecution" => {
                 Some((id.clone(), input.clone()))

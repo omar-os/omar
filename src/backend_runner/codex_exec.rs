@@ -1,32 +1,74 @@
 //! Codex's fallback when its TUI cannot attach to an app-server: one
 //! `codex exec --json` process per turn, resuming the thread the first opened.
 
+use std::ops::ControlFlow;
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use super::capabilities::{Capabilities, Kind, MidTurn, Support};
 use super::{spawn, Config, Driver, Sessions};
 use crate::manager::McpLaunchContext;
 
 pub(crate) struct CodexExec<'a> {
     config: &'a Config,
     context: &'a McpLaunchContext,
+    /// The turn in progress.
+    turn: Option<Turn>,
 }
 
+/// One turn: its process, and whether it said it completed.
+struct Turn {
+    child: tokio::process::Child,
+    output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    completed: bool,
+}
+
+/// `codex exec --json`, Codex's fallback when no app-server runs: one
+/// process per turn, so nothing reaches a turn once it started.
+pub(crate) const CODEX_EXEC: Capabilities = Capabilities {
+    backend: "codex exec",
+    audited: "0.163.0",
+    stream: &[Kind::Message, Kind::ToolCall, Kind::ToolResult, Kind::FileChange, Kind::Usage],
+    stream_gaps: "reasoning is mapped but was not in the recording; a file change is its path only, no diff; usage names no model",
+    mid_turn: MidTurn::Queue("`codex exec` reads its whole prompt from stdin, then closes it: nothing reaches a running turn"),
+    interrupt: Support::No("`codex exec --json` takes no interrupt request"),
+    approvals: Support::No("`codex exec --json` has no channel to ask the host; its launch's approval policy decides"),
+    resume: Support::Yes("`codex exec resume <thread>`"),
+    mcp: Support::Unaudited("same `config.toml` as the app-server"),
+    hooks: Support::Unaudited("same `config.toml` as the app-server"),
+    sign_in: Support::Yes("`codex login --device-auth`, or an API key"),
+};
+
 impl<'a> CodexExec<'a> {
-    pub(crate) fn new(config: &'a Config, context: &'a McpLaunchContext) -> Self {
-        Self { config, context }
+    /// Each turn resumes the thread the first opened, which a `per`
+    /// lifetime's attempt cannot be shown fresh.
+    pub(crate) fn start(
+        config: &'a Config,
+        context: &'a McpLaunchContext,
+        sessions: &Sessions<'_>,
+    ) -> Result<Self> {
+        if sessions.attempt().is_some() {
+            super::fresh_start()?;
+        }
+        Ok(Self {
+            config,
+            context,
+            turn: None,
+        })
     }
 }
 
 impl Driver for CodexExec<'_> {
-    async fn turn(
-        &mut self,
-        prompt: &str,
-        sessions: &Sessions<'_>,
-        mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
-    ) -> Result<()> {
+    type Event = Option<String>;
+    fn capabilities(&self) -> &'static Capabilities {
+        &CODEX_EXEC
+    }
+    fn instructions_at_launch(&self) -> bool {
+        false
+    }
+    async fn begin(&mut self, prompt: &str, sessions: &Sessions<'_>) -> Result<()> {
         let resume = sessions
             .current()
             .await
@@ -38,39 +80,78 @@ impl Driver for CodexExec<'_> {
         input.write_all(prompt.as_bytes()).await?;
         input.shutdown().await?;
         drop(input);
-        let mut output = BufReader::new(child.stdout.take().context("codex stdout")?).lines();
-        let mut completed = false;
-        while let Some(line) = output.next_line().await? {
-            let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
-            io.emit_all(map(&event));
-            if let Some(turn) = trace.as_deref_mut() {
-                turn.codex_event(&event);
-            }
-            match event["type"].as_str() {
-                Some("thread.started") => {
-                    let session = event["thread_id"]
-                        .as_str()
-                        .context("Codex omitted thread_id")?;
-                    sessions.record(session).await?;
-                }
-                Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                    if let Some(text) = event["item"]["text"].as_str() {
-                        println!("{text}");
-                    }
-                }
-                Some("turn.completed") => completed = true,
-                Some("turn.failed" | "error") => bail!("Codex exec turn failed: {event}"),
-                _ => {}
-            }
-        }
-        anyhow::ensure!(
-            child.wait().await?.success() && completed,
-            "Codex exec exited without completing its turn"
-        );
+        let output = BufReader::new(child.stdout.take().context("codex stdout")?).lines();
+        self.turn = Some(Turn {
+            child,
+            output,
+            completed: false,
+        });
         Ok(())
+    }
+    /// A line of the turn's output; `None` once the process closed it.
+    async fn receive(&mut self) -> Result<Option<String>> {
+        let turn = self.turn.as_mut().context("no turn runs")?;
+        Ok(turn.output.next_line().await?)
+    }
+    async fn handle(
+        &mut self,
+        line: Option<String>,
+        sessions: &Sessions<'_>,
+        trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut super::TurnIo,
+    ) -> Result<ControlFlow<()>> {
+        let Some(line) = line else {
+            let mut turn = self.turn.take().context("no turn runs")?;
+            anyhow::ensure!(
+                turn.child.wait().await?.success() && turn.completed,
+                "Codex exec exited without completing its turn"
+            );
+            return Ok(ControlFlow::Break(()));
+        };
+        let event: Value = serde_json::from_str(&line).context("invalid Codex exec JSON")?;
+        io.emit_all(map(&event));
+        if let Some(turn) = trace {
+            turn.codex_event(&event);
+        }
+        match event["type"].as_str() {
+            Some("thread.started") => {
+                let session = event["thread_id"]
+                    .as_str()
+                    .context("Codex omitted thread_id")?;
+                sessions.record(session).await?;
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                if let Some(text) = event["item"]["text"].as_str() {
+                    println!("{text}");
+                }
+            }
+            Some("turn.completed") => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.completed = true;
+                }
+            }
+            Some("turn.failed" | "error") => bail!("Codex exec turn failed: {event}"),
+            _ => {}
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+    /// Cannot steer: see [`CODEX_EXEC`]'s `mid_turn`.
+    async fn steer(&mut self, _text: &str) -> Result<()> {
+        Err(CODEX_EXEC.mid_turn.unsupported().into())
+    }
+    /// Cannot interrupt: see [`CODEX_EXEC`]'s `interrupt`.
+    async fn interrupt(&mut self, _io: &mut super::TurnIo) -> Result<()> {
+        Err(CODEX_EXEC.interrupt.unsupported().into())
+    }
+    /// Never asked: see [`CODEX_EXEC`]'s `approvals`.
+    async fn answer_approval(&mut self, _id: &str, _allow: bool) -> Result<bool> {
+        Err(CODEX_EXEC.approvals.unsupported().into())
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         std::future::pending().await
+    }
+    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+        self.exited().await
     }
 }
 
@@ -243,6 +324,7 @@ mod tests {
             map,
         );
         assert!(unmapped.is_empty(), "unmapped: {unmapped:?}");
+        super::super::capabilities::assert_stream(&CODEX_EXEC, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "commandExecution" && input["command"].as_str().is_some_and(|c| c.contains("echo hi")))));
         assert!(events.iter().any(|e| matches!(e,

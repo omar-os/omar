@@ -4,9 +4,12 @@
 //! from OMAR's Pi extension (`-e`), as in the terminal UI; the runner's inbox
 //! replaces the extension's delivery socket.
 
+use std::ops::ControlFlow;
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::capabilities::{Capabilities, Kind, MidTurn, Support};
 use super::tool_line::{first_line, summary, text_of, Calls};
 use super::{Config, Driver, Engine, Sessions};
 use crate::manager::McpLaunchContext;
@@ -25,7 +28,43 @@ pub(crate) struct Pi {
     /// for agents an operator chats with. A workflow agent's is cancelled,
     /// as it always was.
     host_approvals: bool,
+    /// The turn in progress.
+    turn: Turn,
 }
+
+/// What one turn has seen so far.
+#[derive(Default)]
+struct Turn {
+    /// The `prompt` command's id.
+    id: String,
+    /// The last answer's error: a retry that succeeds clears it.
+    error: Option<String>,
+    /// Token use so far: input, cached input, output; and cost, model.
+    used: [u64; 3],
+    cost: f64,
+    model: Option<String>,
+    calls: Calls,
+    interrupted: bool,
+    /// Steers sent and not yet acknowledged: command id → text.
+    steering: std::collections::HashMap<String, String>,
+    /// Confirm dialogs waiting for the operator.
+    asked: std::collections::HashSet<String>,
+}
+
+/// Pi's RPC mode, as audited (a stand-in model: Pi's own sign-in failed).
+pub(crate) const PI: Capabilities = Capabilities {
+    backend: "pi",
+    audited: "1.4.0, 0.85.1",
+    stream: &Kind::ALL,
+    stream_gaps: "0.85.1 reports no exit code",
+    mid_turn: MidTurn::Steer("rpc `steer` lands after the current tool calls, before the model's next call; a `prompt` while busy is refused (1.4.0)"),
+    interrupt: Support::Yes("rpc `abort`"),
+    approvals: Support::Partial("only extensions' `ctx.ui.confirm` dialogs"),
+    resume: Support::Yes("the session file"),
+    mcp: Support::Partial("1.4.0 through OMAR's extension; 0.85.1 has none"),
+    hooks: Support::Partial("extensions only"),
+    sign_in: Support::No("`/login` is TUI-only; env or `models.json` keys work"),
+};
 
 /// The runner's whole command: the worker's line, in RPC mode.
 pub(crate) fn launch_line(command: &str) -> String {
@@ -65,6 +104,7 @@ impl Pi {
             refused: None,
             mapper: Default::default(),
             host_approvals: context.topology.is_none(),
+            turn: Turn::default(),
         };
         let state = pi.command(json!({"type":"get_state"})).await?;
         let (conversation, model) = conversation(&state)?;
@@ -291,23 +331,14 @@ pub(crate) fn failure(said: &str) -> String {
 }
 
 impl Driver for Pi {
+    type Event = Value;
+    fn capabilities(&self) -> &'static Capabilities {
+        &PI
+    }
     fn instructions_at_launch(&self) -> bool {
         true
     }
-    /// `steer` reaches the running turn after its current tool calls, before
-    /// the model's next call (verified on pi 1.4.0; a `prompt` while busy is
-    /// refused).
-    fn steers(&self) -> bool {
-        true
-    }
-    async fn turn(
-        &mut self,
-        prompt: &str,
-        sessions: &Sessions<'_>,
-        mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
-    ) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn begin(&mut self, prompt: &str, _sessions: &Sessions<'_>) -> Result<()> {
         if let Some(refused) = &self.refused {
             bail!("{refused}");
         }
@@ -316,136 +347,159 @@ impl Driver for Pi {
         let id = self
             .send(&mut json!({"type":"prompt","message":prompt,"streamingBehavior":"followUp"}))
             .await?;
-        let mut error = None;
-        let (mut input, mut cached, mut output, mut cost, mut model) = (0, 0, 0, 0.0, None);
-        let mut calls = Calls::default();
-        let mut interrupted = false;
-        // Steers sent and not yet acknowledged: command id → text.
-        let mut steering: std::collections::HashMap<String, String> = Default::default();
-        // Confirm dialogs waiting for the operator.
-        let mut asked: std::collections::HashSet<String> = Default::default();
-        loop {
-            let event = tokio::select! {
-                event = self.engine.next() => event.context("Pi exited mid-turn")?,
-                control = io.control() => {
-                    match control {
-                        super::Control::Steer { id, text } => {
-                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
-                            let sent = self.send(&mut json!({"type":"steer","message":text})).await?;
-                            steering.insert(sent, text);
-                        }
-                        super::Control::Interrupt => {
-                            interrupted = true;
-                            for id in asked.drain() {
-                                self.engine.write(json!({"type":"extension_ui_response","id":id,"cancelled":true})).await?;
-                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
-                            }
-                            self.send(&mut json!({"type":"abort"})).await?;
-                        }
-                        super::Control::Approve { id, allow } => {
-                            if asked.remove(&id) {
-                                self.engine.write(json!({"type":"extension_ui_response","id":id,"confirmed":allow})).await?;
-                                io.emit(Event::ApprovalResolution {
-                                    id,
-                                    decision: if allow { "allow" } else { "deny" }.into(),
-                                    by: "operator".into(),
-                                });
-                            }
-                        }
-                    }
-                    continue;
+        self.turn = Turn {
+            id,
+            ..Default::default()
+        };
+        Ok(())
+    }
+    async fn receive(&mut self) -> Result<Value> {
+        self.engine.next().await.context("Pi exited mid-turn")
+    }
+    async fn handle(
+        &mut self,
+        event: Value,
+        sessions: &Sessions<'_>,
+        mut trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut super::TurnIo,
+    ) -> Result<ControlFlow<()>> {
+        use crate::agent_events::Event;
+        let mapped = self.mapper.map(&event);
+        let confirm = (event["type"] == "extension_ui_request" && event["method"] == "confirm")
+            .then(|| event["id"].as_str().unwrap_or_default().to_owned());
+        io.emit_all(mapped);
+        if let Some(dialog) = confirm {
+            if self.host_approvals && !self.turn.interrupted {
+                println!("? an extension asks for confirmation; answer it in Mission Control");
+                self.turn.asked.insert(dialog);
+            } else {
+                self.engine
+                    .write(json!({"type":"extension_ui_response","id":dialog,"cancelled":true}))
+                    .await?;
+                io.emit(Event::ApprovalResolution {
+                    id: dialog,
+                    decision: "deny".into(),
+                    by: "policy".into(),
+                });
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        let Some(step) = step(&event) else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        match step {
+            Step::Response { id: of, outcome } if of == self.turn.id => match outcome {
+                Err(said) => bail!("{}", failure(&said)),
+                Ok(data) if data["disposition"] == "handled" => return Ok(ControlFlow::Break(())),
+                Ok(_) => {}
+            },
+            Step::Response { id: of, outcome } => {
+                // A steer Pi would not take waits for the next turn.
+                if let (Some(text), Err(said)) = (self.turn.steering.remove(&of), outcome) {
+                    eprintln!("[pi] steer not delivered ({said}); queued for the next turn");
+                    sessions.queue.push(text, true).await?;
                 }
-            };
-            let mapped = self.mapper.map(&event);
-            let confirm = (event["type"] == "extension_ui_request" && event["method"] == "confirm")
-                .then(|| event["id"].as_str().unwrap_or_default().to_owned());
-            io.emit_all(mapped);
-            if let Some(dialog) = confirm {
-                if self.host_approvals && !interrupted {
-                    println!("? an extension asks for confirmation; answer it in Mission Control");
-                    asked.insert(dialog);
-                } else {
-                    self.engine
-                        .write(json!({"type":"extension_ui_response","id":dialog,"cancelled":true}))
-                        .await?;
+            }
+            Step::Said {
+                text,
+                model: by,
+                usage,
+                outcome,
+            } => {
+                for said in text {
+                    println!("{said}");
+                }
+                let turn = &mut self.turn;
+                turn.model = by.or(turn.model.take());
+                turn.used[0] += usage["input"].as_u64().unwrap_or(0);
+                turn.used[1] += usage["cacheRead"].as_u64().unwrap_or(0);
+                turn.used[2] += usage["output"].as_u64().unwrap_or(0);
+                turn.cost += usage["cost"]["total"].as_f64().unwrap_or(0.0);
+                // A retry that succeeds clears an earlier error.
+                turn.error = outcome.err();
+            }
+            Step::Tool { id, name, input } => {
+                self.turn
+                    .calls
+                    .start(&id, &name, &input, trace.as_deref_mut());
+            }
+            // The name was recorded when the call started.
+            Step::ToolDone { id, outcome } => {
+                self.turn
+                    .calls
+                    .end(&id, "tool", outcome, trace.as_deref_mut());
+            }
+            Step::Settled { aborted } => {
+                let turn = std::mem::take(&mut self.turn);
+                if let Some(trace) = trace {
+                    let [input, cached, output] = turn.used;
+                    trace.usage(&json!({
+                        "model": turn.model,
+                        "usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output},
+                        "cost_usd": turn.cost,
+                    }));
+                }
+                for id in turn.asked {
                     io.emit(Event::ApprovalResolution {
-                        id: dialog,
+                        id,
                         decision: "deny".into(),
-                        by: "policy".into(),
+                        by: "cancelled".into(),
                     });
                 }
-                continue;
+                if turn.interrupted {
+                    println!("[interrupted]");
+                    io.emit(Event::status("idle", Some("interrupted".into())));
+                    return Ok(ControlFlow::Break(()));
+                }
+                return match turn.error {
+                    Some(said) => Err(anyhow::anyhow!(failure(&said))),
+                    None if aborted => bail!("Pi turn was aborted"),
+                    None => Ok(ControlFlow::Break(())),
+                };
             }
-            let Some(step) = step(&event) else { continue };
-            match step {
-                Step::Response { id: of, outcome } if of == id => match outcome {
-                    Err(said) => bail!("{}", failure(&said)),
-                    Ok(data) if data["disposition"] == "handled" => return Ok(()),
-                    Ok(_) => {}
-                },
-                Step::Response { id: of, outcome } => {
-                    // A steer Pi would not take waits for the next turn.
-                    if let (Some(text), Err(said)) = (steering.remove(&of), outcome) {
-                        eprintln!("[pi] steer not delivered ({said}); queued for the next turn");
-                        sessions.queue.push(text, true).await?;
-                    }
-                }
-                Step::Said {
-                    text,
-                    model: by,
-                    usage,
-                    outcome,
-                } => {
-                    for said in text {
-                        println!("{said}");
-                    }
-                    model = by.or(model);
-                    input += usage["input"].as_u64().unwrap_or(0);
-                    cached += usage["cacheRead"].as_u64().unwrap_or(0);
-                    output += usage["output"].as_u64().unwrap_or(0);
-                    cost += usage["cost"]["total"].as_f64().unwrap_or(0.0);
-                    // A retry that succeeds clears an earlier error.
-                    error = outcome.err();
-                }
-                Step::Tool { id, name, input } => {
-                    calls.start(&id, &name, &input, trace.as_deref_mut());
-                }
-                // The name was recorded when the call started.
-                Step::ToolDone { id, outcome } => {
-                    calls.end(&id, "tool", outcome, trace.as_deref_mut());
-                }
-                Step::Settled { aborted } => {
-                    if let Some(turn) = trace.as_deref_mut() {
-                        turn.usage(&json!({
-                            "model": model,
-                            "usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output},
-                            "cost_usd": cost,
-                        }));
-                    }
-                    for id in asked.drain() {
-                        io.emit(Event::ApprovalResolution {
-                            id,
-                            decision: "deny".into(),
-                            by: "cancelled".into(),
-                        });
-                    }
-                    if interrupted {
-                        println!("[interrupted]");
-                        io.emit(Event::status("idle", Some("interrupted".into())));
-                        return Ok(());
-                    }
-                    return match error {
-                        Some(said) => Err(anyhow::anyhow!(failure(&said))),
-                        None if aborted => bail!("Pi turn was aborted"),
-                        None => Ok(()),
-                    };
-                }
-                step => self.show(step).await?,
-            }
+            step => self.show(step).await?,
         }
+        Ok(ControlFlow::Continue(()))
+    }
+    /// `steer` reaches the running turn after its current tool calls,
+    /// before the model's next call.
+    async fn steer(&mut self, text: &str) -> Result<()> {
+        let sent = self
+            .send(&mut json!({"type":"steer","message":text}))
+            .await?;
+        self.turn.steering.insert(sent, text.to_owned());
+        Ok(())
+    }
+    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
+        use crate::agent_events::Event;
+        self.turn.interrupted = true;
+        for id in std::mem::take(&mut self.turn.asked) {
+            self.engine
+                .write(json!({"type":"extension_ui_response","id":id,"cancelled":true}))
+                .await?;
+            io.emit(Event::ApprovalResolution {
+                id,
+                decision: "deny".into(),
+                by: "cancelled".into(),
+            });
+        }
+        self.send(&mut json!({"type":"abort"})).await?;
+        Ok(())
+    }
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool> {
+        if !self.turn.asked.remove(id) {
+            return Ok(false);
+        }
+        self.engine
+            .write(json!({"type":"extension_ui_response","id":id,"confirmed":allow}))
+            .await?;
+        Ok(true)
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
+    }
+    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+        self.exited().await
     }
 }
 
@@ -650,15 +704,15 @@ mod tests {
             std::fs::read_to_string(dir.path().join("session")).unwrap(),
             "other"
         );
-        let error = pi
-            .turn(
-                "secret",
-                &sessions,
-                None,
-                &mut crate::backend_runner::TurnIo::test().0,
-            )
-            .await
-            .unwrap_err();
+        let error = super::super::turn(
+            &mut pi,
+            "secret",
+            &sessions,
+            None,
+            &mut crate::backend_runner::TurnIo::test().0,
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -701,7 +755,8 @@ mod tests {
             "other"
         );
         // A retried error that then succeeds is a clean turn.
-        pi.turn(
+        super::super::turn(
+            &mut pi,
             "one",
             &sessions,
             None,
@@ -709,15 +764,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let error = pi
-            .turn(
-                "two",
-                &sessions,
-                None,
-                &mut crate::backend_runner::TurnIo::test().0,
-            )
-            .await
-            .unwrap_err();
+        let error = super::super::turn(
+            &mut pi,
+            "two",
+            &sessions,
+            None,
+            &mut crate::backend_runner::TurnIo::test().0,
+        )
+        .await
+        .unwrap_err();
         let _ = pi.engine.child.kill().await;
         assert!(error.to_string().contains("omar connect pi"), "{error:#}");
     }
@@ -757,27 +812,25 @@ cat >/dev/null
             refused: None,
             mapper: Default::default(),
             host_approvals: true,
+            turn: Turn::default(),
         };
         let (mut io, controls, _events) = crate::backend_runner::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
-        let (result, ()) = tokio::join!(pi.turn("go", &sessions, None, &mut io), async {
-            pause().await;
-            controls
-                .send(super::super::Control::Steer {
-                    id: "s1".into(),
-                    text: "also X".into(),
-                })
-                .unwrap();
-            pause().await;
-            controls
-                .send(super::super::Control::Approve {
-                    id: "u1".into(),
-                    allow: true,
-                })
-                .unwrap();
-            pause().await;
-            controls.send(super::super::Control::Interrupt).unwrap();
-        });
+        let (result, ()) = tokio::join!(
+            super::super::turn(&mut pi, "go", &sessions, None, &mut io),
+            async {
+                pause().await;
+                controls
+                    .send(super::super::Control::steer("s1", "also X"))
+                    .unwrap();
+                pause().await;
+                controls
+                    .send(super::super::Control::approve("u1", true))
+                    .unwrap();
+                pause().await;
+                controls.send(super::super::Control::interrupt()).unwrap();
+            }
+        );
         let _ = pi.engine.child.kill().await;
         result.unwrap();
         let sent: Vec<Value> = std::fs::read_to_string(dir.path().join("log"))

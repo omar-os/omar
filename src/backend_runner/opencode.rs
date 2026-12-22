@@ -3,12 +3,14 @@
 //! read off the `/event` stream and ended by `session.idle`. The server paints
 //! no screen, so no banner or dialog can hold a workflow agent.
 
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use super::capabilities::{Capabilities, Kind, MidTurn, Support};
 use super::tool_line::{first_line, summary, Calls};
 use super::{start_server, Config, Driver, Sessions, Started};
 use crate::backend::opencode::{
@@ -27,7 +29,38 @@ pub(crate) struct Opencode {
     /// an operator chats with. A workflow agent's are refused, as always
     /// (its config leaves none at `ask`).
     host_approvals: bool,
+    /// The turn in progress.
+    turn: Option<Turn>,
 }
+
+/// One turn: its event stream, and what it has seen so far.
+struct Turn {
+    events: Events,
+    mapper: super::opencode_events::Mapper,
+    /// Whether the session went busy with this message.
+    busy: bool,
+    /// The first error opencode reported.
+    error: Option<Value>,
+    interrupted: bool,
+    calls: Calls,
+    /// Permissions waiting for the operator.
+    asked: std::collections::HashSet<String>,
+}
+
+/// `opencode serve`, as audited.
+pub(crate) const OPENCODE: Capabilities = Capabilities {
+    backend: "opencode",
+    audited: "1.19.5, 1.18.31",
+    stream: &Kind::ALL,
+    stream_gaps: "reasoning needs `reasoningSummary`; 1.18.31 showed no reasoning",
+    mid_turn: MidTurn::Steer("a message posted while the session is busy (`prompt_async`) joins the running turn at its next step (1.19.5)"),
+    interrupt: Support::Yes("`POST /session/:id/abort`"),
+    approvals: Support::Yes("`permission.asked` (with `ask` rules), answered at `/permission/:id/reply`"),
+    resume: Support::Yes("the session id"),
+    mcp: Support::Yes(""),
+    hooks: Support::No("no command hooks: JS plugins only"),
+    sign_in: Support::Partial("`opencode auth login` is a TTY prompt; the server's `/auth` and OAuth endpoints, and env keys, work"),
+};
 
 /// The runner's whole command: the worker's `opencode serve` line, on a
 /// loopback port the runner picked.
@@ -162,6 +195,7 @@ impl Opencode {
             session,
             instructions: std::fs::read_to_string(&config.prompt_file)?,
             host_approvals: context.topology.is_none(),
+            turn: None,
         })
     }
 }
@@ -369,155 +403,178 @@ impl Opencode {
 }
 
 impl Driver for Opencode {
+    type Event = Value;
+    fn capabilities(&self) -> &'static Capabilities {
+        &OPENCODE
+    }
     fn instructions_at_launch(&self) -> bool {
         true
     }
-    /// A message posted while the session is busy joins the running turn
-    /// at its next step (verified on opencode 1.19.5).
-    fn steers(&self) -> bool {
-        true
+    async fn begin(&mut self, prompt: &str, _sessions: &Sessions<'_>) -> Result<()> {
+        let events = Events::connect(self.port).await?;
+        self.post(prompt).await?;
+        self.turn = Some(Turn {
+            events,
+            mapper: super::opencode_events::Mapper::new(&self.session),
+            busy: false,
+            error: None,
+            interrupted: false,
+            calls: Calls::default(),
+            asked: Default::default(),
+        });
+        Ok(())
     }
-    async fn turn(
+    async fn receive(&mut self) -> Result<Value> {
+        let turn = self.turn.as_mut().context("no turn runs")?;
+        turn.events
+            .next()
+            .await
+            .context("opencode serve stopped mid-turn")
+    }
+    async fn handle(
         &mut self,
-        prompt: &str,
+        event: Value,
         _sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
         io: &mut super::TurnIo,
-    ) -> Result<()> {
+    ) -> Result<ControlFlow<()>> {
         use crate::agent_events::Event;
-        let mut events = Events::connect(self.port).await?;
-        self.post(prompt).await?;
-        let mut mapper = super::opencode_events::Mapper::new(&self.session);
-        let mut busy = false;
-        let mut error = None;
-        let mut interrupted = false;
-        let mut calls = Calls::default();
-        // Permissions waiting for the operator.
-        let mut asked: std::collections::HashSet<String> = Default::default();
-        loop {
-            let event = tokio::select! {
-                event = events.next() => event.context("opencode serve stopped mid-turn")?,
-                control = io.control() => {
-                    match control {
-                        super::Control::Steer { id, text } => {
-                            io.emit(Event::User { id, text: text.clone(), origin: "steer".into() });
-                            self.post(&text).await?;
-                        }
-                        super::Control::Interrupt => {
-                            interrupted = true;
-                            for id in asked.drain() {
-                                self.reply(&id, false).await?;
-                                io.emit(Event::ApprovalResolution { id, decision: "deny".into(), by: "cancelled".into() });
-                            }
-                            http(self.port, "POST", format!("/session/{}/abort", self.session), Some(json!({}))).await?;
-                        }
-                        super::Control::Approve { id, allow } => {
-                            if asked.remove(&id) {
-                                self.reply(&id, allow).await?;
-                                io.emit(Event::ApprovalResolution {
-                                    id,
-                                    decision: if allow { "allow" } else { "deny" }.into(),
-                                    by: "operator".into(),
-                                });
-                            }
-                        }
+        let turn = self.turn.as_mut().context("no turn runs")?;
+        // An idle from before this message took is not its end, nor are
+        // its events this turn's.
+        if turn.busy || event["type"] != "session.idle" {
+            io.emit_all(turn.mapper.map(&event));
+        }
+        for step in steps(&event, &self.session) {
+            match step {
+                Step::Busy => turn.busy = true,
+                Step::Say(text) => println!("{text}"),
+                Step::Tool {
+                    id,
+                    name,
+                    status,
+                    input,
+                    error,
+                } => {
+                    // A pending call's input is still empty.
+                    if status != "pending" {
+                        turn.calls.start(&id, &name, &input, trace.as_deref_mut());
                     }
-                    continue;
+                    match status.as_str() {
+                        "completed" => turn.calls.end(&id, &name, Ok(()), trace.as_deref_mut()),
+                        "error" => turn.calls.end(&id, &name, Err(error), trace.as_deref_mut()),
+                        _ => {}
+                    }
                 }
-            };
-            // An idle from before this message took is not its end, nor are
-            // its events this turn's.
-            if busy || event["type"] != "session.idle" {
-                io.emit_all(mapper.map(&event));
-            }
-            for step in steps(&event, &self.session) {
-                match step {
-                    Step::Busy => busy = true,
-                    Step::Say(text) => println!("{text}"),
-                    Step::Tool {
-                        id,
-                        name,
-                        status,
-                        input,
-                        error,
-                    } => {
-                        // A pending call's input is still empty.
-                        if status != "pending" {
-                            calls.start(&id, &name, &input, trace.as_deref_mut());
-                        }
-                        match status.as_str() {
-                            "completed" => calls.end(&id, &name, Ok(()), trace.as_deref_mut()),
-                            "error" => calls.end(&id, &name, Err(error), trace.as_deref_mut()),
-                            _ => {}
-                        }
+                Step::Usage(usage) => {
+                    if let Some(turn) = trace.as_deref_mut() {
+                        turn.usage(&usage);
                     }
-                    Step::Usage(usage) => {
-                        if let Some(turn) = trace.as_deref_mut() {
-                            turn.usage(&usage);
-                        }
-                    }
-                    Step::Ask {
-                        id,
-                        question: false,
-                    } if self.host_approvals && !interrupted => {
-                        println!("? opencode asks for permission; answer it in Mission Control");
-                        asked.insert(id);
-                    }
-                    // OMAR leaves no permission at `ask` for a workflow agent;
-                    // one that comes anyway is refused, so the model is told
-                    // and the turn goes on rather than waiting on nobody. A
-                    // question is not a yes or no, and is refused too.
-                    Step::Ask { id, question } => {
-                        let (path, body) = if question {
-                            (format!("/question/{id}/reject"), json!({}))
-                        } else {
-                            io.emit(Event::ApprovalResolution {
-                                id: id.clone(),
-                                decision: "deny".into(),
-                                by: "policy".into(),
-                            });
-                            (
-                                format!("/permission/{id}/reply"),
-                                json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
-                            )
-                        };
-                        println!(
-                            "› refused {} {id}",
-                            if question { "question" } else { "permission" }
-                        );
-                        http(self.port, "POST", path, Some(body)).await?;
-                    }
-                    // The first error is the cause; opencode may repeat it.
-                    Step::Error(said) => {
-                        if said["name"] != "MessageAbortedError" {
-                            error.get_or_insert(said);
-                        }
-                    }
-                    Step::Idle if busy || error.is_some() => {
-                        for id in asked.drain() {
-                            io.emit(Event::ApprovalResolution {
-                                id,
-                                decision: "deny".into(),
-                                by: "cancelled".into(),
-                            });
-                        }
-                        if interrupted {
-                            println!("[interrupted]");
-                            io.emit(Event::status("idle", Some("interrupted".into())));
-                            return Ok(());
-                        }
-                        return match error {
-                            Some(error) => bail!(failure(&error)),
-                            None => Ok(()),
-                        };
-                    }
-                    Step::Idle => {}
                 }
+                Step::Ask {
+                    id,
+                    question: false,
+                } if self.host_approvals && !turn.interrupted => {
+                    println!("? opencode asks for permission; answer it in Mission Control");
+                    turn.asked.insert(id);
+                }
+                // OMAR leaves no permission at `ask` for a workflow agent;
+                // one that comes anyway is refused, so the model is told
+                // and the turn goes on rather than waiting on nobody. A
+                // question is not a yes or no, and is refused too.
+                Step::Ask { id, question } => {
+                    let (path, body) = if question {
+                        (format!("/question/{id}/reject"), json!({}))
+                    } else {
+                        io.emit(Event::ApprovalResolution {
+                            id: id.clone(),
+                            decision: "deny".into(),
+                            by: "policy".into(),
+                        });
+                        (
+                            format!("/permission/{id}/reply"),
+                            json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
+                        )
+                    };
+                    println!(
+                        "› refused {} {id}",
+                        if question { "question" } else { "permission" }
+                    );
+                    http(self.port, "POST", path, Some(body)).await?;
+                }
+                // The first error is the cause; opencode may repeat it.
+                Step::Error(said) => {
+                    if said["name"] != "MessageAbortedError" {
+                        turn.error.get_or_insert(said);
+                    }
+                }
+                Step::Idle if turn.busy || turn.error.is_some() => {
+                    for id in turn.asked.drain() {
+                        io.emit(Event::ApprovalResolution {
+                            id,
+                            decision: "deny".into(),
+                            by: "cancelled".into(),
+                        });
+                    }
+                    let turn = self.turn.take().context("no turn runs")?;
+                    if turn.interrupted {
+                        println!("[interrupted]");
+                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    return match turn.error {
+                        Some(error) => bail!(failure(&error)),
+                        None => Ok(ControlFlow::Break(())),
+                    };
+                }
+                Step::Idle => {}
             }
         }
+        Ok(ControlFlow::Continue(()))
+    }
+    /// A message posted while the session is busy joins the running turn
+    /// at its next step.
+    async fn steer(&mut self, text: &str) -> Result<()> {
+        self.post(text).await
+    }
+    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
+        use crate::agent_events::Event;
+        let asked = match self.turn.as_mut() {
+            Some(turn) => {
+                turn.interrupted = true;
+                std::mem::take(&mut turn.asked)
+            }
+            None => Default::default(),
+        };
+        for id in asked {
+            self.reply(&id, false).await?;
+            io.emit(Event::ApprovalResolution {
+                id,
+                decision: "deny".into(),
+                by: "cancelled".into(),
+            });
+        }
+        http(
+            self.port,
+            "POST",
+            format!("/session/{}/abort", self.session),
+            Some(json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool> {
+        if !self.turn.as_mut().is_some_and(|turn| turn.asked.remove(id)) {
+            return Ok(false);
+        }
+        self.reply(id, allow).await?;
+        Ok(true)
     }
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.child.wait().await?)
+    }
+    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+        self.exited().await
     }
 }
 

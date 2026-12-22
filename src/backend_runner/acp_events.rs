@@ -428,6 +428,7 @@ mod tests {
             include_str!("../../tests/fixtures/protocol/cursor/full_detail.jsonl"),
             "65f0593f-b492-451e-9d01-81d99bacba32",
         );
+        super::super::capabilities::assert_stream(&super::super::acp::CURSOR, &events);
         finals_replace_deltas(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "Terminal" && input["command"].as_str().is_some_and(|c| c.ends_with("echo hi")))));
@@ -457,6 +458,7 @@ mod tests {
             include_str!("../../tests/fixtures/protocol/agy/full_detail.jsonl"),
             "77b51a0d-24f2-4bbe-9fc1-422cec475cd9",
         );
+        super::super::capabilities::assert_stream(&super::super::acp::AGY, &events);
         finals_replace_deltas(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "run_command" && input["CommandLine"] == "echo hi")));

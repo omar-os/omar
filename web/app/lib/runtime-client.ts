@@ -1105,8 +1105,10 @@ export async function fetchAgentEvents(
   return { events, more: body.more === true };
 }
 
-/** What became of a message sent to a running agent. */
-export type SteerReply = { accepted?: string; steered?: boolean; queued?: boolean };
+/** What became of a message sent to a running agent: `unsupported` says why
+ * its backend could not take it mid-turn (from the backend's declared
+ * capabilities), so it waits for the next turn. */
+export type SteerReply = { accepted?: string; steered?: boolean; queued?: boolean; unsupported?: string };
 
 async function postAgent<T>(serveUrl: string, agent: string, action: string, body: object): Promise<T> {
   const response = await fetch(`${agentEventsBase(serveUrl, agent)}/${action}`, {
