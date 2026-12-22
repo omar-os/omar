@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
     view, so a test reads the whole program from here rather than the page. */
 const PROPOSED_PROGRAM = readFileSync(new URL("../fixtures/review-flow.omar", import.meta.url), "utf8");
 
-type FakeServe = { url: string; agentToken: string; close(): Promise<void> };
+type FakeServe = Awaited<ReturnType<typeof startFakeServe>>;
 
 let fake: FakeServe;
 
@@ -240,6 +240,7 @@ test("a web component's panel opens from the diagram, and answers it", async ({
     port: FAKE_SERVE_PORT,
     snapshot: "diagram-web.v1.json",
   })) as FakeServe;
+  fake.setBlocked({ assistant: "Allow this action?" });
   await useFakeServe(page);
   await draftUntilProposed(page);
   await deploy(page);
@@ -291,60 +292,180 @@ test("a web component's panel opens from the diagram, and answers it", async ({
   await waiting.getByRole("button", { name: "Submit response & continue" }).click();
   await expect(waiting.getByRole("alert")).toContainText("Test rejection");
   await expect(waiting.getByRole("textbox")).toHaveValue("looks fine");
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
   await page.unroute("**/v1/runs/*/panel");
   await waiting.getByRole("button", { name: "Submit response & continue" }).click();
 
-  // Answered, so it leaves the queue; the panel stays open on the component.
-  await expect(panel.locator(".port-waiting")).toHaveCount(0);
-  await expect(panel).toContainText("This step is not waiting for a response");
-  // Handled, so the notice on top goes too.
-  await expect(notice).toHaveCount(0);
-
-  // And it closes, rather than living beside the events forever.
-  await panel.getByRole("button", { name: "Close" }).click();
   await expect(panel).toBeHidden();
+  await expect(notice).toHaveCount(0);
+  // A Web answer says nothing about an assistant waiting in its terminal.
+  await expect(page.getByRole("alert", { name: "The assistant is waiting on a prompt" })).toBeVisible();
+  await expect(page.locator(".response-receipt")).toContainText("Response received.");
+  await expect(page.locator(".response-receipt")).not.toContainText("No more input");
+  await page.getByRole("button", { name: "Dismiss confirmation" }).click();
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
 });
 
-test("every waiting step stays listed on top until answered, with a next response", async ({ page }) => {
-  // Both agents on the `Web` backend: three invocations wait at once.
-  await fake.close();
-  fake = (await startFakeServe({
-    stepMs: 30,
-    port: FAKE_SERVE_PORT,
-    snapshot: "diagram-web-two.v1.json",
-  })) as FakeServe;
-  await useFakeServe(page);
-  await draftUntilProposed(page);
-  await deploy(page);
+async function waitingQuestions(page: import("@playwright/test").Page, events = true) {
+  await test.step("Deploy two Web agents with three questions", async () => {
+    await fake.close();
+    fake = await startFakeServe({ stepMs: 30, port: FAKE_SERVE_PORT, snapshot: "diagram-web-two.v1.json" });
+    await useFakeServe(page);
+    await draftUntilProposed(page);
+    // Recovery tests need to exclude incidental refreshes from diagram events.
+    if (!events) await page.route("**/v1/events", route => route.fulfill({ status: 204 }));
+    await deploy(page);
+  });
 
   const notice = page.locator(".response-notice");
   const panel = page.locator("dialog.port-panel");
   await expect(notice).toContainText("3 steps need your response");
   await expect(notice.locator("li")).toHaveCount(3);
+  const review = (title: string) => notice.locator("li", { hasText: title }).getByRole("button", { name: "Review" }).click();
+  const field = panel.getByRole("textbox");
+  const submit = panel.getByRole("button", { name: "Submit response & continue" });
+  return { notice, panel, review, field, submit };
+}
+
+test("every waiting step stays listed on top until answered, with a next response", async ({ page }) => {
+  const { notice, panel, review, field, submit } = await waitingQuestions(page);
   // No timer: it is still there later, and after a panel is closed unanswered.
-  await notice.locator("li", { hasText: "flow.reviewer" }).getByRole("button", { name: "Review" }).click();
+  await review("flow.reviewer");
   await panel.getByRole("button", { name: "Close", exact: true }).click();
   await page.waitForTimeout(1500);
   await expect(notice.locator("li")).toHaveCount(3);
 
-  await notice.locator("li", { hasText: "flow.reviewer" }).getByRole("button", { name: "Review" }).click();
-  await panel.locator(".port-waiting").getByRole("textbox").fill("looks fine");
-  await panel.getByRole("button", { name: "Submit response & continue" }).click();
+  await review("flow.reviewer");
+  await expect(panel).toContainText("3 responses remaining");
+  await field.fill("looks fine");
+  await submit.click();
   await expect(notice.locator("li")).toHaveCount(2);
   await expect(notice).not.toContainText("flow.reviewer");
 
-  // The answered panel offers the next waiting step instead of a dead end.
-  await panel.getByRole("button", { name: "Next response: Provide plan · flow.planner" }).click();
-  await expect(panel.getByRole("heading")).toHaveText("Provide plan");
-  const forms = panel.locator(".port-waiting");
-  await expect(forms).toHaveCount(2);
-  for (let i = 0; i < 2; i++) {
-    await forms.first().getByRole("textbox").fill(`answer ${i}`);
-    await forms.first().getByRole("button", { name: "Submit response & continue" }).click();
-    await expect(forms).toHaveCount(1 - i);
+  // The next question opens without a second click or a premature confirmation.
+  await expect(page.locator(".response-receipt")).toHaveCount(0);
+  for (const [i, title] of ["Provide plan", "Provide result"].entries()) {
+    await expect(panel.getByRole("heading")).toHaveText(title);
+    await expect(panel).toContainText(i === 0 ? "2 responses remaining" : "1 response remaining");
+    await expect(submit).toHaveCount(1);
+    await expect(field).toBeFocused();
+    await field.fill(`answer ${i}`);
+    await submit.click();
   }
+  await expect(panel).toBeHidden();
+  await expect(page.locator(".response-receipt")).toBeVisible();
   await expect(notice).toHaveCount(0);
 });
+
+test("Review selects one task even when the same agent has two drafts", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const { panel, review, field, submit } = await waitingQuestions(page);
+  await review("Provide plan");
+  await field.fill("Ship on Friday");
+  await page.keyboard.press("Escape");
+  await review("Provide result");
+  await expect(panel.getByRole("heading")).toHaveText("Provide result");
+  await expect(submit).toHaveCount(1);
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue("");
+  await field.fill("Shipped");
+  const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/panel"));
+  await submit.click();
+  expect((await request).postDataJSON()).toEqual({ task_id: 3, agent: "flow.planner", values: { "flow.result": "Shipped" } });
+  await expect(panel.getByRole("heading")).toHaveText("Provide plan");
+  await expect(field).toHaveValue("Ship on Friday");
+  await expect(field).toBeFocused();
+  await page.keyboard.type(".");
+  await expect(field).toHaveValue("Ship on Friday.");
+});
+
+test("the diagram opens the selected reaction when its agent has multiple questions", async ({ page }) => {
+  const { panel, field, submit } = await waitingQuestions(page);
+  await page.locator('.omar-reaction.web[data-component="flow.reaction.2"]').dblclick();
+  await expect(panel.getByRole("heading")).toHaveText("Provide result");
+  await expect(field).toBeFocused();
+  await expect(submit).toHaveCount(1);
+});
+
+test("a rejected follow-up keeps the draft without the previous receipt", async ({ page }) => {
+  const { panel, review, field, submit } = await waitingQuestions(page);
+  await review("Provide plan");
+  await field.fill("Friday");
+  await submit.click();
+  await expect(panel).toContainText("Response received");
+  await page.route("**/v1/runs/*/panel", route => route.request().method() === "POST"
+    ? route.fulfill({ status: 400, json: { error: "Correct the result" } }) : route.continue());
+  await field.fill("Draft");
+  await submit.click();
+  await expect(panel.getByRole("alert")).toContainText("Correct the result");
+  await expect(panel).not.toContainText("Response received", { timeout: 1000 });
+  await expect(panel).toContainText("2 responses remaining");
+  await expect(field).toHaveValue("Draft");
+  await expect(field).toBeFocused();
+});
+
+test("the next response stays visible when the phone viewport shrinks", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const { notice, panel, review, field, submit } = await waitingQuestions(page);
+  await expect(notice.getByRole("button").first()).toBeVisible();
+  expect((await notice.getByRole("button").first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await review("Provide plan");
+  await field.fill("Friday");
+  expect((await submit.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await submit.click();
+  await expect(panel.getByRole("heading")).toHaveText("Provide result");
+  await expect(field).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 490 });
+  await page.keyboard.type("Ready");
+  await expect(field).toHaveValue("Ready");
+  // A sticky footer can cover an input that still passes toBeInViewport.
+  await expect.poll(() => field.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return document.elementFromPoint(box.left + 20, box.top + 20) === el;
+  })).toBe(true);
+  await submit.click();
+  await expect(panel.getByRole("heading")).toHaveText("Provide critique");
+  await field.fill("Approved");
+  await submit.click();
+  const dismiss = page.getByRole("button", { name: "Dismiss confirmation" });
+  await expect(dismiss).toBeVisible();
+  expect((await dismiss.boundingBox())!.width).toBeGreaterThanOrEqual(44);
+});
+
+for (const failure of ["automatic retry", "manual retry", "stalled reads"] as const) {
+  test(`an accepted response survives a failed refresh with ${failure}`, async ({ page }) => {
+    const { notice, panel, review, field, submit } = await waitingQuestions(page, false);
+    await review("flow.reviewer");
+    await field.fill("Ready");
+    let posts = 0;
+    let failedReads = 0;
+    let offline = failure !== "automatic retry";
+    await page.route("**/v1/runs/*/panel", route => {
+      if (route.request().method() === "POST") posts++;
+      else if (posts && (offline || !failedReads)) {
+        failedReads++;
+        if (failure === "stalled reads") return; // No headers or error until the client aborts.
+        return route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } });
+      }
+      return route.continue();
+    });
+    await submit.click();
+    if (offline) {
+      const retry = panel.getByRole("button", { name: "Retry", exact: true });
+      await expect(retry).toBeVisible({ timeout: 15_000 });
+      await expect(panel).toContainText("Response received.");
+      await expect(notice).not.toContainText("flow.reviewer");
+      expect(failedReads).toBe(2);
+      offline = false;
+      await retry.click();
+    }
+    await expect(panel.getByRole("heading")).toHaveText("Provide plan");
+    await expect(field).toBeFocused();
+    await expect(panel).toContainText("2 responses remaining");
+    expect(failedReads).toBe(failure === "automatic retry" ? 1 : 2);
+    expect(posts).toBe(1);
+  });
+}
 
 test("a delayed connection is solid, with its delay in a break in the line", async ({
   page,

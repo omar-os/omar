@@ -3836,7 +3836,8 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .response-notice button { flex-shrink: 0; }
 @keyframes response-notice-in { from { transform: translate(-50%, -120%); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .response-notice { animation: none; } }
-@media (max-width: 600px) { .port-panel-head, .port-panel-body { padding: 12px; } .port-response-footer { bottom: -12px; } }
+@media (max-width: 600px) { .port-panel-head, .port-panel-body { padding: 12px; } }
+@media (max-width: 600px), (max-height: 680px) { .port-response-footer { position: static; } }
 
 .artifact-tabs { display: flex; gap: 24px; min-width: 0; }
 .artifact-editor-button { margin-left: auto; flex-shrink: 0; margin-bottom: 6px; }

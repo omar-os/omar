@@ -59,7 +59,7 @@ function Details({ span, active, onBack, onRespond, url }: { onRespond?: () => v
   </article>;
 }
 
-type ResponsePanel = { pending: PendingInvocation[]; onOpen: (agent: string) => void };
+type ResponsePanel = { pending: PendingInvocation[]; onOpen: (task: PendingInvocation) => void };
 /** Told the reaction of the event the operator picked, or null when none is. */
 type OnFocus = (reaction: string | null) => void;
 /** Where arrow keys belong to what has focus, not to the event list. */
@@ -191,7 +191,7 @@ function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord;
           {future.length >= futureLimit && <button type="button" className="trace-more" onClick={loadMore}>Show {FUTURE_PAGE} more</button>}
         </section>}
       </nav>
-      <div className="trace-content">{current ? <Details key={current.key} onRespond={waiting && live ? () => panel?.onOpen(waiting.agent) : undefined} url={`${evidenceUrl}/${encodeURIComponent(current.segment)}/${encodeURIComponent(current.invocation)}`} span={current} active={live} onBack={() => setCompactDetail(false)} /> :
+      <div className="trace-content">{current ? <Details key={current.key} onRespond={waiting && live ? () => panel?.onOpen(waiting) : undefined} url={`${evidenceUrl}/${encodeURIComponent(current.segment)}/${encodeURIComponent(current.invocation)}`} span={current} active={live} onBack={() => setCompactDetail(false)} /> :
         <div className="trace-empty"><WorkflowIcon name="layers" size={24}/><p>{query ? "Clear the filter to see recorded events." : "Select a recorded event to inspect its data."}</p></div>}</div>
     </div>}
   </>;

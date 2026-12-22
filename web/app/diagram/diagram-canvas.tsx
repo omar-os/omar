@@ -1505,7 +1505,7 @@ export function DiagramCanvas({
   /** Given only while agents are actually running and can be attached to. */
   onOpenTerminal?: (agent: string) => void;
   /** A web agent has no pane, so its double-click opens its panel instead. */
-  onOpenPanel?: (agent: string) => void;
+  onOpenPanel?: (agent: string, reaction: string) => void;
   /** Agents waiting on a terminal prompt, keyed by `agentKey`: what it asks. */
   blocked?: ReadonlyMap<string, string>;
   /** How `blocked` spells a reaction's agent. */
@@ -2080,7 +2080,7 @@ export function DiagramCanvas({
                     // through — the same gesture, the thing that is there.
                     event.stopPropagation();
                     cancelInspection();
-                    if (reaction.web) onOpenPanel?.(reaction.agent);
+                    if (reaction.web) onOpenPanel?.(reaction.agent, reaction.id);
                     else onOpenTerminal?.(reaction.agent);
                   }}
                   transform={`translate(${reaction.box.x},${reaction.box.y})`}
