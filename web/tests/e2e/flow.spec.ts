@@ -406,9 +406,12 @@ test("a rejected follow-up keeps the draft without the previous receipt", async 
 
 test("the next response stays visible when the phone viewport shrinks", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
-  const { panel, review, field, submit } = await waitingQuestions(page);
+  const { notice, panel, review, field, submit } = await waitingQuestions(page);
+  await expect(notice.getByRole("button").first()).toBeVisible();
+  expect((await notice.getByRole("button").first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await review("Provide plan");
   await field.fill("Friday");
+  expect((await submit.boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await submit.click();
   await expect(panel.getByRole("heading")).toHaveText("Provide result");
   await expect(field).toBeFocused();
@@ -422,6 +425,11 @@ test("the next response stays visible when the phone viewport shrinks", async ({
   })).toBe(true);
   await submit.click();
   await expect(panel.getByRole("heading")).toHaveText("Provide critique");
+  await field.fill("Approved");
+  await submit.click();
+  const dismiss = page.getByRole("button", { name: "Dismiss confirmation" });
+  await expect(dismiss).toBeVisible();
+  expect((await dismiss.boundingBox())!.width).toBeGreaterThanOrEqual(44);
 });
 
 for (const failure of ["automatic retry", "manual retry", "stalled reads"] as const) {

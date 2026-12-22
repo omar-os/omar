@@ -566,3 +566,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 }
 .response-receipt span { color: #15985b; font-size: 1.4rem; font-weight: 700; }
 .response-receipt button { flex: none; width: 36px; height: 36px; color: inherit; background: none; border: 0; font-size: 1.25rem; }
+@media (max-width: 600px), (pointer: coarse) {
+  .response-notice button, .port-panel button, .response-receipt button { min-width: 44px; min-height: 44px; }
+  .port-panel summary, .port-outcomes label { min-height: 44px; align-content: center; }
+}
