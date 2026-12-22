@@ -56,6 +56,7 @@ import {
   type RunRecord,
 } from "./lib/protocol";
 import type { BlockedAgent, TimelineStep } from "./lib/runtime-client";
+import { cachedChats } from "./lib/chat-list-cache";
 import {
   answerApproval,
   answerPanel,
@@ -213,10 +214,23 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     const health = checkServeHealth(serveUrl, abort.signal).then((health) => {
       if (!abort.signal.aborted && health.ok) setReadOnly(health.access === "view");
     });
+    // A workflow the cached list still has opens without waiting for the
+    // server's list; that list only corrects it if the workflow is gone.
+    const cached = saved && cachedChats(serveUrl)?.some((chat) => chat.id === saved) ? saved : null;
+    if (cached) void health.catch(() => {}).then(() => {
+      if (abort.signal.aborted) return;
+      setSelected((current) => current ?? cached);
+      try { sessionStorage.setItem(`omar-chat:${serveUrl}`, cached); } catch { /* Fall back to the server. */ }
+      setRestoredUrl(serveUrl);
+    });
     void fetchConversations(serveUrl, abort.signal).then(async (history) => {
       await health;
       if (abort.signal.aborted) return;
       const id = saved && history.conversations.some((chat) => chat.id === saved) ? saved : history.active_id;
+      if (cached) {
+        if (id !== cached) setSelected((current) => current === cached ? id : current);
+        return;
+      }
       setSelected(id);
       // Pin the initial selection too: another tab can change the shared
       // fallback before this tab has ever explicitly selected a workflow.

@@ -5,6 +5,7 @@ import { forgetWorkflowCache, saveWorkflowName, useWorkflowNames } from "./lib/w
 import { WorkflowIcon } from "./workflow-icon";
 import { WorkflowSortMenu, type WorkflowSort } from "./workflow-sort-menu";
 import type { ConversationSummary } from "./lib/protocol";
+import { cachedChats, cacheChats } from "./lib/chat-list-cache";
 import { describeError, fetchConversations, deleteConversation, fetchArchivedConversations, setConversationArchived, selectConversation } from "./lib/runtime-client";
 
 /** Whether `query` matches now, re-rendering when that changes. False on the server. */
@@ -43,8 +44,10 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const [chats, setChats] = useState<ConversationSummary[]>([]);
+  // Drawn from the last list at once; the server's answer then updates it in place.
+  const [chats, setChats] = useState<ConversationSummary[]>(() => cachedChats(serveUrl) ?? []);
   const [loading, setLoading] = useState(true);
+  useEffect(() => { if (!loading) cacheChats(serveUrl, chats); }, [serveUrl, chats, loading]);
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -137,21 +140,31 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
       if (mobile) onClose();
       return;
     }
+    setError("");
+    // A cached row may be for a workflow deleted since: drop it and say so.
+    const gone = async () => {
+      if (!id) return false;
+      const history = await fetchConversations(serveUrl).catch(() => null);
+      if (!history || history.conversations.some((chat) => chat.id === id)) return false;
+      setChats(history.conversations);
+      setLoading(false);
+      setActionError("That workflow no longer exists.");
+      return true;
+    };
     if (readOnly) {
       const conversation = chats.find((chat) => chat.id === id);
-      if (conversation) onSelect(conversation);
+      if (conversation && (!loading || !await gone())) onSelect(conversation);
       return;
     }
     setSwitching(true);
     onSwitchingChange(true);
-    setError("");
     try {
       const conversation = await selectConversation(serveUrl, id);
       setQuery("");
       setChats((current) => [conversation, ...current.filter((chat) => chat.id !== conversation.id)]);
       onSelect(conversation);
     } catch (cause) {
-      setError(describeError(cause));
+      if (!await gone()) setError(describeError(cause));
     } finally {
       setSwitching(false);
       onSwitchingChange(false);
@@ -215,7 +228,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
       <h2 id="chat-history-title">Workflows</h2>
     </div>
     <div className="history-actions">
-      {readOnly ? null : <button className="new-workflow" type="button" disabled={loading || switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New workflow</button>}
+      {readOnly ? null : <button className="new-workflow" type="button" disabled={switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New workflow</button>}
       <label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label="Search workflows" placeholder="Search workflows…" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
     </div>
     <div className="history-label"><span>{showArchive ? "ARCHIVE" : sort === "recent" ? "RECENT" : sort === "name" ? "NAME" : "STATUS"}</span><div className="history-view-actions">
@@ -242,7 +255,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
         </li>
       ))}
     </ul>
-    {loading ? <p role="status">Loading workflows…</p> : visible.length === 0 && !error ? <p>{showArchive ? "No archived workflows." : "No workflows found."}</p> : null}
+    {loading ? <p role="status" className={visible.length ? "history-updating" : undefined}>{visible.length ? "Updating…" : "Loading workflows…"}</p> : visible.length === 0 && !error ? <p>{showArchive ? "No archived workflows." : "No workflows found."}</p> : null}
   </>;
   return mobile ? (
     <dialog id="chat-history" ref={dialogRef} className="chat-history history-drawer" aria-label="Chat history" onCancel={onClose} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
