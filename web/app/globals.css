@@ -3576,6 +3576,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .chat-history li button { width: 100%; text-align: left; display: grid; gap: 6px; background: transparent; border-color: transparent; }
 .chat-history li span { overflow-wrap: anywhere; font-size: 1rem; }
 .chat-history [aria-current="true"] { border-color: var(--purple); background: var(--purple-soft); }
+/* The cached list stays usable while the server's answer is on its way. */
+.chat-history .history-updating { margin: 8px 0 0; font-size: 0.8125rem; }
 .chat-history .history-error {
   display: flex;
   align-items: baseline;
