@@ -32,6 +32,21 @@ export async function fetchGate(origin: string): Promise<Gate> {
   return user ? { kind: "signed-in", user } : { kind: "open" };
 }
 
+/**
+ * The notice the server's administrator set (`notice` in
+ * /etc/omar/managed.toml), shown before and after sign-in. Null without one,
+ * or from a daemon from before notices.
+ */
+export async function fetchNotice(origin: string): Promise<string | null> {
+  const response = await fetch(`${normalizeRuntimeUrl(origin)}/auth/notice`, { cache: "no-store" });
+  if (!response.ok || !(response.headers.get("content-type") ?? "").includes("application/json")) {
+    await response.body?.cancel();
+    return null;
+  }
+  const { notice } = (await response.json()) as { notice?: unknown };
+  return typeof notice === "string" && notice ? notice : null;
+}
+
 export async function signIn(origin: string, user: string, password: string): Promise<void> {
   await post(`${normalizeRuntimeUrl(origin)}/auth/login`, { user, password });
 }

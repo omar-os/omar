@@ -276,6 +276,7 @@ struct Run {
 }
 
 pub async fn run(version: Option<&str>, timeout: u64) -> Result<()> {
+    crate::managed::Managed::load()?.check_upgrade()?;
     anyhow::ensure!(
         !sessions::is_managed() && !inside_session_tmux()?,
         "omar upgrade restarts every session, including the one this terminal is in; \

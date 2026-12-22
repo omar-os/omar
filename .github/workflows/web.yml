@@ -132,6 +132,8 @@ jobs:
       - run: npm run test:secrets-ui
       # Settings' Upgrade OMAR, from a stand-in release page, same session kind.
       - run: npm run test:upgrade-ui
+      # The administrator's notice and refused upgrade (managed.toml).
+      - run: npm run test:managed-ui
 
   e2e:
     name: Web E2E

@@ -4135,6 +4135,43 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   color: var(--danger);
 }
 
+/* The notice of the server's administrator (`managed.toml`), above the
+   login screen and the studio, which keep the rest of the viewport. */
+.noticed {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.admin-notice {
+  flex: none;
+  max-height: 30dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--purple-soft);
+  color: var(--text);
+  font-size: 0.875rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.noticed-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.noticed-page > .studio-shell {
+  height: 100%;
+}
+
+.noticed-page > .gate {
+  min-height: 100%;
+}
+
 /* An agent stopped on a prompt in its terminal: nothing moves until the
    operator answers it, so it is said beside the chat and on its card. */
 /* Above the composer, so capped: the conversation stays in view however

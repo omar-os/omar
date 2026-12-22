@@ -463,6 +463,8 @@ struct Workspaces {
     login: Arc<crate::login::Login>,
     /// Runs a backend API key's test prompt; tests swap in a fake.
     key_check: Mutex<crate::grants::KeyChecker>,
+    /// The administrator's policy (`crate::managed`); unset is none.
+    managed: std::sync::OnceLock<crate::managed::Managed>,
 }
 
 /// Session configuration is independent of any OMAR agent's live context.
@@ -1179,6 +1181,7 @@ impl Serve {
             shutdown,
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
+            managed: std::sync::OnceLock::new(),
         });
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
@@ -1259,6 +1262,58 @@ impl Serve {
         let inner_address = inner.local_addr()?;
         self.accept(inner, Access::Full, true)?;
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// Serve Mission Control on the Unix socket `path` (see
+    /// `crate::http_socket`), until this stops or the guard returned drops.
+    ///
+    /// The proxy in front terminates HTTPS, so requests are taken as
+    /// `serve_https` takes its own: relayed to a loopback listener of their
+    /// own, as HTTPS. Same-origin then means `https://<Host>`: with the
+    /// proxy passing the browser's Host on, a page is held to the origin the
+    /// proxy served it from, for CSRF and WebSocket checks alike, and the
+    /// login cookie's `Secure` holds. From then on every request needs a
+    /// sign-in or the local token: being able to reach the socket (the
+    /// proxy's group) is not being this user.
+    pub fn serve_unix(
+        &self,
+        path: &Path,
+        group: Option<&str>,
+    ) -> Result<crate::http_socket::HttpSocket> {
+        self.workspaces.login.set_public();
+        let (listener, socket) = crate::http_socket::HttpSocket::bind(path, group)?;
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, true)?;
+        listener.set_nonblocking(true)?;
+        let running = self.running.clone();
+        thread::spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        thread::spawn(move || crate::http_socket::relay(client, inner_address));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        thread::sleep(WINDOW_POLL)
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(socket)
+    }
+
+    /// Apply the administrator's policy (`crate::managed`). Once only.
+    pub fn manage(&self, managed: crate::managed::Managed) {
+        if managed.require_password {
+            self.workspaces.login.set_public();
+        }
+        let _ = self.workspaces.managed.set(managed);
     }
 
     /// Answer `listener`'s connections, each on a thread, until this stops.
@@ -1823,6 +1878,7 @@ fn handle_client(
             return auth(
                 &mut stream,
                 &workspaces.login,
+                workspaces.managed().notice.as_deref(),
                 &method,
                 route,
                 &body,
@@ -2522,9 +2578,19 @@ fn handle_client(
                 .trim_end_matches("/activate");
             select_chat(&workspaces, Some(id))
         }
-        ("GET", "/v1/upgrade") => (200, upgrade_info(&crate::sessions::home_root())),
+        ("GET", "/v1/upgrade") => {
+            let mut info = upgrade_info(&crate::sessions::home_root());
+            if let Err(refusal) = workspaces.managed().check_upgrade() {
+                info["refusal"] = json!(refusal.to_string());
+            }
+            (200, info)
+        }
         ("POST", "/v1/upgrade") => {
-            start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
+            let body = read_body(content_length)?;
+            match workspaces.managed().check_upgrade() {
+                Ok(()) => start_upgrade(&crate::sessions::home_root(), &body),
+                Err(refusal) => (403, json!({"error": refusal.to_string()})),
+            }
         }
         ("GET", "/v1/agent") => (200, describe_agent(&context)),
         ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
@@ -2913,11 +2979,14 @@ fn attach_terminal(
 const COOKIE: &str = "omar_login";
 
 /// `/auth/*`, for the login screen: whether this browser is signed in (or
-/// needs to be), sign-in and sign-out. See `crate::login`.
+/// needs to be), sign-in and sign-out. See `crate::login`. Also the
+/// administrator's notice (`crate::managed`), meant to be read before
+/// signing in.
 #[allow(clippy::too_many_arguments)]
 fn auth(
     stream: &mut TcpStream,
     login: &crate::login::Login,
+    notice: Option<&str>,
     method: &str,
     route: &str,
     body: &[u8],
@@ -2937,6 +3006,7 @@ fn auth(
             write_json(stream, 200, &json!({"user": USER, "password": true}), None)
         }
         ("GET", "me") => write_json(stream, 401, &json!({"error": "sign in"}), None),
+        ("GET", "notice") => write_json(stream, 200, &json!({"notice": notice}), None),
         ("POST", "login") => {
             /// Borrowed from the wiped body where JSON needs no unescaping.
             #[derive(Default, Deserialize)]
@@ -3717,6 +3787,10 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
 }
 
 impl Workspaces {
+    fn managed(&self) -> crate::managed::Managed {
+        self.managed.get().cloned().unwrap_or_default()
+    }
+
     fn shutdown_if_idle(&self) -> bool {
         if crate::sessions::is_managed() {
             return false;
@@ -11992,6 +12066,137 @@ while True:
                 &body
             ),
             200
+        );
+    }
+
+    /// One request over a Unix socket, as a proxy in front would relay it.
+    fn unix_request(socket: &Path, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: omar.example.com\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn on_a_unix_socket_sign_in_is_always_required_and_the_page_is_its_https_origin() {
+        use std::os::unix::fs::MetadataExt;
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.sock");
+        let socket = server.serve_unix(&path, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        let send = |method: &str, route: &str, headers: &str, body: &str| {
+            status(&unix_request(&path, method, route, headers, body))
+        };
+        // No password: still nothing without a sign-in, but the page and
+        // its login screen load.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        assert_eq!(send("GET", "/auth/me", "", ""), 401);
+        // The loopback listener, which this Unix user's tools use, too.
+        assert_eq!(
+            status(&request(server.address(), "GET", "/v1/chats", None)),
+            401
+        );
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(send("GET", "/v1/chats", &bearer, ""), 200);
+
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": "root", "password": "pw"}).to_string();
+        // The proxy serves https://<Host>: a page anywhere else, or the
+        // same host over plain HTTP, is another origin.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(send("POST", "/auth/login", evil, &body), 403);
+        let plain = "Origin: http://omar.example.com\r\n";
+        assert_eq!(send("POST", "/auth/login", plain, &body), 403);
+        let own = "Origin: https://omar.example.com\r\n";
+        let signed_in = unix_request(&path, "POST", "/auth/login", own, &body);
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", server.address().port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let with_cookie = format!("Cookie: {name}={cookie}\r\n");
+        assert_eq!(send("GET", "/v1/chats", &with_cookie, ""), 200);
+        // Signed in, an origin-checked POST from another site is refused.
+        let forged = format!("{with_cookie}{evil}");
+        assert_eq!(send("POST", "/v1/secrets/root", &forged, "{}"), 403);
+        drop(socket);
+        assert!(!path.exists(), "the socket goes with its guard");
+    }
+
+    #[test]
+    fn a_policy_that_requires_a_password_asks_for_a_sign_in_even_without_one() {
+        let server = test_server();
+        let address = server.address();
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 200);
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(
+            status(&request_with(address, "GET", "/v1/chats", &bearer, "")),
+            200
+        );
+    }
+
+    #[test]
+    fn without_self_upgrade_the_upgrade_api_refuses_and_says_why() {
+        let server = test_server();
+        let address = server.address();
+        server.manage(crate::managed::Managed {
+            self_upgrade: false,
+            ..Default::default()
+        });
+        let info = request(address, "GET", "/v1/upgrade", None);
+        let body: Value = serde_json::from_str(info.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["refusal"], crate::managed::UPGRADE_REFUSAL);
+        let refused = request(address, "POST", "/v1/upgrade", Some(r#"{"target":"dev"}"#));
+        assert_eq!(status(&refused), 403);
+        assert!(
+            refused.contains(crate::managed::UPGRADE_REFUSAL),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_administrators_notice_is_served_before_sign_in() {
+        let server = test_server();
+        let address = server.address();
+        let notice = |response: String| -> Value {
+            assert_eq!(status(&response), 200, "{response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+                ["notice"]
+                .clone()
+        };
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            Value::Null
+        );
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            notice: Some("The administrator of this server can read your chats.".into()),
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            "The administrator of this server can read your chats."
         );
     }
 
