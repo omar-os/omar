@@ -1,36 +1,29 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { forgetWorkflowCache, saveWorkflowName, useWorkflowNames } from "./lib/workflow-names";
 import { WorkflowIcon } from "./workflow-icon";
 import { WorkflowSortMenu, type WorkflowSort } from "./workflow-sort-menu";
 import type { ConversationSummary } from "./lib/protocol";
 import { describeError, fetchConversations, deleteConversation, fetchArchivedConversations, setConversationArchived, selectConversation } from "./lib/runtime-client";
 
-const mobileQuery = "(max-width: 900px)";
-function subscribeViewport(onChange: () => void) {
-  const query = window.matchMedia(mobileQuery);
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
+/** Whether `query` matches now, re-rendering when that changes. False on the server. */
+export function useMediaQuery(query: string) {
+  const subscribe = useCallback((onChange: () => void) => {
+    const list = window.matchMedia(query);
+    list.addEventListener("change", onChange);
+    return () => list.removeEventListener("change", onChange);
+  }, [query]);
+  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => false);
 }
 export function useHistoryDrawer() {
-  return useSyncExternalStore(subscribeViewport, () => window.matchMedia(mobileQuery).matches, () => false);
+  return useMediaQuery("(max-width: 900px)");
 }
 
 export function OmarLogo() {
   // Static artwork needs no image loader or remote request.
   // eslint-disable-next-line @next/next/no-img-element
   return <img className="brand-mark" src="/omar-logo.png" alt="Omar" width={40} height={40} />;
-}
-
-export function SidebarIcon({ direction }: { direction: "open" | "close" }) {
-  return (
-    <svg className="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M9 4v16" />
-      {direction === "open" ? <path d="m12 9 3 3-3 3" /> : <path d="m14 9-3 3 3 3" />}
-    </svg>
-  );
 }
 
 export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, readOnly = false, offline = false, onClose, onSelect, onSwitchingChange }: {
@@ -49,6 +42,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
   onSwitchingChange: (switching: boolean) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [chats, setChats] = useState<ConversationSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
@@ -91,6 +85,11 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     if (!mobile) return;
     const dialog = dialogRef.current;
     const opener = document.activeElement as HTMLElement | null;
+    // `showModal` focuses the first focusable control inside, unless one is
+    // marked `autofocus`: with New workflow disabled while the list loads,
+    // that was the search box, and on a phone its keyboard covered half the
+    // drawer. The drawer's content takes focus instead; Tab goes on from it.
+    if (contentRef.current) contentRef.current.autofocus = true;
     dialog?.showModal();
     return () => {
       dialog?.close();
@@ -213,8 +212,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
       <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
     </header>
     <div className="sidebar-heading">
-      <div><span className="eyebrow">WORKSPACE</span><h2 id="chat-history-title">Workflows</h2></div>
-      <span className="workflow-count">{showArchive ? archivedChats.length : chats.length}</span>
+      <h2 id="chat-history-title">Workflows</h2>
     </div>
     <div className="history-actions">
       {readOnly ? null : <button className="new-workflow" type="button" disabled={loading || switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>New workflow</button>}
@@ -233,7 +231,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
           <button className="workflow-select" type="button" disabled={switching} aria-current={chat.id === activeId ? "true" : undefined} aria-keyshortcuts="F2" onKeyDown={(event) => { if (event.key === "F2") { event.preventDefault(); cancelRename.current = false; setEditedName(displayName(chat)); setEditing(chat.id); } }} onClick={() => void select(chat.id)}>
             <span className="workflow-name"><span className="workflow-title" title={`${displayName(chat)} · Double-click to rename (saved automatically)`} onDoubleClick={(event) => { if (readOnly) return; event.preventDefault(); event.stopPropagation(); cancelRename.current = false; setEditedName(displayName(chat)); setEditing(chat.id); }}>{displayName(chat)}</span>{chat.id === activeId ? <WorkflowIcon name="chevron" size={14} /> : null}</span>
             <span className="workflow-description">{chat.run?.team ?? (chat.message_count ? `${chat.message_count} messages in this workflow` : "Describe what you want to automate")}</span>
-            <span className="workflow-meta"><small className={`workflow-status status-${workflowStatus(chat).toLowerCase()}`}><i />{workflowStatus(chat)}</small><time dateTime={new Date(updatedAt(chat)).toISOString()}>{new Date(updatedAt(chat)).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time>{chat.busy && chat.run ? <small>Thinking</small> : null}</span>
+            <span className="workflow-meta"><small className={`workflow-status status-${workflowStatus(chat).toLowerCase().replace(" ", "-")}`}><i />{workflowStatus(chat)}</small><time dateTime={new Date(updatedAt(chat)).toISOString()}>{new Date(updatedAt(chat)).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</time>{chat.busy && chat.run ? <small>Thinking</small> : null}</span>
           </button>
           <button type="button" className="workflow-archive" aria-label="Archive workflow" title={archiveReason(chat) || `Archive ${displayName(chat)}`} disabled={readOnly || switching || !!archiveReason(chat)} onClick={() => void archiveOrRestore(chat, true)}><WorkflowIcon name="archive" size={16} /></button>
           {editing === chat.id ? <input className="workflow-rename" aria-label="Workflow name" maxLength={120} value={editedName} autoFocus onFocus={(event) => event.target.select()} onChange={(event) => setEditedName(event.target.value)} onBlur={() => void saveName(chat.id)} onKeyDown={(event) => {
@@ -248,7 +246,7 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
   </>;
   return mobile ? (
     <dialog id="chat-history" ref={dialogRef} className="chat-history history-drawer" aria-label="Chat history" onCancel={onClose} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="history-content">{content}</div>
+      <div ref={contentRef} className="history-content" tabIndex={-1}>{content}</div>
     </dialog>
   ) : (
     <aside id="chat-history" className="chat-history" aria-label="Chat history">{content}</aside>
@@ -257,15 +255,16 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
 
 /** The sidebar presents the runtime's actual state, including completed runs. */
 function workflowStatus(chat: ConversationSummary): string {
-  if (chat.run) return chat.run.status.charAt(0).toUpperCase() + chat.run.status.slice(1);
-  return chat.busy ? "Thinking" : "Draft";
+  if (chat.run) return (chat.run.status.charAt(0).toUpperCase() + chat.run.status.slice(1)).replace("_", " ");
+  if (chat.busy) return "Thinking";
+  return chat.awaiting_input ? "Input needed" : "Draft";
 }
 
 function workflowStatusPriority(chat: ConversationSummary): number {
   switch (workflowStatus(chat).toLowerCase()) {
     // Active work stays at the top, including startup and assistant activity.
     case "running": case "starting": case "thinking": return 0;
-    case "failed": return 1;
+    case "failed": case "input needed": return 1;
     case "draft": return 2;
     case "paused": return 3;
     default: return 4;

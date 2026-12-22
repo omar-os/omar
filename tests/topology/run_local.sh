@@ -7,7 +7,6 @@ source_dir="$script_dir/src"
 results_dir=${OMAR_TEST_RESULTS_DIR:-"$repo_root/target/topology-tests"}
 # A backstop: each program's Smoke team ends it at its own deadline.
 case_timeout=${OMAR_TEST_CASE_TIMEOUT_SECONDS:-3000}
-invocation_timeout=${OMAR_TEST_INVOCATION_TIMEOUT_SECONDS:-300}
 case_filter=${OMAR_TEST_CASE:-}
 # Run the core cases with every agent on this backend instead, e.g. `cursor`.
 backend=${OMAR_TEST_BACKEND:-}
@@ -311,8 +310,7 @@ run_case() {
 
   printf '\n[%s] running with %s agents\n' "$name" "${backend:-local}"
   if run_with_timeout "$case_timeout" "$log" "$name" \
-    "$omar" run "$source" --fg --replace \
-    --timeout-seconds "$invocation_timeout" "$@"; then
+    "$omar" run "$source" --fg --replace "$@"; then
     case_passed=$((case_passed + 1))
   else
     local runtime_status=$?
@@ -439,8 +437,8 @@ run_case Timer Timer
 run_case Cadence Cadence
 # Two deadlines at one tag on Claude Code: one generous and met, one of 1ms
 # that cannot be.
-# The 1ms contract is optional, so its expiry completes the tag rather than
-# failing the run, and `report` shows <absent> where that write would have been.
+# The 1ms handler writes nothing, which its optional contract allows, so its
+# expiry completes the tag rather than failing the run, and `report` shows <absent> where that write would have been.
 # `main` names the program, so the completion marker is WithinTest.
 run_case DeadlineProbe WithinTest
 run_case SameAgentSerial SameAgentSerial \

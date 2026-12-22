@@ -110,8 +110,6 @@ The following environment variables adjust local execution:
 
 - `OMAR_TEST_CASE_TIMEOUT_SECONDS`: whole-case backstop timeout; default
   `3000`. Each program's own deadline normally ends it first.
-- `OMAR_TEST_INVOCATION_TIMEOUT_SECONDS`: timeout for one agent prompt;
-  default `300`.
 - `OMAR_TEST_CASE`: run only the named case.
 - `OMAR_TEST_BACKEND`: run only the core cases (AllTypes, EffectContracts,
   FanOutFanIn, OrTriggers, SameAgentSerial, Timer), every agent on this

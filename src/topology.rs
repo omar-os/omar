@@ -7,13 +7,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::backend::Freshness;
 use crate::checkpoint::{self, ExecutionState, QueuedTag, Trigger};
 use crate::deploy::{self, ControlOp, DeploymentState};
 use crate::diagram::{DiagramServer, NoopTopologyObserver, TopologyObserver};
@@ -42,12 +43,26 @@ pub enum Instruction {
         /// The instance that declared it, empty for one `main` declared.
         #[serde(default)]
         parent: String,
+        /// The team's `setup` command, run in this instance's workspace
+        /// before any agent launches. Absent when the team declares none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<String>,
     },
     SpawnAgent {
         name: String,
         backend: String,
         #[serde(default)]
         instance: String,
+        /// Absent for the whole run, so a program without `per` has the
+        /// bytecode it always had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifetime: Option<Lifetime>,
+        /// `Claude(model = "...")`; absent for the CLI's own default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// What its team's `env` lines grant it; absent for none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env: Vec<EnvVar>,
     },
     DefinePort {
         name: String,
@@ -128,15 +143,26 @@ pub enum Instruction {
         effects: Vec<String>,
         contract: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         /// A Rust body, when the reaction is code rather than a prompt.
         #[serde(default)]
         body: Option<String>,
         #[serde(default)]
         instance: String,
         /// Nanoseconds one invocation may take before it is given up on.
-        /// Absent leaves it to the run-wide timeout.
+        /// Absent, it has no deadline.
         #[serde(default)]
         within: Option<u64>,
+        /// A Rust body run in the invocation's place once `within` passes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
+        /// A shell command `omar_complete` must pass before the completion
+        /// is accepted. Tasks only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<String>,
     },
     CommitPlan,
     /// Opens a mutation plan: what turns the running program into a new one.
@@ -187,6 +213,16 @@ pub enum Instruction {
         instance: String,
         #[serde(default)]
         within: Option<u64>,
+        /// A shell command `omar_complete` must pass before the completion
+        /// is accepted. Tasks only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_handler: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
     },
 }
 
@@ -198,6 +234,142 @@ pub enum PortKind {
     Action,
 }
 
+/// What a lifetime counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum LifetimeUnit {
+    /// The agent's own invocations.
+    Task,
+    /// The tags in which the agent is invoked.
+    Tag,
+}
+
+/// How long an agent's native conversation lives: `coder : Claude per 5
+/// tasks`. An agent without one keeps a single conversation for the whole
+/// run. `per task` and `per tag` are counts of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct Lifetime {
+    pub unit: LifetimeUnit,
+    pub count: u32,
+}
+
+impl std::fmt::Display for Lifetime {
+    /// As the program spells it, with a count of one left out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let unit = match self.unit {
+            LifetimeUnit::Task => "task",
+            LifetimeUnit::Tag => "tag",
+        };
+        match self.count {
+            1 => write!(f, "per {unit}"),
+            count => write!(f, "per {count} {unit}s"),
+        }
+    }
+}
+
+/// The bytecode version a program with an agent lifetime carries. Version 1
+/// runtimes ignore fields they do not know, so they would read `lifetime` as
+/// absent and keep the conversation; the version is what makes them refuse it
+/// instead.
+pub const LIFETIME_BYTECODE: u32 = 2;
+
+/// The bytecode version a program with a deadline handler carries, for the
+/// same reason: an older runtime would drop the handler and fail or skip a
+/// tag the program said to handle.
+pub const HANDLER_BYTECODE: u32 = 3;
+
+/// The bytecode version a program with an `env` grant carries: an older
+/// runtime would start its agents without what the program grants them.
+pub const ENV_BYTECODE: u32 = 4;
+
+/// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
+/// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
+/// its value) and `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Names a grant may not set, because they steer the agent's process rather
+/// than hand it data. omarc's `envDeniedNames` says why each is here.
+pub const ENV_DENIED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "TERM",
+    "TMPDIR",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "SSH_AUTH_SOCK",
+];
+
+/// Prefixes likewise: the dynamic loaders, OMAR's own, tmux's, exported shell
+/// functions, and where CLIs find their config and logins.
+pub const ENV_DENIED_PREFIXES: &[&str] = &["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"];
+
+/// Vault entries that are OMAR's: its own records, the messaging tokens, and
+/// backend API keys, which each agent gets only for its own backend.
+pub const VAULT_RESERVED: &[&str] = &[crate::vault::RESERVED, "slack/", "backends/"];
+
+/// Whether a program may set `name`: a POSIX name, not a denied one.
+fn check_env_var(agent: &str, var: &EnvVar) -> Result<()> {
+    let name = &var.name;
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        bail!("agent '{agent}' has env '{name}', which is not an environment variable name");
+    }
+    if ENV_DENIED.contains(&name.as_str())
+        || ENV_DENIED_PREFIXES.iter().any(|p| name.starts_with(p))
+    {
+        bail!("agent '{agent}' has env '{name}', which a program may not set");
+    }
+    match (&var.vault, &var.value) {
+        (Some(id), None) => {
+            crate::vault::check_name(id)?;
+            if let Some(reserved) = VAULT_RESERVED.iter().find(|p| id.starts_with(*p)) {
+                bail!("agent '{agent}' has env '{name}' from vault entry '{id}', which is OMAR's own ({reserved}*)");
+            }
+        }
+        (None, Some(_)) => {}
+        _ => bail!(
+            "agent '{agent}' has env '{name}' with neither or both of a vault entry and a value"
+        ),
+    }
+    Ok(())
+}
+
+/// A model name a worker's command line can carry: no space, quote or control
+/// character, and not mistakable for a flag. omarc enforces the same.
+pub fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('-')
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@+-[]".contains(c))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentState {
     pub backend: String,
@@ -205,6 +377,13 @@ pub struct AgentState {
     /// instances being carried through.
     #[serde(default)]
     pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What its team's `env` lines grant it, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
 }
 
 /// A team instantiated by `main`, and the team it came from.
@@ -215,6 +394,10 @@ pub struct InstanceState {
     /// that predates teams being able to instantiate teams.
     #[serde(default)]
     pub parent: String,
+    /// The team's `setup` command, run once in this instance's workspace
+    /// before any agent of the run launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,12 +489,23 @@ pub struct ReactionState {
     pub effects: Vec<String>,
     pub contract: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// A Rust body, when the reaction is code rather than a prompt.
     #[serde(default)]
     pub body: Option<String>,
-    /// Nanoseconds one invocation may take. `None` uses the run-wide timeout.
+    /// Nanoseconds one invocation may take. `None` is no deadline.
     #[serde(default)]
     pub within: Option<u64>,
+    /// Run in the invocation's place once `within` passes, with the same
+    /// names bound as a body; without one, expiry is read off the contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_handler: Option<String>,
+    /// A shell command a completion must pass; see `Instruction::InstallReaction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,7 +833,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if bytecode.version != 1 {
+    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -681,10 +875,18 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
         match instruction {
             Instruction::BeginPlan { .. } if index == 0 => {}
             Instruction::BeginPlan { .. } => bail!("duplicate begin_plan at instruction {index}"),
-            Instruction::DeclareInstance { name, team, parent } => {
+            Instruction::DeclareInstance {
+                name,
+                team,
+                parent,
+                setup,
+            } => {
                 require_identifier("instance", name)?;
                 if team.trim().is_empty() {
                     bail!("instance '{name}' names no team");
+                }
+                if setup.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    bail!("instance '{name}' has an empty setup command");
                 }
                 // A parent is declared before its children, so this also
                 // rejects a cycle: neither end could be declared first.
@@ -698,6 +900,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         InstanceState {
                             team: team.clone(),
                             parent: parent.clone(),
+                            setup: setup.clone(),
                         },
                     )
                     .is_some()
@@ -709,11 +912,62 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 name,
                 backend,
                 instance,
+                lifetime,
+                model,
+                env,
             } => {
                 check_instance(&state, "agent", name, instance)?;
+                if !env.is_empty() && bytecode.version < ENV_BYTECODE {
+                    bail!(
+                        "agent '{name}' has env grants, which need bytecode version {ENV_BYTECODE}"
+                    );
+                }
+                for (index, var) in env.iter().enumerate() {
+                    check_env_var(name, var)?;
+                    if env[..index].iter().any(|earlier| earlier.name == var.name) {
+                        bail!("agent '{name}' is granted env '{}' twice", var.name);
+                    }
+                }
+                if !env.is_empty() && !needs_agent_process(backend) {
+                    bail!("agent '{name}' is a Web agent: it has no process to set env in");
+                }
                 require_identifier("agent", name)?;
                 if backend.trim().is_empty() {
                     bail!("agent '{name}' has an empty backend");
+                }
+                if let Some(lifetime) = lifetime {
+                    if lifetime.count == 0 {
+                        bail!("agent '{name}' lifetime must count at least 1");
+                    }
+                    // Version 1 promises a runtime that predates lifetimes can
+                    // run it, and that runtime would keep the conversation.
+                    if bytecode.version < LIFETIME_BYTECODE {
+                        bail!(
+                            "agent '{name}' resets its conversation ({lifetime}), which needs bytecode version {LIFETIME_BYTECODE}"
+                        );
+                    }
+                    // Checked before anything starts: a backend that cannot
+                    // promise a fresh conversation must not get the chance to
+                    // reuse one.
+                    if !crate::backend::by_name(backend).is_some_and(|b| b.fresh_conversation()) {
+                        bail!(
+                            "agent '{name}' resets its conversation ({lifetime}), but backend '{backend}' cannot start a fresh conversation; supported: {}",
+                            crate::backend::fresh_conversation_backends().join(", ")
+                        );
+                    }
+                }
+                if let Some(model) = model {
+                    if !valid_model(model) {
+                        bail!("agent '{name}' has invalid model '{model}'");
+                    }
+                    if !crate::backend::by_name(backend)
+                        .is_some_and(|b| b.model_flag("m").is_some())
+                    {
+                        bail!(
+                            "agent '{name}' sets a model, but backend '{backend}' cannot take one; supported: {}",
+                            crate::backend::model_backends().join(", ")
+                        );
+                    }
                 }
                 // Agents live in tmux sessions, and qualification is flattened
                 // to get there, so two names that differ only by a '.' would
@@ -732,6 +986,9 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         AgentState {
                             backend: backend.clone(),
                             instance: instance.clone(),
+                            lifetime: *lifetime,
+                            model: model.clone(),
+                            env: env.clone(),
                         },
                     )
                     .is_some()
@@ -947,6 +1204,14 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
+                // omarc refuses an action relaying to a port: the reaction that
+                // sets the action writes the port itself. So does the runtime,
+                // for bytecode that did not come from omarc.
+                if source_port.kind == PortKind::Action && target_port.kind != PortKind::Action {
+                    bail!(
+                        "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -980,12 +1245,26 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 effects,
                 contract,
                 prompt,
+                title,
+                description,
                 body,
                 instance,
                 within,
+                deadline_handler,
+                check,
             } => {
                 let order = state.reactions.len();
                 check_instance(&state, "reaction", id, instance)?;
+                if deadline_handler.is_some() {
+                    if within.is_none() {
+                        bail!("reaction '{id}' has a deadline handler but no `within` deadline");
+                    }
+                    if bytecode.version < HANDLER_BYTECODE {
+                        bail!(
+                            "reaction '{id}' has a deadline handler, which needs bytecode version {HANDLER_BYTECODE}"
+                        );
+                    }
+                }
                 // A body and an agent are exclusive: whichever the source
                 // gave, the other is empty.
                 if body.is_some() {
@@ -994,6 +1273,24 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     }
                 } else if !state.agents.contains_key(agent) {
                     bail!("reaction '{id}' references unknown agent '{agent}'");
+                }
+                if let Some(command) = check {
+                    // A body completes by returning, and a direct backend
+                    // answers without calling `omar_complete`: neither has a
+                    // completion to refuse.
+                    if body.is_some() {
+                        bail!("reaction '{id}' has a body, so it cannot have a check");
+                    }
+                    if command.trim().is_empty() {
+                        bail!("reaction '{id}' has an empty check command");
+                    }
+                    if crate::backend::by_name(&state.agents[agent].backend)
+                        .is_some_and(|backend| backend.topology_only())
+                    {
+                        bail!(
+                            "reaction '{id}' has a check, but agent '{agent}' answers directly and never calls omar_complete"
+                        );
+                    }
                 }
                 for trigger in triggers {
                     if state.timers.contains_key(trigger) {
@@ -1016,7 +1313,12 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     let port = state.ports.get(effect).with_context(|| {
                         format!("reaction '{id}' has unknown effect '{effect}'")
                     })?;
-                    if port.kind == PortKind::Input {
+                    // An input is written only by its instance's parent, the
+                    // way a Lingua Franca reaction writes a contained
+                    // reactor's input (`-> inner.in`).
+                    if port.kind == PortKind::Input
+                        && state.instances.get(&port.instance).map(|i| &i.parent) != Some(instance)
+                    {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
                     }
                 }
@@ -1032,8 +1334,12 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             effects: effects.clone(),
                             contract: contract.clone(),
                             prompt: prompt.clone(),
+                            title: title.clone(),
+                            description: description.clone(),
                             body: body.clone(),
                             within: *within,
+                            deadline_handler: deadline_handler.clone(),
+                            check: check.clone(),
                         },
                     )
                     .is_some()
@@ -1087,9 +1393,14 @@ fn reject_shared_names(state: &VmState) -> Result<()> {
 fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
     let timer_int = "int".to_string();
     for (id, reaction) in &state.reactions {
-        if reaction.body.is_none() {
+        // A deadline handler is generated as a body is, binding the same names.
+        let what = if reaction.body.is_some() {
+            "has a body"
+        } else if reaction.deadline_handler.is_some() {
+            "has a deadline handler"
+        } else {
             continue;
-        }
+        };
         let mine = |instance: &str| instance == reaction.instance;
         let bound = reaction
             .triggers
@@ -1123,7 +1434,9 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         // A body may read a refined string: what arrives was already checked
         // against the refinement when it was written. It may not write one,
         // because the Rust `String` it would write through admits anything.
-        for effect in &reaction.effects {
+        // A handler's writes are checked against their types when it answers,
+        // so it may: a fallback decision is what one is for.
+        for effect in reaction.effects.iter().filter(|_| reaction.body.is_some()) {
             if let Some(ty) = state.ports.get(effect).map(|port| &port.ty) {
                 if is_refined(ty) {
                     bail!(
@@ -1138,20 +1451,20 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
         for (name, ty) in bound {
             if !crate::reaction::supports_type(ty) {
                 bail!(
-                    "reaction '{id}' has a body and reaches '{name}', which is \
+                    "reaction '{id}' {what} and reaches '{name}', which is \
                      {ty}; a body carries int, float, bool, string, path or bytes"
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}', which is \
+                    "reaction '{id}' {what} and names '{name}', which is \
                      {reason}; a body could not bind it"
                 );
             }
             let local = name.rsplit('.').next().unwrap_or(name);
             if local == "_" {
                 bail!(
-                    "reaction '{id}' has a body and names '{name}'; '_' discards \
+                    "reaction '{id}' {what} and names '{name}'; '_' discards \
                      a value rather than naming one, so a body cannot read or write it"
                 );
             }
@@ -1327,7 +1640,34 @@ struct InvocationRecord {
     prompt: String,
     writes: BTreeMap<String, Value>,
     completed: bool,
+    /// What `omar_complete` runs before accepting, if the task has a check.
+    check: Option<CheckPlan>,
+    /// The key of the worker attempt an agent that resets its conversation was started
+    /// for. Only a call carrying it may answer; `None` for every other agent.
+    attempt: Option<String>,
+    /// Set while a retry replaces the worker: no call may answer it, so the
+    /// old worker cannot slip an answer in before the new one has it.
+    restarting: bool,
 }
+
+/// A task's completion check, and where and until when it runs.
+#[derive(Debug, Clone)]
+struct CheckPlan {
+    command: String,
+    /// The instance workspace: the check's cwd, as it is the worker's.
+    worktree: PathBuf,
+    temp: PathBuf,
+    /// The invocation's deadline, which bounds the check too. Set once, by the
+    /// wait for the answer, from the instant that wait measures `within` from,
+    /// so the check and the task share one end. Until then a check runs
+    /// unbounded: the wait's expiry cancels it just the same.
+    deadline: Option<Instant>,
+    /// The tag the task runs in, which its check runs are logged under.
+    tag: (u64, u64),
+}
+
+/// Told of each check run: the reaction, the task id, its tag and the run.
+type CheckSink = Box<dyn Fn(&str, u64, (u64, u64), &crate::check::CheckRun) + Send + Sync>;
 
 /// One invocation waiting to be answered, as a panel needs to draw it.
 ///
@@ -1394,6 +1734,8 @@ struct InvocationRequest {
     token: String,
     team: String,
     agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<String>,
     command: InvocationCommand,
 }
 
@@ -1406,11 +1748,19 @@ struct InvocationResponse {
 struct InvocationEntry {
     record: InvocationRecord,
     completion: Option<mpsc::SyncSender<BTreeMap<String, Value>>>,
+    /// Set when the invocation is removed, so a running check is killed.
+    cancel: Arc<AtomicBool>,
+    /// Whether a check is running, which freezes the writes it is judging.
+    checking: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default)]
 struct InvocationRegistry {
+    evidence_directory: Option<PathBuf>,
     entries: Arc<Mutex<BTreeMap<u64, InvocationEntry>>>,
+    on_check: Arc<std::sync::OnceLock<CheckSink>>,
+    /// A hard stop ended the run: nothing more may be invoked.
+    aborted: Arc<AtomicBool>,
 }
 
 /// The effect a `set_port` call names, and its type.
@@ -1445,7 +1795,7 @@ fn resolve_name<'a>(
     }
     let mut matches = names
         .iter()
-        .filter(|(full, _)| full.rsplit_once('.').is_some_and(|(_, last)| last == name));
+        .filter(|(full, _)| full.ends_with(&format!(".{name}")));
     match (matches.next(), matches.next()) {
         (Some(entry), None) => Some(entry),
         _ => None,
@@ -1463,6 +1813,11 @@ impl InvocationRegistry {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        // Checked under the lock `abort` drains, so no invocation slips in
+        // after it and waits on an agent that is being killed.
+        if self.aborted.load(Ordering::Acquire) {
+            bail!("invocation {id} abandoned by a hard stop");
+        }
         if entries.contains_key(&id) {
             bail!("duplicate invocation '{id}'");
         }
@@ -1471,14 +1826,117 @@ impl InvocationRegistry {
             InvocationEntry {
                 record,
                 completion: Some(completion),
+                cancel: Arc::default(),
+                checking: Arc::default(),
             },
         );
         Ok(receiver)
     }
 
+    /// Where each check run is reported. Set once, before agents are told of
+    /// any invocation.
+    fn trace_complete(&self, task_id: u64) {
+        crate::trace::runtime_call(
+            self.evidence_directory.as_deref(),
+            task_id,
+            "omar_complete",
+            None,
+        );
+    }
+
+    fn set_check_sink(&self, sink: CheckSink) {
+        let _ = self.on_check.set(sink);
+    }
+
+    /// Report a check that ran in a team's sandbox: its worker sends the runs
+    /// back with the invocation's result.
+    fn report_check(
+        &self,
+        reaction: &str,
+        task_id: u64,
+        tag: (u64, u64),
+        run: &crate::check::CheckRun,
+    ) {
+        if let Some(sink) = self.on_check.get() {
+            sink(reaction, task_id, tag, run);
+        }
+    }
+
+    /// Forget an invocation. A check still running for it is killed first, so
+    /// nothing it started outlives the invocation.
     fn remove(&self, task_id: &u64) {
+        let removed = match self.entries.lock() {
+            Ok(mut entries) => entries.remove(task_id),
+            Err(_) => None,
+        };
+        if let Some(entry) = removed {
+            entry.cancel.store(true, Ordering::Release);
+            let give_up = Instant::now() + Duration::from_secs(5);
+            while entry.checking.load(Ordering::Acquire) && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// An operator's hard stop: every waiting invocation is dropped, which
+    /// disconnects its completion so the wait for it ends now with an error,
+    /// and none may be registered after.
+    fn abort(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.aborted.store(true, Ordering::Release);
+        entries.clear();
+    }
+
+    /// A retry replaced the invocation's worker: what the old one buffered
+    /// is dropped, and only the new one's attempt may answer it.
+    /// Decided under the lock, so it is one or the other: an invocation
+    /// already answered keeps its answer and is not restarted (`false`);
+    /// otherwise no call may answer it until `restarted`.
+    fn restarting(&self, task_id: &u64) -> Result<bool> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        let entry = entries
+            .get_mut(task_id)
+            .with_context(|| format!("unknown task_id {task_id}"))?;
+        // A check judging the writes is an agent that answered: replacing its
+        // worker would clear what the check is judging.
+        if entry.record.completed || entry.checking.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        entry.record.restarting = true;
+        entry.record.writes.clear();
+        Ok(true)
+    }
+
+    fn restarted(&self, task_id: &u64, attempt: Option<String>) -> Result<()> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+        let entry = entries
+            .get_mut(task_id)
+            .with_context(|| format!("unknown task_id {task_id}"))?;
+        if attempt.is_some() {
+            entry.record.attempt = attempt;
+        }
+        entry.record.restarting = false;
+        Ok(())
+    }
+
+    /// Bound a task's check by `deadline`, when the wait for its answer ends.
+    fn set_check_deadline(&self, task_id: &u64, deadline: Instant) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(task_id);
+            if let Some(check) = entries
+                .get_mut(task_id)
+                .and_then(|entry| entry.record.check.as_mut())
+            {
+                check.deadline = Some(deadline);
+            }
         }
     }
 
@@ -1487,19 +1945,26 @@ impl InvocationRegistry {
     /// Delivery needs this because an agent that reads its pane a line at a
     /// time answers before the submit, leaving the terminal with no change to
     /// show for it. An entry that has gone counts as answered: there is
-    /// nothing left to deliver to either way.
+    /// nothing left to deliver to either way. So does one whose check is
+    /// running: its agent is blocked in `omar_complete`, not stalled.
     fn answered(&self, task_id: &u64) -> bool {
         match self.entries.lock() {
-            Ok(entries) => entries
-                .get(task_id)
-                .is_none_or(|entry| entry.record.completed),
+            Ok(entries) => entries.get(task_id).is_none_or(|entry| {
+                entry.record.completed || entry.checking.load(Ordering::Acquire)
+            }),
             // A poisoned lock is not evidence of an answer, and claiming one
             // would turn a lost delivery into a silent hang.
             Err(_) => false,
         }
     }
 
-    fn execute(&self, team: &str, agent: &str, command: InvocationCommand) -> Result<Value> {
+    fn execute(
+        &self,
+        team: &str,
+        agent: &str,
+        attempt: Option<&str>,
+        command: InvocationCommand,
+    ) -> Result<Value> {
         let mut entries = self
             .entries
             .lock()
@@ -1509,9 +1974,12 @@ impl InvocationRegistry {
                 let invocation = entries
                     .get_mut(&args.task_id)
                     .with_context(|| format!("unknown task_id {}", args.task_id))?;
-                validate_invocation_owner(team, agent, &invocation.record)?;
+                validate_invocation_owner(team, agent, attempt, &invocation.record)?;
                 if invocation.record.completed {
                     bail!("invocation '{}' is already complete", invocation.record.id);
+                }
+                if invocation.checking.load(Ordering::Acquire) {
+                    bail!("the completion check is running; wait for its result before changing writes");
                 }
                 if resolve_name(&invocation.record.state_types, &args.port).is_some() {
                     bail!(
@@ -1525,6 +1993,12 @@ impl InvocationRegistry {
                 validate_value(&ty, &args.value)
                     .with_context(|| format!("invalid value for port '{}'", port))?;
                 invocation.record.writes.insert(port.clone(), args.value);
+                crate::trace::runtime_call(
+                    self.evidence_directory.as_deref(),
+                    args.task_id,
+                    "omar_set_port",
+                    Some(&port),
+                );
                 Ok(json!({"status":"buffered","port":port}))
             }
             // Any state of the invocation's own instance: its reactions run
@@ -1533,9 +2007,12 @@ impl InvocationRegistry {
                 let invocation = entries
                     .get_mut(&args.task_id)
                     .with_context(|| format!("unknown task_id {}", args.task_id))?;
-                validate_invocation_owner(team, agent, &invocation.record)?;
+                validate_invocation_owner(team, agent, attempt, &invocation.record)?;
                 if invocation.record.completed {
                     bail!("invocation '{}' is already complete", invocation.record.id);
+                }
+                if invocation.checking.load(Ordering::Acquire) {
+                    bail!("the completion check is running; wait for its result before changing writes");
                 }
                 let state = &invocation.record.state_types;
                 let Some((name, ty)) = resolve_name(state, &args.name) else {
@@ -1565,6 +2042,8 @@ impl InvocationRegistry {
                         !entry.record.completed
                             && entry.record.team == team
                             && entry.record.agent == agent
+                            && (entry.record.attempt.is_none()
+                                || entry.record.attempt.as_deref() == attempt)
                     })
                     .map(|entry| PendingInvocation {
                         task_id: entry.record.id,
@@ -1584,7 +2063,7 @@ impl InvocationRegistry {
                 let invocation = entries
                     .get_mut(&args.task_id)
                     .with_context(|| format!("unknown task_id {}", args.task_id))?;
-                validate_invocation_owner(team, agent, &invocation.record)?;
+                validate_invocation_owner(team, agent, attempt, &invocation.record)?;
                 if invocation.record.completed {
                     return Ok(json!({"status":"already_complete"}));
                 }
@@ -1606,19 +2085,140 @@ impl InvocationRegistry {
                         invocation.record.reaction, invocation.record.id
                     )
                 })?;
-                invocation.record.completed = true;
                 let writes = invocation.record.writes.clone();
-                let completion = invocation
-                    .completion
-                    .take()
-                    .context("invocation completion channel is unavailable")?;
-                completion
-                    .send(writes)
-                    .map_err(|_| anyhow::anyhow!("invocation is no longer active"))?;
-                Ok(json!({"status":"complete"}))
+                let Some(plan) = invocation.record.check.clone() else {
+                    let result = release(invocation, writes);
+                    if result.is_ok() {
+                        self.trace_complete(args.task_id);
+                    }
+                    return result;
+                };
+                if invocation.checking.swap(true, Ordering::AcqRel) {
+                    bail!("the completion check is already running");
+                }
+                let task_id = invocation.record.id;
+                let reaction = invocation.record.reaction.clone();
+                let cancel = invocation.cancel.clone();
+                let checking = invocation.checking.clone();
+                // The check can take as long as the task's deadline, so it
+                // runs without the registry: other invocations keep answering.
+                drop(entries);
+                let run = run_check(&plan, task_id, &reaction, &effects, &cancel);
+                self.report_check(&reaction, task_id, plan.tag, &run);
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("invocation registry lock poisoned"))?;
+                let result = match entries.get_mut(&task_id) {
+                    // What the check judged, not what the record holds now.
+                    Some(invocation) if run.passed() => release(invocation, writes),
+                    Some(_) => Err(anyhow::anyhow!("{}", refusal(&run))),
+                    None => Err(anyhow::anyhow!("invocation is no longer active")),
+                };
+                // Freeze writes until the result is committed under the lock.
+                // Also wake remove() if it cancelled this invocation meanwhile.
+                checking.store(false, Ordering::Release);
+                if result.is_ok() {
+                    self.trace_complete(task_id);
+                }
+                result
             }
         }
     }
+}
+
+/// Accept a completion: its writes are released to the run.
+fn release(invocation: &mut InvocationEntry, writes: BTreeMap<String, Value>) -> Result<Value> {
+    invocation.record.completed = true;
+    let completion = invocation
+        .completion
+        .take()
+        .context("invocation completion channel is unavailable")?;
+    completion
+        .send(writes)
+        .map_err(|_| anyhow::anyhow!("invocation is no longer active"))?;
+    Ok(json!({"status":"complete"}))
+}
+
+/// Run a task's check with the worker's environment (OMAR's own, as the worker
+/// inherits it, with the same `OMAR_WORKTREE`, `OMAR_TEMP` and `TMPDIR`) plus the
+/// task and the ports it has written so far (not its state). They go in a JSON file,
+/// `OMAR_EFFECTS`, rather than variables: a value can be larger than the environment allows.
+fn run_check(
+    plan: &CheckPlan,
+    task_id: u64,
+    reaction: &str,
+    ports: &BTreeMap<String, Value>,
+    cancel: &AtomicBool,
+) -> crate::check::CheckRun {
+    let effects = plan.temp.join(format!("omar-effects-{task_id}.json"));
+    let env = vec![
+        (
+            "OMAR_WORKTREE".to_string(),
+            plan.worktree.display().to_string(),
+        ),
+        ("OMAR_TEMP".to_string(), plan.temp.display().to_string()),
+        ("TMPDIR".to_string(), plan.temp.display().to_string()),
+        ("OMAR_TASK_ID".to_string(), task_id.to_string()),
+        ("OMAR_REACTION".to_string(), reaction.to_string()),
+        ("OMAR_EFFECTS".to_string(), effects.display().to_string()),
+    ];
+    let written = fs::create_dir_all(&plan.temp)
+        .and_then(|_| fs::write(&effects, serde_json::to_vec(ports).unwrap_or_default()));
+    let run = match written {
+        Ok(()) => {
+            let deadline = plan.deadline.unwrap_or_else(|| Instant::now() + NEVER);
+            crate::check::run(&plan.command, &plan.worktree, &env, deadline, cancel)
+        }
+        Err(error) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            crate::check::CheckRun {
+                started_ms: now,
+                ended_ms: now,
+                outcome: crate::check::CheckOutcome::Failed,
+                exit_code: None,
+                output: format!("could not write {}: {error}", effects.display()),
+                truncated: false,
+            }
+        }
+    };
+    let _ = fs::remove_file(&effects);
+    run
+}
+
+/// What the agent is told when its completion is refused: the check's output
+/// and that its writes stand, so it can fix the cause and call again.
+fn refusal(run: &crate::check::CheckRun) -> String {
+    use crate::check::CheckOutcome;
+    let (headline, next) = match (run.outcome, run.exit_code) {
+        // The task is over: nothing the agent does now is kept.
+        (CheckOutcome::TimedOut, _) => (
+            "completion refused: the check was still running at the task's deadline and was killed".to_string(),
+            "The task has expired; any further work on it is discarded.",
+        ),
+        (CheckOutcome::Cancelled, _) => (
+            "completion refused: the invocation ended".to_string(),
+            "The task has ended; any further work on it is discarded.",
+        ),
+        (_, code) => (
+            code.map_or_else(
+                || "completion refused: the check failed".to_string(),
+                |code| format!("completion refused: the check failed (exit {code})"),
+            ),
+            "The task is still open and your writes are kept; fix the cause, change any writes, then call omar_complete again, which re-runs the check.",
+        ),
+    };
+    let truncated = if run.truncated {
+        format!(" [only the last {} bytes]", crate::check::OUTPUT_LIMIT)
+    } else {
+        String::new()
+    };
+    format!(
+        "{headline}. {next}\n--- check output{truncated} ---\n{}",
+        run.output
+    )
 }
 
 struct InvocationServer {
@@ -1631,11 +2231,18 @@ struct InvocationServer {
 
 impl InvocationServer {
     fn start() -> Result<Self> {
+        Self::start_with_evidence(None)
+    }
+
+    fn start_with_evidence(directory: Option<&Path>) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .context("failed to bind topology invocation service")?;
         let endpoint = listener.local_addr()?.to_string();
         let token = Uuid::new_v4().to_string();
-        let registry = InvocationRegistry::default();
+        let registry = InvocationRegistry {
+            evidence_directory: directory.map(Path::to_owned),
+            ..Default::default()
+        };
         let thread_registry = registry.clone();
         let thread_token = token.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1646,9 +2253,14 @@ impl InvocationServer {
                     break;
                 }
                 match connection {
+                    // One thread each: a completion waits on its check, and the
+                    // other invocations must keep answering meanwhile.
                     Ok(stream) => {
-                        let _ =
-                            serve_invocation_connection(stream, &thread_token, &thread_registry);
+                        let token = thread_token.clone();
+                        let registry = thread_registry.clone();
+                        thread::spawn(move || {
+                            let _ = serve_invocation_connection(stream, &token, &registry);
+                        });
                     }
                     Err(_) if thread_shutdown.load(Ordering::Acquire) => break,
                     Err(_) => continue,
@@ -1686,7 +2298,12 @@ fn serve_invocation_connection(
     BufReader::new(stream.try_clone()?).read_line(&mut request_line)?;
     let response = match serde_json::from_str::<InvocationRequest>(&request_line) {
         Ok(request) if request.token == token => {
-            match registry.execute(&request.team, &request.agent, request.command) {
+            match registry.execute(
+                &request.team,
+                &request.agent,
+                request.attempt.as_deref(),
+                request.command,
+            ) {
                 Ok(result) => InvocationResponse {
                     result: Some(result),
                     error: None,
@@ -1717,12 +2334,22 @@ fn send_invocation_command(
 ) -> Result<Value> {
     let mut stream = TcpStream::connect(&context.endpoint)
         .with_context(|| format!("topology runtime '{}' is unavailable", context.endpoint))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // A completion may wait on the task's check, which the service bounds by
+    // the task's deadline; 24h is the Codex tool_timeout_sec. Everything else
+    // answers at once.
+    let read_timeout = match command {
+        InvocationCommand::Complete(_) => {
+            Duration::from_secs(crate::backend::MCP_TOOL_TIMEOUT_SEC.into())
+        }
+        _ => Duration::from_secs(5),
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = InvocationRequest {
         token: context.token.clone(),
         team: context.team.clone(),
         agent: context.agent.clone(),
+        attempt: context.attempt.as_ref().map(|attempt| attempt.key.clone()),
         command,
     };
     serde_json::to_writer(&mut stream, &request)?;
@@ -1742,7 +2369,11 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    // Run records keep a run's vault values as `[secret NAME]`.
+    fs::write(
+        &tmp,
+        crate::redact::bytes(&serde_json::to_vec_pretty(value)?),
+    )?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -1761,11 +2392,30 @@ pub(crate) fn mcp_set_state(context: &TopologyMcpContext, arguments: Value) -> R
     )
 }
 
-pub(crate) fn mcp_complete(context: &TopologyMcpContext, arguments: Value) -> Result<Value> {
-    send_invocation_command(
-        context,
-        InvocationCommand::Complete(serde_json::from_value(arguments)?),
-    )
+/// `effects` sets each port as `omar_set_port` does, then completes. A refused
+/// value ends the call there, so nothing is completed and the agent reads why
+/// in the same answer: sent as two calls in one step, the completion would go
+/// through without the effect.
+pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -> Result<Value> {
+    let effects = arguments
+        .as_object_mut()
+        .and_then(|arguments| arguments.remove("effects"))
+        .filter(|effects| !effects.is_null());
+    let complete: CompleteArgs = serde_json::from_value(arguments)?;
+    if let Some(effects) = effects {
+        let effects: BTreeMap<String, Value> =
+            serde_json::from_value(effects).context("effects maps each port to its value")?;
+        for (port, value) in effects {
+            let write = SetPortArgs {
+                task_id: complete.task_id,
+                port,
+                value,
+            };
+            send_invocation_command(context, InvocationCommand::SetPort(write))
+                .map_err(|error| anyhow::anyhow!("not complete: {error:#}"))?;
+        }
+    }
+    send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
 /// What this agent owes right now, for a panel to draw.
@@ -1782,6 +2432,7 @@ fn panel_context(access: &PanelAccess, team: &str, agent: &str) -> TopologyMcpCo
         agent: agent.to_string(),
         endpoint: access.endpoint.clone(),
         token: access.token.clone(),
+        attempt: None,
     }
 }
 
@@ -1866,9 +2517,31 @@ pub fn panel_submit(
     Ok(())
 }
 
-fn validate_invocation_owner(team: &str, agent: &str, invocation: &InvocationRecord) -> Result<()> {
+fn validate_invocation_owner(
+    team: &str,
+    agent: &str,
+    attempt: Option<&str>,
+    invocation: &InvocationRecord,
+) -> Result<()> {
     if invocation.team != team || invocation.agent != agent {
         bail!("invocation does not belong to this topology agent");
+    }
+    if invocation.restarting {
+        bail!(
+            "invocation '{}' is being handed to a new worker",
+            invocation.id
+        );
+    }
+    // An earlier worker of an agent with a `per` lifetime has the same name; only the
+    // attempt tells it from the worker this invocation was started for.
+    // The key is not echoed: the caller that lacks it must not learn it.
+    if let Some(expected) = &invocation.attempt {
+        if attempt != Some(expected.as_str()) {
+            bail!(
+                "invocation '{}' belongs to another worker attempt",
+                invocation.id
+            );
+        }
     }
     Ok(())
 }
@@ -2149,23 +2822,56 @@ struct InvocationSpec {
     context_names: BTreeSet<String>,
     contract: String,
     prompt: String,
-    /// What the program allows this invocation, overriding the run-wide
-    /// timeout. `None` means the program said nothing and the run's applies.
+    /// What the program allows this invocation. `None` means the program
+    /// said nothing: no deadline, and a stalled agent is retried until it answers.
     within: Option<Duration>,
+    /// The program handles this invocation's expiry, so it is reported as
+    /// `crate::reaction::EXPIRED` rather than read off the contract.
+    #[serde(default)]
+    deadline_handler: bool,
+    /// Set by the host when it ran the invocation itself (a Web task) and
+    /// its deadline passed: the team's sandbox runs only the handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expired: Option<Value>,
+    /// The task's completion check, if it has one.
+    check: Option<String>,
+    /// The instance workspace (worktree, temp) a check runs in, filled in by
+    /// the dispatcher, which knows the workspaces.
+    workspace: Option<(PathBuf, PathBuf)>,
+    /// The tag it runs in, which an agent's `per tag` lifetime counts.
+    tag: Tag,
 }
 
 trait ReactionExecutor: Sync {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>>;
 }
 
+/// The deadline of an invocation without `within`: it may take as long as
+/// its agent needs, retried while it stalls. Far enough off to never arrive,
+/// near enough that adding it to an `Instant` cannot overflow.
+pub const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// What an expired deadline means, which the effect contract decides.
 ///
-/// A contract that writing nothing already satisfies is one the program said
+/// The compiler now requires a handler with every `within`, so only bytecode
+/// from an older compiler reaches the contract path: a checkpoint of a run
+/// paused before the change, or `program.json` compiled before it. It is kept
+/// rather than refused at load so those runs still resume with the meaning
+/// they were compiled with. A contract that writing nothing already satisfies is one the program said
 /// may stay silent, so the tag completes with no writes and whatever those
 /// ports feed simply does not fire. A contract that requires an effect has not
 /// been honoured and there is no value to invent, so the run stops rather than
 /// carrying on from a decision nobody made.
+///
+/// A reaction with a deadline handler leaves the decision to it: its expiry
+/// is reported, and `DispatchExecutor` runs the handler in its place.
 fn expired(invocation: &InvocationSpec, deadline: Duration) -> Result<BTreeMap<String, Value>> {
+    if invocation.deadline_handler {
+        return Ok(BTreeMap::from([(
+            crate::reaction::EXPIRED.to_string(),
+            json!(format!("{deadline:?}")),
+        )]));
+    }
     match validate_contract(&invocation.contract, &BTreeMap::new()) {
         Ok(()) => Ok(BTreeMap::new()),
         Err(_) => bail!(
@@ -2290,6 +2996,9 @@ fn invocation_record(team: &str, invocation: &InvocationSpec) -> Result<Invocati
         prompt: render_prompt(&invocation.prompt, &prompt_values(invocation))?,
         writes: BTreeMap::new(),
         completed: false,
+        check: None,
+        attempt: None,
+        restarting: false,
     })
 }
 
@@ -2297,50 +3006,972 @@ struct AgentReactionExecutor {
     client: TmuxClient,
     team: String,
     registry: InvocationRegistry,
-    timeout: Duration,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried: told again, and after that restarted. A stalled agent is
+    /// retried this often until its invocation's `within`, if it has one.
+    retry: Duration,
+    /// Starts an agent without a lifetime again when a retry restarts it.
+    /// `None` where agents are started elsewhere, which only retells them.
+    launcher: Option<AgentLauncher>,
+    agents: BTreeMap<String, AgentState>,
     /// Agents on the `web` backend. Nothing was spawned for them, so there is
     /// no pane to deliver a prompt to — the registration is the work item, and
     /// a web client picks it up from there.
     web: BTreeSet<String>,
+    /// Agents with a `per` lifetime, whose workers this executor starts and
+    /// stops. `None` for a program with none.
+    scoped: Option<ScopedWorkers>,
 }
 
 impl ReactionExecutor for AgentReactionExecutor {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
         let task_id = invocation.id;
-        let record = invocation_record(&self.team, &invocation)?;
+        // Its deadline is set by `answer`, from where the wait for the answer
+        // starts, so the check ends when the wait does.
+        let check = match (&invocation.check, &invocation.workspace) {
+            (Some(command), Some((worktree, temp))) => Some(CheckPlan {
+                command: command.clone(),
+                worktree: worktree.clone(),
+                temp: temp.clone(),
+                deadline: None,
+                tag: (invocation.tag.timestamp, invocation.tag.microstep),
+            }),
+            (Some(_), None) => bail!(
+                "reaction '{}' has a check but its instance has no workspace to run it in",
+                invocation.reaction_id
+            ),
+            _ => None,
+        };
+        let windowed = self
+            .scoped
+            .as_ref()
+            .filter(|scoped| scoped.states.contains_key(&invocation.agent));
+        // One invocation of such an agent at a time: they share a
+        // conversation, and the window an invocation falls in depends on the
+        // ones before it.
+        let mut slot = windowed.map(|scoped| scoped.slot(&invocation.agent));
+        // Decided here, before the invocation can be answered, so only the
+        // worker of its window can answer.
+        let admitted = match (windowed, slot.as_mut()) {
+            (Some(scoped), Some(slot)) => Some(scoped.admit(&invocation, slot)?),
+            _ => None,
+        };
+        let attempt = admitted.as_ref().map(|(attempt, _)| attempt);
+        let mut record = invocation_record(&self.team, &invocation)?;
+        record.attempt = attempt.map(|attempt| attempt.key.clone());
+        record.check = check;
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
-
-        // A web agent has no pane to deliver to: nothing was spawned for it,
-        // and the registration above is the work item a panel asks for. What
-        // follows is the same either way — a client answering is a slow agent,
-        // and the registry does not care which kind it is waiting on.
-        if !self.web.contains(&invocation.agent) {
-            let message = invocation_message(&invocation, &rendered)?;
-            let session = self.client.session_for(&invocation.agent);
-            if let Err(error) = self
-                .client
-                .deliver_prompt_until(&session, &message, &DeliveryOptions::default(), &|| {
-                    self.registry.answered(&task_id)
-                })
-                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
-            {
-                self.registry.remove(&task_id);
-                return Err(error);
+        let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
+            self.answer(&invocation, &rendered, completion, restart)
+        };
+        let result = match (windowed, slot.as_mut(), &admitted) {
+            (Some(scoped), Some(slot), Some((attempt, fresh))) => {
+                scoped.run(&invocation, attempt, *fresh, slot, answer)
             }
-        }
-
-        let deadline = invocation.within.unwrap_or(self.timeout);
-        let result = match completion.recv_timeout(deadline) {
-            Ok(writes) => Ok(writes),
-            Err(mpsc::RecvTimeoutError::Timeout) => expired(&invocation, deadline),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!(
-                "topology invocation service stopped unexpectedly"
-            )),
+            _ => answer(&mut || self.relaunch(&invocation.agent)).map(|(writes, _)| writes),
         };
         self.registry.remove(&task_id);
         result
     }
+}
+
+impl AgentReactionExecutor {
+    /// Hand the invocation to its agent and wait for the answer. The flag is
+    /// whether the deadline expired, in which case the writes are empty and
+    /// the agent may still be working on it.
+    ///
+    /// An agent that leaves it unanswered for the retry period is retried:
+    /// the first time it is told again, in the same conversation, which is
+    /// enough for one that ended its turn without answering; each time after
+    /// that, `restart` replaces its worker, which is what a hung one needs,
+    /// and the new worker is handed the invocation afresh. `restart` returns
+    /// the new worker's attempt key, if it has one.
+    fn answer(
+        &self,
+        invocation: &InvocationSpec,
+        rendered: &str,
+        completion: mpsc::Receiver<BTreeMap<String, Value>>,
+        restart: &mut dyn FnMut() -> Result<Option<String>>,
+    ) -> Result<(BTreeMap<String, Value>, bool)> {
+        let task_id = invocation.id;
+        // A web agent has no pane to deliver to: nothing was spawned for it,
+        // and the registration is the work item a panel asks for. What
+        // follows is the same either way — a client answering is a slow agent,
+        // and the registry does not care which kind it is waiting on. Nor is
+        // it retried: a person answering it is not stalled.
+        let pane = !self.web.contains(&invocation.agent);
+        let message = invocation_message(invocation, rendered)?;
+        let deliver = |text: &str| -> Result<()> {
+            let session = self.client.session_for(&invocation.agent);
+            self.client
+                .deliver_prompt_until(&session, text, &DeliveryOptions::default(), &|| {
+                    self.registry.answered(&task_id)
+                })
+                .with_context(|| format!("failed to deliver {}", invocation.reaction_id))
+        };
+        if pane {
+            deliver(&message)?;
+        }
+
+        let deadline = invocation.within.unwrap_or(NEVER);
+        let started = Instant::now();
+        // A check still running when the wait ends is killed then, not later.
+        self.registry
+            .set_check_deadline(&task_id, started + deadline);
+        let mut retries = 0u32;
+        // Long enough for a restart, readiness wait included: one that would
+        // not fit before the deadline is not begun.
+        let restart_time = Duration::from_secs(90);
+        loop {
+            let left = deadline.saturating_sub(started.elapsed());
+            // A retry can run past the deadline; nothing that arrives after
+            // it counts.
+            if left.is_zero() {
+                return expired(invocation, deadline).map(|writes| (writes, true));
+            }
+            let wait = if pane { left.min(self.retry) } else { left };
+            match completion.recv_timeout(wait) {
+                Ok(writes) => return Ok((writes, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= deadline => {
+                    return expired(invocation, deadline).map(|writes| (writes, true));
+                }
+                // Answered while the wait ran out: the writes are on their way.
+                Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let waited = started.elapsed().as_secs();
+                    // Still printing (tool calls, a spinner): working, not
+                    // stalled, so the wait is only extended.
+                    if let Some(ago) = self.active(&invocation.agent) {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s, last activity {ago}s ago; still working",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    retries += 1;
+                    if retries == 1 {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
+                            invocation.agent
+                        );
+                        match deliver(&format!(
+                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
+                        )) {
+                            Ok(()) => continue,
+                            // A hung worker may not take the reminder either:
+                            // that is what a restart is for, so it comes now.
+                            Err(error) => eprintln!(
+                                "agent '{}' did not take the reminder ({error:#}); restarting it",
+                                invocation.agent
+                            ),
+                        }
+                    }
+                    if deadline.saturating_sub(started.elapsed()) < restart_time {
+                        eprintln!(
+                            "agent '{}': too little time is left before invocation {task_id}'s deadline to restart it",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    if !self.registry.restarting(&task_id)? {
+                        continue;
+                    }
+                    eprintln!(
+                        "agent '{}' left invocation {task_id} unanswered for {waited}s; restarting it (retry {retries})",
+                        invocation.agent
+                    );
+                    let attempt = restart().with_context(|| {
+                        format!(
+                            "agent '{}' invocation {task_id}: could not restart it after {waited}s unanswered",
+                            invocation.agent
+                        )
+                    })?;
+                    self.registry.restarted(&task_id, attempt)?;
+                    // A new worker that does not take it is retried in turn.
+                    if let Err(error) = deliver(&message) {
+                        eprintln!(
+                            "agent '{}' did not take invocation {task_id} after its restart: {error:#}",
+                            invocation.agent
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow::anyhow!(
+                        "topology invocation service stopped unexpectedly"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Seconds since the agent's pane last showed output, if that was within
+    /// the retry period. Every pane backend renders its work there, so this
+    /// asks nothing of the backend. tmux keeps the time in whole seconds, so
+    /// output a moment ago can read as a second ago: the bound is inclusive.
+    fn active(&self, agent: &str) -> Option<u64> {
+        let session = self.client.session_for(agent);
+        let at = self.client.get_pane_activity(&session).ok()?;
+        let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
+        (Duration::from_secs(ago) <= self.retry).then_some(ago)
+    }
+
+    /// Replace the worker of an agent without a lifetime: stop it, process
+    /// tree and all, and start it again as the run started it.
+    fn relaunch(&self, agent: &str) -> Result<Option<String>> {
+        let launcher = self
+            .launcher
+            .as_ref()
+            .context("this run cannot restart its agents")?;
+        let state = self.agents.get(agent).context("unknown agent")?;
+        let session = self.client.session_for(agent);
+        crate::backend::kill_worker(&self.client, &session, true)?;
+        let command = launcher.launch(agent, state, None)?;
+        launcher.wait_ready(agent, state, &command)?;
+        Ok(None)
+    }
+}
+
+/// Agents with a `per` lifetime: a worker, and a native conversation, for each
+/// window of invocations.
+///
+/// A window is one worker and one conversation, serving the invocations the
+/// agent's lifetime lets share it: `per task` serves one, `per tag` all the
+/// agent's invocations in a tag, `per 5 tasks` five. The first is started,
+/// proved to have opened a new conversation -- the one the attempt named,
+/// or, for a backend that mints its own id, one no earlier attempt reported --
+/// and handed the invocation. Later ones are handed to the same worker, and
+/// the conversation it reports must still be that one before an invocation's
+/// writes are released. The window ends lazily, when an invocation falls
+/// outside it, or at once when its count of tasks is spent, or when the run
+/// ends or an invocation in it fails: its process tree is stopped and seen
+/// gone. If any of that cannot be made sure of, the invocation fails: there is
+/// no falling back to a worker that already has a conversation.
+struct ScopedWorkers {
+    states: BTreeMap<String, AgentState>,
+    /// Each agent's open window, if any. Locked for a whole invocation.
+    windows: BTreeMap<String, Mutex<Option<Window>>>,
+    launcher: AgentLauncher,
+    run: String,
+    /// The run's record, whose `sessions` holds a window's session from
+    /// before its worker is launched until it is seen stopped, so a run that
+    /// dies in between leaves it for `--replace` and snapshots to find, and
+    /// one that does not leaves nothing to clean.
+    deployment: Arc<Mutex<deploy::DeploymentRecord>>,
+    /// One JSON line per window as it starts, once its conversation is
+    /// checked, after each invocation it serves, and as it ends. The last line
+    /// of an `attempt_id` is its record.
+    log: PathBuf,
+    /// Every conversation an attempt has reported, seeded from `log`, which
+    /// outlives the process: a backend that mints its own id must never hand
+    /// one back. An error is a log that could not be read; it refuses every
+    /// minted id rather than trust a partial set.
+    seen: Mutex<Result<BTreeSet<String>, String>>,
+    publisher: Option<crate::diagram::DiagramPublisher>,
+}
+
+/// One agent's open window: the worker, and what is needed to stop it and to
+/// tell whether the next invocation still belongs to it.
+struct Window {
+    agent: String,
+    attempt: manager::TopologyAttempt,
+    session: String,
+    /// Every process the worker had, captured while it runs. Identities, not
+    /// bare pids: confirming the stop must not mistake a recycled pid. With
+    /// the sessions they ran in, which a process its parent leaves behind
+    /// keeps.
+    tree: Vec<(u32, String)>,
+    sessions: BTreeSet<u32>,
+    since: std::time::SystemTime,
+    /// The conversation the worker reported when it started.
+    conversation: String,
+    used: Used,
+    failed: bool,
+    /// What `attempts.jsonl` holds for it.
+    record: Value,
+}
+
+/// What every process of an attempt's worker inherits, as `NAME=<attempt id>`.
+const ATTEMPT_MARKER: &str = "OMAR_ATTEMPT";
+/// How long a stopped worker's processes get to be seen gone.
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a started worker gets to open its conversation.
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much of a window its invocations have used. Counts only the agent's
+/// own invocations, and the tags they run in: another agent's tags never reach
+/// it.
+#[derive(Debug, Clone, Copy)]
+struct Used {
+    tasks: u32,
+    tags: u32,
+    last_tag: Tag,
+}
+
+impl Used {
+    /// A window opened by an invocation at `tag`.
+    fn first(tag: Tag) -> Self {
+        Self {
+            tasks: 1,
+            tags: 1,
+            last_tag: tag,
+        }
+    }
+
+    /// Whether an invocation at `tag` falls outside the window. Invocations
+    /// in a tag already counted share it: a `per tag` window ends only when
+    /// the agent runs in a tag after it.
+    fn spent(&self, lifetime: Lifetime, tag: Tag) -> bool {
+        match lifetime.unit {
+            LifetimeUnit::Task => self.tasks >= lifetime.count,
+            LifetimeUnit::Tag => tag != self.last_tag && self.tags >= lifetime.count,
+        }
+    }
+
+    /// Count an invocation at `tag` that is inside the window.
+    fn take(&mut self, tag: Tag) {
+        self.tasks += 1;
+        if tag != self.last_tag {
+            self.tags += 1;
+            self.last_tag = tag;
+        }
+    }
+
+    /// Whether no later invocation can join: the tasks are all used. Tags
+    /// cannot say, since the agent may run again in the same one.
+    fn exhausted(&self, lifetime: Lifetime) -> bool {
+        lifetime.unit == LifetimeUnit::Task && self.tasks >= lifetime.count
+    }
+}
+
+fn served_invocation(invocation: &InvocationSpec) -> Value {
+    json!({
+        "invocation_id": invocation.id,
+        "reaction": invocation.reaction_id,
+        "tag": {"timestamp": invocation.tag.timestamp, "microstep": invocation.tag.microstep},
+    })
+}
+
+impl ScopedWorkers {
+    fn new(
+        state: &VmState,
+        launcher: AgentLauncher,
+        deployment: Arc<Mutex<deploy::DeploymentRecord>>,
+        publisher: Option<crate::diagram::DiagramPublisher>,
+    ) -> Result<Option<Self>> {
+        let states: BTreeMap<String, AgentState> = state
+            .agents
+            .iter()
+            .filter(|(_, agent)| agent.lifetime.is_some())
+            .map(|(name, agent)| (name.clone(), agent.clone()))
+            .collect();
+        let log = launcher.runtime_dir.join("attempts.jsonl");
+        let run = deployment
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deployment record lock poisoned"))?
+            .deployment_id
+            .clone();
+        Ok((!states.is_empty()).then(|| Self {
+            windows: states
+                .keys()
+                .map(|name| (name.clone(), Mutex::new(None)))
+                .collect(),
+            states,
+            seen: Mutex::new(reported_conversations(&log)),
+            log,
+            launcher,
+            run,
+            deployment,
+            publisher,
+        }))
+    }
+
+    /// Record `agent`'s session as one the run must clean up, or, with
+    /// `None`, as gone.
+    fn track(&self, agent: &str, session: Option<&str>) -> Result<()> {
+        let mut deployment = self
+            .deployment
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deployment record lock poisoned"))?;
+        match session {
+            Some(session) => deployment
+                .sessions
+                .insert(agent.to_owned(), session.to_owned()),
+            None => deployment.sessions.remove(agent),
+        };
+        deployment.save(&self.launcher.runtime_dir)
+    }
+
+    fn slot(&self, agent: &str) -> std::sync::MutexGuard<'_, Option<Window>> {
+        self.windows[agent]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Which window `invocation` falls in: the attempt of `slot`'s open one
+    /// and `false`, or, once the open one is spent, a new attempt and `true`.
+    /// Counts only this agent's own invocations and the tags they run in. A
+    /// window that is spent is stopped here, before anything of the new one
+    /// starts.
+    fn admit(
+        &self,
+        invocation: &InvocationSpec,
+        slot: &mut Option<Window>,
+    ) -> Result<(manager::TopologyAttempt, bool)> {
+        let lifetime = self.states[&invocation.agent]
+            .lifetime
+            .context("agent has no lifetime")?;
+        if let Some(window) = slot.as_mut() {
+            if !window.used.spent(lifetime, invocation.tag) {
+                window.used.take(invocation.tag);
+                return Ok((window.attempt.clone(), false));
+            }
+            self.close(slot).with_context(|| {
+                format!(
+                    "agent '{}' invocation {}: the worker of its previous conversation was not confirmed stopped",
+                    invocation.agent, invocation.id
+                )
+            })?;
+        }
+        Ok((self.attempt(&invocation.agent)?, true))
+    }
+
+    /// A new worker attempt of `agent`, with a conversation of its own.
+    fn attempt(&self, agent: &str) -> Result<manager::TopologyAttempt> {
+        let backend = crate::backend::by_name(&self.states[agent].backend)
+            .context("agent with a lifetime has no backend")?;
+        Ok(manager::TopologyAttempt {
+            id: Uuid::new_v4().to_string(),
+            key: Uuid::new_v4().to_string(),
+            native_session: backend.new_conversation_id(),
+        })
+    }
+
+    /// Run `invocation` in its window: start the window's worker when
+    /// `fresh`, hand it `answer`, and check the worker still holds the
+    /// conversation it started with before the writes are released.
+    ///
+    /// A retry that restarts the worker ends the window: its worker is
+    /// stopped and seen gone, and a new window, with a new attempt and
+    /// conversation, serves the invocation. What the old conversation held is
+    /// gone, as after any reset; the workspace keeps what work needs.
+    fn run(
+        &self,
+        invocation: &InvocationSpec,
+        attempt: &manager::TopologyAttempt,
+        fresh: bool,
+        slot: &mut Option<Window>,
+        answer: impl FnOnce(
+            &mut dyn FnMut() -> Result<Option<String>>,
+        ) -> Result<(BTreeMap<String, Value>, bool)>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let agent = &self.states[&invocation.agent];
+        let backend = crate::backend::by_name(&agent.backend)
+            .context("agent with a lifetime has no backend")?;
+        if fresh {
+            *slot = Some(self.open(invocation, attempt)?);
+        }
+        let mut restarted = false;
+        let result = (|| -> Result<(BTreeMap<String, Value>, bool)> {
+            if !fresh {
+                self.same_conversation(
+                    slot.as_mut().context("agent has no open window")?,
+                    backend,
+                )?;
+            }
+            let (writes, timed_out) = answer(&mut || {
+                if let Some(window) = slot.as_mut() {
+                    window.failed = true;
+                }
+                self.close(slot)?;
+                let attempt = self.attempt(&invocation.agent)?;
+                *slot = Some(self.open(invocation, &attempt)?);
+                restarted = true;
+                Ok(Some(attempt.key))
+            })?;
+            // A worker that ran out of time is busy and about to be stopped,
+            // so what it holds is no longer asked.
+            if !timed_out {
+                self.same_conversation(
+                    slot.as_mut().context("agent has no open window")?,
+                    backend,
+                )?;
+            }
+            Ok((writes, timed_out))
+        })();
+        let window = slot.as_mut().context("agent has no open window")?;
+        let attempt = &window.attempt.clone();
+        // A restarted window's record already holds the invocation.
+        if !fresh && !restarted {
+            window.record["invocations"]
+                .as_array_mut()
+                .context("window record has no invocations")?
+                .push(served_invocation(invocation));
+        }
+        let lifetime = agent.lifetime.context("agent has no lifetime")?;
+        match result {
+            Ok((writes, true)) => {
+                // The contract let it stay silent, but the worker is still on
+                // the invocation, so no later one may join its window.
+                window.failed = true;
+                self.close(slot).with_context(|| {
+                    format!(
+                        "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
+                        invocation.agent, invocation.id, attempt.id
+                    )
+                })?;
+                Ok(writes)
+            }
+            Ok((writes, false)) => {
+                // No later invocation can join a window whose tasks are
+                // spent, so its worker is stopped before the writes are
+                // released, as the last thing it did.
+                if window.used.exhausted(lifetime) {
+                    self.close(slot).with_context(|| {
+                        format!(
+                            "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
+                            invocation.agent, invocation.id, attempt.id
+                        )
+                    })?;
+                } else {
+                    window.record["outcome"] = json!("open");
+                    self.record(&window.record);
+                    self.publish(&window.agent, &window.record);
+                }
+                Ok(writes)
+            }
+            Err(error) => {
+                // A worker that failed an invocation is in an unknown state.
+                window.failed = true;
+                let error = error.context(format!(
+                    "agent '{}' invocation {}: worker attempt {}",
+                    invocation.agent, invocation.id, attempt.id
+                ));
+                match self.close(slot) {
+                    Ok(()) => Err(error),
+                    Err(stop) => Err(stop.context(format!(
+                        "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
+                        invocation.agent, invocation.id, attempt.id
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Start a window's worker for `invocation`, the first it serves, and
+    /// prove its conversation new. On failure the worker is stopped.
+    fn open(
+        &self,
+        invocation: &InvocationSpec,
+        attempt: &manager::TopologyAttempt,
+    ) -> Result<Window> {
+        let agent = &self.states[&invocation.agent];
+        let backend = crate::backend::by_name(&agent.backend)
+            .context("agent with a lifetime has no backend")?;
+        let client = &self.launcher.client;
+        let session = client.session_for(&invocation.agent);
+        let mut record = json!({
+            "run": self.run,
+            "logical_agent": invocation.agent,
+            "attempt_id": attempt.id,
+            "backend": agent.backend,
+            "native_session_id": Value::Null,
+            "verification": backend.freshness().name(),
+            "lifetime": agent.lifetime,
+            "invocations": [served_invocation(invocation)],
+            "outcome": "started",
+            "cleanup_status": "pending",
+        });
+        // Anything already in the session is some earlier worker, and taking
+        // it over would be the reuse a new window rules out.
+        if client.has_session(&session)? {
+            record["outcome"] = json!("refused");
+            record["cleanup_status"] = json!("not_started");
+            self.record(&record);
+            bail!(
+                "agent '{}' invocation {}: a worker is already running in {session}; refusing to reuse it",
+                invocation.agent,
+                invocation.id
+            );
+        }
+        self.record(&record);
+        if let Err(error) = self.track(&invocation.agent, Some(&session)) {
+            record["outcome"] = json!("refused");
+            record["cleanup_status"] = json!("not_started");
+            self.record(&record);
+            return Err(error.context(format!(
+                "agent '{}' invocation {}: its worker could not be recorded for cleanup",
+                invocation.agent, invocation.id
+            )));
+        }
+        let mut tree = Vec::new();
+        let mut sessions = BTreeSet::new();
+        // Whatever the worker reported, kept even when it is refused.
+        let mut reported = None;
+        let since = std::time::SystemTime::now();
+        let started = (|| -> Result<()> {
+            let command = self
+                .launcher
+                .launch(&invocation.agent, agent, Some(attempt))?;
+            self.launcher
+                .wait_ready(&invocation.agent, agent, &command)?;
+            client.finish_backend_startup(&session, WORKER_START_TIMEOUT)?;
+            self.opened_conversation(
+                &session,
+                backend,
+                attempt,
+                since,
+                (&mut tree, &mut sessions),
+                &mut reported,
+            )
+        })();
+        record["native_session_id"] = json!(reported);
+        // A minted id is on disk before the worker hears anything: the next
+        // run's check is only as good as this log.
+        let started = started.and_then(|()| match backend.freshness() {
+            Freshness::Chosen => {
+                self.record(&record);
+                Ok(())
+            }
+            Freshness::Reported => self.append(&record).with_context(|| {
+                format!(
+                    "could not record the conversation it reported in {}",
+                    self.log.display()
+                )
+            }),
+        });
+        match started {
+            Ok(()) => {
+                // Mission Control shows the window as soon as it is proved.
+                self.publish(&invocation.agent, &record);
+                Ok(Window {
+                    agent: invocation.agent.clone(),
+                    attempt: attempt.clone(),
+                    session,
+                    tree,
+                    sessions,
+                    since,
+                    conversation: reported.unwrap_or_default(),
+                    used: Used::first(invocation.tag),
+                    failed: false,
+                    record,
+                })
+            }
+            Err(error) => {
+                let stopped =
+                    self.stop(&session, attempt, (agent, since), &mut tree, &mut sessions);
+                if stopped.is_ok() {
+                    if let Err(error) = self.track(&invocation.agent, None) {
+                        eprintln!("warning: could not record {session} as stopped: {error:#}");
+                    }
+                }
+                record["outcome"] = json!("failed");
+                record["cleanup_status"] = json!(if stopped.is_ok() {
+                    "stopped"
+                } else {
+                    "unconfirmed"
+                });
+                self.record(&record);
+                self.publish(&invocation.agent, &record);
+                let error = error.context(format!(
+                    "agent '{}' invocation {}: worker attempt {} did not start a fresh conversation",
+                    invocation.agent, invocation.id, attempt.id
+                ));
+                match stopped {
+                    Ok(()) => Err(error),
+                    Err(stop) => Err(stop.context(format!(
+                        "agent '{}' invocation {}: worker attempt {} was not confirmed stopped, so its effects are withheld",
+                        invocation.agent, invocation.id, attempt.id
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Whether the window's worker still holds the conversation it started
+    /// with. A later invocation in a different conversation would have
+    /// reached something the window did not promise.
+    fn same_conversation(
+        &self,
+        window: &Window,
+        backend: &dyn crate::backend::Backend,
+    ) -> Result<()> {
+        let client = &self.launcher.client;
+        let pane_pid = client.get_pane_pid(&window.session)?;
+        let stamp = client.session_delivery(&window.session);
+        let target = crate::backend::Target {
+            name: &window.session,
+            pane_pid,
+            stamp: stamp.as_deref(),
+        };
+        match backend.conversation_id(&target) {
+            Some(native) if native == window.conversation => Ok(()),
+            Some(native) => bail!(
+                "its worker moved to conversation {native} from {}; the window's writes are refused",
+                window.conversation
+            ),
+            None => bail!(
+                "its worker no longer reports conversation {}; the window's writes are refused",
+                window.conversation
+            ),
+        }
+    }
+
+    /// End `slot`'s window: stop its worker, see its processes gone, and
+    /// record how it went.
+    fn close(&self, slot: &mut Option<Window>) -> Result<()> {
+        let Some(mut window) = slot.take() else {
+            return Ok(());
+        };
+        let agent = &self.states[&window.agent];
+        let stopped = self.stop(
+            &window.session,
+            &window.attempt,
+            (agent, window.since),
+            &mut window.tree,
+            &mut window.sessions,
+        );
+        if stopped.is_ok() {
+            if let Err(error) = self.track(&window.agent, None) {
+                eprintln!(
+                    "warning: could not record {} as stopped: {error:#}",
+                    window.session
+                );
+            }
+        }
+        window.record["outcome"] = json!(if window.failed { "failed" } else { "completed" });
+        window.record["cleanup_status"] = json!(if stopped.is_ok() {
+            "stopped"
+        } else {
+            "unconfirmed"
+        });
+        self.record(&window.record);
+        self.publish(&window.agent, &window.record);
+        stopped
+    }
+
+    /// Stop every open window, as the run ends.
+    fn close_all(&self) -> Result<()> {
+        let mut result = Ok(());
+        for (agent, window) in &self.windows {
+            let mut slot = window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = self.close(&mut slot) {
+                eprintln!("warning: could not stop the worker of agent '{agent}': {error:#}");
+                if result.is_ok() {
+                    result =
+                        Err(error.context(format!("could not stop the worker of agent '{agent}'")));
+                }
+            }
+        }
+        result
+    }
+
+    fn publish(&self, agent: &str, record: &Value) {
+        if let Some(publisher) = &self.publisher {
+            publisher.agent_attempt(agent, record);
+        }
+    }
+
+    /// Wait for the started worker to report the conversation it opened,
+    /// into `reported`, and check that conversation is new.
+    fn opened_conversation(
+        &self,
+        session: &str,
+        backend: &dyn crate::backend::Backend,
+        attempt: &manager::TopologyAttempt,
+        since: std::time::SystemTime,
+        (tree, sessions): (&mut Vec<(u32, String)>, &mut BTreeSet<u32>),
+        reported: &mut Option<String>,
+    ) -> Result<()> {
+        let client = &self.launcher.client;
+        let deadline = Instant::now() + WORKER_START_TIMEOUT;
+        loop {
+            let pane_pid = client.get_pane_pid(session)?;
+            *tree = client.session_process_tree(session)?;
+            sessions.extend(crate::process::sessions(tree));
+            let stamp = client.session_delivery(session);
+            let target = crate::backend::Target {
+                name: session,
+                pane_pid,
+                stamp: stamp.as_deref(),
+            };
+            match backend.conversation_id(&target) {
+                Some(native) => {
+                    let verified = fresh_conversation(
+                        backend.freshness(),
+                        &attempt.native_session,
+                        &native,
+                        &self.seen,
+                        || backend.prove_fresh(&target, &native, since),
+                    );
+                    *reported = Some(native);
+                    return verified;
+                }
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+                None => bail!(
+                    "it never reported a conversation within {:?}",
+                    WORKER_START_TIMEOUT
+                ),
+            }
+        }
+    }
+
+    /// Stop the worker's process tree, and whatever it left running outside
+    /// it (see [`crate::process::leftovers`], and on macOS
+    /// [`crate::process::touching`] its instance's workspace since `since`),
+    /// and see them gone; then remove the attempt's own files.
+    fn stop(
+        &self,
+        session: &str,
+        attempt: &manager::TopologyAttempt,
+        (agent, since): (&AgentState, std::time::SystemTime),
+        tree: &mut Vec<(u32, String)>,
+        sessions: &mut BTreeSet<u32>,
+    ) -> Result<()> {
+        let client = &self.launcher.client;
+        if client.has_session(session)? {
+            let live = client.session_process_tree(session)?;
+            sessions.extend(crate::process::sessions(&live));
+            tree.extend(live);
+            crate::backend::kill_worker(client, session, true)?;
+        }
+        let marker = format!("{ATTEMPT_MARKER}={}", attempt.id);
+        let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
+        #[cfg(target_os = "macos")]
+        let workspace: Vec<PathBuf> = self
+            .launcher
+            .workspaces
+            .get(&agent.instance)
+            .map(|(worktree, temp)| vec![worktree.clone(), temp.clone()])
+            .context("agent instance has no workspace")?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = (agent, since);
+        loop {
+            let left = crate::process::leftovers(sessions, &marker);
+            // macOS hides its own binaries' environments, the shells' among
+            // them, so one that left the session is found by what it touches
+            // instead: never this runtime or another live worker, whose
+            // processes may share the workspace.
+            #[cfg(target_os = "macos")]
+            let left = {
+                let spared = crate::process::descendants(
+                    client
+                        .other_pane_pids(session)?
+                        .into_iter()
+                        .chain([std::process::id()]),
+                );
+                let mut left = left;
+                for found in crate::process::touching(&workspace, since, &spared)? {
+                    if !left.contains(&found) {
+                        left.push(found);
+                    }
+                }
+                left
+            };
+            crate::process::signal_tree(&left, "-KILL");
+            if !crate::process::tree_alive(tree)
+                && !crate::process::tree_alive(&left)
+                && !client.has_session(session)?
+            {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "worker processes of {session} were still running {:?} after they were stopped: {:?}",
+                WORKER_STOP_TIMEOUT,
+                left.iter().map(|(pid, _)| pid).collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let files =
+            manager::attempt_mcp_dir(&self.launcher.omar_dir, self.launcher.ea_id, &attempt.id);
+        if let Err(error) = fs::remove_dir_all(&files) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("warning: could not remove {}: {error}", files.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Best effort: a record that cannot be written does not decide the run.
+    fn record(&self, record: &Value) {
+        if let Err(error) = self.append(record) {
+            eprintln!(
+                "warning: could not record worker attempt in {}: {error}",
+                self.log.display()
+            );
+        }
+    }
+
+    fn append(&self, record: &Value) -> std::io::Result<()> {
+        let line = format!("{record}\n");
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+    }
+}
+
+/// Every conversation an attempt recorded in `log`, in this run or an earlier
+/// one of the same deployment. No log is none; one that cannot be read, or
+/// has a line that is not a record, is an error.
+fn reported_conversations(log: &Path) -> Result<BTreeSet<String>, String> {
+    let text = match fs::read_to_string(log) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(format!("could not read {}: {error}", log.display())),
+    };
+    let mut seen = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: Value = serde_json::from_str(line).map_err(|error| {
+            format!("{} has a line that is not a record: {error}", log.display())
+        })?;
+        if let Some(native) = record["native_session_id"].as_str() {
+            seen.insert(native.to_owned());
+        }
+    }
+    Ok(seen)
+}
+
+/// Whether `reported`, the conversation a newly started worker opened, is a
+/// new one, by the backend's form of proof. Either way it joins `seen`, so no
+/// later attempt can report it again; `prove` is the backend's own check,
+/// run once the id itself has passed.
+fn fresh_conversation(
+    freshness: Freshness,
+    chosen: &str,
+    reported: &str,
+    seen: &Mutex<Result<BTreeSet<String>, String>>,
+    prove: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if freshness == Freshness::Chosen && reported != chosen {
+        bail!("it opened conversation {reported}, not the new conversation {chosen} it was given");
+    }
+    if reported.trim().is_empty() {
+        bail!("it reported an empty conversation id");
+    }
+    {
+        let mut seen = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("conversation log lock poisoned"))?;
+        match &mut *seen {
+            Ok(seen) => {
+                if !seen.insert(reported.to_owned()) {
+                    bail!("it opened conversation {reported}, which an earlier attempt already had");
+                }
+            }
+            // A chosen id was minted for this attempt alone; only a minted one
+            // rests on the log.
+            Err(_) if freshness == Freshness::Chosen => {}
+            Err(error) => bail!(
+                "the conversations earlier attempts had are unknown, so {reported} cannot be shown new: {error}"
+            ),
+        }
+    }
+    prove().with_context(|| format!("conversation {reported} could not be shown new"))
 }
 
 /// A body reaches its own instance's state and no other's.
@@ -2369,14 +4000,91 @@ fn state_writes_stay_in_instance(
 struct DispatchExecutor<'a, E: ReactionExecutor> {
     state: &'a VmState,
     code: Option<crate::reaction::Reactions>,
-    /// The run-wide timeout, which bounds a body that set no deadline.
-    timeout: Duration,
+    /// Set by an operator's hard stop: a topology-only request in flight is
+    /// abandoned and its process killed.
+    abort: Arc<AtomicBool>,
     agents: E,
     workspace_dirs: BTreeMap<String, (PathBuf, PathBuf)>,
 }
 
 impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
     fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+        if let Some(deadline) = &invocation.expired {
+            return self.handle_deadline(&invocation, deadline);
+        }
+        let handled = invocation.deadline_handler.then(|| invocation.clone());
+        let writes = self.dispatch(invocation)?;
+        match (handled, writes.get(crate::reaction::EXPIRED)) {
+            // A sandboxed run builds handlers in the team's sandbox, not
+            // here: the expiry goes back to `SandboxExecutor`, which sends it there.
+            (Some(invocation), Some(deadline)) if self.code.is_some() => {
+                self.handle_deadline(&invocation, deadline)
+            }
+            _ => Ok(writes),
+        }
+    }
+}
+
+impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
+    /// The program's deadline handler, run in an expired invocation's place
+    /// with the names the invocation had: its writes are what the invocation
+    /// answers, checked against the same contract. Warning and writing a
+    /// fallback carry on; `request_stop()` stops the run, and a handler that
+    /// fails (`panic!`, an `Err`) fails it.
+    fn handle_deadline(
+        &self,
+        invocation: &InvocationSpec,
+        deadline: &Value,
+    ) -> Result<BTreeMap<String, Value>> {
+        let reaction = &self.state.reactions[&invocation.reaction_id];
+        eprintln!(
+            "reaction '{}' invocation '{}' passed its {} deadline; running its deadline handler",
+            invocation.reaction_id,
+            invocation.id,
+            deadline.as_str().unwrap_or_default()
+        );
+        let code = self
+            .code
+            .as_ref()
+            .context("deadline handlers were not built")?;
+        let writes = code
+            .handle_deadline(
+                self.state,
+                &invocation.reaction_id,
+                &invocation.trigger_values,
+                &invocation.state_values,
+                self.workspace_dirs.get(&reaction.instance),
+            )
+            .with_context(|| {
+                format!(
+                    "deadline handler of reaction '{}' invocation '{}'",
+                    invocation.reaction_id, invocation.id
+                )
+            })?;
+        state_writes_stay_in_instance(self.state, invocation, &writes)?;
+        let effects: BTreeMap<_, _> = writes
+            .iter()
+            .filter(|(name, _)| {
+                !self.state.state_vars.contains_key(*name) && name.as_str() != crate::reaction::STOP
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        // A handler may write an enum port, which its Rust `String` does not
+        // enforce, so each value is checked here.
+        for (port, value) in &effects {
+            validate_value(&self.state.ports[port].ty, value)
+                .with_context(|| format!("deadline handler wrote '{port}'"))?;
+        }
+        validate_contract(&invocation.contract, &effects).with_context(|| {
+            format!(
+                "deadline handler of reaction '{}' did not honour contract '{}'",
+                invocation.reaction_id, invocation.contract
+            )
+        })?;
+        Ok(writes)
+    }
+
+    fn dispatch(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
         if let Some(backend) = self
             .state
             .agents
@@ -2385,12 +4093,21 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
             .filter(|backend| backend.topology_only())
         {
             let rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
-            let writes = backend.invoke_topology(&crate::backend::TopologyInvocation {
+            let answer = backend.invoke_topology(&crate::backend::TopologyInvocation {
                 effects: &invocation.allowed_effects,
                 triggers: &invocation.trigger_values,
                 instructions: &rendered,
-                timeout: invocation.within.unwrap_or(self.timeout),
-            })?;
+                deadline: invocation.within,
+                model: self.state.agents[&invocation.agent].model.as_deref(),
+                cancel: Some(&self.abort),
+            });
+            // Bounded by `within` like any agent, so its expiry means the same.
+            let writes = match answer {
+                Err(error) if error.is::<crate::backend::DeadlineExpired>() => {
+                    return expired(&invocation, invocation.within.unwrap_or(NEVER));
+                }
+                answer => answer?,
+            };
             validate_contract(&invocation.contract, &writes)?;
             for (port, value) in &writes {
                 let port_type = self
@@ -2404,7 +4121,7 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
         }
         if let Some(code) = &self.code {
             if code.handles(&invocation.reaction_id) {
-                let deadline = invocation.within.unwrap_or(self.timeout);
+                let deadline = invocation.within.unwrap_or(NEVER);
                 let Some(writes) = code.invoke_in(
                     self.state,
                     &invocation.reaction_id,
@@ -2433,6 +4150,13 @@ impl<E: ReactionExecutor> ReactionExecutor for DispatchExecutor<'_, E> {
                 return Ok(writes);
             }
         }
+        let mut invocation = invocation;
+        if invocation.check.is_some() {
+            invocation.workspace = self
+                .workspace_dirs
+                .get(&self.state.reactions[&invocation.reaction_id].instance)
+                .cloned();
+        }
         self.agents.invoke(invocation)
     }
 }
@@ -2443,8 +4167,9 @@ struct SandboxExecutor<'a, E> {
     workers: BTreeMap<String, crate::sandbox::Worker>,
     workspaces: &'a BTreeMap<String, crate::workspace::Workspace>,
     root: &'a Path,
-    timeout: Duration,
     host: E,
+    /// Where the check runs a sandbox sends back are reported.
+    checks: InvocationRegistry,
 }
 impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
     fn invoke(&self, mut invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
@@ -2456,7 +4181,13 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
                 .get(&invocation.agent)
                 .is_some_and(|a| is_web_backend(&a.backend))
         {
-            return self.host.invoke(invocation);
+            let writes = self.host.invoke(invocation.clone())?;
+            let Some(deadline) = writes.get(crate::reaction::EXPIRED) else {
+                return Ok(writes);
+            };
+            // Expired on the host; its handler is the team's code, which
+            // runs in the team's sandbox.
+            invocation.expired = Some(deadline.clone());
         }
         let workspace = &self.workspaces[&reaction.instance];
         for (name, value) in &mut invocation.trigger_values {
@@ -2468,11 +4199,50 @@ impl<E: ReactionExecutor> ReactionExecutor for SandboxExecutor<'_, E> {
             .workers
             .get(&reaction.instance)
             .context("missing team sandbox")?;
-        let deadline = invocation.within.unwrap_or(self.timeout);
-        let response = worker.request(
-            serde_json::to_value(&invocation)?,
-            deadline.saturating_add(Duration::from_secs(20)),
-        )?;
+        // A deadline handler has no deadline of its own, so neither has the
+        // wait for it; the VM still holds the invocation to its `within`.
+        let wait = if invocation.deadline_handler {
+            NEVER
+        } else {
+            invocation
+                .within
+                .unwrap_or(NEVER)
+                .saturating_add(Duration::from_secs(20))
+        };
+        let response = worker.exchange(serde_json::to_value(&invocation)?, wait)?;
+        // Only this invocation's runs, typed and bounded: the VM is not trusted.
+        let checks = response.get("checks").and_then(Value::as_array);
+        for check in checks.into_iter().flatten() {
+            if check.get("task_id").and_then(Value::as_u64) != Some(invocation.id)
+                || check.get("reaction").and_then(Value::as_str)
+                    != Some(invocation.reaction_id.as_str())
+            {
+                continue;
+            }
+            let Some(Ok(mut run)) = check
+                .get("run")
+                .map(|run| serde_json::from_value::<crate::check::CheckRun>(run.clone()))
+            else {
+                continue;
+            };
+            if run.output.len() > crate::check::OUTPUT_LIMIT {
+                let mut start = run.output.len() - crate::check::OUTPUT_LIMIT;
+                while !run.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                run.output.drain(..start);
+                run.truncated = true;
+            }
+            self.checks.report_check(
+                &invocation.reaction_id,
+                invocation.id,
+                (invocation.tag.timestamp, invocation.tag.microstep),
+                &run,
+            );
+        }
+        if let Some(error) = response.get("error") {
+            bail!("sandbox worker: {error}");
+        }
         let writes: BTreeMap<String, Value> = serde_json::from_value(
             response
                 .get("writes")
@@ -2488,11 +4258,16 @@ fn validate_sandbox_writes(
     invocation: &InvocationSpec,
     writes: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let reaction = &state.reactions[&invocation.reaction_id];
+    // Code (a body or a deadline handler) may also write its own state and
+    // ask the run to stop.
+    let code = reaction.body.is_some() || reaction.deadline_handler.is_some();
     let mut effects = BTreeMap::new();
     for (name, value) in writes {
-        if invocation.state_values.contains_key(name)
-            && state.reactions[&invocation.reaction_id].body.is_some()
-        {
+        if code && name == crate::reaction::STOP {
+            continue;
+        }
+        if code && invocation.state_values.contains_key(name) {
             validate_value(&state.state_vars[name].ty, value)?;
         } else {
             let ty = invocation
@@ -2532,11 +4307,26 @@ fn sandbox_state(state: &VmState, instance: &str) -> VmState {
     local
 }
 
+/// A setup has no time limit, so neither does the wait for a VM that runs one.
+fn sandbox_init_timeout(init: &crate::sandbox::Init) -> Duration {
+    let setup = init.resumed_from.is_none()
+        && init
+            .state
+            .instances
+            .values()
+            .any(|instance| instance.setup.is_some());
+    if setup {
+        Duration::MAX
+    } else {
+        Duration::from_secs(180)
+    }
+}
+
 /// Internal VM-side service. No host paths other than the two mounts are used.
 /// stdout is reserved for bounded protocol frames; backend panes/logs stay in VM.
 pub fn sandbox_worker() -> Result<()> {
     let mut input = BufReader::new(std::io::stdin());
-    let init: crate::sandbox::Init =
+    let mut init: crate::sandbox::Init =
         serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
     anyhow::ensure!(
         init.protocol == crate::sandbox::PROTOCOL,
@@ -2558,37 +4348,71 @@ pub fn sandbox_worker() -> Result<()> {
         sandbox_template: None,
         inputs: &[],
         replace: true,
-        timeout: init.timeout,
+        retry: init.retry,
         pace: Pace::Fast,
         diagram_address: None,
         diagram_ready: None,
+        trace_path: None,
         panel_ready: None,
         // The host checkpoints and owns the workspace's lifetime.
         checkpoint_policy: None,
         keep_workspaces: true,
         program_path: None,
+        // The host read them; only this instance's agents' come in `init`.
+        secrets: Arc::new(crate::grants::Secrets::from_values(
+            &init.state,
+            std::mem::take(&mut init.secrets),
+        )),
     };
     let server = InvocationServer::start()?;
+    // Check runs go back to the host with each result: the host keeps the
+    // run's check log and diagram stream.
+    let checks = Arc::new(Mutex::new(Vec::new()));
+    let sink = checks.clone();
+    server
+        .registry
+        .set_check_sink(Box::new(move |reaction, task_id, _tag, run| {
+            if let Ok(mut runs) = sink.lock() {
+                runs.push(json!({"reaction": reaction, "task_id": task_id, "run": run}));
+            }
+        }));
     let client = TmuxClient::new("omar-team-");
     let workspaces = BTreeMap::from([(init.workspace.instance.clone(), init.workspace.clone())]);
     let mut sessions = BTreeMap::new();
+    let trusted = Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::new()));
     let result = (|| -> Result<()> {
         let code = crate::reaction::build(&init.state, &generated)?
             .map(|code| code.with_cleanup_directory(local_root.join("reactions")));
-        spawn_topology_agents(
+        if init.resumed_from.is_none() {
+            run_setups(&init.state, &workspaces, &init.root, &runtime_dir)?;
+        }
+        crate::sandbox::write_frame(
+            &mut std::io::stdout(),
+            &json!({"protocol": crate::sandbox::PROTOCOL}),
+        )?;
+        // The host releases this barrier only after every VM's setup succeeds.
+        let launch: Value = serde_json::from_slice(&crate::sandbox::read_frame(&mut input)?)?;
+        anyhow::ensure!(
+            launch.get("protocol").and_then(Value::as_u64) == Some(crate::sandbox::PROTOCOL as u64)
+                && launch.get("launch").and_then(Value::as_bool) == Some(true),
+            "expected sandbox launch after setup"
+        );
+        let mut launcher = AgentLauncher::new(
             &init.state,
             &client,
             &runtime_dir,
             &server,
             &config,
             (&workspaces, &init.root),
-            &mut sessions,
+            trusted.clone(),
             init.resumed_from.as_ref(),
-        )?;
+        );
+        launcher.sandboxed = true;
+        spawn_topology_agents(&init.state, &launcher, config.replace, &mut sessions)?;
         let executor = DispatchExecutor {
             state: &init.state,
             code,
-            timeout: init.timeout,
+            abort: Arc::default(),
             workspace_dirs: BTreeMap::from([(
                 init.workspace.instance.clone(),
                 (worktree.clone(), init.workspace.temp(&init.root)),
@@ -2597,8 +4421,12 @@ pub fn sandbox_worker() -> Result<()> {
                 client: client.clone(),
                 team: init.state.team.clone(),
                 registry: server.registry.clone(),
-                timeout: init.timeout,
+                retry: init.retry,
+                launcher: Some(launcher.clone()),
+                agents: init.state.agents.clone(),
                 web: BTreeSet::new(),
+                // `launch` refuses a sandboxed run with a `per` agent.
+                scoped: None,
             },
         };
         crate::sandbox::write_frame(
@@ -2609,15 +4437,31 @@ pub fn sandbox_worker() -> Result<()> {
             let bytes = crate::sandbox::read_frame(&mut input)?;
             let invocation: InvocationSpec = serde_json::from_slice(&bytes)?;
             let result = executor.invoke(invocation);
+            let checks: Vec<Value> = checks
+                .lock()
+                .map(|mut runs| std::mem::take(&mut *runs))
+                .unwrap_or_default();
             let reply = match result {
-                Ok(writes) => json!({"protocol": crate::sandbox::PROTOCOL, "writes": writes}),
-                Err(error) => {
-                    json!({"protocol": crate::sandbox::PROTOCOL, "error": format!("{error:#}")})
-                }
+                Ok(writes) => json!({
+                    "protocol": crate::sandbox::PROTOCOL,
+                    "writes": writes,
+                    "checks": checks,
+                }),
+                Err(error) => json!({
+                    "protocol": crate::sandbox::PROTOCOL,
+                    "error": format!("{error:#}"),
+                    "checks": checks,
+                }),
             };
             crate::sandbox::write_frame(&mut std::io::stdout(), &reply)?;
         }
     })();
+    if let Err(error) = &result {
+        let _ = crate::sandbox::write_frame(
+            &mut std::io::stdout(),
+            &json!({"protocol": crate::sandbox::PROTOCOL, "error": format!("{error:#}")}),
+        );
+    }
     let _ = deploy::teardown_sessions(&client, &sessions, &deploy::logs_dir(&runtime_dir));
     result
 }
@@ -2632,13 +4476,16 @@ pub struct TopologyRunConfig<'a> {
     pub sandbox_template: Option<&'a str>,
     pub inputs: &'a [String],
     pub replace: bool,
-    pub timeout: Duration,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried: told again, then restarted.
+    pub retry: Duration,
     /// How the run's logical clock is paced against the wall clock.
     pub pace: Pace,
     pub diagram_address: Option<std::net::SocketAddr>,
     /// Receives the bound diagram address once the server is up. `omar serve`
     /// needs it while the run is still in flight; `omar run` prints it instead.
     pub diagram_ready: Option<mpsc::Sender<std::net::SocketAddr>>,
+    pub trace_path: Option<PathBuf>,
     /// Receives the invocation service's address and token once it is up.
     ///
     /// A `web` agent has nothing spawned for it, so nothing is ever handed the
@@ -2654,6 +4501,9 @@ pub struct TopologyRunConfig<'a> {
     /// The program file, recorded in checkpoints so a resume can place
     /// generated code beside it. `None` for a program that arrived over HTTP.
     pub program_path: Option<&'a Path>,
+    /// What the run read from the vault for its agents' environments,
+    /// resolved before it starts (`grants::Secrets::resolve`).
+    pub secrets: Arc<crate::grants::Secrets>,
 }
 
 /// Where a run's invocations are answered, and the secret that authorises it.
@@ -2678,7 +4528,14 @@ pub enum RunEnd {
     Stopped,
     /// Ended at a checkpoint it can continue from.
     Paused,
+    /// Ended by an operator's hard stop, without waiting for the tag in
+    /// flight; that tag's writes are dropped.
+    HardStopped,
 }
+
+/// How a hard-stopped run's record history begins its last entry, which is
+/// how a recovered record is told apart from any other CANCELLED one.
+pub const HARD_STOPPED: &str = "hard stopped by operator";
 
 /// How a run ended, with the output ports and state variables it ended with.
 pub struct RunOutcome {
@@ -2747,6 +4604,21 @@ fn fail_deployment(
         let _ = guard.save(dir);
     }
     let _ = deploy::clear_stop(dir);
+    let _ = deploy::clear_hard_stop(dir);
+}
+
+/// A hard stop already killed the scoped workers, so one it could not see
+/// gone does not turn the operator's stop into a failure. It is still
+/// returned as unconfirmed: something may be writing, so the workspaces must
+/// not be finalized.
+fn excuse_cut_cleanup(outcome: &Result<LoopEnd>, cleanup: Result<()>) -> (Result<()>, Vec<String>) {
+    match (outcome, cleanup) {
+        (Ok(LoopEnd::Cut { .. }), Err(error)) => {
+            eprintln!("warning: after a hard stop: {error:#}");
+            (Ok(()), vec![format!("{error:#}")])
+        }
+        (_, cleanup) => (cleanup, Vec::new()),
+    }
 }
 
 /// The run's checkpoint controller: physical-time scheduling, each team
@@ -3054,6 +4926,26 @@ pub fn run_topology(bytecode: &Bytecode, config: TopologyRunConfig<'_>) -> Resul
     launch(&state, bytecode, config, None)
 }
 
+/// The program a paused run of `team` would resume with, and whether it
+/// runs in sandboxes: what `resume_topology` will launch, read without
+/// changing anything.
+pub fn paused_program(
+    omar_dir: &Path,
+    ea_id: crate::ea::EaId,
+    team: &str,
+) -> Result<(VmState, bool)> {
+    let runtime_dir = deploy::dir_for(omar_dir, ea_id, team);
+    let record = deploy::DeploymentRecord::load(&runtime_dir)?
+        .with_context(|| format!("no deployment '{team}'"))?;
+    let store = checkpoint::Store::new(&runtime_dir);
+    let point = store
+        .resume_point()?
+        .with_context(|| format!("deployment '{team}' has no complete checkpoint"))?;
+    let (_, _, program) = store.load(&point.id)?;
+    let state = verify(&serde_json::from_value(program)?)?;
+    Ok((state, record.sandbox_template.is_some()))
+}
+
 /// Continue a paused team from its resume point: the head a rollback chose,
 /// else its latest checkpoint. Files come back as new workspaces restored
 /// from the captured versions; agents start fresh conversations and are
@@ -3132,6 +5024,7 @@ pub fn resume_topology(config: TopologyRunConfig<'_>, team: &str) -> Result<RunO
     let config = TopologyRunConfig {
         keep_workspaces: record.keep_workspaces,
         sandbox_template: template.as_deref(),
+        retry: Duration::from_secs(record.retry_seconds),
         ..config
     };
     launch(
@@ -3152,6 +5045,18 @@ fn launch(
     config: TopologyRunConfig<'_>,
     resume: Option<ResumePlan>,
 ) -> Result<RunOutcome> {
+    if config.sandbox_template.is_some() {
+        for (id, reaction) in &state.reactions {
+            if reaction.check.is_some()
+                && state
+                    .agents
+                    .get(&reaction.agent)
+                    .is_some_and(|agent| is_web_backend(&agent.backend))
+            {
+                bail!("task '{}' has a `check` on a Web agent, which does not run in a sandbox yet; run with --no-sandbox", id);
+            }
+        }
+    }
     let state = state.clone();
     let runtime_dir = deploy::dir_for(config.omar_dir, config.ea_id, &state.team);
     fs::create_dir_all(&runtime_dir)?;
@@ -3178,7 +5083,7 @@ fn launch(
             let failures = if existing.sandboxes.is_empty() {
                 let old_client = existing.session_client()?;
                 for session in existing.sessions.values() {
-                    if old_client.has_session_for_cleanup(session)? {
+                    if old_client.has_session(session)? {
                         old_client.ensure_session_not_attached(session)?;
                     }
                 }
@@ -3207,26 +5112,43 @@ fn launch(
             bail!("deployment '{}' has an unconfirmed crashed run; use --replace to clean it up first", state.team);
         }
     }
-    // A stop left over from an earlier run must not end this one.
+    // A stop left over from an earlier run must not end this one. A hard stop
+    // is not cleared here: the daemon clears a stale one before it admits the
+    // run, so one found now was asked of this run while it was starting.
     deploy::clear_stop(&runtime_dir)?;
     let obsolete_invocations = runtime_dir.join("invocations");
     if obsolete_invocations.exists() {
         fs::remove_dir_all(&obsolete_invocations)?;
     }
     let client = TmuxClient::new(crate::ea::ea_prefix(config.ea_id, config.base_prefix));
+    // A session of an agent with a lifetime is recorded only while a window
+    // may have one: see `ScopedWorkers::track`.
+    // A window's worker is started and stopped by the host, which a team in
+    // a sandbox does not run its agents on.
+    if config.sandbox_template.is_some() {
+        if let Some((name, _)) = state
+            .agents
+            .iter()
+            .find(|(_, agent)| agent.lifetime.is_some())
+        {
+            bail!("agent '{name}' has a `per` lifetime, which does not run in a sandbox yet; run with --no-sandbox");
+        }
+    }
     let planned_sessions: BTreeMap<String, String> = state
         .agents
         .iter()
         .filter(|(_, agent)| {
-            config.sandbox_template.is_none() && needs_agent_process(&agent.backend)
+            config.sandbox_template.is_none()
+                && needs_agent_process(&agent.backend)
+                && agent.lifetime.is_none()
         })
         .map(|(name, _)| (name.clone(), client.session_for(name)))
         .collect();
-    let record = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
-        &state.team,
-        planned_sessions,
-        config.timeout.as_secs(),
-    )));
+    let record = Arc::new(Mutex::new({
+        let mut record = deploy::DeploymentRecord::create(&state.team, planned_sessions);
+        record.retry_seconds = config.retry.as_secs();
+        record
+    }));
     let (resumed_from, start_state, restored) = match resume {
         Some(plan) => (Some(plan.manifest), Some(plan.state), Some(plan.workspaces)),
         None => (None, None, None),
@@ -3239,10 +5161,15 @@ fn launch(
         guard.keep_workspaces = config.keep_workspaces;
         guard.save(&runtime_dir)?;
     }
-    let diagram_server = config
+    let mut diagram_server = config
         .diagram_address
         .map(|address| DiagramServer::start(&state, address))
         .transpose()?;
+    if let (Some(server), Some(path)) = (&mut diagram_server, &config.trace_path) {
+        if let Err(error) = server.record_trace(path) {
+            eprintln!("Could not start run trace: {error:#}");
+        }
+    }
     if let Some(server) = &diagram_server {
         println!("Diagram server: http://{}", server.address());
         if let Some(sender) = &config.diagram_ready {
@@ -3265,11 +5192,14 @@ fn launch(
     // Only what this run spawned. A failure must not tear down a session it
     // refused to replace.
     let mut spawned: BTreeMap<String, String> = BTreeMap::new();
+    // Codex project trust this run added; removed when the run function returns.
+    let trusted = Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::new()));
     type Prepared = (
         InvocationServer,
         BTreeMap<String, Value>,
         Option<crate::reaction::Reactions>,
         BTreeMap<String, crate::workspace::Workspace>,
+        AgentLauncher,
         BTreeMap<String, crate::sandbox::Worker>,
     );
     let prepared = (|| -> Result<Prepared> {
@@ -3306,7 +5236,58 @@ fn launch(
                 .collect();
             guard.save(&runtime_dir)?;
         }
-        let invocation_server = InvocationServer::start()?;
+        // Before any agent launches, so what a setup writes is there when
+        // the first one starts. A resume's files are already restored. A
+        // sandboxed team's setup runs in its VM, like the rest of its program.
+        if resumed_from.is_none() && config.sandbox_template.is_none() {
+            run_setups(&state, &workspaces, config.omar_dir, &runtime_dir)?;
+        }
+        let invocation_server =
+            InvocationServer::start_with_evidence(observer.evidence_directory())?;
+        // Each check run is kept beside the deployment record and sent to the
+        // diagram stream, so what an agent was told is auditable afterwards.
+        let check_log = runtime_dir.join("checks.jsonl");
+        if start_state.is_none() {
+            let _ = fs::remove_file(&check_log);
+        }
+        let publisher = diagram_publisher.clone();
+        // Checks of different invocations end concurrently; one writer at a
+        // time, one write per line, so lines never interleave.
+        let writing = Mutex::new(());
+        invocation_server
+            .registry
+            .set_check_sink(Box::new(move |reaction, task_id, tag, run| {
+                let mut line = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
+                line["task_id"] = json!(task_id);
+                line["reaction"] = json!(reaction);
+                line["tag"] = json!(crate::diagram::DiagramTag {
+                    timestamp: tag.0,
+                    microstep: tag.1
+                });
+                let line = format!("{}\n", crate::redact::text(&line.to_string()));
+                if let (Ok(_writing), Ok(mut file)) = (
+                    writing.lock(),
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&check_log),
+                ) {
+                    let _ = file.write_all(line.as_bytes());
+                }
+                if let Some(publisher) = &publisher {
+                    publisher.check_completed(reaction, &task_id.to_string(), tag, run);
+                }
+            }));
+        let launcher = AgentLauncher::new(
+            &state,
+            &client,
+            &runtime_dir,
+            &invocation_server,
+            &config,
+            (&workspaces, config.omar_dir),
+            trusted.clone(),
+            resumed_from.as_ref(),
+        );
         let mut workers = BTreeMap::new();
         if let Some(template) = config.sandbox_template {
             for (instance, workspace) in &workspaces {
@@ -3339,24 +5320,23 @@ fn launch(
                     state: sandbox_state(&state, instance),
                     workspace: workspace.clone(),
                     root: config.omar_dir.to_path_buf(),
-                    timeout: config.timeout,
+                    retry: config.retry,
                     resumed_from: resumed_from.clone(),
+                    secrets: config.secrets.for_instance(&state, instance),
                 };
-                worker.request(serde_json::to_value(init)?, Duration::from_secs(180))?;
+                let timeout = sandbox_init_timeout(&init);
+                worker.request(serde_json::to_value(init)?, timeout)?;
                 observer.sandbox_started(instance, &name);
                 workers.insert(instance.clone(), worker);
             }
+            for worker in workers.values() {
+                worker.request(
+                    json!({"protocol": crate::sandbox::PROTOCOL, "launch": true}),
+                    Duration::from_secs(180),
+                )?;
+            }
         } else {
-            spawn_topology_agents(
-                &state,
-                &client,
-                &runtime_dir,
-                &invocation_server,
-                &config,
-                (&workspaces, config.omar_dir),
-                &mut spawned,
-                resumed_from.as_ref(),
-            )?;
+            spawn_topology_agents(&state, &launcher, config.replace, &mut spawned)?;
         }
         // A resumed run's inputs were consumed at its start tag; what it
         // continues with is in the checkpoint's queue.
@@ -3365,9 +5345,16 @@ fn launch(
         } else {
             parse_inputs(&state, config.inputs)?
         };
-        Ok((invocation_server, inputs, reactions, workspaces, workers))
+        Ok((
+            invocation_server,
+            inputs,
+            reactions,
+            workspaces,
+            launcher,
+            workers,
+        ))
     })();
-    let (invocation_server, inputs, reactions, workspaces, workers) = match prepared {
+    let (invocation_server, inputs, reactions, workspaces, launcher, workers) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             observer.run_failed(&error.to_string());
@@ -3392,6 +5379,10 @@ fn launch(
             });
         }
     }
+    // Set once a hard stop has abandoned the tag in flight: a code body or
+    // topology-only request still running is killed instead of waited for,
+    // and no worker is started after it.
+    let abort = launcher.abort.clone();
     let executor = DispatchExecutor {
         workspace_dirs: workspaces
             .iter()
@@ -3403,14 +5394,22 @@ fn launch(
             })
             .collect(),
         state: &state,
-        code: reactions,
-        timeout: config.timeout,
+        code: reactions.map(|code| code.with_abort(abort.clone())),
+        abort: abort.clone(),
         agents: AgentReactionExecutor {
             client,
             team: state.team.clone(),
             registry: invocation_server.registry.clone(),
-            timeout: config.timeout,
+            retry: config.retry,
+            launcher: Some(launcher.clone()),
+            agents: state.agents.clone(),
             web,
+            scoped: ScopedWorkers::new(
+                &state,
+                launcher,
+                record.clone(),
+                diagram_publisher.clone(),
+            )?,
         },
     };
     let executor = SandboxExecutor {
@@ -3418,7 +5417,7 @@ fn launch(
         workspaces: &workspaces,
         root: config.omar_dir,
         workers,
-        timeout: config.timeout,
+        checks: invocation_server.registry.clone(),
         host: executor,
     };
     let checkpointer = match RunCheckpointer::new(
@@ -3445,14 +5444,50 @@ fn launch(
     // Flip RUNNING to STOPPING or PAUSING the moment a request lands, even
     // while the loop is blocked mid-tag, so an operator polling status sees
     // it acknowledged.
+    //
+    // A hard stop is acted on here, not at a boundary: the loop may be
+    // blocked on an agent that will never answer. Every waiting invocation
+    // is abandoned, a running body killed, and the agents' panes captured
+    // and killed so they stop working (and spending) now. The loop then sees
+    // the hard stop as soon as the tag's reactions return, and ends the run.
     let watcher_shutdown = Arc::new(AtomicBool::new(false));
     let watcher = {
         let record = record.clone();
         let dir = runtime_dir.clone();
         let shutdown = watcher_shutdown.clone();
+        let registry = invocation_server.registry.clone();
+        let abort = abort.clone();
         thread::spawn(move || {
+            let mut acknowledged = false;
             while !shutdown.load(Ordering::Acquire) {
-                let acknowledged = match deploy::pending_request(&dir) {
+                if deploy::hard_stop_requested(&dir) {
+                    if let Ok(mut guard) = record.lock() {
+                        if matches!(
+                            guard.state,
+                            DeploymentState::Running | DeploymentState::Pausing
+                        ) {
+                            let _ = guard.advance(
+                                DeploymentState::Stopping,
+                                Some("hard stop requested; abandoning the current tag"),
+                            );
+                            let _ = guard.save(&dir);
+                        }
+                    }
+                    // No worker starts from here on. The panes are captured
+                    // and killed before the waits are woken: a woken scoped
+                    // worker's own cleanup would kill its session uncaptured.
+                    abort.store(true, Ordering::Release);
+                    let sessions = record
+                        .lock()
+                        .map(|guard| guard.sessions.clone())
+                        .unwrap_or_default();
+                    for failure in cleanup_recorded_sessions(&record, &sessions, &dir) {
+                        eprintln!("warning: hard stop could not kill a session: {failure}");
+                    }
+                    registry.abort();
+                    return;
+                }
+                let request = match deploy::pending_request(&dir) {
                     Some(ControlOp::Stop) => Some((
                         DeploymentState::Stopping,
                         "stop requested; waiting for the current tag to close",
@@ -3463,7 +5498,7 @@ fn launch(
                     )),
                     _ => None,
                 };
-                if let Some((next, detail)) = acknowledged {
+                if let (false, Some((next, detail))) = (acknowledged, request) {
                     if let Ok(mut guard) = record.lock() {
                         if guard.state == DeploymentState::Running
                             || (guard.state == DeploymentState::Pausing
@@ -3473,7 +5508,9 @@ fn launch(
                             let _ = guard.save(&dir);
                         }
                     }
-                    return;
+                    // Kept watching: a pending stop or pause can still be
+                    // escalated to a hard stop.
+                    acknowledged = true;
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -3492,9 +5529,33 @@ fn launch(
         Some(&runtime_dir),
         Some(&checkpointer),
     );
+    // However the loop ended, no window's worker outlives it: a resume starts
+    // new conversations, as a conversation cannot be rolled back.
+    let cleanup = executor
+        .host
+        .agents
+        .scoped
+        .as_ref()
+        .map_or(Ok(()), ScopedWorkers::close_all);
+    let (cleanup, unconfirmed) = excuse_cut_cleanup(&outcome, cleanup);
     watcher_shutdown.store(true, Ordering::Release);
     let _ = watcher.join();
-    let end = match outcome {
+    // A hard stop that landed while a pause was being captured outranks it:
+    // the watcher may already have killed the agents and marked the record
+    // stopping, so the run ends cut, between tags, not paused.
+    let outcome = match outcome {
+        Ok(LoopEnd::Paused(paused)) if deploy::hard_stop_requested(&runtime_dir) => {
+            Ok(LoopEnd::Cut {
+                settled: Settled {
+                    outputs: paused.outputs,
+                    state_vars: paused.state_vars,
+                },
+                at: None,
+            })
+        }
+        outcome => outcome,
+    };
+    let end = match outcome.and_then(|end| cleanup.map(|()| end)) {
         Ok(end) => end,
         Err(error) => {
             observer.run_failed(&error.to_string());
@@ -3549,6 +5610,8 @@ fn launch(
             guard.save(&runtime_dir)?;
             id
         };
+        // A hard stop that arrives now is left for the daemon, which gives
+        // the paused run up rather than lose the request.
         deploy::clear_stop(&runtime_dir)?;
         observer.run_paused(&checkpoint_id);
         let next = paused
@@ -3569,48 +5632,67 @@ fn launch(
             diagram: diagram_server.as_ref().map(DiagramServer::snapshot),
         });
     }
-    let (settled, stopped) = match end {
-        LoopEnd::Completed(settled) => (settled, false),
-        LoopEnd::Stopped(settled) => (settled, true),
+    // A hard stop ends the run as a stop does, but recorded CANCELLED, as
+    // the cut it is: the tag it interrupted did not complete.
+    let (settled, stopped, cut) = match end {
+        LoopEnd::Completed(settled) => (settled, false, None),
+        LoopEnd::Stopped(settled) => (settled, true, None),
+        LoopEnd::Cut { settled, at } => (settled, true, Some(at)),
         LoopEnd::Paused(_) => unreachable!("handled above"),
     };
     let Settled {
         outputs,
         state_vars,
     } = settled;
-    observer.run_completed(&outputs);
+    if cut.is_some() {
+        observer.run_hard_stopped(&outputs);
+    } else {
+        observer.run_completed(&outputs);
+    }
     if let Err(error) = write_json_atomic(&deploy::outputs_path(&runtime_dir), &outputs) {
         fail_deployment(&record, &runtime_dir, &sessions, &error);
         return Err(error);
     }
-    let cleanup_failures = cleanup_recorded_sessions(&record, &sessions, &runtime_dir);
+    let mut cleanup_failures = cleanup_recorded_sessions(&record, &sessions, &runtime_dir);
     for failure in &cleanup_failures {
         eprintln!("warning: session not cleaned up: {failure}");
     }
+    // A scoped worker a hard stop could not see gone may still be writing.
+    cleanup_failures.extend(unconfirmed);
     {
         let mut guard = record
             .lock()
             .map_err(|_| anyhow::anyhow!("deployment record lock poisoned"))?;
-        if stopped && guard.state == DeploymentState::Running {
+        if stopped && cut.is_none() && guard.state == DeploymentState::Running {
             guard.advance(
                 DeploymentState::Stopping,
                 Some("stop honoured at a tag boundary"),
             )?;
         }
-        let detail = if stopped {
-            "stopped by request"
-        } else {
-            "run completed"
+        let (next, detail) = match cut {
+            Some(Some((timestamp, microstep))) => (
+                DeploymentState::Cancelled,
+                format!(
+                    "{HARD_STOPPED} at tag ({timestamp}, {microstep}); that tag's port and state writes were dropped"
+                ),
+            ),
+            Some(None) => (
+                DeploymentState::Cancelled,
+                format!("{HARD_STOPPED} between tags"),
+            ),
+            None if stopped => (DeploymentState::Terminated, "stopped by request".into()),
+            None => (DeploymentState::Terminated, "run completed".into()),
         };
         // The record keeps the state a run ended with, the way it keeps
         // the outputs, so a stopped run can be read back.
         guard.sessions_cleaned = cleanup_failures.is_empty();
         guard.state_vars = state_vars.clone();
         guard.next_checkpoint_at = None;
-        guard.advance(DeploymentState::Terminated, Some(detail))?;
+        guard.advance(next, Some(&detail))?;
         guard.save(&runtime_dir)?;
     }
     deploy::clear_stop(&runtime_dir)?;
+    deploy::clear_hard_stop(&runtime_dir)?;
     if !cleanup_failures.is_empty() {
         // Something may still be writing: neither a final version nor a
         // removal can be trusted.
@@ -3646,7 +5728,9 @@ fn launch(
             }
         }
     }
-    if stopped {
+    if cut.is_some() {
+        println!("Topology '{}' hard stopped", state.team);
+    } else if stopped {
         println!("Topology '{}' stopped", state.team);
     } else {
         println!("Topology '{}' completed", state.team);
@@ -3658,7 +5742,9 @@ fn launch(
         println!("State {name} = {value}");
     }
     Ok(RunOutcome {
-        end: if stopped {
+        end: if cut.is_some() {
+            RunEnd::HardStopped
+        } else if stopped {
             RunEnd::Stopped
         } else {
             RunEnd::Completed
@@ -3669,36 +5755,294 @@ fn launch(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Run each instance's `setup` in its workspace, one after another, before
+/// anything launches. The first failure fails the run.
+fn run_setups(
+    state: &VmState,
+    workspaces: &BTreeMap<String, crate::workspace::Workspace>,
+    omar_dir: &Path,
+    runtime_dir: &Path,
+) -> Result<()> {
+    for (name, instance) in &state.instances {
+        let (Some(command), Some(workspace)) = (&instance.setup, workspaces.get(name)) else {
+            continue;
+        };
+        crate::setup::run(
+            name,
+            command,
+            &workspace.worktree(omar_dir),
+            &workspace.temp(omar_dir),
+            &runtime_dir.join("setup"),
+        )?;
+    }
+    Ok(())
+}
+
+const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, use omar_set_port only for the invocation's allowed output ports, and omar_set_state for your team's state, then call omar_complete to finish. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
+
+/// The command an agent's worker launches with: the backend's own, plus its
+/// model flag when the program named one. Every launch goes through here, a
+/// new window's included, so no worker runs the CLI's default by accident.
+fn model_command(agent: &AgentState, backend: &str, base_command: &str) -> Result<String> {
+    match (&agent.model, crate::backend::by_name(backend)) {
+        (Some(model), Some(b)) => match b.model_flag(model) {
+            Some(flag) => Ok(format!("{base_command} {flag}")),
+            None => bail!("backend '{backend}' cannot take a model"),
+        },
+        _ => Ok(base_command.to_string()),
+    }
+}
+
+/// What it takes to start one topology agent's worker. Kept for the whole
+/// run, because an agent with a `per` lifetime is started again for every
+/// window.
+#[derive(Clone)]
+struct AgentLauncher {
+    evidence_directory: Option<PathBuf>,
+    client: TmuxClient,
+    team: String,
+    runtime_dir: PathBuf,
+    omar_dir: PathBuf,
+    ea_id: crate::ea::EaId,
+    base_prefix: String,
+    health_idle_warning: i64,
+    endpoint: String,
+    token: String,
+    /// Each instance's worktree and temp directory.
+    workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
+    /// What every agent of a resumed run is told; empty for a fresh run.
+    resumed: String,
+    /// Instances with a `setup`, whose workspace may hold Codex hooks.
+    setups: BTreeSet<String>,
+    /// Codex project trust this run added, removed when the run ends.
+    trusted: Arc<Mutex<crate::backend::codex::TrustedProjects>>,
+    /// Set by an operator's hard stop: no worker is started after it, and a
+    /// running body or topology-only request is abandoned.
+    abort: Arc<AtomicBool>,
+    /// The values the agents' `env` grants and backend keys need.
+    secrets: Arc<crate::grants::Secrets>,
+    /// Inside a sandbox VM: the environment is the VM's own plus the grants,
+    /// and backend keys are sbx's proxy's to supply.
+    sandboxed: bool,
+}
+
+impl AgentLauncher {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        state: &VmState,
+        client: &TmuxClient,
+        runtime_dir: &Path,
+        invocation_server: &InvocationServer,
+        config: &TopologyRunConfig<'_>,
+        workspace_access: (&BTreeMap<String, crate::workspace::Workspace>, &Path),
+        trusted: Arc<Mutex<crate::backend::codex::TrustedProjects>>,
+        resumed_from: Option<&checkpoint::Manifest>,
+    ) -> Self {
+        let (workspaces, workspace_root) = workspace_access;
+        // No backend restores a conversation at a recorded turn, so a resumed
+        // agent is told plainly that it continues a run it has no memory of.
+        let resumed = resumed_from
+            .map(|m| {
+                let at = m
+                    .completed_tag
+                    .map(|(t, s)| format!("logical tag ({t}, {s})"))
+                    .unwrap_or_else(|| "its start".to_string());
+                format!(
+                    "\n\nThis run resumed from checkpoint {} taken after {at}. Your earlier conversation was not restored; the files in your workspace are exactly as they were at that checkpoint. Continue from them.",
+                    m.id
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            client: client.clone(),
+            team: state.team.clone(),
+            runtime_dir: runtime_dir.to_path_buf(),
+            omar_dir: config.omar_dir.to_path_buf(),
+            ea_id: config.ea_id,
+            base_prefix: config.base_prefix.to_string(),
+            health_idle_warning: config.health_idle_warning,
+            evidence_directory: invocation_server.registry.evidence_directory.clone(),
+            endpoint: invocation_server.endpoint.clone(),
+            token: invocation_server.token.clone(),
+            workspaces: workspaces
+                .iter()
+                .map(|(name, ws)| {
+                    (
+                        name.clone(),
+                        (ws.worktree(workspace_root), ws.temp(workspace_root)),
+                    )
+                })
+                .collect(),
+            resumed,
+            setups: state
+                .instances
+                .iter()
+                .filter(|(_, instance)| instance.setup.is_some())
+                .map(|(name, _)| name.clone())
+                .collect(),
+            trusted,
+            abort: Arc::default(),
+            secrets: config.secrets.clone(),
+            sandboxed: false,
+        }
+    }
+
+    /// Start `name`'s worker in its session and return the line it was
+    /// launched with, which says how it proves readiness. `attempt` is set
+    /// for an agent with a lifetime: the worker serves one window of it and
+    /// opens the native conversation the attempt names.
+    fn launch(
+        &self,
+        name: &str,
+        agent: &AgentState,
+        attempt: Option<&manager::TopologyAttempt>,
+    ) -> Result<String> {
+        // A hard stop's teardown may already have run, so a worker started
+        // now would outlive it.
+        if self.abort.load(Ordering::Acquire) {
+            bail!("agent '{name}' not started: the run was hard stopped");
+        }
+        let session = self.client.session_for(name);
+        let agent_dir = self.runtime_dir.join("agents").join(name);
+        fs::create_dir_all(&agent_dir)?;
+        let prompt_file = agent_dir.join("system.md");
+        let (worktree, temp) = self
+            .workspaces
+            .get(&agent.instance)
+            .context("agent instance has no workspace")?;
+        let workdir = worktree.to_str().context("workspace path is not UTF-8")?;
+        // Nothing of an earlier window is put in front of it: what it knows
+        // of the run is what the workspace holds.
+        let scoped = match (attempt, agent.lifetime) {
+            (Some(_), Some(lifetime)) => format!(
+                "\n\nYour conversation is reset {lifetime}. Invocations within it share it. After a reset, earlier conversations are gone and you cannot see them; whatever later work needs from them is in the workspace files."
+            ),
+            _ => String::new(),
+        };
+        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
+        let backend = canonical_backend(&agent.backend);
+        let resolved = crate::backend::resolve(backend).map_err(anyhow::Error::msg)?;
+        let mut base_command = resolved.default_command().to_string();
+        // A workspace a setup populated may hold Codex hooks, which Codex runs
+        // only from a trusted project with trusted hooks.
+        if self.setups.contains(&agent.instance) && resolved.kind() == crate::backend::Kind::Codex {
+            self.trusted
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Codex trust lock poisoned"))?
+                .trust(worktree)?;
+            base_command = crate::backend::codex::trust_project_hooks(&base_command);
+        }
+        let context = McpLaunchContext {
+            omar_dir: self.omar_dir.clone(),
+            ea_id: self.ea_id,
+            session_prefix: self.base_prefix.clone(),
+            default_command: base_command.clone(),
+            default_workdir: workdir.to_string(),
+            health_idle_warning: self.health_idle_warning,
+            agent_name: None,
+            tmux_server: std::env::var("OMAR_TMUX_SERVER").ok(),
+            // Topology agents answer invocations; they do not chat with the
+            // operator, so they get no serve context.
+            serve: None,
+            topology: Some(TopologyMcpContext {
+                team: self.team.clone(),
+                agent: name.to_string(),
+                endpoint: self.endpoint.clone(),
+                token: self.token.clone(),
+                attempt: attempt.cloned(),
+            }),
+        };
+        // The model is part of the command the backend launches, not of the
+        // context: sub-agents the worker spawns keep the backend's default.
+        let launch_command = model_command(agent, backend, &base_command)?;
+        let command = manager::build_agent_command(&launch_command, &prompt_file, &[], &context);
+        let mut environment = vec![
+            ("OMAR_WORKTREE".into(), workdir.into()),
+            ("OMAR_TEMP".into(), temp.to_string_lossy().into_owned()),
+            ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
+        ];
+        if let Some(directory) = &self.evidence_directory {
+            environment.push((
+                "OMAR_TRACE_EVIDENCE_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            ));
+        }
+        // So what the attempt leaves running can be found once it stops.
+        if let Some(attempt) = attempt {
+            environment.push((ATTEMPT_MARKER.into(), attempt.id.clone()));
+        }
+        // What the program grants it, and its own backend's key from the
+        // vault. On the host it starts without other backends' keys; a VM
+        // never had the host's.
+        let granted = crate::tmux::Granted {
+            set: self.secrets.environment(name, agent, self.sandboxed)?,
+            remove: if self.sandboxed {
+                Vec::new()
+            } else {
+                crate::grants::foreign_keys(agent)
+            },
+        };
+        // A protocol runner that fails as it starts (signed out, a session
+        // it refuses) leaves its words on a held pane, for `wait_ready`.
+        let create = match resolved.readiness(&command) {
+            crate::backend::Readiness::Channel => TmuxClient::launch_session_with_backend_env,
+            _ => TmuxClient::new_session_with_backend_env,
+        };
+        create(
+            &self.client,
+            &session,
+            &command,
+            Some(workdir),
+            Some(backend),
+            &environment,
+            &granted,
+        )?;
+        // Raced the hard stop's teardown: either it saw this session, or this
+        // sees the stop and kills it.
+        if self.abort.load(Ordering::Acquire) {
+            let _ = crate::backend::kill_worker(&self.client, &session, true);
+            bail!("agent '{name}' stopped as it started: the run was hard stopped");
+        }
+        Ok(command)
+    }
+
+    /// Wait for a launched worker's banner, when its backend paints one, or
+    /// its protocol runner's socket, failing with what a runner that exited
+    /// first said.
+    fn wait_ready(&self, name: &str, agent: &AgentState, command: &str) -> Result<()> {
+        let Some(backend) = crate::backend::by_name(canonical_backend(&agent.backend)) else {
+            return Ok(());
+        };
+        let readiness = backend.readiness(command);
+        if let crate::backend::Readiness::Channel = readiness {
+            self.client
+                .wait_backend_ready(&self.client.session_for(name), WORKER_START_TIMEOUT)
+                .with_context(|| format!("agent '{name}' did not start"))?;
+        }
+        if let crate::backend::Readiness::Banner(markers) = readiness {
+            if !self.client.wait_for_markers(
+                &self.client.session_for(name),
+                markers,
+                Duration::from_secs(60),
+                Duration::from_millis(250),
+            ) {
+                bail!("agent '{}' did not become ready", name);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn spawn_topology_agents(
     state: &VmState,
-    client: &TmuxClient,
-    runtime_dir: &Path,
-    invocation_server: &InvocationServer,
-    config: &TopologyRunConfig<'_>,
-    workspace_access: (&BTreeMap<String, crate::workspace::Workspace>, &Path),
+    launcher: &AgentLauncher,
+    replace: bool,
     spawned: &mut BTreeMap<String, String>,
-    resumed_from: Option<&checkpoint::Manifest>,
 ) -> Result<()> {
-    let (workspaces, workspace_root) = workspace_access;
+    let client = &launcher.client;
     // The line each agent was launched with, which is what says how it
     // proves readiness.
     let mut launched: BTreeMap<String, String> = BTreeMap::new();
-    // No backend restores a conversation at a recorded turn, so a resumed
-    // agent is told plainly that it continues a run it has no memory of.
-    let resumed = resumed_from
-        .map(|m| {
-            let at = m
-                .completed_tag
-                .map(|(t, s)| format!("logical tag ({t}, {s})"))
-                .unwrap_or_else(|| "its start".to_string());
-            format!(
-                "\n\nThis run resumed from checkpoint {} taken after {at}. Your earlier conversation was not restored; the files in your workspace are exactly as they were at that checkpoint. Continue from them.",
-                m.id
-            )
-        })
-        .unwrap_or_default();
-    let protocol = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, use omar_set_port only for the invocation's allowed output ports, and omar_set_state for your team's state, then call omar_complete to finish. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
     for (name, agent) in &state.agents {
         // A web agent is not spawned. There is no command to resolve, no pane
         // to put it in, and no readiness to wait for — the agent exists as a
@@ -3708,7 +6052,7 @@ fn spawn_topology_agents(
         }
         let session = client.session_for(name);
         if client.has_session(&session)? {
-            if !config.replace {
+            if !replace {
                 bail!(
                     "agent '{}' already exists; use --replace to restart it with scoped topology tools",
                     name
@@ -3717,73 +6061,18 @@ fn spawn_topology_agents(
             client.ensure_session_not_attached(&session)?;
             crate::backend::kill_worker(client, &session, true)?;
         }
-        let agent_dir = runtime_dir.join("agents").join(name);
-        fs::create_dir_all(&agent_dir)?;
-        let prompt_file = agent_dir.join("system.md");
-        let workspace = workspaces
-            .get(&agent.instance)
-            .context("agent instance has no workspace")?;
-        let worktree = workspace.worktree(workspace_root);
-        let temp = workspace.temp(workspace_root);
-        let workdir = worktree.to_str().context("workspace path is not UTF-8")?;
-        fs::write(&prompt_file, format!("{protocol}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{resumed}\n", temp.display()))?;
-        let backend = canonical_backend(&agent.backend);
-        let base_command = crate::backend::resolve(backend)
-            .map(|backend| backend.default_command().to_string())
-            .map_err(anyhow::Error::msg)?;
-        let context = McpLaunchContext {
-            omar_dir: config.omar_dir.to_path_buf(),
-            ea_id: config.ea_id,
-            session_prefix: config.base_prefix.to_string(),
-            default_command: base_command.clone(),
-            default_workdir: workdir.to_string(),
-            health_idle_warning: config.health_idle_warning,
-            agent_name: None,
-            tmux_server: std::env::var("OMAR_TMUX_SERVER").ok(),
-            // Topology agents answer invocations; they do not chat with the
-            // operator, so they get no serve context.
-            serve: None,
-            topology: Some(TopologyMcpContext {
-                team: state.team.clone(),
-                agent: name.clone(),
-                endpoint: invocation_server.endpoint.clone(),
-                token: invocation_server.token.clone(),
-            }),
-        };
-        let command = manager::build_agent_command(&base_command, &prompt_file, &[], &context);
-        client.new_session_with_backend_env(
-            &session,
-            &command,
-            Some(workdir),
-            Some(backend),
-            &[
-                ("OMAR_WORKTREE".into(), workdir.into()),
-                ("OMAR_TEMP".into(), temp.to_string_lossy().into_owned()),
-                ("TMPDIR".into(), temp.to_string_lossy().into_owned()),
-            ],
-        )?;
+        // An agent with a lifetime has no worker until an invocation starts
+        // its window.
+        if agent.lifetime.is_some() {
+            continue;
+        }
+        let command = launcher.launch(name, agent, None)?;
         spawned.insert(name.clone(), session);
         launched.insert(name.clone(), command);
     }
 
-    for (name, agent) in &state.agents {
-        if !needs_agent_process(&agent.backend) {
-            continue;
-        }
-        let Some(backend) = crate::backend::by_name(canonical_backend(&agent.backend)) else {
-            continue;
-        };
-        let command = launched.get(name).map(String::as_str).unwrap_or_default();
-        if let crate::backend::Readiness::Banner(markers) = backend.readiness(command) {
-            if !client.wait_for_markers(
-                &client.session_for(name),
-                markers,
-                Duration::from_secs(60),
-                Duration::from_millis(250),
-            ) {
-                bail!("agent '{}' did not become ready", name);
-            }
-        }
+    for (name, command) in &launched {
+        launcher.wait_ready(name, &state.agents[name], command)?;
     }
     Ok(())
 }
@@ -3798,15 +6087,21 @@ pub fn open_inputs(state: &VmState) -> Vec<String> {
     state
         .ports
         .iter()
-        .filter(|(name, port)| {
-            port.kind == PortKind::Input
-                && !state
-                    .connections
-                    .iter()
-                    .any(|connection| connection.target == **name)
-        })
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A connection or a parent's reaction writes `port` from inside the topology.
+fn driven(state: &VmState, port: &str) -> bool {
+    state
+        .connections
+        .iter()
+        .any(|connection| connection.target == port)
+        || state
+            .reactions
+            .values()
+            .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
@@ -3833,14 +6128,11 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
-        // An input fed by a connection gets its value from inside the topology,
-        // so the operator has nothing to supply. Supplying one anyway is still
-        // allowed: that is how a feedback loop is seeded.
-        let connected = state
-            .connections
-            .iter()
-            .any(|connection| connection.target == *name);
-        if port.kind == PortKind::Input && !connected && !inputs.contains_key(name) {
+        // An input fed by a connection or a parent's reaction gets its value
+        // from inside the topology, so the operator has nothing to supply.
+        // Supplying one anyway is still allowed: that is how a feedback loop
+        // is seeded.
+        if port.kind == PortKind::Input && !driven(state, name) && !inputs.contains_key(name) {
             bail!("missing input '{name}'");
         }
     }
@@ -3864,7 +6156,7 @@ fn parse_input_value(ty: &str, value: &str) -> Result<Value> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Tag {
     timestamp: u64,
     microstep: u64,
@@ -4254,6 +6546,13 @@ enum LoopEnd {
     Completed(Settled),
     Stopped(Settled),
     Paused(ExecutionState),
+    /// An operator's hard stop ended the run, mid-tag if a tag was running:
+    /// `at` is that tag, whose writes are dropped; what settled is as of the
+    /// last tag that completed.
+    Cut {
+        settled: Settled,
+        at: Option<(u64, u64)>,
+    },
 }
 
 /// Where a loop begins: the start tag seeded with the run's inputs, or the
@@ -4282,6 +6581,8 @@ enum Boundary {
     Continue,
     Stop,
     Pause(ExecutionState),
+    /// A hard stop: nothing is in flight here, so nothing is cut short.
+    Cut,
 }
 
 /// Bounded internal retries before a failed capture holds the run for an
@@ -4297,6 +6598,10 @@ fn settle_boundary(
     observer: &dyn TopologyObserver,
     snapshot: &dyn Fn() -> ExecutionState,
 ) -> Result<Boundary> {
+    // Outranks every request, a stop or pause waiting here included.
+    if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+        return Ok(Boundary::Cut);
+    }
     let request = deployment_dir.and_then(deploy::pending_request);
     let mut trigger = match request {
         Some(ControlOp::Stop) => return Ok(Boundary::Stop),
@@ -4357,6 +6662,9 @@ fn settle_boundary(
         }
         loop {
             thread::sleep(Duration::from_millis(250));
+            if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+                return Ok(Boundary::Cut);
+            }
             match deployment_dir.and_then(deploy::pending_request) {
                 Some(ControlOp::Stop) => return Ok(Boundary::Stop),
                 Some(ControlOp::Pause) => {
@@ -4385,6 +6693,9 @@ fn settle_boundary(
     Ok(Boundary::Continue)
 }
 
+/// How many of the earliest queued tags a boundary reports to observers.
+const QUEUE_REPORT_LIMIT: usize = 100;
+
 fn queued(queue: &BTreeMap<Tag, BTreeMap<String, Value>>) -> Vec<QueuedTag> {
     queue
         .iter()
@@ -4410,7 +6721,9 @@ fn run_event_loop<E: ReactionExecutor>(
         Pace::Fast,
         None,
     )? {
-        LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) => Ok(settled.outputs),
+        LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) | LoopEnd::Cut { settled, .. } => {
+            Ok(settled.outputs)
+        }
         LoopEnd::Paused(state) => Ok(state.outputs),
     }
 }
@@ -4522,8 +6835,27 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     let mut stop_requested = false;
     // The queue holds only the `shutdown` tag: the run ends once it is over.
     let mut shutting_down = false;
+    // The pending future last reported, so a boundary only reports a change.
+    let mut announced = None;
 
     loop {
+        // Bounded: a client reads the earliest few, and repeats of a periodic
+        // timer follow from its period.
+        let pending: Vec<_> = queue
+            .iter()
+            .take(QUEUE_REPORT_LIMIT)
+            .map(|(tag, events)| {
+                (
+                    tag.timestamp,
+                    tag.microstep,
+                    events.keys().cloned().collect(),
+                )
+            })
+            .collect();
+        if announced.as_ref() != Some(&pending) {
+            observer.queue_changed(&pending);
+            announced = Some(pending);
+        }
         // A tag boundary: nothing is in flight, so this is where an
         // operator's stop ends the run without abandoning any invocation's
         // contract, and where a checkpoint describes the run exactly. The
@@ -4555,6 +6887,15 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                 }))
             }
             Boundary::Pause(state) => return Ok(LoopEnd::Paused(state)),
+            Boundary::Cut => {
+                return Ok(LoopEnd::Cut {
+                    settled: Settled {
+                        outputs,
+                        state_vars: store,
+                    },
+                    at: None,
+                })
+            }
         }
         let Some((&tag, next_events)) = queue.first_key_value() else {
             // Nothing left to happen is an end too, and `shutdown` hears of it.
@@ -4604,6 +6945,15 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                         }))
                     }
                     Boundary::Pause(state) => return Ok(LoopEnd::Paused(state)),
+                    Boundary::Cut => {
+                        return Ok(LoopEnd::Cut {
+                            settled: Settled {
+                                outputs,
+                                state_vars: store,
+                            },
+                            at: None,
+                        })
+                    }
                 }
                 thread::sleep(remaining.min(Duration::from_millis(250)));
             }
@@ -4611,6 +6961,10 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
         let Some((tag, events)) = queue.pop_first() else {
             break;
         };
+        // State as the last completed tag left it. A hard stop drops what
+        // this tag wrote, so the run ends exactly at a completed tag: the
+        // Lean model's `cut` says a cut tag does not complete.
+        let store_at_boundary = store.clone();
         // Everything this tag knows. It grows as the tag settles: an
         // instantaneous connection or a reaction's effect joins it rather than
         // landing on a later tag, and the reactions downstream read it before
@@ -4664,7 +7018,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
 
             let specs: Vec<_> = enabled
                 .iter()
-                .map(|entry| invocation_spec(state, *entry, &events, &store))
+                .map(|entry| invocation_spec(state, *entry, &events, &store, tag))
                 .collect::<Result<_>>()?;
             for spec in &specs {
                 observer.reaction_started(
@@ -4672,23 +7026,88 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                     tag.microstep,
                     &spec.reaction_id,
                     &spec.id.to_string(),
+                    &spec.trigger_values,
                 );
             }
             let task_ids: Vec<_> = specs.iter().map(|spec| spec.id).collect();
-            let results = thread::scope(|scope| {
-                let handles: Vec<_> = specs
-                    .into_iter()
-                    .map(|spec| scope.spawn(move || executor.invoke(spec)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .map_err(|_| anyhow::anyhow!("reaction executor panicked"))?
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?;
+            // An agent with a lifetime shares a conversation between its
+            // invocations in a tag, so they run one after another in
+            // declaration order, the later one seeing what the earlier left
+            // in it; every other invocation runs beside the rest.
+            let mut sequences: Vec<Vec<(usize, InvocationSpec)>> = Vec::new();
+            for (index, spec) in specs.into_iter().enumerate() {
+                let shared = state
+                    .agents
+                    .get(&spec.agent)
+                    .is_some_and(|agent| agent.lifetime.is_some());
+                match sequences
+                    .iter_mut()
+                    .find(|run| shared && run[0].1.agent == spec.agent)
+                {
+                    Some(run) => run.push((index, spec)),
+                    None => sequences.push(vec![(index, spec)]),
+                }
+            }
+            let mut results: Vec<(usize, Result<BTreeMap<String, Value>>)> =
+                thread::scope(|scope| {
+                    let handles: Vec<_> = sequences
+                        .into_iter()
+                        .map(|run| {
+                            scope.spawn(move || {
+                                // Stops at the first failure: nothing later
+                                // in the sequence may start a worker or act
+                                // in a run that is already failing.
+                                let mut done = Vec::new();
+                                for (index, spec) in run {
+                                    let task_id = spec.id;
+                                    let start = Instant::now();
+                                    let result = executor.invoke(spec);
+                                    if let Some(directory) = observer.evidence_directory() {
+                                        crate::trace::record_receipt(
+                                            directory,
+                                            task_id,
+                                            start.elapsed(),
+                                            result.as_ref().err(),
+                                        );
+                                    }
+                                    let failed = result.is_err();
+                                    done.push((index, result));
+                                    if failed {
+                                        break;
+                                    }
+                                }
+                                done
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("reaction executor panicked"))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?
+                .into_iter()
+                .flatten()
+                .collect();
+            // Before the results are read: a hard stop failed whatever it
+            // abandoned, and that is its ending, not an error of the run's.
+            if deployment_dir.is_some_and(deploy::hard_stop_requested) {
+                return Ok(LoopEnd::Cut {
+                    settled: Settled {
+                        outputs,
+                        state_vars: store_at_boundary,
+                    },
+                    at: Some((tag.timestamp, tag.microstep)),
+                });
+            }
+            results.sort_by_key(|(index, _)| *index);
+            let results = results
+                .into_iter()
+                .map(|(_, result)| result)
+                .collect::<Result<Vec<_>>>()?;
 
             // Declaration order decides who wins a port two reactions in this
             // layer both write, which is the rule the language states.
@@ -4795,6 +7214,7 @@ fn invocation_spec(
     (reaction_id, reaction): (&String, &ReactionState),
     events: &BTreeMap<String, Value>,
     store: &BTreeMap<String, Value>,
+    tag: Tag,
 ) -> Result<InvocationSpec> {
     let trigger_values = reaction
         .triggers
@@ -4861,6 +7281,11 @@ fn invocation_spec(
         contract: reaction.contract.clone(),
         prompt: reaction.prompt.clone(),
         within: reaction.within.map(Duration::from_nanos),
+        deadline_handler: reaction.deadline_handler.is_some(),
+        expired: None,
+        check: reaction.check.clone(),
+        workspace: None,
+        tag,
     })
 }
 
@@ -4937,7 +7362,7 @@ fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<Str
         " Each context above is a note your team keeps between its tasks: before omar_complete, set it to its full updated text with omar_set_state, or pass it in omar_complete's keep list if nothing changed."
     };
     Ok(format!(
-        "{header}\n{described}{rendered}\n\nUse omar_set_port for each effect you choose, then call omar_complete exactly once. Pass the integer task_id above to both tools. For a signal effect, set its value to null.{state_note}{context_note} Do not address another agent directly."
+        "{header}\n{described}{rendered}\n\nCall omar_complete exactly once, with the effects you choose: omar_complete(task_id, effects: {{\"port\": value}}). Pass the integer task_id above. For a signal effect, set its value to null.{state_note}{context_note} Do not address another agent directly."
     ))
 }
 
@@ -5138,6 +7563,7 @@ mod tests {
             reaction,
             &BTreeMap::from([("triage".into(), json!("ready"))]),
             &BTreeMap::new(),
+            Tag::default(),
         )
         .unwrap();
         assert!(validate_sandbox_writes(
@@ -5159,6 +7585,35 @@ mod tests {
         )
         .is_err());
         assert!(validate_sandbox_writes(&state, &invocation, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_sandboxed_deadline_handler_may_stop_the_run_where_its_task_may_not() {
+        let mut state = hr_state();
+        let stop = BTreeMap::from([
+            ("opinion1".into(), json!("ok")),
+            (crate::reaction::STOP.into(), json!(true)),
+        ]);
+        let check = |state: &VmState| {
+            let reaction = state.reactions.get_key_value("reaction.1").unwrap();
+            let invocation = invocation_spec(
+                state,
+                reaction,
+                &BTreeMap::from([("triage".into(), json!("ready"))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            validate_sandbox_writes(state, &invocation, &stop)
+        };
+        // An agent's answer cannot ask for a stop.
+        assert!(check(&state).is_err());
+        state
+            .reactions
+            .get_mut("reaction.1")
+            .unwrap()
+            .deadline_handler = Some("request_stop();".into());
+        check(&state).unwrap();
     }
 
     #[test]
@@ -5207,7 +7662,7 @@ mod tests {
 
     #[test]
     fn cleanup_refuses_unknown_recorded_tmux_identity() {
-        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default(), 10);
+        let mut record = crate::deploy::DeploymentRecord::create("test", Default::default());
         record.tmux_server = None;
         let record = std::sync::Arc::new(std::sync::Mutex::new(record));
         let sessions = std::collections::BTreeMap::from([("worker".into(), "session".into())]);
@@ -5223,7 +7678,9 @@ mod tests {
     /// The outputs however the loop ended; these tests never request a stop.
     fn loop_outputs(end: LoopEnd) -> BTreeMap<String, Value> {
         match end {
-            LoopEnd::Completed(settled) | LoopEnd::Stopped(settled) => settled.outputs,
+            LoopEnd::Completed(settled)
+            | LoopEnd::Stopped(settled)
+            | LoopEnd::Cut { settled, .. } => settled.outputs,
             LoopEnd::Paused(state) => state.outputs,
         }
     }
@@ -5244,6 +7701,41 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn task_metadata_survives_verification_without_changing_execution() {
+        let old = program();
+        let mut named = old.clone();
+        for instruction in &mut named.instructions {
+            if let Instruction::InstallReaction {
+                title, description, ..
+            } = instruction
+            {
+                *title = Some("Complete the request".into());
+                *description = Some("Process the request and return the result.".into());
+            }
+        }
+        let before = verify(&old).unwrap();
+        let after = verify(&named).unwrap();
+        let reaction = &after.reactions["reaction.0"];
+        assert_eq!(reaction.title.as_deref(), Some("Complete the request"));
+        assert_eq!(reaction.prompt, before.reactions["reaction.0"].prompt);
+        let mut restored = after.clone();
+        for reaction in restored.reactions.values_mut() {
+            reaction.title = None;
+            reaction.description = None;
+        }
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(restored).unwrap()
+        );
+        let roundtrip: VmState =
+            serde_json::from_value(serde_json::to_value(after).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.reactions["reaction.0"].title.as_deref(),
+            Some("Complete the request")
+        );
     }
 
     #[test]
@@ -5651,6 +8143,7 @@ mod tests {
             reaction,
             &BTreeMap::from([("topic".to_string(), json!("t"))]),
             &BTreeMap::new(),
+            Tag::default(),
         )
         .unwrap();
         assert_eq!(spec.effect_names["out"], "B");
@@ -5694,6 +8187,11 @@ mod tests {
             contract: "out".into(),
             prompt: "Decide.".into(),
             within: None,
+            deadline_handler: Default::default(),
+            expired: None,
+            check: None,
+            workspace: None,
+            tag: Tag::default(),
         };
         let message = invocation_message(&spec, "Decide.").unwrap();
         let header: Vec<&str> = message
@@ -5733,7 +8231,7 @@ mod tests {
         assert!(!message.contains("types:"), "{message}");
         assert!(
             message.contains(
-                "effects: {\"memo\":\"string\"}\ncontract: out\n\nDecide.\n\nUse omar_set_port"
+                "effects: {\"memo\":\"string\"}\ncontract: out\n\nDecide.\n\nCall omar_complete exactly once, with the effects you choose: omar_complete(task_id, effects: {\"port\": value})."
             ),
             "{message}"
         );
@@ -5748,6 +8246,7 @@ mod tests {
             reaction,
             &BTreeMap::from([("token".to_string(), json!("t"))]),
             &BTreeMap::new(),
+            Tag::default(),
         )
         .unwrap();
         assert!(spec.types.is_empty(), "{:?}", spec.types);
@@ -5949,6 +8448,9 @@ mod tests {
                     AgentState {
                         backend: "claude".into(),
                         instance: String::new(),
+                        lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -5956,6 +8458,9 @@ mod tests {
                     AgentState {
                         backend: "codex".into(),
                         instance: String::new(),
+                        lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
                 (
@@ -5963,6 +8468,9 @@ mod tests {
                     AgentState {
                         backend: "opencode".into(),
                         instance: String::new(),
+                        lifetime: None,
+                        model: None,
+                        env: Vec::new(),
                     },
                 ),
             ]),
@@ -6033,8 +8541,12 @@ mod tests {
                     effects: effects.into_iter().map(str::to_string).collect(),
                     contract: contract.into(),
                     prompt: "prompt".into(),
+                    title: None,
+                    description: None,
                     body: None,
                     within: None,
+                    deadline_handler: Default::default(),
+                    check: None,
                 },
             );
         }
@@ -6199,6 +8711,64 @@ mod tests {
         assert_eq!(inputs.len(), 1);
     }
 
+    /// The VM checks a grant as omarc does, so bytecode from elsewhere cannot
+    /// set what a program may not.
+    #[test]
+    fn env_grants_are_verified_like_omarc_checks_them() {
+        let program = |version: u32, backend: &str, env: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"T","instructions":[
+                  {{"op":"begin_plan","team":"T"}},
+                  {{"op":"declare_instance","name":"t","team":"T","parent":""}},
+                  {{"op":"spawn_agent","instance":"t","name":"t.a","backend":"{backend}","env":{env}}},
+                  {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        let ok =
+            r#"[{"name":"STRIPE_KEY","vault":"stripe/api_key"},{"name":"MODE","value":"test"}]"#;
+        let state = program(ENV_BYTECODE, "Claude", ok).unwrap();
+        assert_eq!(state.agents["t.a"].env.len(), 2);
+        assert_eq!(
+            state.agents["t.a"].env[0].vault.as_deref(),
+            Some("stripe/api_key")
+        );
+        let refused = |version, backend, env| {
+            program(version, backend, env)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        // An older runtime would drop the grants; the version makes it refuse.
+        let old = refused(3, "Claude", ok);
+        assert!(old.contains("need bytecode version 4"), "{old}");
+        for (env, expected) in [
+            (r#"[{"name":"PATH","value":"/x"}]"#, "may not set"),
+            (r#"[{"name":"LD_PRELOAD","value":"x"}]"#, "may not set"),
+            (r#"[{"name":"OMAR_TEMP","value":"x"}]"#, "may not set"),
+            (
+                r#"[{"name":"1BAD","value":"x"}]"#,
+                "not an environment variable name",
+            ),
+            (r#"[{"name":"K","vault":"omar/login/root"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"slack/bot_token"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"backends/claude"}]"#, "OMAR's own"),
+            (r#"[{"name":"K","vault":"../x"}]"#, "invalid secret name"),
+            (
+                r#"[{"name":"K","vault":"a","value":"b"}]"#,
+                "neither or both",
+            ),
+            (
+                r#"[{"name":"K","value":"a"},{"name":"K","value":"b"}]"#,
+                "twice",
+            ),
+            (r#"[{"name":"K","secret":"a"}]"#, "unknown field"),
+        ] {
+            let error = refused(ENV_BYTECODE, "Claude", env);
+            assert!(error.contains(expected), "{env}: {error}");
+        }
+        assert!(refused(ENV_BYTECODE, "Web", ok).contains("Web agent"));
+    }
+
     #[test]
     fn agents_that_would_share_a_tmux_session_are_rejected() {
         // tmux flattens '.' to '_', so these two would answer for each other.
@@ -6209,6 +8779,9 @@ mod tests {
                 name: "n1_agent".to_string(),
                 backend: "Codex".to_string(),
                 instance: String::new(),
+                lifetime: None,
+                model: None,
+                env: Vec::new(),
             },
         );
 
@@ -6264,6 +8837,62 @@ mod tests {
         assert!(error.contains("undeclared parent 'b'"), "{error}");
     }
 
+    /// A parent writes a contained instance's input directly, as a Lingua
+    /// Franca reaction writes `inner.in`; nobody else may, and an action may
+    /// not relay to a port in its place.
+    #[test]
+    fn only_a_parent_writes_a_contained_input() {
+        let program = |extra: &str| -> Bytecode {
+            serde_json::from_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "team": "Nest",
+                  "instructions": [
+                    {{"op":"begin_plan","team":"Nest"}},
+                    {{"op":"declare_instance","name":"b","team":"B","parent":""}},
+                    {{"op":"declare_instance","name":"b.a","team":"A","parent":"b"}},
+                    {{"op":"declare_instance","name":"c","team":"C","parent":""}},
+                    {{"op":"spawn_agent","name":"b.lead","backend":"Codex","instance":"b"}},
+                    {{"op":"spawn_agent","name":"c.lead","backend":"Codex","instance":"c"}},
+                    {{"op":"define_port","kind":"input","name":"b.go","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"action","name":"b.relay","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"input","name":"b.a.inp","type":"int","instance":"b.a"}},
+                    {{"op":"define_port","kind":"input","name":"c.go","type":"int","instance":"c"}},
+                    {extra}
+                    {{"op":"commit_plan"}}
+                  ]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let state = verify(&program(
+            r#"{"op":"install_reaction","id":"b.reaction.0","agent":"b.lead","triggers":["b.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"b"},"#,
+        ))
+        .unwrap();
+        // The parent drives it, so the operator has nothing to supply.
+        assert!(!open_inputs(&state).contains(&"b.a.inp".to_string()));
+        let inputs = parse_inputs(&state, &["b.go=1".into(), "c.go=2".into()]).unwrap();
+        assert!(!inputs.contains_key("b.a.inp"));
+
+        let error = verify(&program(
+            r#"{"op":"install_reaction","id":"c.reaction.0","agent":"c.lead","triggers":["c.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"c"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot affect input 'b.a.inp'"), "{error}");
+
+        let error = verify(&program(
+            r#"{"op":"connect_ports","source":"b.relay","target":"b.a.inp"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
+    }
+
     /// One reaction under a contract of the caller's choosing, with or without
     /// a deadline the program set for itself.
     fn deadline_spec(contract: &str, within: Option<u64>) -> InvocationSpec {
@@ -6295,6 +8924,7 @@ mod tests {
             (id, reaction),
             &BTreeMap::from([("topic".to_string(), json!("x"))]),
             &BTreeMap::new(),
+            Tag::default(),
         )
         .unwrap()
     }
@@ -6305,8 +8935,7 @@ mod tests {
             deadline_spec("memo", Some(30_000_000_000)).within,
             Some(Duration::from_secs(30))
         );
-        // Saying nothing leaves the run-wide timeout in charge rather than
-        // inventing a deadline the program never asked for.
+        // Saying nothing is no deadline, not one the program never asked for.
         assert_eq!(deadline_spec("memo", None).within, None);
     }
 
@@ -6332,6 +8961,43 @@ mod tests {
         assert!(error.contains("memo"), "{error}");
         assert!(error.contains("reaction.0"), "{error}");
         assert!(error.contains(&spec.id.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_deadline_handler_decides_instead_of_the_contract() {
+        // The contract requires an effect, so without a handler this fails
+        // the run; with one, expiry is reported for the handler to decide.
+        let mut spec = deadline_spec("memo", Some(1));
+        spec.deadline_handler = true;
+        let writes = expired(&spec, Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            writes.keys().collect::<Vec<_>>(),
+            [crate::reaction::EXPIRED]
+        );
+    }
+
+    #[test]
+    fn a_deadline_handler_needs_a_deadline_and_bytecode_version_3() {
+        let program = |version: u32, within: &str| -> Result<VmState> {
+            verify(&serde_json::from_str(&format!(
+                r#"{{"version":{version},"team":"Desk","instructions":[
+                    {{"op":"begin_plan","team":"Desk"}},
+                    {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
+                    {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
+                    {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
+                    {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
+                     "triggers":["topic"],"effects":["memo"],"contract":"memo","prompt":"p",
+                     "deadline_handler":"memo = Some(String::new());"{within}}},
+                    {{"op":"commit_plan"}}]}}"#
+            ))?)
+        };
+        assert!(program(3, r#","within":1"#).is_ok());
+        let error = program(3, "").unwrap_err().to_string();
+        assert!(error.contains("no `within` deadline"), "{error}");
+        // An older runtime would drop the handler; the version makes it refuse.
+        let error = program(2, r#","within":1"#).unwrap_err().to_string();
+        assert!(error.contains("needs bytecode version 3"), "{error}");
+        assert!(program(5, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -6527,6 +9193,102 @@ mod tests {
         assert!(!is_web_backend("Stub"));
     }
 
+    /// An agent still printing (tool calls, a spinner) is working, however
+    /// long it leaves its invocation unanswered: it is neither told again nor
+    /// restarted. A silent one is told again, then restarted.
+    #[test]
+    fn a_busy_agent_is_not_retried_and_a_silent_one_is() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let run = |label: &str, command: &str, answer_after: Option<Duration>| {
+            let server = InvocationServer::start().unwrap();
+            let bytecode: Bytecode = serde_json::from_str(
+                r#"{
+                  "version": 1,
+                  "team": "Desk",
+                  "instructions": [
+                    {"op":"begin_plan","team":"Desk"},
+                    {"op":"spawn_agent","name":"panel","backend":"Stub"},
+                    {"op":"define_port","kind":"input","name":"topic","type":"string"},
+                    {"op":"define_port","kind":"output","name":"verdict","type":"string"},
+                    {"op":"install_reaction","id":"reaction.0","agent":"panel",
+                     "triggers":["topic"],"effects":["verdict"],
+                     "contract":"verdict","prompt":"Decide on $(topic)"},
+                    {"op":"commit_plan"}
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let state = verify(&bytecode).unwrap();
+            let client = TmuxClient::new(format!("omar-test-busy-{label}-{}-", std::process::id()));
+            let session = client.session_for("panel");
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool");
+            client.new_session(&session, command, None).unwrap();
+            client.set_session_backend(&session, "stub").unwrap();
+            client
+                .set_session_delivery(&session, &crate::backend::spool::stamp(&spool))
+                .unwrap();
+            let executor = AgentReactionExecutor {
+                client: client.clone(),
+                team: state.team.clone(),
+                registry: server.registry.clone(),
+                retry: Duration::from_secs(1),
+                // A restart fails, so any restart shows in the outcome.
+                launcher: None,
+                agents: state.agents.clone(),
+                web: BTreeSet::new(),
+                scoped: None,
+            };
+            let context = TopologyMcpContext {
+                team: state.team.clone(),
+                agent: "panel".into(),
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                attempt: None,
+            };
+            let answerer = answer_after.map(|after| {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let waiting = pending_invocations(&context).unwrap();
+                    let id = waiting["pending"][0]["task_id"].as_u64().unwrap();
+                    mcp_set_port(
+                        &context,
+                        json!({"task_id": id, "port": "verdict", "value": "ship"}),
+                    )
+                    .unwrap();
+                    mcp_complete(&context, json!({"task_id": id})).unwrap();
+                })
+            });
+            let outcome = run_event_loop(
+                &state,
+                BTreeMap::from([("topic".to_string(), json!("x"))]),
+                &executor,
+            );
+            if let Some(answerer) = answerer {
+                answerer.join().unwrap();
+            }
+            let _ = client.kill_session(&session);
+            (outcome, fs::read_to_string(&spool).unwrap_or_default())
+        };
+
+        // Unanswered for several retry periods, printing all along.
+        let (outcome, delivered) = run(
+            "working",
+            "while :; do date +%N; sleep 0.2; done",
+            Some(Duration::from_millis(3500)),
+        );
+        assert_eq!(outcome.unwrap()["verdict"], json!("ship"));
+        assert!(!delivered.contains("OMAR REMINDER"), "{delivered}");
+
+        // Silent: told again after one period, restarted after the next.
+        let (outcome, delivered) = run("silent", "sleep 60", None);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("could not restart it"), "{error}");
+        assert!(delivered.contains("OMAR REMINDER"), "{delivered}");
+    }
+
     #[test]
     fn a_web_agent_is_answered_through_the_registry() {
         // Nothing is spawned for a web agent, so the registration is the whole
@@ -6555,14 +9317,20 @@ mod tests {
             client: TmuxClient::new("omar-test"),
             team: state.team.clone(),
             registry: server.registry.clone(),
-            timeout: Duration::from_secs(10),
+            // A person answering is not stalled: far shorter than the
+            // panel takes, and it is still never retried.
+            retry: Duration::from_millis(1),
+            launcher: None,
+            agents: state.agents.clone(),
             web: BTreeSet::from(["panel".to_string()]),
+            scoped: None,
         };
         let context = TopologyMcpContext {
             team: state.team.clone(),
             agent: "panel".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            attempt: None,
         };
 
         let person = thread::spawn(move || {
@@ -6647,7 +9415,7 @@ mod tests {
 
         let mine = server
             .registry
-            .execute("Desk", "panel", InvocationCommand::Pending)
+            .execute("Desk", "panel", None, InvocationCommand::Pending)
             .unwrap();
         assert_eq!(mine["pending"].as_array().unwrap().len(), 1);
 
@@ -6655,7 +9423,7 @@ mod tests {
         // work: an invocation is addressed to one agent.
         let theirs = server
             .registry
-            .execute("Desk", "clerk", InvocationCommand::Pending)
+            .execute("Desk", "clerk", None, InvocationCommand::Pending)
             .unwrap();
         assert!(theirs["pending"].as_array().unwrap().is_empty());
         server.registry.remove(&3);
@@ -6673,7 +9441,7 @@ mod tests {
                 {{"op":"begin_plan","team":"Desk"}},
                 {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
                 {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
-                {{"op":"define_port","kind":"action","name":"staged","type":"string"}},
+                {{"op":"define_port","kind":"output","name":"staged","type":"string"}},
                 {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
                 {{"op":"connect_ports","source":"staged","target":"memo","delay":{delay}}},
                 {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
@@ -7139,7 +9907,14 @@ mod tests {
             tag: Mutex<Option<(u64, u64)>>,
         }
         impl TopologyObserver for At {
-            fn reaction_started(&self, timestamp: u64, microstep: u64, _: &str, _: &str) {
+            fn reaction_started(
+                &self,
+                timestamp: u64,
+                microstep: u64,
+                _: &str,
+                _: &str,
+                _: &BTreeMap<String, Value>,
+            ) {
                 *self.tag.lock().unwrap() = Some((timestamp, microstep));
             }
         }
@@ -7316,6 +10091,43 @@ mod tests {
         assert_eq!(fired.len(), 1500, "kept its period the whole way");
         // Every firing is one period on from the last, all the way out.
         assert_eq!(*fired.last().unwrap(), 10 * 1499);
+    }
+
+    #[test]
+    fn each_boundary_reports_a_changed_queue_as_the_pending_future() {
+        type Queued = Vec<(u64, u64, Vec<String>)>;
+        struct Queues(Mutex<Vec<Queued>>);
+        impl TopologyObserver for Queues {
+            fn queue_changed(&self, queued: &[(u64, u64, Vec<String>)]) {
+                self.0.lock().unwrap().push(queued.to_vec());
+            }
+        }
+        let state = verify(&timer_bytecode(5, 10)).unwrap();
+        let executor = TimerExecutor {
+            fired: Mutex::new(Vec::new()),
+            stop_after: 3,
+        };
+        let observer = Queues(Mutex::new(Vec::new()));
+        let _ = run_event_loop_observed(
+            &state,
+            BTreeMap::new(),
+            &executor,
+            &observer,
+            Pace::Fast,
+            None,
+        );
+        let tick = |at| (at, 0, vec!["t".to_string()]);
+        // The empty start tag first, then each re-armed firing once: a
+        // boundary whose queue did not change reports nothing.
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                vec![(0, 0, vec![]), tick(5)],
+                vec![tick(5)],
+                vec![tick(15)],
+                vec![tick(25)],
+            ]
+        );
     }
 
     /// A clock that ticks every 10ns, and a reaction to `shutdown`.
@@ -7805,6 +10617,7 @@ mod tests {
             self.registry.execute(
                 "Shared",
                 &agent,
+                None,
                 InvocationCommand::SetState(SetStateArgs {
                     task_id: invocation.id,
                     name: "notes".into(),
@@ -7815,6 +10628,7 @@ mod tests {
                 self.registry.execute(
                     "Shared",
                     &agent,
+                    None,
                     InvocationCommand::SetPort(SetPortArgs {
                         task_id: invocation.id,
                         port: "again".into(),
@@ -7825,6 +10639,7 @@ mod tests {
             self.registry.execute(
                 "Shared",
                 &agent,
+                None,
                 InvocationCommand::Complete(CompleteArgs {
                     task_id: invocation.id,
                     keep: vec![],
@@ -7895,6 +10710,64 @@ mod tests {
         assert_eq!(settled.state_vars["t.notes"], json!("b was here"));
     }
 
+    /// A retry's restart and an answer are decided under one lock: an
+    /// answered invocation is not restarted, and while one is being handed
+    /// to a new worker no call may answer it, so the old worker's late
+    /// answer and buffered writes never reach the run.
+    #[test]
+    fn a_restart_and_an_answer_cannot_both_win() {
+        let registry = InvocationRegistry::default();
+        let record = |id| InvocationRecord {
+            id,
+            team: "T".into(),
+            agent: "t.a".into(),
+            contract: "t.out".into(),
+            allowed_effects: BTreeMap::from([("t.out".into(), "string".into())]),
+            ..Default::default()
+        };
+        let call = |id, command| registry.execute("T", "t.a", None, command).map(|_| id);
+        let set = |id: u64, value: &str| {
+            call(
+                id,
+                InvocationCommand::SetPort(SetPortArgs {
+                    task_id: id,
+                    port: "t.out".into(),
+                    value: json!(value),
+                }),
+            )
+        };
+        let complete = |id: u64| {
+            call(
+                id,
+                InvocationCommand::Complete(CompleteArgs {
+                    task_id: id,
+                    keep: Vec::new(),
+                }),
+            )
+        };
+
+        let stalled = registry.register(record(1)).unwrap();
+        set(1, "old").unwrap();
+        assert!(registry.restarting(&1).unwrap());
+        let refused = complete(1).unwrap_err().to_string();
+        assert!(
+            refused.contains("being handed to a new worker"),
+            "{refused}"
+        );
+        assert!(set(1, "late").is_err());
+        registry.restarted(&1, None).unwrap();
+        set(1, "new").unwrap();
+        complete(1).unwrap();
+        // The old worker's buffered write was dropped with it.
+        assert_eq!(stalled.recv().unwrap()["t.out"], json!("new"));
+
+        let answered = registry.register(record(2)).unwrap();
+        set(2, "done").unwrap();
+        complete(2).unwrap();
+        assert!(!registry.restarting(&2).unwrap());
+        assert_eq!(answered.recv().unwrap()["t.out"], json!("done"));
+    }
+
     /// A task's state write goes through `omar_set_state`, never
     /// `omar_set_port`; it is checked like an effect's, stays private until
     /// completion, and reaches only its own instance's state. The agent is
@@ -7918,6 +10791,7 @@ mod tests {
             registry.execute(
                 "Shared",
                 "t.a",
+                None,
                 InvocationCommand::SetPort(SetPortArgs {
                     task_id: 9,
                     port: port.into(),
@@ -7929,6 +10803,7 @@ mod tests {
             registry.execute(
                 "Shared",
                 "t.a",
+                None,
                 InvocationCommand::SetState(SetStateArgs {
                     task_id: 9,
                     name: name.into(),
@@ -7937,7 +10812,7 @@ mod tests {
             )
         };
         let pending = registry
-            .execute("Shared", "t.a", InvocationCommand::Pending)
+            .execute("Shared", "t.a", None, InvocationCommand::Pending)
             .unwrap();
         assert_eq!(pending["pending"][0]["state"]["t.notes"], json!("old"));
         assert_eq!(
@@ -7969,6 +10844,7 @@ mod tests {
             .execute(
                 "Shared",
                 "t.a",
+                None,
                 InvocationCommand::Complete(CompleteArgs {
                     task_id: 9,
                     keep: vec![],
@@ -7994,6 +10870,11 @@ mod tests {
             contract: String::new(),
             prompt: "Notes: $(t.notes)".into(),
             within: None,
+            deadline_handler: Default::default(),
+            expired: None,
+            check: None,
+            workspace: None,
+            tag: Tag::default(),
         };
         let record = invocation_record("Shared", &spec).unwrap();
         assert_eq!(record.prompt, "Notes: old");
@@ -8054,7 +10935,7 @@ mod tests {
             let agent = invocation.agent.clone();
             let pending = self
                 .registry
-                .execute("Ctx", &agent, InvocationCommand::Pending)?;
+                .execute("Ctx", &agent, None, InvocationCommand::Pending)?;
             self.seen
                 .lock()
                 .unwrap()
@@ -8063,6 +10944,7 @@ mod tests {
                 self.registry.execute(
                     "Ctx",
                     &agent,
+                    None,
                     InvocationCommand::Complete(CompleteArgs {
                         task_id: invocation.id,
                         keep: keep.iter().map(|k| k.to_string()).collect(),
@@ -8079,6 +10961,7 @@ mod tests {
                     self.registry.execute(
                         "Ctx",
                         &agent,
+                        None,
                         InvocationCommand::SetState(SetStateArgs {
                             task_id: invocation.id,
                             name: "ops".into(),
@@ -8205,6 +11088,7 @@ mod tests {
             registry.execute(
                 "Ctx",
                 "t.c",
+                None,
                 InvocationCommand::SetState(SetStateArgs {
                     task_id: 12,
                     name: "ops".into(),
@@ -8222,6 +11106,7 @@ mod tests {
             .execute(
                 "Ctx",
                 "t.c",
+                None,
                 InvocationCommand::Complete(CompleteArgs {
                     task_id: 12,
                     keep: vec![],
@@ -8281,11 +11166,12 @@ mod tests {
             })
         };
         // Even with only one pending task, an incorrect ID is never guessed.
-        assert!(registry.execute("Desk", "worker", set(8)).is_err());
+        assert!(registry.execute("Desk", "worker", None, set(8)).is_err());
         assert!(registry
             .execute(
                 "Desk",
                 "worker",
+                None,
                 InvocationCommand::Complete(CompleteArgs {
                     task_id: 8,
                     keep: vec![]
@@ -8294,11 +11180,12 @@ mod tests {
             .is_err());
         // A real ID is not a credential: both commands still check ownership.
         for (team, agent) in [("Desk", "other"), ("Other", "worker")] {
-            assert!(registry.execute(team, agent, set(7)).is_err());
+            assert!(registry.execute(team, agent, None, set(7)).is_err());
             assert!(registry
                 .execute(
                     team,
                     agent,
+                    None,
                     InvocationCommand::Complete(CompleteArgs {
                         task_id: 7,
                         keep: vec![]
@@ -8307,7 +11194,7 @@ mod tests {
                 .is_err());
         }
         let pending = registry
-            .execute("Desk", "worker", InvocationCommand::Pending)
+            .execute("Desk", "worker", None, InvocationCommand::Pending)
             .unwrap();
         assert_eq!(pending["pending"][0]["task_id"], json!(7));
         assert!(pending["pending"][0].get("invocation_id").is_none());
@@ -8315,11 +11202,12 @@ mod tests {
         let second = registry
             .register(InvocationRecord { id: 8, ..record })
             .unwrap();
-        registry.execute("Desk", "worker", set(7)).unwrap();
+        registry.execute("Desk", "worker", None, set(7)).unwrap();
         registry
             .execute(
                 "Desk",
                 "worker",
+                None,
                 InvocationCommand::Complete(CompleteArgs {
                     task_id: 7,
                     keep: vec![],
@@ -8329,7 +11217,7 @@ mod tests {
         assert_eq!(completion.try_recv().unwrap()["answer"], json!("hello"));
         assert!(second.try_recv().is_err());
         registry.remove(&7);
-        assert!(registry.execute("Desk", "worker", set(7)).is_err());
+        assert!(registry.execute("Desk", "worker", None, set(7)).is_err());
     }
 
     #[test]
@@ -8364,6 +11252,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            attempt: None,
         };
         let record = InvocationRecord {
             id: 1,
@@ -8394,6 +11283,54 @@ mod tests {
         server.registry.remove(&1);
     }
 
+    /// One call carries the effects and the completion. A refused value stops
+    /// it before the completion, so the agent reads why and sends it again.
+    #[test]
+    fn a_completion_carries_its_effects_and_a_refused_one_completes_nothing() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            attempt: None,
+        };
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 5,
+                team: "Recovery".into(),
+                agent: "worker".into(),
+                reaction: "reaction.0".into(),
+                contract: "count ?".into(),
+                allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // The effect is optional: the completion alone would go through.
+        let error = mcp_complete(
+            &context,
+            json!({"task_id": 5, "effects": {"count": "seven"}}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("not complete: "), "{error}");
+        assert!(error.contains("expected int"), "{error}");
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!server.registry.answered(&5));
+
+        let response =
+            mcp_complete(&context, json!({"task_id": 5, "effects": {"count": 7}})).unwrap();
+        assert_eq!(response["status"], "complete");
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(writes["count"], json!(7));
+        server.registry.remove(&5);
+    }
+
     #[test]
     fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
         let server = InvocationServer::start().unwrap();
@@ -8402,6 +11339,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            attempt: None,
         };
         let completion = server
             .registry
@@ -8483,6 +11421,7 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            attempt: None,
         };
         let record = InvocationRecord {
             id: 2,
@@ -8605,9 +11544,80 @@ mod tests {
             LoopEnd::Completed(settled) => {
                 assert_eq!(settled.outputs.get("out"), Some(&json!("ping")))
             }
-            LoopEnd::Stopped(_) | LoopEnd::Paused(_) => panic!("nothing requested a stop"),
+            LoopEnd::Stopped(_) | LoopEnd::Paused(_) | LoopEnd::Cut { .. } => {
+                panic!("nothing requested a stop")
+            }
         }
         assert_eq!(*executor.calls.lock().unwrap(), 2);
+    }
+
+    /// Answers the first invocation; the second is "stuck": an operator's
+    /// hard stop lands while it waits, and it is abandoned with an error.
+    struct HardStopMidTagExecutor {
+        dir: std::path::PathBuf,
+        calls: Mutex<usize>,
+    }
+
+    impl ReactionExecutor for HardStopMidTagExecutor {
+        fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let port = invocation.allowed_effects.keys().next().unwrap().clone();
+            if *calls == 1 {
+                return Ok(BTreeMap::from([(port, json!("ping"))]));
+            }
+            // A graceful stop is already pending, and cannot land: this tag
+            // never closes on its own.
+            crate::deploy::request_stop(&self.dir).unwrap();
+            crate::deploy::request_hard_stop(&self.dir).unwrap();
+            bail!("invocation abandoned by a hard stop")
+        }
+    }
+
+    #[test]
+    fn a_hard_stop_cuts_the_tag_in_flight_and_drops_its_writes() {
+        let state = verify(&two_tag_bytecode()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executor = HardStopMidTagExecutor {
+            dir: dir.path().to_path_buf(),
+            calls: Mutex::new(0),
+        };
+        let end = run_event_loop_observed(
+            &state,
+            BTreeMap::from([("a".to_string(), json!("go"))]),
+            &executor,
+            &NoopTopologyObserver,
+            Pace::Fast,
+            Some(dir.path()),
+        )
+        .unwrap();
+        // The abandoned invocation is the hard stop's doing, not a failure of
+        // the run, and outranks the pending graceful stop.
+        match end {
+            LoopEnd::Cut { settled, at } => {
+                assert_eq!(at, Some((0, 1)), "cut at the second tag");
+                assert!(settled.outputs.is_empty(), "the cut tag wrote nothing");
+            }
+            _ => panic!("a hard stop must cut the run"),
+        }
+        assert_eq!(*executor.calls.lock().unwrap(), 2);
+
+        // Between tags it cuts nothing short.
+        let executor = HardStopMidTagExecutor {
+            dir: dir.path().to_path_buf(),
+            calls: Mutex::new(0),
+        };
+        let end = run_event_loop_observed(
+            &state,
+            BTreeMap::from([("a".to_string(), json!("go"))]),
+            &executor,
+            &NoopTopologyObserver,
+            Pace::Fast,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(matches!(end, LoopEnd::Cut { at: None, .. }));
+        assert_eq!(*executor.calls.lock().unwrap(), 0);
     }
 
     /// A program of one instance whose reaction keeps a count in state. It
@@ -8633,6 +11643,87 @@ mod tests {
             }}"#
         ))
         .unwrap()
+    }
+
+    /// `setup` is an optional field of `declare_instance`: bytecode without one
+    /// round-trips unchanged, and an empty command is not a command.
+    #[test]
+    fn an_instance_setup_is_optional_and_never_empty() {
+        let with = |setup: &str| {
+            let mut bytecode = counter_bytecode("");
+            let state = format!(
+                r#"{{"op":"declare_instance","name":"c","parent":"","team":"Counter"{setup}}}"#
+            );
+            bytecode.instructions[1] = serde_json::from_str(&state).unwrap();
+            bytecode
+        };
+        let plain = with("");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("setup"));
+        assert_eq!(verify(&plain).unwrap().instances["c"].setup, None);
+
+        let seeded = with(r#","setup":"sh install.sh .""#);
+        assert_eq!(
+            verify(&seeded).unwrap().instances["c"].setup.as_deref(),
+            Some("sh install.sh .")
+        );
+        let error = verify(&with(r#","setup":"  ""#)).unwrap_err().to_string();
+        assert!(error.contains("empty setup"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_init_waits_without_limit_for_a_setup() {
+        let bytecode: Bytecode = serde_json::from_value(json!({
+            "version": 1, "team": "T", "instructions": [
+                {"op": "begin_plan", "team": "T"},
+                {"op": "declare_instance", "name": "a", "parent": "", "team": "T", "setup": "sleep 240"},
+                {"op": "commit_plan"}
+            ]
+        })).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = verify(&bytecode).unwrap();
+        let mut workspaces =
+            crate::workspace::for_topology(root.path(), 0, "test", &state).unwrap();
+        let mut init = crate::sandbox::Init {
+            protocol: crate::sandbox::PROTOCOL,
+            state,
+            workspace: workspaces.remove("a").unwrap(),
+            root: root.path().into(),
+            retry: Duration::from_secs(300),
+            resumed_from: None,
+            secrets: Default::default(),
+        };
+        assert_eq!(sandbox_init_timeout(&init), Duration::MAX);
+        init.state.instances.get_mut("a").unwrap().setup = None;
+        assert_eq!(sandbox_init_timeout(&init), Duration::from_secs(180));
+    }
+
+    /// Setups run in instance order and the first failure ends the step, so
+    /// nothing after it has run and the caller launches nothing.
+    #[test]
+    fn a_failed_setup_stops_the_ones_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let omar_dir = dir.path();
+        let declare = |name: &str, setup: &str| {
+            format!(
+                r#"{{"op":"declare_instance","name":"{name}","parent":"","team":"T","setup":"{setup}"}}"#
+            )
+        };
+        let bytecode: Bytecode = serde_json::from_str(&format!(
+            r#"{{"version":1,"team":"T","instructions":[{{"op":"begin_plan","team":"T"}},{},{},{{"op":"commit_plan"}}]}}"#,
+            declare("a", "echo ran > ran.txt; exit 1"),
+            declare("b", "echo ran > ran.txt"),
+        ))
+        .unwrap();
+        let state = verify(&bytecode).unwrap();
+        let workspaces = crate::workspace::for_topology(omar_dir, 0, "setup-test", &state).unwrap();
+        let error = format!(
+            "{:#}",
+            run_setups(&state, &workspaces, omar_dir, &dir.path().join("run")).unwrap_err()
+        );
+        assert!(error.contains("instance 'a' exited 1"), "{error}");
+        assert!(workspaces["a"].worktree(omar_dir).join("ran.txt").exists());
+        assert!(!workspaces["b"].worktree(omar_dir).join("ran.txt").exists());
+        assert!(dir.path().join("run/setup/a.json").exists());
     }
 
     /// Counts invocations; pauses the run from inside the first one, the way
@@ -9324,6 +12415,7 @@ mod tests {
                 ("c.count".to_string(), json!(0)),
                 ("d.count".to_string(), json!(0)),
             ]),
+            Tag::default(),
         )
         .unwrap();
         assert_eq!(spec.state_values.keys().collect::<Vec<_>>(), ["c.count"]);
@@ -9359,6 +12451,72 @@ mod tests {
             }}"#
         ))
         .unwrap()
+    }
+
+    /// What a deadline handler decides when a body overruns `within`: a
+    /// fallback write carries on, `request_stop()` stops the run, a failing
+    /// handler fails it, and the contract still holds the handler's writes.
+    #[test]
+    #[ignore = "shells out to cargo; run with --ignored"]
+    fn a_deadline_handler_runs_in_an_expired_body_s_place() {
+        struct Unused;
+        impl ReactionExecutor for Unused {
+            fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+                panic!("the reaction has a body, so no agent is asked");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |contract: &str, handler: &str| {
+            let mut bytecode = slow_bytecode(contract);
+            bytecode.version = HANDLER_BYTECODE;
+            for instruction in &mut bytecode.instructions {
+                if let Instruction::InstallReaction {
+                    deadline_handler, ..
+                } = instruction
+                {
+                    *deadline_handler = Some(handler.to_string());
+                }
+            }
+            let state = verify(&bytecode).unwrap();
+            let code = crate::reaction::build(&state, dir.path()).unwrap().unwrap();
+            let spec = invocation_spec(
+                &state,
+                state.reactions.get_key_value("s.reaction.0").unwrap(),
+                &BTreeMap::from([("s.tick".to_string(), json!(1))]),
+                &BTreeMap::new(),
+                Tag::default(),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let outcome = DispatchExecutor {
+                workspace_dirs: BTreeMap::new(),
+                state: &state,
+                code: Some(code),
+                abort: Arc::default(),
+                agents: Unused,
+            }
+            .invoke(spec);
+            // The body sleeps 30s: it was cut at its 200ms deadline.
+            assert!(started.elapsed() < Duration::from_secs(10));
+            outcome
+        };
+
+        // Warn and write a fallback: the tag completes with it.
+        let writes = run(
+            "s.out",
+            "eprintln!(\"late\"); out = Some(tick.unwrap_or(0) + 6);",
+        )
+        .unwrap();
+        assert_eq!(writes, BTreeMap::from([("s.out".to_string(), json!(7))]));
+        // Terminate gracefully.
+        let writes = run("s.out ?", "request_stop();").unwrap();
+        assert_eq!(writes.get(crate::reaction::STOP), Some(&json!(true)));
+        // Terminate with an error.
+        let error = format!("{:#}", run("s.out", "panic!(\"gave up\");").unwrap_err());
+        assert!(error.contains("gave up"), "{error}");
+        // A handler is held to the contract like the body it replaces.
+        let error = format!("{:#}", run("s.out", "").unwrap_err());
+        assert!(error.contains("did not honour contract"), "{error}");
     }
 
     /// The smoke-test shape: a body records what it saw and asks to stop, and
@@ -9401,7 +12559,7 @@ mod tests {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
+                abort: Arc::default(),
                 agents: Unused,
             };
             run_event_loop(&state, BTreeMap::new(), &executor)
@@ -9541,6 +12699,7 @@ mod tests {
             state.reactions.get_key_value("s.reaction.0").unwrap(),
             &BTreeMap::from([("s.tick".to_string(), json!(1))]),
             &BTreeMap::new(),
+            Tag::default(),
         )
         .unwrap();
 
@@ -9549,7 +12708,7 @@ mod tests {
             workspace_dirs: BTreeMap::new(),
             state: &state,
             code: Some(code),
-            timeout: Duration::from_secs(30),
+            abort: Arc::default(),
             agents: Unused,
         }
         .invoke(spec);
@@ -9585,13 +12744,14 @@ mod tests {
                 state.reactions.get_key_value("s.reaction.0").unwrap(),
                 &BTreeMap::from([("s.tick".to_string(), json!(1))]),
                 &BTreeMap::new(),
+                Tag::default(),
             )
             .unwrap();
             DispatchExecutor {
                 workspace_dirs: BTreeMap::new(),
                 state: &state,
                 code: Some(code),
-                timeout: Duration::from_secs(30),
+                abort: Arc::default(),
                 agents: Unused,
             }
             .invoke(spec)
@@ -9605,5 +12765,1073 @@ mod tests {
         let error = run("s.out").unwrap_err().to_string();
         assert!(error.contains("requires an effect"), "{error}");
         assert!(error.contains("its body"), "{error}");
+    }
+
+    type Completion = mpsc::Receiver<BTreeMap<String, Value>>;
+
+    /// A registered invocation of agent `panel` whose completion is judged by
+    /// `command`, run in `dir`, and the runs the registry reported.
+    fn checked(
+        registry: &InvocationRegistry,
+        command: &str,
+        dir: &Path,
+        within: Duration,
+    ) -> (Completion, Arc<Mutex<Vec<crate::check::CheckRun>>>) {
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let seen = runs.clone();
+        registry.set_check_sink(Box::new(move |reaction, task_id, tag, run| {
+            assert_eq!((reaction, task_id, tag), ("reaction.0", 21, (7, 3)));
+            seen.lock().unwrap().push(run.clone());
+        }));
+        let completion = registry
+            .register(InvocationRecord {
+                id: 21,
+                team: "Desk".into(),
+                agent: "panel".into(),
+                reaction: "reaction.0".into(),
+                contract: "answer".into(),
+                allowed_effects: BTreeMap::from([("answer".into(), "string".into())]),
+                state_types: BTreeMap::from([("notes".into(), "string".into())]),
+                trigger_values: BTreeMap::new(),
+                prompt: "answer".into(),
+                writes: BTreeMap::new(),
+                completed: false,
+                check: Some(CheckPlan {
+                    command: command.into(),
+                    worktree: dir.to_path_buf(),
+                    temp: dir.join("temp"),
+                    deadline: Some(Instant::now() + within),
+                    tag: (7, 3),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        (completion, runs)
+    }
+
+    fn set_answer(registry: &InvocationRegistry, value: &str) -> Result<Value> {
+        registry.execute(
+            "Desk",
+            "panel",
+            None,
+            InvocationCommand::SetPort(SetPortArgs {
+                task_id: 21,
+                port: "answer".into(),
+                value: json!(value),
+            }),
+        )
+    }
+
+    fn complete(registry: &InvocationRegistry) -> Result<Value> {
+        registry.execute(
+            "Desk",
+            "panel",
+            None,
+            InvocationCommand::Complete(CompleteArgs {
+                task_id: 21,
+                keep: vec![],
+            }),
+        )
+    }
+
+    #[test]
+    fn a_failing_check_refuses_with_its_output_and_a_fixed_answer_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        // Passes only for the right answer, read the way a check would: from
+        // the file `OMAR_EFFECTS` names.
+        let (completion, runs) = checked(
+            &registry,
+            "grep -q right \"$OMAR_EFFECTS\" || { echo \"task $OMAR_TASK_ID in $OMAR_REACTION: $(cat \"$OMAR_EFFECTS\")\" >&2; exit 4; }",
+            dir.path(),
+            Duration::from_secs(30),
+        );
+        set_answer(&registry, "wrong").unwrap();
+
+        let refusal = complete(&registry).unwrap_err().to_string();
+        assert!(refusal.contains("check failed (exit 4)"), "{refusal}");
+        assert!(
+            refusal.contains("task 21 in reaction.0: {\"answer\":\"wrong\"}"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("call omar_complete again"), "{refusal}");
+        // Nothing was released, and the invocation is still open and pending.
+        assert!(completion.try_recv().is_err());
+        let pending = registry
+            .execute("Desk", "panel", None, InvocationCommand::Pending)
+            .unwrap();
+        assert_eq!(pending["pending"].as_array().unwrap().len(), 1);
+        // The effects file does not outlive the run.
+        assert!(!dir.path().join("temp/omar-effects-21.json").exists());
+
+        // Writes can still change; the second completion re-runs the check.
+        set_answer(&registry, "right").unwrap();
+        assert_eq!(complete(&registry).unwrap()["status"], json!("complete"));
+        assert_eq!(completion.try_recv().unwrap()["answer"], json!("right"));
+        // Released once.
+        assert!(completion.try_recv().is_err());
+        assert_eq!(
+            complete(&registry).unwrap()["status"],
+            json!("already_complete")
+        );
+
+        // Both runs were reported, in order.
+        let runs = runs.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].exit_code, Some(4));
+        assert!(runs[0].output.contains("task 21"));
+        assert_eq!(runs[1].exit_code, Some(0));
+    }
+
+    #[test]
+    fn a_contract_failure_is_refused_before_the_check_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (_completion, runs) = checked(&registry, "true", dir.path(), Duration::from_secs(30));
+        // `answer` is required and unset.
+        assert!(complete(&registry).is_err());
+        assert!(runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn writes_are_frozen_while_the_check_runs_and_other_calls_still_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (completion, _runs) = checked(
+            &registry,
+            "echo started > running; while [ ! -e go ]; do sleep 0.01; done",
+            dir.path(),
+            Duration::from_secs(30),
+        );
+        set_answer(&registry, "v").unwrap();
+        let background = registry.clone();
+        let waiting = thread::spawn(move || complete(&background));
+        while !dir.path().join("running").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = set_answer(&registry, "changed").unwrap_err().to_string();
+        assert!(error.contains("check is running"), "{error}");
+        // A state write is a write the check would judge too.
+        let error = registry
+            .execute(
+                "Desk",
+                "panel",
+                None,
+                InvocationCommand::SetState(SetStateArgs {
+                    task_id: 21,
+                    name: "notes".into(),
+                    value: json!("changed"),
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("check is running"), "{error}");
+        assert!(complete(&registry).is_err());
+        // The registry is not held: this answers while the check runs.
+        registry
+            .execute("Desk", "panel", None, InvocationCommand::Pending)
+            .unwrap();
+        fs::write(dir.path().join("go"), "").unwrap();
+        assert!(waiting.join().unwrap().is_ok());
+        assert_eq!(completion.try_recv().unwrap()["answer"], json!("v"));
+    }
+
+    #[test]
+    fn check_writes_stay_frozen_if_committing_cannot_acquire_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (completion, _) = checked(&registry, "true", dir.path(), Duration::from_secs(30));
+        set_answer(&registry, "checked").unwrap();
+        let checking = registry.entries.lock().unwrap()[&21].checking.clone();
+        // Poison the mutex after the shell passes, exactly where completion
+        // must re-acquire it. No timing or competing lock acquisition needed.
+        let entries = registry.entries.clone();
+        let registry = InvocationRegistry {
+            entries,
+            ..Default::default()
+        };
+        let poison = registry.entries.clone();
+        registry.set_check_sink(Box::new(move |_, _, _, _| {
+            let poison = poison.clone();
+            assert!(thread::spawn(move || {
+                let _guard = poison.lock().unwrap();
+                panic!("prevent check commit");
+            })
+            .join()
+            .is_err());
+        }));
+        let error = complete(&registry).unwrap_err().to_string();
+        assert!(error.contains("registry lock poisoned"), "{error}");
+        assert!(
+            checking.load(Ordering::Acquire),
+            "writes thawed before commit"
+        );
+        assert!(completion.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_check_running_at_the_deadline_is_killed_and_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (completion, runs) = checked(
+            &registry,
+            "sh -c 'echo $$ > child.pid; exec sleep 60' & wait",
+            dir.path(),
+            Duration::from_millis(500),
+        );
+        set_answer(&registry, "v").unwrap();
+        let refusal = complete(&registry).unwrap_err().to_string();
+        assert!(
+            refusal.contains("still running at the task's deadline"),
+            "{refusal}"
+        );
+        // The task is over: the agent is not told to try again.
+        assert!(refusal.contains("The task has expired"), "{refusal}");
+        assert!(!refusal.contains("call omar_complete again"), "{refusal}");
+        assert!(completion.try_recv().is_err());
+        let runs = runs.lock().unwrap();
+        assert_eq!(runs[0].outcome, crate::check::CheckOutcome::TimedOut);
+        let pid = fs::read_to_string(dir.path().join("child.pid")).unwrap();
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the check's child {pid} outlived the deadline");
+    }
+
+    #[test]
+    fn a_check_running_longer_than_the_retry_period_is_not_a_stalled_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        // Holds until `go`, and fails if a state write reached `OMAR_EFFECTS`.
+        let (completion, _runs) = checked(
+            &registry,
+            "echo started > running; if grep -q notes \"$OMAR_EFFECTS\"; then exit 9; fi; while [ ! -e go ]; do sleep 0.01; done",
+            dir.path(),
+            Duration::from_secs(30),
+        );
+        set_answer(&registry, "judged").unwrap();
+        registry
+            .execute(
+                "Desk",
+                "panel",
+                None,
+                InvocationCommand::SetState(SetStateArgs {
+                    task_id: 21,
+                    name: "notes".into(),
+                    value: json!("kept"),
+                }),
+            )
+            .unwrap();
+        // Idle, an unanswered invocation is what the answer loop retries.
+        assert!(!registry.answered(&21));
+        let background = registry.clone();
+        let waiting = thread::spawn(move || complete(&background));
+        let started = Instant::now();
+        while !dir.path().join("running").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the check never started"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The retry period passes with the check running: no reminder (it is
+        // answered) and no restart, which would clear what the check judges.
+        assert!(registry.answered(&21));
+        assert!(!registry.restarting(&21).unwrap());
+        // Whatever clears the record meanwhile, the judged writes are released.
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .record
+            .writes
+            .clear();
+        fs::write(dir.path().join("go"), "").unwrap();
+        assert!(waiting.join().unwrap().is_ok());
+        assert_eq!(
+            completion.try_recv().unwrap(),
+            BTreeMap::from([
+                ("answer".to_string(), json!("judged")),
+                ("notes".to_string(), json!("kept"))
+            ])
+        );
+    }
+
+    #[test]
+    fn only_a_failed_check_leaves_the_task_open_in_its_refusal() {
+        let run = |outcome| crate::check::CheckRun {
+            started_ms: 0,
+            ended_ms: 0,
+            outcome,
+            exit_code: None,
+            output: "out".into(),
+            truncated: false,
+        };
+        use crate::check::CheckOutcome::*;
+        let failed = refusal(&run(Failed));
+        assert!(failed.contains("call omar_complete again"), "{failed}");
+        let cancelled = refusal(&run(Cancelled));
+        assert!(cancelled.contains("The task has ended"), "{cancelled}");
+        assert!(
+            !cancelled.contains("call omar_complete again"),
+            "{cancelled}"
+        );
+        let timed_out = refusal(&run(TimedOut));
+        assert!(timed_out.contains("The task has expired"), "{timed_out}");
+        assert!(!timed_out.contains("writes are kept"), "{timed_out}");
+    }
+
+    #[test]
+    fn a_check_ends_at_the_deadline_the_wait_for_the_answer_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (completion, runs) = checked(&registry, "true", dir.path(), Duration::from_secs(30));
+        set_answer(&registry, "v").unwrap();
+        // Before the wait sets it a check is unbounded, not already expired.
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .record
+            .check
+            .as_mut()
+            .unwrap()
+            .deadline = None;
+        assert!(complete(&registry).is_ok());
+        assert!(completion.try_recv().is_ok());
+
+        // The wait's end bounds a check that starts after it is set.
+        let registry = InvocationRegistry::default();
+        let (completion, runs_late) =
+            checked(&registry, "sleep 60", dir.path(), Duration::from_secs(60));
+        set_answer(&registry, "v").unwrap();
+        registry.set_check_deadline(&21, Instant::now() + Duration::from_millis(300));
+        let refusal = complete(&registry).unwrap_err().to_string();
+        assert!(refusal.contains("The task has expired"), "{refusal}");
+        assert!(completion.try_recv().is_err());
+        assert_eq!(
+            runs_late.lock().unwrap()[0].outcome,
+            crate::check::CheckOutcome::TimedOut
+        );
+        assert_eq!(runs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ending_the_invocation_kills_a_check_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (_completion, runs) = checked(
+            &registry,
+            "echo $$ > pid; exec sleep 60",
+            dir.path(),
+            Duration::from_secs(60),
+        );
+        set_answer(&registry, "v").unwrap();
+        let background = registry.clone();
+        let waiting = thread::spawn(move || complete(&background));
+        while !dir.path().join("pid").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // What the executor does when the invocation expires.
+        registry.remove(&21);
+        let refusal = waiting.join().unwrap().unwrap_err().to_string();
+        assert!(!refusal.is_empty());
+        assert_eq!(
+            runs.lock().unwrap()[0].outcome,
+            crate::check::CheckOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_end_of_long_output_and_says_it_was_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InvocationRegistry::default();
+        let (_completion, _runs) = checked(
+            &registry,
+            "head -c 100000 </dev/zero | tr '\\0' 0; echo; echo FINAL LINE; exit 1",
+            dir.path(),
+            Duration::from_secs(30),
+        );
+        set_answer(&registry, "v").unwrap();
+        let refusal = complete(&registry).unwrap_err().to_string();
+        assert!(refusal.contains("only the last 16384 bytes"), "{refusal}");
+        assert!(refusal.ends_with("FINAL LINE\n"), "{refusal}");
+        assert!(refusal.len() < crate::check::OUTPUT_LIMIT + 600);
+    }
+
+    #[test]
+    fn a_check_is_a_task_clause_the_vm_verifies() {
+        let task = |agent: &str, backend: &str, body: &str, check: &str| {
+            serde_json::from_str::<Bytecode>(&format!(
+                r#"{{"version":1,"team":"Desk","instructions":[
+                  {{"op":"begin_plan","team":"Desk"}},
+                  {{"op":"spawn_agent","name":"panel","backend":"{backend}"}},
+                  {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
+                  {{"op":"define_port","kind":"output","name":"verdict","type":"string"}},
+                  {{"op":"install_reaction","id":"reaction.0","agent":"{agent}",
+                   "triggers":["topic"],"effects":["verdict"],"contract":"verdict",
+                   {body},"check":"{check}"}},
+                  {{"op":"commit_plan"}}]}}"#
+            ))
+            .unwrap()
+        };
+        let state = verify(&task("panel", "Web", r#""prompt":"p""#, "true")).unwrap();
+        assert_eq!(state.reactions["reaction.0"].check.as_deref(), Some("true"));
+        // An invalid runtime root proves refusal happens before launch can
+        // write anything or create a sandbox; no external tools are invoked.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-a-directory");
+        fs::write(&root, "occupied").unwrap();
+        let bytecode = task("panel", "Web", r#""prompt":"p""#, "true");
+        let error = launch(
+            &state,
+            &bytecode,
+            TopologyRunConfig {
+                ea_id: 0,
+                omar_dir: &root,
+                generated: dir.path(),
+                base_prefix: "check-test-",
+                health_idle_warning: 15,
+                sandbox_template: Some("unused@sha256:unused"),
+                inputs: &[],
+                replace: false,
+                retry: Duration::from_secs(1),
+                pace: Pace::Fast,
+                diagram_address: None,
+                diagram_ready: None,
+                panel_ready: None,
+                checkpoint_policy: None,
+                keep_workspaces: false,
+                program_path: None,
+                trace_path: None,
+                secrets: Default::default(),
+            },
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(error, "task 'reaction.0' has a `check` on a Web agent, which does not run in a sandbox yet; run with --no-sandbox");
+        let error = verify(&task("panel", "Web", r#""prompt":"p""#, "  "))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("empty check"), "{error}");
+        let error = verify(&task("", "Web", r#""prompt":"","body":"x""#, "true"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot have a check"), "{error}");
+    }
+
+    /// `coder : Claude per tag` as `omarc` emits it, at `version`.
+    fn lifetime_program(version: u32, backend: &str, lifetime: Option<Value>) -> Bytecode {
+        let mut agent =
+            json!({"op":"spawn_agent","instance":"t","name":"t.coder","backend":backend});
+        if let Some(lifetime) = lifetime {
+            agent["lifetime"] = lifetime;
+        }
+        serde_json::from_value(json!({
+            "version": version,
+            "team": "Scoped",
+            "instructions": [
+                {"op":"begin_plan","team":"Scoped"},
+                {"op":"declare_instance","name":"t","parent":"","team":"T"},
+                agent,
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn per(unit: &str, count: u32) -> Option<Value> {
+        Some(json!({"unit": unit, "count": count}))
+    }
+
+    #[test]
+    fn a_lifetime_is_carried_and_none_is_not_written() {
+        let program = lifetime_program(2, "Claude", per("tag", 3));
+        let state = verify(&program).unwrap();
+        let lifetime = state.agents["t.coder"].lifetime.unwrap();
+        assert_eq!(
+            lifetime,
+            Lifetime {
+                unit: LifetimeUnit::Tag,
+                count: 3
+            }
+        );
+        assert_eq!(lifetime.to_string(), "per 3 tags");
+        // Round trips through the bytecode a checkpoint keeps as program.json.
+        let kept: Bytecode =
+            serde_json::from_value(serde_json::to_value(&program).unwrap()).unwrap();
+        assert_eq!(kept.instructions, program.instructions);
+        assert_eq!(
+            serde_json::to_value(&kept.instructions[2]).unwrap()["lifetime"],
+            json!({"unit":"tag","count":3})
+        );
+        assert_eq!(
+            serde_json::to_value(&state.agents["t.coder"]).unwrap()["lifetime"],
+            json!({"unit":"tag","count":3})
+        );
+        for (count, unit, spelled) in [
+            (1, "task", "per task"),
+            (1, "tag", "per tag"),
+            (5, "task", "per 5 tasks"),
+        ] {
+            let state = verify(&lifetime_program(2, "Stub", per(unit, count))).unwrap();
+            assert_eq!(
+                state.agents["t.coder"].lifetime.unwrap().to_string(),
+                spelled
+            );
+        }
+        // Without one the agent's bytecode and state are as they always were.
+        let plain = lifetime_program(1, "Claude", None);
+        let state = verify(&plain).unwrap();
+        assert_eq!(state.agents["t.coder"].lifetime, None);
+        assert!(serde_json::to_value(&plain.instructions[2])
+            .unwrap()
+            .get("lifetime")
+            .is_none());
+        assert!(serde_json::to_value(&state.agents["t.coder"])
+            .unwrap()
+            .get("lifetime")
+            .is_none());
+    }
+
+    /// `coder : Backend(model = "...")` as `omarc` emits it, at `version`.
+    fn modelled_program(version: u32, backend: &str, model: &str) -> Bytecode {
+        serde_json::from_value(json!({
+            "version": version,
+            "team": "Scoped",
+            "instructions": [
+                {"op":"begin_plan","team":"Scoped"},
+                {"op":"declare_instance","name":"t","parent":"","team":"T"},
+                {"op":"spawn_agent","instance":"t","name":"t.coder","backend":backend,"model":model},
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_agent_model_is_carried_and_the_default_is_not_written() {
+        let program = modelled_program(1, "Claude", "claude-haiku-5-5");
+        let state = verify(&program).unwrap();
+        assert_eq!(
+            state.agents["t.coder"].model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        let kept: Bytecode =
+            serde_json::from_value(serde_json::to_value(&program).unwrap()).unwrap();
+        assert_eq!(kept.instructions, program.instructions);
+        assert_eq!(
+            serde_json::to_value(&state.agents["t.coder"]).unwrap()["model"],
+            json!("claude-haiku-5-5")
+        );
+        // No model: neither the instruction nor the state mention one.
+        let plain = lifetime_program(1, "Claude", None);
+        let state = verify(&plain).unwrap();
+        assert_eq!(state.agents["t.coder"].model, None);
+        assert!(serde_json::to_value(&plain.instructions[2])
+            .unwrap()
+            .get("model")
+            .is_none());
+        assert!(serde_json::to_value(&state.agents["t.coder"])
+            .unwrap()
+            .get("model")
+            .is_none());
+        // Every backend that can take one.
+        for backend in ["Claude", "Codex", "Cursor", "OpenCode", "Pi", "Agy", "Jev"] {
+            verify(&modelled_program(1, backend, "m")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_relaunched_window_keeps_the_agents_model() {
+        let state = verify(
+            &serde_json::from_value::<Bytecode>(json!({
+                "version": 3, "team": "Scoped", "instructions": [
+                    {"op":"begin_plan","team":"Scoped"},
+                    {"op":"spawn_agent","name":"coder","backend":"Claude",
+                     "lifetime":{"unit":"task","count":1},"model":"claude-haiku-5-5"},
+                    {"op":"commit_plan"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let agent = &state.agents["coder"];
+        assert_eq!(
+            agent.lifetime,
+            Some(Lifetime {
+                unit: LifetimeUnit::Task,
+                count: 1
+            })
+        );
+        // The launcher is given the agent's state afresh for each window, so
+        // the first launch of every window is this one, and carries the flag.
+        for window in 0..3 {
+            let command = model_command(agent, "claude", "claude --some-flag").unwrap();
+            assert_eq!(
+                command, "claude --some-flag --model 'claude-haiku-5-5'",
+                "window {window}"
+            );
+        }
+        // No model, no flag.
+        let plain = AgentState {
+            model: None,
+            ..agent.clone()
+        };
+        assert_eq!(
+            model_command(&plain, "claude", "claude --some-flag").unwrap(),
+            "claude --some-flag"
+        );
+    }
+
+    #[test]
+    fn an_agent_model_is_refused_where_it_could_be_dropped_or_misused() {
+        for backend in ["Web", "Stub", "Nope"] {
+            let error = verify(&modelled_program(1, backend, "m"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot take one")
+                    && error.contains("supported: claude, codex, cursor, opencode, pi, agy, jev"),
+                "{backend}: {error}"
+            );
+        }
+        for model in ["", "a b", "--x", "a'b", "a;b", "$(x)", "a\nb"] {
+            let error = verify(&modelled_program(1, "Claude", model))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid model"), "{model:?}: {error}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "openrouter/nvidia/x:free",
+            "sonnet:high",
+            "gpt-5.1",
+            "opus[1m]",
+        ] {
+            assert!(valid_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_lifetime_is_refused_where_it_could_be_dropped_or_unkept() {
+        // Version 1 is what a runtime that predates lifetimes reads, ignoring
+        // `lifetime`: such a program would keep the conversation.
+        let error = verify(&lifetime_program(1, "Claude", per("tag", 1)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs bytecode version 2"), "{error}");
+        // A backend that cannot promise a fresh conversation is refused before
+        // anything starts, naming what can.
+        for backend in ["Web", "Agy", "Antigravity", "Cursor", "Nope"] {
+            let error = verify(&lifetime_program(2, backend, per("task", 5)))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "agent 't.coder' resets its conversation (per 5 tasks), but backend '{backend}' cannot start a fresh conversation"
+                )) && error.contains("supported: claude, codex, opencode, pi, jev, stub"),
+                "{backend}: {error}"
+            );
+        }
+        for backend in ["Claude", "Codex", "OpenCode", "Pi", "Jev", "Stub"] {
+            verify(&lifetime_program(2, backend, per("tag", 1))).unwrap();
+        }
+        // Never a count of nothing.
+        let error = verify(&lifetime_program(2, "Claude", per("tag", 0)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1"), "{error}");
+        // A lifetime this runtime does not know is an error, not the default.
+        for lifetime in [
+            json!({"unit":"week","count":1}),
+            json!({"unit":"tag"}),
+            json!({"unit":"tag","count":1,"extra":true}),
+            json!("tag"),
+        ] {
+            let unknown = serde_json::from_value::<Bytecode>(json!({
+                "version": 2, "team": "Scoped", "instructions": [
+                    {"op":"begin_plan","team":"Scoped"},
+                    {"op":"spawn_agent","name":"coder","backend":"Claude","lifetime":lifetime},
+                    {"op":"commit_plan"}
+                ]
+            }));
+            assert!(unknown.is_err(), "{lifetime}");
+        }
+        // Nor does a newer version pass.
+        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
+    }
+
+    /// Which window each of an agent's invocations, at `tags`, falls in: the
+    /// runtime's own rule, driven the way `admit` drives it.
+    fn windows_of(lifetime: Lifetime, tags: &[(u64, u64)]) -> Vec<usize> {
+        let tag = |(timestamp, microstep)| Tag {
+            timestamp,
+            microstep,
+        };
+        let mut windows = Vec::new();
+        let mut open: Option<(usize, Used)> = None;
+        for &at in tags {
+            let at = tag(at);
+            let window = match open {
+                Some((window, mut used)) if !used.spent(lifetime, at) => {
+                    used.take(at);
+                    open = Some((window, used));
+                    window
+                }
+                _ => {
+                    let window = windows.last().map_or(0, |last| last + 1);
+                    open = Some((window, Used::first(at)));
+                    window
+                }
+            };
+            windows.push(window);
+        }
+        windows
+    }
+
+    fn life(unit: LifetimeUnit, count: u32) -> Lifetime {
+        Lifetime { unit, count }
+    }
+
+    #[test]
+    fn closing_remaining_windows_reports_unconfirmed_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        // A socket below a regular file makes cleanup fail without reaching
+        // any tmux server or starting a worker.
+        let socket_parent = dir.path().join("not-a-directory");
+        fs::write(&socket_parent, "").unwrap();
+        let mut state = verify(&lifetime_program(2, "Stub", per("task", 5))).unwrap();
+        state
+            .agents
+            .insert("t.other".into(), state.agents["t.coder"].clone());
+        let launcher = AgentLauncher {
+            evidence_directory: None,
+            client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
+            team: state.team.clone(),
+            runtime_dir: dir.path().to_owned(),
+            omar_dir: dir.path().to_owned(),
+            ea_id: 0,
+            base_prefix: "test-".into(),
+            health_idle_warning: 15,
+            endpoint: String::new(),
+            token: String::new(),
+            workspaces: BTreeMap::new(),
+            resumed: String::new(),
+            setups: BTreeSet::new(),
+            trusted: Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::at(None))),
+            abort: Arc::default(),
+            secrets: Default::default(),
+            sandboxed: false,
+        };
+        let deployment = Arc::new(Mutex::new(deploy::DeploymentRecord::create(
+            &state.team,
+            BTreeMap::new(),
+        )));
+        let workers = ScopedWorkers::new(&state, launcher, deployment, None)
+            .unwrap()
+            .unwrap();
+        for agent in state.agents.keys() {
+            let mut used = Used::first(Tag::default());
+            used.take(Tag::default());
+            *workers.slot(agent) = Some(Window {
+                agent: agent.clone(),
+                attempt: manager::TopologyAttempt {
+                    id: agent.clone(),
+                    key: String::new(),
+                    native_session: String::new(),
+                },
+                session: agent.clone(),
+                tree: Vec::new(),
+                sessions: BTreeSet::new(),
+                since: std::time::SystemTime::now(),
+                conversation: String::new(),
+                used,
+                failed: false,
+                record: json!({"logical_agent": agent}),
+            });
+        }
+
+        let error = workers.close_all().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("could not stop the worker of agent 't.coder'"),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("tmux session state is unknown"));
+        // One failure must not prevent closing the other remaining windows.
+        assert!(workers
+            .windows
+            .values()
+            .all(|slot| slot.lock().unwrap().is_none()));
+        let records: Vec<Value> = fs::read_to_string(&workers.log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert!(records
+            .iter()
+            .all(|record| record["cleanup_status"] == "unconfirmed"));
+        workers.close_all().unwrap();
+
+        // After a hard stop, no replacement worker is started: a relaunch or
+        // a new window is refused before anything is spawned.
+        workers.launcher.abort.store(true, Ordering::Release);
+        let agent = &state.agents["t.coder"];
+        let refused = workers.launcher.launch("t.coder", agent, None).unwrap_err();
+        assert!(refused.to_string().contains("hard stopped"), "{refused:#}");
+    }
+
+    #[test]
+    fn a_hard_stop_keeps_an_unconfirmed_worker_stop_as_a_cleanup_failure() {
+        let cut = || {
+            Ok(LoopEnd::Cut {
+                settled: Settled {
+                    outputs: BTreeMap::new(),
+                    state_vars: BTreeMap::new(),
+                },
+                at: None,
+            })
+        };
+        // Not a failure of the run, but not a clean teardown either: the
+        // workspaces must not be finalized while the worker may be writing.
+        let (cleanup, unconfirmed) =
+            excuse_cut_cleanup(&cut(), Err(anyhow::anyhow!("worker still running")));
+        assert!(cleanup.is_ok());
+        assert_eq!(unconfirmed, vec!["worker still running".to_string()]);
+        let (cleanup, unconfirmed) = excuse_cut_cleanup(&cut(), Ok(()));
+        assert!(cleanup.is_ok() && unconfirmed.is_empty());
+        // Any other ending keeps it the error it is.
+        let completed = Ok(LoopEnd::Completed(Settled {
+            outputs: BTreeMap::new(),
+            state_vars: BTreeMap::new(),
+        }));
+        let (cleanup, unconfirmed) =
+            excuse_cut_cleanup(&completed, Err(anyhow::anyhow!("worker still running")));
+        assert!(cleanup.is_err() && unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn per_task_gives_every_invocation_a_window_of_its_own() {
+        // Two in one tag are still two windows.
+        assert_eq!(
+            windows_of(life(LifetimeUnit::Task, 1), &[(1, 0), (1, 0), (2, 0)]),
+            [0, 1, 2]
+        );
+        assert!(Used::first(Tag::default()).exhausted(life(LifetimeUnit::Task, 1)));
+    }
+
+    #[test]
+    fn per_n_tasks_ends_a_window_after_that_many_invocations() {
+        // Three invocations, two windows.
+        assert_eq!(
+            windows_of(life(LifetimeUnit::Task, 2), &[(1, 0), (1, 0), (2, 0)]),
+            [0, 0, 1]
+        );
+        let mut used = Used::first(Tag::default());
+        assert!(!used.exhausted(life(LifetimeUnit::Task, 2)));
+        used.take(Tag::default());
+        assert!(used.exhausted(life(LifetimeUnit::Task, 2)));
+    }
+
+    #[test]
+    fn per_tag_shares_one_window_between_invocations_in_a_tag() {
+        // The same agent twice in one tag (a loop's second reaction arrives at
+        // the same tag) shares a conversation; the next tag starts another.
+        assert_eq!(
+            windows_of(
+                life(LifetimeUnit::Tag, 1),
+                &[(1, 0), (1, 0), (2, 0), (2, 0)]
+            ),
+            [0, 0, 1, 1]
+        );
+        // A tag is a timestamp and a microstep: a loop through `after 0`
+        // reaches a new tag on every pass.
+        assert_eq!(
+            windows_of(life(LifetimeUnit::Tag, 1), &[(1, 0), (1, 1), (1, 2)]),
+            [0, 1, 2]
+        );
+        // Tags cannot say a window is over: the agent may run in it again.
+        assert!(!Used::first(Tag::default()).exhausted(life(LifetimeUnit::Tag, 1)));
+    }
+
+    #[test]
+    fn per_n_tags_counts_only_the_tags_the_agent_runs_in() {
+        // Other agents' tags (here 2, 3, 4, 6, 7, 8) never reach this one, so
+        // they do not shorten its window: it runs at 1, 5 and 9.
+        assert_eq!(
+            windows_of(life(LifetimeUnit::Tag, 2), &[(1, 0), (5, 0), (9, 0)]),
+            [0, 0, 1]
+        );
+        assert_eq!(
+            windows_of(
+                life(LifetimeUnit::Tag, 2),
+                &[(1, 0), (1, 0), (2, 0), (3, 0), (3, 0), (4, 0)]
+            ),
+            [0, 0, 0, 1, 1, 1]
+        );
+    }
+
+    /// A conversation a backend minted is taken only when it is new: not
+    /// empty, not one any attempt reported before, and passing the backend's
+    /// own proof. Whatever is refused is never taken later either.
+    #[test]
+    fn a_reported_conversation_is_refused_unless_it_is_shown_new() {
+        let seen = Mutex::new(Ok(BTreeSet::new()));
+        let fresh = |reported: &str, seen: &Mutex<Result<BTreeSet<String>, String>>| {
+            fresh_conversation(Freshness::Reported, "chosen", reported, seen, || Ok(()))
+        };
+        fresh("first", &seen).unwrap();
+        let reused = fresh("first", &seen).unwrap_err().to_string();
+        assert!(
+            reused.contains("an earlier attempt already had"),
+            "{reused}"
+        );
+        for empty in ["", "  "] {
+            let error = fresh(empty, &seen).unwrap_err().to_string();
+            assert!(error.contains("empty conversation id"), "{error}");
+        }
+        let unproved = fresh_conversation(Freshness::Reported, "chosen", "forked", &seen, || {
+            bail!("it was forked from another thread")
+        })
+        .unwrap_err();
+        assert!(
+            format!("{unproved:#}").contains("it was forked from another thread"),
+            "{unproved:#}"
+        );
+        assert!(fresh("forked", &seen).is_err());
+        // Nor is a minted id taken when the earlier ones are unknown.
+        let unknown = Mutex::new(Err("unreadable log".to_string()));
+        let error = fresh("second", &unknown).unwrap_err().to_string();
+        assert!(error.contains("unreadable log"), "{error}");
+    }
+
+    /// A chosen conversation must be the one given; its proof still runs; and
+    /// it closes the id to a later minted report.
+    #[test]
+    fn a_chosen_conversation_must_be_the_one_given() {
+        let seen = Mutex::new(Ok(BTreeSet::new()));
+        let error = fresh_conversation(Freshness::Chosen, "given", "other", &seen, || Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not the new conversation given"), "{error}");
+        assert!(
+            fresh_conversation(Freshness::Chosen, "given", "given", &seen, || bail!("no")).is_err()
+        );
+        assert!(fresh_conversation(Freshness::Reported, "x", "given", &seen, || Ok(())).is_err());
+        // An unreadable log does not stand in the way of an id minted for
+        // this attempt alone.
+        let unknown = Mutex::new(Err("unreadable log".to_string()));
+        fresh_conversation(Freshness::Chosen, "new", "new", &unknown, || Ok(())).unwrap();
+    }
+
+    /// The conversations a resumed run must not take again are every one its
+    /// log recorded; a log that cannot be read is an error, not empty.
+    #[test]
+    fn earlier_conversations_are_read_from_the_attempt_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("attempts.jsonl");
+        assert_eq!(reported_conversations(&log), Ok(BTreeSet::new()));
+        fs::write(
+            &log,
+            "{\"native_session_id\":null,\"outcome\":\"started\"}\n\
+             {\"native_session_id\":\"a\",\"outcome\":\"started\"}\n\
+             {\"native_session_id\":\"a\",\"outcome\":\"completed\"}\n\
+             {\"native_session_id\":\"b\",\"outcome\":\"failed\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reported_conversations(&log),
+            Ok(BTreeSet::from(["a".to_string(), "b".to_string()]))
+        );
+        let seen = Mutex::new(reported_conversations(&log));
+        assert!(fresh_conversation(Freshness::Reported, "x", "b", &seen, || Ok(())).is_err());
+        fs::write(&log, "{\"native_session_id\":\"a\"}\n{\"native_sess").unwrap();
+        assert!(reported_conversations(&log).is_err());
+    }
+
+    #[test]
+    fn only_the_attempt_an_invocation_was_started_for_may_answer_it() {
+        let registry = InvocationRegistry::default();
+        let completion = registry
+            .register(InvocationRecord {
+                id: 9,
+                team: "Scoped".into(),
+                agent: "t.coder".into(),
+                reaction: "t.reaction.0".into(),
+                contract: "t.out".into(),
+                allowed_effects: BTreeMap::from([("t.out".into(), "string".into())]),
+                trigger_values: BTreeMap::new(),
+                prompt: "go".into(),
+                writes: BTreeMap::new(),
+                completed: false,
+                attempt: Some("second".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let set = || {
+            InvocationCommand::SetPort(SetPortArgs {
+                task_id: 9,
+                port: "t.out".into(),
+                value: json!("v"),
+            })
+        };
+        let complete = || {
+            InvocationCommand::Complete(CompleteArgs {
+                task_id: 9,
+                keep: vec![],
+            })
+        };
+        // The worker of an earlier attempt has the same name, and is refused;
+        // so is a call that names no attempt at all.
+        for stale in [Some("first"), None] {
+            let error = registry
+                .execute("Scoped", "t.coder", stale, set())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("belongs to another worker attempt") && !error.contains("second"),
+                "{error}"
+            );
+            assert!(registry
+                .execute("Scoped", "t.coder", stale, complete())
+                .is_err());
+            let pending = registry
+                .execute("Scoped", "t.coder", stale, InvocationCommand::Pending)
+                .unwrap();
+            assert_eq!(pending["pending"], json!([]));
+        }
+        assert!(completion.try_recv().is_err(), "a stale attempt published");
+        registry
+            .execute("Scoped", "t.coder", Some("second"), set())
+            .unwrap();
+        registry
+            .execute("Scoped", "t.coder", Some("second"), complete())
+            .unwrap();
+        assert_eq!(completion.try_recv().unwrap()["t.out"], json!("v"));
+        // A duplicate completion publishes nothing more.
+        assert_eq!(
+            registry
+                .execute("Scoped", "t.coder", Some("second"), complete())
+                .unwrap()["status"],
+            json!("already_complete")
+        );
+        assert!(completion.try_recv().is_err());
+        // Nor can anything answer once the invocation is over.
+        registry.remove(&9);
+        assert!(registry
+            .execute("Scoped", "t.coder", Some("second"), complete())
+            .is_err());
     }
 }

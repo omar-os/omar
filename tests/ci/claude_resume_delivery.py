@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mission Control reaches the EA both on a fresh start and after a restart
+"""Mission Control reaches the OMAR agent both on a fresh start and after a restart
 resumes its Claude conversation.
 
 A resumed Claude repaints its history and never the "Claude Code" banner,
@@ -24,6 +24,9 @@ import json, os, socket, sys, threading, time
 from pathlib import Path
 if "--version" in sys.argv:
     sys.exit(print("2.1.0 (Claude Code)"))
+# The sign-in probe, answered as the real CLI does: not a launch.
+if sys.argv[1:3] == ["auth", "status"]:
+    sys.exit(print(json.dumps({"loggedIn": True})))
 home, log = Path(os.environ["HOME"]), Path(os.environ["FAKE_CLAUDE_LOG"])
 resumed = "--resume" in sys.argv
 with log.open("a") as out:
@@ -72,8 +75,10 @@ def main():
         log = root / "claude.jsonl"
         (shims / "claude").write_text(FAKE)
         (shims / "claude").chmod(0o700)
+        # The fake paints a TUI: this covers the interactive OMAR agent, the
+        # fallback kept for a release (`OMAR_TUI_AGENTS`).
         env = dict(os.environ, HOME=str(home), PATH=f"{shims}{os.pathsep}{os.environ['PATH']}",
-                   FAKE_CLAUDE_LOG=str(log))
+                   FAKE_CLAUDE_LOG=str(log), OMAR_TUI_AGENTS="all")
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
 
@@ -84,7 +89,9 @@ def main():
             return result.stdout
 
         def entries():
-            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            # The fake may be mid-write: only newline-ended lines are whole.
+            lines = log.read_text().split("\n")[:-1] if log.exists() else []
+            return [json.loads(line) for line in lines]
 
         def delivered(url, text):
             assert post(f"{url}/v1/chat", {"text": text}) == 202
@@ -93,7 +100,7 @@ def main():
                 if any(text in entry.get("message", "") for entry in entries()):
                     return
                 time.sleep(0.2)
-            raise AssertionError(f"{text!r} never reached the EA: {entries()}")
+            raise AssertionError(f"{text!r} never reached the OMAR agent: {entries()}")
 
         try:
             session = json.loads(omar("-a", "claude", "up", "-s", "resumed", "--json"))
@@ -103,7 +110,7 @@ def main():
             launches = [entry["launch"] for entry in entries() if "launch" in entry]
             assert launches[0] == "fresh" and launches[-1] == "resume", launches
             delivered(session["url"], "after the restart")
-            print("PASS: Mission Control reaches a fresh EA and a resumed one without its banner")
+            print("PASS: Mission Control reaches a fresh OMAR agent and a resumed one without its banner")
         finally:
             subprocess.run([str(BIN), "rm", "-s", "resumed"], cwd=work, env=env, capture_output=True, timeout=120)
 

@@ -5,8 +5,8 @@ import { fetchBackends } from "./lib/runtime-client";
 
 /** What the operator chose for the run, beyond the program itself. */
 export type DeployOptions = {
-  /** Default per-step timeout, for steps without a deadline of their own. */
-  timeoutSeconds: number;
+  /** How long an agent may leave a step unanswered before it is reminded, then restarted. */
+  retrySeconds: number;
   keepWorkspaces: boolean;
   /** A cadence spec the daemon parses: `off`, `tag`, `1h`, `logical:2h30m`. */
   checkpointPeriod: string;
@@ -34,20 +34,19 @@ export function customSpec(clock: Clock, parts: Parts): string | null {
   return clock === "logical" ? `logical:${text}` : text;
 }
 
-export function DeployConfirmation({ serveUrl, team, disabled, retry = false, manual = false, initialTimeoutSeconds = 300, onCancel, onConfirm }: {
+export function DeployConfirmation({ serveUrl, team, disabled, retry = false, manual = false, onCancel, onConfirm }: {
   /** Where to read the runtime's sandbox default from. */
   serveUrl: string;
   team: string;
   disabled: boolean;
   retry?: boolean;
   manual?: boolean;
-  initialTimeoutSeconds?: number;
   onCancel: () => void;
   onConfirm: (options: DeployOptions) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const [timeoutSeconds, setTimeoutSeconds] = useState(initialTimeoutSeconds);
+  const [retrySeconds, setRetrySeconds] = useState(300);
   const [keepWorkspaces, setKeepWorkspaces] = useState(false);
   // Off unless asked for: a checkpoint is a snapshot of every instance's
   // files, and not every run wants that kept.
@@ -108,23 +107,27 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
       onCancel={onCancel}
       onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
     >
+      {/* Only the body scrolls, so Cancel and Confirm stay on screen. */}
+      <div className="deploy-confirmation-body">
       <span className="eyebrow">DEPLOY TOPOLOGY</span>
       <h2 id="deploy-title">{retry ? `Run ${team} again?` : `Deploy ${team}?`}</h2>
       <div id="deploy-details">
         {retry ? <p>This starts a new run from the beginning using the current source and inputs. Previously completed steps may run again.</p> : null}
-        <p>This starts real agents. While a topology is running, closing Mission Control keeps the topology, assistant, and runtime running.</p>
-        <p>Reopen Mission Control to reconnect to the runtime and pick up your saved chat.</p>
+        <p>This starts real agents. Then closing Mission Control keeps the topology, assistant, and runtime running. Reopen Mission Control to reconnect and pick up your saved chat.</p>
       </div>
-      <label className="deploy-timeout">
-        Default step timeout
-        <select value={timeoutSeconds} onChange={(event) => setTimeoutSeconds(Number(event.target.value))}>
+      <label
+        className="deploy-timeout"
+        title="An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or its deadline in the workflow passes."
+      >
+        Retry unanswered steps after
+        <select value={retrySeconds} onChange={(event) => setRetrySeconds(Number(event.target.value))}>
+          <option value={60}>1 minute</option>
           <option value={300}>5 minutes</option>
+          <option value={900}>15 minutes</option>
           <option value={1800}>30 minutes</option>
-          <option value={3600}>1 hour</option>
-          <option value={7200}>2 hours</option>
         </select>
       </label>
-      <p>Applies to steps without a deadline in the workflow.</p>
+      <p className="deploy-hint">The agent is reminded, then restarted, until the step is answered.</p>
       {manual ? <p>This workflow includes manual Web steps. They wait for you to submit a result in the response panel; OMAR does not contact ChatGPT automatically.</p> : null}
       <fieldset className="deploy-options">
         <legend>Workspaces</legend>
@@ -132,7 +135,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
           <input type="checkbox" checked={keepWorkspaces} onChange={(event) => setKeepWorkspaces(event.target.checked)} />
           Keep workspace files after the run ends
         </label>
-        <p className="deploy-hint">Otherwise each instance&apos;s files go with the run. A paused run keeps them either way.</p>
+        <p className="deploy-hint">Otherwise they go with the run; a paused run keeps them.</p>
       </fieldset>
       <fieldset className="deploy-options">
         <legend>Checkpoints</legend>
@@ -174,7 +177,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
             )}
           </div>
         ) : null}
-        {!checkpointing ? <p className="deploy-hint">Only Pause and a manual checkpoint will capture the run; enable to capture on a cadence.</p> : null}
+        {!checkpointing ? <p className="deploy-hint">Otherwise only Pause and manual checkpoints capture the run.</p> : null}
       </fieldset>
       {sandboxOffered ? <fieldset className="deploy-options">
         <legend>Isolation</legend>
@@ -184,17 +187,18 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
         </label>
         <p className="deploy-hint">
           {sandboxed
-            ? "Each team instance runs in its own microVM that sees only its workspace. Every agent backend in the team must be connected for sandboxes (Settings → Connect backends…)."
+            ? "Each instance gets a microVM that sees only its workspace. Its backends must be connected for sandboxes (Settings → Connect backends…)."
             : "Agents run on this machine, with your files and sign-ins."}
         </p>
       </fieldset> : null}
+      </div>
       <div className="deploy-confirmation-actions">
         <button ref={cancel} type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
         <button
           type="button"
           className="primary-button"
           disabled={disabled || invalidCustom}
-          onClick={() => { if (checkpointPeriod) onConfirm({ timeoutSeconds, keepWorkspaces, checkpointPeriod, sandbox: sandboxed }); }}
+          onClick={() => { if (checkpointPeriod) onConfirm({ retrySeconds, keepWorkspaces, checkpointPeriod, sandbox: sandboxed }); }}
         >
           Confirm deploy
         </button>

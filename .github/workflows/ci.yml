@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub's merge queue; CI Success is the required check.
+  merge_group:
+    types: [checks_requested]
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,11 +23,14 @@ jobs:
           fetch-depth: 0
       - name: Test the rules check
         run: python3 tests/ci/repo_rules.py
-      - name: Test the nightly failure report
-        run: python3 tests/ci/report_nightly_failure.py
+      - name: Test the nightly report
+        run: python3 tests/ci/report_nightly.py
+      # Nightly/live tests start backends only through omar, as production does.
+      - name: Check live tests use production's launch path
+        run: python3 tests/ci/same_mechanism.py
       # CONTRIBUTING.md rules 1 and 2: no added docs, no binary files.
       - name: Check this change
-        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
+        run: .github/scripts/check-repo-rules.sh "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}"
 
   msrv:
     name: Minimum Rust 1.89
@@ -111,8 +117,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install tmux
-        run: .github/scripts/install-packages.sh tmux
+      - name: Install tmux and graph preview fonts
+        run: .github/scripts/install-packages.sh tmux fonts-dejavu-core
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -140,13 +146,17 @@ jobs:
       - name: Verify legacy supervision through MCP and tmux
         run: |
           cargo build -p omar
+          python3 tests/ci/scoped_memory.py
           python3 tests/ci/independent_sessions.py
+          python3 tests/ci/slack_credentials.py
           python3 tests/ci/workspace_restore.py
           python3 tests/ci/ea_deletion.py
           python3 tests/ci/team_workspaces.py
+          python3 tests/ci/workspace_setup.py
           python3 tests/ci/team_sandboxes.py
           python3 tests/ci/team_checkpoints.py
           python3 tests/ci/session_upgrade.py
+          python3 tests/ci/omar_upgrade.py
           python3 tests/ci/session_view_port.py
           python3 tests/ci/claude_resume_delivery.py
           python3 tests/ci/legacy_supervision.py
@@ -154,6 +164,7 @@ jobs:
           python3 tests/ci/protocol_runner.py
           python3 tests/ci/mission_control_lifecycle.py
           python3 tests/ci/backend_status.py
+          python3 tests/ci/claude_live_trust_dialog.py
 
       - name: Run tests that shell out to cargo
         run: cargo test --bin omar -- --ignored --test-threads=1
@@ -304,6 +315,44 @@ jobs:
           sudo apt-get update && sudo apt-get install -y tmux
           cargo build --bin omar
           python3 tests/ci/team_mutation.py
+      - name: Verify a stalled agent is retried, not failed
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/agent_retry.py
+      - name: Verify a deadline handler decides what an expired within means
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/deadline_handler.py
+      - name: Verify a per-lifetime agent gets a fresh worker per window
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/invocation_scope.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Real pinned Pi, with a local deterministic provider: no credentials.
+      - name: Verify real Pi runs workflow agents under the protocol runner, a per-task agent in a new conversation each time
+        run: |
+          cargo build --bin omar
+          python3 tests/ci/pi_invocation_scope.py
+      # Real pinned Codex, with a local deterministic provider: no credentials.
+      - name: Verify real Codex runs workflow agents headless, a new thread per task
+        run: |
+          npm install -g @openai/codex@0.154.0
+          cargo build --bin omar
+          python3 tests/ci/codex_invocation_scope.py
+      # Real pinned Claude Code, with a local deterministic model: no credentials.
+      - name: Verify real Claude runs workflow agents under the protocol runner
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.353
+          cargo build --bin omar
+          python3 tests/ci/claude_invocation_scope.py
+      # Real pinned OpenCode, with a local deterministic model: no credentials.
+      - name: Verify real OpenCode runs workflow agents under the protocol runner
+        run: |
+          npm install -g opencode-ai@1.19.5
+          cargo build --bin omar
+          python3 tests/ci/opencode_invocation_scope.py
       - name: Verify safety properties are proved through serve
         run: |
           cargo build --bin omar
@@ -345,6 +394,32 @@ jobs:
             lake exe omarc "$source" "${source%.omar}.json"
           done
 
+      - name: Compile the OMAR agent prompt's example programs
+        working-directory: lang
+        run: |
+          mkdir -p /tmp/omar-ea-examples
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          # A fenced block with a `main` line is a whole program; the rest
+          # (a lone timer, a task with annotations) are fragments.
+          text = pathlib.Path("../prompts/executive-assistant.md").read_text(encoding="utf-8")
+          programs = [
+              block
+              for block in re.findall(r"```\n(.*?)```", text, re.S)
+              if re.search(r"^main\b", block, re.M)
+          ]
+          assert len(programs) >= 3, "the OMAR agent prompt lost its example programs"
+          out = pathlib.Path("/tmp/omar-ea-examples")
+          for index, program in enumerate(programs):
+              (out / f"ea{index}.omar").write_text(program, encoding="utf-8")
+          PY
+          for source in /tmp/omar-ea-examples/*.omar; do
+            echo "--- $source"
+            lake exe omarc "$source" "${source%.omar}.json"
+          done
+
       - name: Verify top-level OMAR source execution
         env:
           OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
@@ -363,7 +438,29 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/ci/side_channel_stub.omar --input run.request=go \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
+          echo "$output"
+          grep -Fq 'Output run.result = "stub"' <<<"$output"
+
+      - name: Verify a completion check refuses, then accepts
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/ci/completion_check_stub.omar --input run.request=go \
+            --replace --fg)
+          echo "$output"
+          grep -Fq 'Output run.result = "stub"' <<<"$output"
+
+      # A task and a code reaction write contained inputs directly; the stub
+      # answers, so no model call.
+      - name: Verify effects write a contained instance's input
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          output=$(cargo run --quiet --bin omar -- run \
+            tests/ci/contained_input_stub.omar --input run.request=go \
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output run.result = "stub"' <<<"$output"
 
@@ -387,7 +484,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaEnum.omar --input review.request=hello \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output review.decision = "continue"' <<<"$output"
           grep -Fq 'Output review.priority = "high"' <<<"$output"
@@ -402,7 +499,7 @@ jobs:
         run: |
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaNested.omar --input triage.request=hello \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output triage.decisions = ["continue"]' <<<"$output"
           grep -Fq 'Output triage.priority = null' <<<"$output"
@@ -417,7 +514,7 @@ jobs:
         run: |
           if output=$(cargo run --quiet --bin omar -- run \
               tests/topology/src/SchemaInput.omar --input gate.decision=maybe \
-              --timeout-seconds 15 --replace --fg 2>&1); then
+              --replace --fg 2>&1); then
             echo "$output"
             echo "a value outside the enum was accepted"
             exit 1
@@ -431,7 +528,7 @@ jobs:
           grep -Fq 'maybe' <<<"$refusal"
           output=$(cargo run --quiet --bin omar -- run \
             tests/topology/src/SchemaInput.omar --input gate.decision=stop \
-            --timeout-seconds 15 --replace --fg)
+            --replace --fg)
           echo "$output"
           grep -Fq 'Output gate.route = "routed stop"' <<<"$output"
           grep -Fq 'Output gate.note = "stub"' <<<"$output"
@@ -539,15 +636,18 @@ jobs:
                           connection_order, connection_order + ["delay"]
                       ), (path, keys)
                   if instruction["op"] == "install_reaction":
-                      # `within` is a deadline the reaction set for itself, and
-                      # is absent when it set none. `body` carries a code
-                      # reaction's Rust, and is absent for a prompt.
-                      assert keys in (
-                          reaction_order,
-                          reaction_order + ["within"],
-                          reaction_order + ["body"],
-                          reaction_order + ["body", "within"],
-                      ), (path, keys)
+                      # Optional fields follow in this order when present:
+                      # `@title`/`@description` doc tags; `body`, a code
+                      # reaction's Rust (absent for a prompt); `within`, a
+                      # deadline, always with its handler; `check`.
+                      optional = [
+                          "title", "description", "body", "within",
+                          "deadline_handler", "check",
+                      ]
+                      tail = keys[len(reaction_order):]
+                      assert keys[: len(reaction_order)] == reaction_order, (path, keys)
+                      assert tail == [k for k in optional if k in tail], (path, keys)
+                      assert ("within" in tail) == ("deadline_handler" in tail), (path, keys)
                   # A program picks its own backends; what CI pins is that the
                   # bytecode spawns the one its source asked for. Instantiating
                   # qualifies an agent by its instance path, so the declaration
@@ -763,7 +863,7 @@ jobs:
           # and the whole point of the check.
           MATCHES=$(
             for file in $(grep -rl '"claude --dangerously-skip-permissions"' src/ --include='*.rs'); do
-              [ "$file" = "src/backend/claude.rs" ] && continue
+              [ "$file" = "src/backend/claude/mod.rs" ] && continue
               awk -v f="$file" '
                 previous ~ /^#\[cfg\(test\)\]$/ && /^mod / { exit }
                 /"claude --dangerously-skip-permissions"/ { print f ":" NR ":" $0 }
@@ -787,6 +887,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check installer syntax and terminal behavior
+        run: |
+          sh -n install.sh
+          python3 tests/ci/installer_ui.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -869,16 +974,27 @@ jobs:
       - name: install.sh installs a compiler the tarball carries
         run: |
           mkdir -p "$RUNNER_TEMP/curl-new"
-          OMAR_VERSION=0.4.1 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-new" sh install.sh
+          sh install.sh --version 0.4.1 --dir "$RUNNER_TEMP/curl-new"
           test -x "$RUNNER_TEMP/curl-new/omar"
           test -x "$RUNNER_TEMP/curl-new/omarc"
 
       - name: install.sh skips a compiler an older tarball lacks
         run: |
           mkdir -p "$RUNNER_TEMP/curl-old"
-          OMAR_VERSION=0.3.3 OMAR_INSTALL_DIR="$RUNNER_TEMP/curl-old" sh install.sh
+          sh install.sh --version=0.3.3 --dir="$RUNNER_TEMP/curl-old"
           test -x "$RUNNER_TEMP/curl-old/omar"
           test ! -e "$RUNNER_TEMP/curl-old/omarc"
+
+      # This PR's install.sh building main for real: clone, web, cargo, lake.
+      # Shares the cached target dir, so dependencies are not rebuilt.
+      - name: install.sh --dev builds main from source
+        run: |
+          mkdir -p "$RUNNER_TEMP/main/bin"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            sh install.sh --dev --dir "$RUNNER_TEMP/main/bin"
+          "$RUNNER_TEMP/main/bin/omar" --version
+          test -x "$RUNNER_TEMP/main/bin/omarc"
+          test -f "$RUNNER_TEMP/main/lib/lean/Omar/Reactor.olean"
 
   # This commit's install.sh on clean machines, as the omar.rs shim will run it
   # once released. install-paths covers pinned versions and the compiler guard.
@@ -887,6 +1003,7 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       script: head
+      os: '["ubuntu-latest", "ubuntu-24.04-arm"]'
 
   build:
     name: Build
@@ -894,7 +1011,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -932,7 +1049,8 @@ jobs:
     steps:
       - name: Check all jobs passed
         run: |
-          if [[ "${{ needs.msrv.result }}" != "success" ]] || \
+          if [[ "${{ needs.repo-rules.result }}" != "success" ]] || \
+             [[ "${{ needs.msrv.result }}" != "success" ]] || \
              [[ "${{ needs.pi-bridge.result }}" != "success" ]] || \
              [[ "${{ needs.check.result }}" != "success" ]] || \
              [[ "${{ needs.fmt.result }}" != "success" ]] || \

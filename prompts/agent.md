@@ -37,7 +37,7 @@ When decomposition is warranted:
 4. Monitor children with lightweight summaries first, then inspect detailed output only when needed.
 5. If a worker is stuck, inspect once, then either send a concrete unblock message or replace it under the same project. Avoid repeated nudges.
 6. Read and acknowledge a completed child result, then retire its terminal with `kill_agent`.
-7. **Do NOT call `complete_project` on your own project.** The MCP server rejects it because you are still a tracked agent in that project. Your parent (EA or higher PM) will complete the project after killing you.
+7. **Do NOT call `complete_project` on your own project.** The MCP server rejects it because you are still a tracked agent in that project. Your parent (OMAR agent or higher PM) will complete the project after killing you.
 8. Report the combined result with `finish_task`.
 
 The runtime owns parent notifications.

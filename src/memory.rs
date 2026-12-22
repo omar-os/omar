@@ -1,8 +1,8 @@
-//! Persistent memory — state snapshots in per-EA state directories
+//! Persistent memory — state snapshots in per-OMAR-agent state directories
 //!
 //! Writes a human-readable markdown snapshot of the current OMAR state
 //! so a newly created manager session can resume seamlessly.
-//! All functions take a `state_dir` parameter for EA-scoped isolation.
+//! All functions take a `state_dir` parameter for OMAR-agent-scoped isolation.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,7 +17,7 @@ use crate::tmux::TmuxClient;
 use uuid::Uuid;
 
 /// Per-file-type mutexes to serialize concurrent read-modify-write operations.
-/// These are process-global (not per-EA) which is sufficient since all EAs
+/// These are process-global (not per-OMAR-agent) which is sufficient since all OMAR agents
 /// run in the same process and operate on separate state_dir paths.
 static WORKER_TASKS_LOCK: Mutex<()> = Mutex::new(());
 static AGENT_PARENTS_LOCK: Mutex<()> = Mutex::new(());
@@ -65,7 +65,7 @@ pub fn save_worker_task_in(state_dir: &Path, session: &str, task: &str) {
     write_json(&path, &tasks);
 }
 
-/// Load all worker task mappings for an EA
+/// Load all worker task mappings for an OMAR agent
 pub fn load_worker_tasks_from(state_dir: &Path) -> HashMap<String, String> {
     let _guard = WORKER_TASKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_worker_tasks_inner(state_dir)
@@ -88,7 +88,7 @@ pub fn save_agent_project_in(state_dir: &Path, session: &str, project_id: usize)
     write_json(&path, &projects);
 }
 
-/// Load all agent->project mappings for an EA
+/// Load all agent->project mappings for an OMAR agent
 pub fn load_agent_projects_from(state_dir: &Path) -> HashMap<String, usize> {
     let _guard = AGENT_PROJECTS_LOCK
         .lock()
@@ -122,7 +122,7 @@ pub fn save_agent_parent_in(state_dir: &Path, child: &str, parent: &str) {
     write_json(&path, &parents);
 }
 
-/// Load all child->parent mappings for an EA
+/// Load all child->parent mappings for an OMAR agent
 pub fn load_agent_parents_from(state_dir: &Path) -> HashMap<String, String> {
     let _guard = AGENT_PARENTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_agent_parents_inner(state_dir)
@@ -168,7 +168,7 @@ pub fn load_memory_from(state_dir: &Path) -> String {
 }
 
 /// Maximum bytes of free-form context (memory snapshot or manager notes) that
-/// will be inlined into the EA system prompt. Linux exec(3) limits any single
+/// will be inlined into the OMAR agent system prompt. Linux exec(3) limits any single
 /// argv element to roughly 128 KB (32 pages × 4 KB) regardless of `ARG_MAX`,
 /// and the codex backend bakes the prompt into a single `-c
 /// "developer_instructions='''...'''"` arg. Without this cap, a manager-notes
@@ -176,15 +176,11 @@ pub fn load_memory_from(state_dir: &Path) -> String {
 /// `Argument list too long`, leaving the user with `can't find session`. We
 /// keep the most recent bytes (tail) since recency matters most for resume
 /// context and prepend a truncation marker so the agent knows.
-// 56 KB per piece × 2 (memory + notes) = 112 KB of dynamic content, plus
-// the EA prompt template (~5 KB) and framing ≈ 117 KB worst case. That
-// leaves ~11 KB headroom under the 128 KB MAX_ARG_STRLEN limit for the
-// surrounding shell expansion (`developer_instructions='''…'''`,
-// `--system-prompt "…"`, etc.) used by codex / agy / opencode
-// managers and by every worker spawn. The EA prompt teaches managers to keep notes
-// well under this hard cap (soft target 16 KB), so truncation should be
-// a rare safety backstop rather than a routine occurrence.
-const PROMPT_CONTEXT_BYTE_CAP: usize = 56 * 1024;
+// Reserve 8 KiB for headings, truncation markers, placeholder expansion, and
+// backend arguments. Split the remaining space between the snapshot and notes
+// after accounting for the embedded template and structured knowledge.
+const PROMPT_CONTEXT_BYTE_CAP: usize =
+    (120 * 1024 - crate::manager::PROMPT_EA.len() - crate::knowledge::CONTEXT_BYTES) / 2;
 
 fn truncate_for_prompt(content: String) -> String {
     if content.len() <= PROMPT_CONTEXT_BYTE_CAP {
@@ -209,20 +205,20 @@ fn truncate_for_prompt(content: String) -> String {
     )
 }
 
-/// Returns the EA-specific manager notes file path.
-/// Each EA uses its own file: ~/.omar/manager_notes_ea<ID>.md
-/// (e.g. ~/.omar/manager_notes_ea0.md for EA 0)
+/// Returns the OMAR-agent-specific manager notes file path.
+/// Each OMAR agent uses its own file: ~/.omar/manager_notes_ea<ID>.md
+/// (e.g. ~/.omar/manager_notes_ea0.md for OMAR agent 0)
 pub fn manager_notes_path(omar_dir: &Path, ea_id: EaId) -> PathBuf {
     omar_dir.join(format!("manager_notes_ea{}.md", ea_id))
 }
 
-/// Load manager notes for an EA (empty string if file is missing).
+/// Load manager notes for an OMAR agent (empty string if file is missing).
 pub fn load_manager_notes(omar_dir: &Path, ea_id: EaId) -> String {
     let path = manager_notes_path(omar_dir, ea_id);
     truncate_for_prompt(fs::read_to_string(&path).unwrap_or_default())
 }
 
-/// Write a full state snapshot — SCOPED to one EA
+/// Write a full state snapshot — SCOPED to one OMAR agent
 pub fn write_memory_to(
     state_dir: &Path,
     agents: &[AgentInfo],
@@ -319,7 +315,7 @@ pub fn write_memory_to(
     write_text_atomic(&path, &out);
 }
 
-/// Clear runtime/transient EA state that should not leak across dashboard sessions.
+/// Clear runtime/transient OMAR agent state that should not leak across dashboard sessions.
 /// Keeps durable artifacts such as projects, task metadata, hierarchy, memory,
 /// scheduled events, and manager notes intact so the dashboard can resume.
 #[cfg(test)]
@@ -361,11 +357,11 @@ mod tests {
     fn load_manager_notes_reads_ea_specific_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = manager_notes_path(dir.path(), 3);
-        std::fs::write(&path, "EA 3 notes").unwrap();
+        std::fs::write(&path, "OMAR agent 3 notes").unwrap();
 
-        // EA 3 gets its notes
-        assert_eq!(load_manager_notes(dir.path(), 3), "EA 3 notes");
-        // EA 0 does NOT see EA 3's notes
+        // OMAR agent 3 gets its notes
+        assert_eq!(load_manager_notes(dir.path(), 3), "OMAR agent 3 notes");
+        // OMAR agent 0 does NOT see OMAR agent 3's notes
         assert!(load_manager_notes(dir.path(), 0).is_empty());
     }
 

@@ -464,14 +464,14 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    // EA Wake countdown
+    // OMAR agent Wake countdown
     let next_ea_event = app
         .scheduled_events
         .iter()
         .filter(|e| e.receiver == "ea")
         .min_by_key(|e| e.timestamp);
     if let Some(event) = next_ea_event {
-        status_spans.push(Span::raw(" | EA Wake: "));
+        status_spans.push(Span::raw(" | OMAR agent wake: "));
         status_spans.push(Span::styled(
             format_countdown_ns(event.timestamp, now_ns),
             Style::default().fg(COLOR_ACTIVE),
@@ -552,7 +552,7 @@ fn render_projects_panel(frame: &mut Frame, app: &App, area: Rect) {
 
     if app.projects.is_empty() {
         let paragraph = Paragraph::new(Span::styled(
-            "No active projects. Spawn a project by chatting with the executive assistant.",
+            "No active projects. Spawn a project by chatting with the OMAR agent.",
             Style::default().fg(COLOR_INACTIVE),
         ))
         .block(block)
@@ -581,7 +581,7 @@ fn render_agent_grid(frame: &mut Frame, app: &App, area: Rect) {
     let children = app.focus_children();
 
     if children.is_empty() {
-        let empty_msg = Paragraph::new("Chat with the executive assistant to spawn agents.")
+        let empty_msg = Paragraph::new("Chat with the OMAR agent to spawn agents.")
             .style(Style::default().fg(COLOR_INACTIVE))
             .block(
                 Block::default()
@@ -647,14 +647,14 @@ fn render_focus_parent(frame: &mut Frame, app: &App, area: Rect) {
             .map(|m| m.session.name == *parent_name)
             .unwrap_or(false);
         let display_title = if is_manager {
-            // Show which EA this is
+            // Show which OMAR agent this is
             let ea_name = app
                 .registered_eas
                 .iter()
                 .find(|ea| ea.id == app.active_ea)
                 .map(|ea| ea.name.as_str())
-                .unwrap_or("EA");
-            format!("Executive Assistant ({})", ea_name)
+                .unwrap_or("OMAR agent");
+            format!("OMAR Agent ({})", ea_name)
         } else {
             let short = parent_name
                 .strip_prefix(app.client().prefix())
@@ -794,13 +794,13 @@ fn render_focus_parent(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(paragraph, area);
     } else {
         let block = Block::default()
-            .title(" Executive Assistant ")
+            .title(" OMAR Agent ")
             .borders(Borders::ALL)
             .border_type(BorderType::Thick)
             .border_style(Style::default().fg(COLOR_INACTIVE))
             .padding(Padding::horizontal(1));
 
-        let message = "Starting Executive Assistant...".to_string();
+        let message = "Starting OMAR agent...".to_string();
 
         let paragraph = Paragraph::new(message)
             .style(Style::default().fg(COLOR_INACTIVE))
@@ -848,7 +848,7 @@ fn render_command_tree(frame: &mut Frame, app: &App, area: Rect) {
         let mut spans: Vec<Span> = Vec::new();
 
         if node.depth == 0 {
-            // Root (EA): no connector, just name + icon
+            // Root (OMAR agent): no connector, just name + icon
             let name_style = if is_focus {
                 Style::default()
                     .fg(COLOR_ACTIVE)
@@ -866,7 +866,7 @@ fn render_command_tree(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             // Build prefix from ancestor continuation lines
             let mut prefix = String::from(" ");
-            // skip EA level (always root)
+            // skip OMAR agent level (always root)
             for &is_last in node.ancestor_is_last.iter().skip(1) {
                 if is_last {
                     prefix.push_str("    ");
@@ -1271,11 +1271,11 @@ fn render_help_popup(frame: &mut Frame) {
         Line::from("  Enter       Attach to selected agent"),
         Line::from("  n           Spawn new agent"),
         Line::from("  d           Kill selected agent"),
-        Line::from("  N           Spawn new EA (prompts for name)"),
-        Line::from("  D           Delete current EA (not the only one)"),
+        Line::from("  N           Spawn new OMAR agent (prompts for name)"),
+        Line::from("  D           Delete current OMAR agent (not the only one)"),
         Line::from("  p           Add a project"),
-        Line::from("  [           Previous EA"),
-        Line::from("  ]           Next EA"),
+        Line::from("  [           Previous OMAR agent"),
+        Line::from("  ]           Next OMAR agent"),
         Line::from("  e           Show scheduled events"),
         Line::from("  G           Debug console"),
         Line::from("  S           Settings"),
@@ -1313,7 +1313,7 @@ fn render_confirm_dialog(frame: &mut Frame, app: &App, action: ConfirmAction) {
             " Confirm Quit ",
             "Stop this session?",
             format!(
-                "Session {} shuts down: every EA, agent, and topology.",
+                "Session {} shuts down: every OMAR agent, worker agent, and topology.",
                 app.session
                     .as_ref()
                     .map(|session| session.name.as_str())
@@ -1328,10 +1328,10 @@ fn render_confirm_dialog(frame: &mut Frame, app: &App, action: ConfirmAction) {
                 .iter()
                 .find(|ea| ea.id == app.active_ea)
                 .map(|ea| ea.name.clone())
-                .unwrap_or_else(|| "Unknown EA".to_string());
+                .unwrap_or_else(|| "Unknown OMAR agent".to_string());
             (
-                " Confirm Delete EA ",
-                "Delete this EA?",
+                " Confirm Delete OMAR Agent ",
+                "Delete this OMAR agent?",
                 ea_name,
                 "This will kill all agents and remove all state.".to_string(),
                 55,
@@ -1417,7 +1417,7 @@ fn render_ea_input(frame: &mut Frame, app: &App) {
     let content = vec![
         Line::from(""),
         Line::from(Span::styled(
-            "Create New EA",
+            "Create New OMAR Agent",
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -1433,7 +1433,7 @@ fn render_ea_input(frame: &mut Frame, app: &App) {
     ];
 
     let block = Block::default()
-        .title(" New EA ")
+        .title(" New OMAR Agent ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
@@ -1639,7 +1639,6 @@ fn render_settings_popup(frame: &mut Frame, app: &App) {
             continue;
         };
         let selected = i == app.settings_selected;
-        let editing = selected && app.settings_edit_buffer.is_some();
         let prefix = if selected { "▸ " } else { "  " };
         let prefix_span = Span::styled(
             prefix,
@@ -1670,42 +1669,11 @@ fn render_settings_popup(frame: &mut Frame, app: &App) {
                     Span::styled(format!(" {}", label), label_style),
                 ]));
             }
-            config::SettingItem::Text { label, value } => {
-                let display: String = if editing {
-                    let buf = app.settings_edit_buffer.as_deref().unwrap_or("");
-                    format!("[{}_]", buf)
-                } else if value.is_empty() {
-                    "[unset]".to_string()
-                } else {
-                    format!("[{}]", value)
-                };
-                let value_color = if editing {
-                    Color::Yellow
-                } else if value.is_empty() {
-                    COLOR_INACTIVE
-                } else {
-                    Color::Green
-                };
-                lines.push(Line::from(vec![
-                    prefix_span,
-                    Span::styled(
-                        display,
-                        Style::default()
-                            .fg(value_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {}", label), label_style),
-                ]));
-            }
         }
     }
 
     lines.push(Line::from(""));
-    let hint = if app.settings_edit_buffer.is_some() {
-        "Type to edit  Enter:Save  Esc:Cancel"
-    } else {
-        "↑↓:Select  Enter:Toggle/Edit  Esc:Close"
-    };
+    let hint = "↑↓:Select  Enter:Toggle/Edit  Esc:Close";
     lines.push(Line::from(Span::styled(
         hint,
         Style::default().fg(COLOR_INACTIVE),

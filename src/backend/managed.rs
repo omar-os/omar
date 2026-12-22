@@ -19,22 +19,70 @@ pub(crate) fn from_stamp(stamp: &str) -> Option<PathBuf> {
     (!rest.is_empty()).then(|| PathBuf::from(rest))
 }
 
-/// Hand a message to the runner's inbox. A reply names the accepted message;
-/// anything else is a rejection, and nothing was queued.
-pub(crate) fn deliver(socket: &std::path::Path, text: &str) -> Result<()> {
-    use std::io::BufRead;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
-    writeln!(stream, "{}", serde_json::json!({"text":text}))?;
-    let mut reply = String::new();
-    std::io::BufReader::new(stream).read_line(&mut reply)?;
-    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+/// The native conversation the runner behind `stamp` holds, once it has one.
+pub(crate) fn conversation_id(stamp: &str) -> Option<String> {
+    let socket = from_stamp(stamp)?;
+    std::fs::read_to_string(crate::backend::runner::session_file(&socket))
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// Hand a message to the runner's inbox. The `operator`'s joins the running
+/// turn when the backend can take it mid-turn, else waits for the next one.
+/// A reply names the accepted message; anything else is a rejection, and
+/// nothing was queued.
+pub(crate) fn deliver(socket: &std::path::Path, text: &str, operator: bool) -> Result<()> {
+    let reply = request(
+        socket,
+        &serde_json::json!({"text": text, "operator": operator}),
+    )?;
     anyhow::ensure!(
         reply["accepted"].is_string(),
         "protocol inbox rejected message: {reply}"
     );
     Ok(())
+}
+
+/// Ask the runner to stop its turn through the backend's protocol.
+pub(crate) fn interrupt(socket: &std::path::Path) -> Result<super::Interrupt> {
+    let reply = request(socket, &serde_json::json!({"interrupt": true}))?;
+    Ok(if reply["interrupted"] == true {
+        super::Interrupt::Stopped
+    } else {
+        super::Interrupt::Idle
+    })
+}
+
+/// Send one request to the runner's inbox socket and return its answer, an
+/// `error` field included.
+pub(crate) fn request(
+    socket: &std::path::Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use anyhow::Context;
+    use std::io::BufRead;
+    let mut stream =
+        UnixStream::connect(socket).context("the agent's protocol runner is not running")?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
+    writeln!(stream, "{request}")?;
+    let mut reply = String::new();
+    std::io::BufReader::new(stream).read_line(&mut reply)?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+/// The backend line a runner launch keeps in its config, for tests that
+/// check what the backend is started with.
+#[cfg(test)]
+pub(crate) fn runner_command(line: &str) -> String {
+    let path = line
+        .split("--config-file ")
+        .nth(1)
+        .and_then(unquote_single)
+        .expect("a runner launch");
+    let config: crate::backend::runner::Config =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    config.command
 }
 
 /// Read the per-pane endpoint without changing or interpreting CODEX_HOME.

@@ -1,11 +1,14 @@
 name: Claude Code Latest Contract
 
-# Omar-backed ultracode relies on Claude Code's Workflow tool, inline --agents
-# MCP servers, StructuredOutput, PreToolUse hooks and
-# CLAUDE_CODE_SKIP_PROMPT_HISTORY. ci.yml checks the pinned version on every
-# PR; this runs the same credential-free mock-provider test against the newest
-# release each night, so a breaking Claude Code update fails here without
-# waiting for a PR. No secrets: the model is a loopback mock.
+# The newest Claude Code release, each night, driven exactly the way
+# production drives it: a real `omar up` + `omar run` of a program with Claude
+# agents, whose launch lines come from OMAR's own builder and whose workers
+# run under `omar backend-runner` in Claude's stream-json protocol. HOME and
+# CLAUDE_CONFIG_DIR are new and empty, and the workspace is a fresh untrusted
+# git worktree, so any new startup dialog or protocol change fails here
+# before a release does. No secrets: the model is a loopback mock.
+# tests/ci/same_mechanism.py fails CI if this workflow, or anything it runs,
+# starts a backend CLI itself.
 
 on:
   schedule:
@@ -16,19 +19,27 @@ permissions:
   contents: read
 
 jobs:
-  claude-workflow-contract:
-    name: Claude Workflow Contract (latest)
+  claude-workflow-agents:
+    name: Claude Workflow Agents (latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install latest Claude Code
-        run: npm install -g @anthropic-ai/claude-code@latest
+      - name: Install latest Claude Code and tmux
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest
+          .github/scripts/install-packages.sh tmux
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean and build the compiler
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lang
+          build: true
+          test: false
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -41,7 +52,9 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Build OMAR
         run: cargo build --bin omar
-      - name: Verify the Workflow contract against the mock provider
+      - name: Run Claude workflow agents through omar run
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
         run: |
           claude --version
-          python3 tests/ci/claude_workflow_contract.py
+          python3 tests/ci/claude_invocation_scope.py

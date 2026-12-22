@@ -340,7 +340,7 @@ impl Workspace {
                     continue;
                 }
                 for session in record.sessions.values() {
-                    client.has_session_for_cleanup(session)?;
+                    client.has_session(session)?;
                 }
                 anyhow::bail!("stop remaining topology sessions before taking a file snapshot; cleanup is unconfirmed");
             }
@@ -719,7 +719,7 @@ mod tests {
         let copy_of_copy = copy
             .restore(&root, &copy.snapshots(&root).unwrap()[0].id)
             .unwrap();
-        let mut record = crate::deploy::DeploymentRecord::create("T", BTreeMap::new(), 1);
+        let mut record = crate::deploy::DeploymentRecord::create("T", BTreeMap::new());
         record.workspaces.insert("a".into(), mine.id.clone());
         let mut manifest: crate::checkpoint::Manifest =
             serde_json::from_value(serde_json::json!({
@@ -930,8 +930,7 @@ mod tests {
     fn live_deployments_refuse_manual_snapshots() {
         let (_dir, root) = setup();
         let ws = create(&root);
-        let mut deployment =
-            crate::deploy::DeploymentRecord::create("Example", BTreeMap::new(), 60);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Example", BTreeMap::new());
         deployment.deployment_id = ws.deployment_id.clone();
         deployment
             .workspaces
@@ -946,7 +945,7 @@ mod tests {
         deployment.pid = u32::MAX;
         deployment.save(&deployment_dir).unwrap();
         assert!(ws.ensure_inactive(&root).is_err());
-        let replacement = crate::deploy::DeploymentRecord::create("Example", BTreeMap::new(), 60);
+        let replacement = crate::deploy::DeploymentRecord::create("Example", BTreeMap::new());
         replacement.save(&deployment_dir).unwrap();
         assert!(
             ws.ensure_inactive(&root).is_err(),

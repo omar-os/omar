@@ -24,22 +24,18 @@ for line in sys.stdin:
     message = json.loads(line)
     with (root / 'requests.jsonl').open('a') as log:
         log.write(json.dumps(message) + '\n')
-    if backend == 'cursor':
-        method = message.get('method')
-        if method == 'session/prompt':
-            while (root / 'hold').exists(): time.sleep(.02)
-            result = {'stopReason': 'cancelled' if (root / 'cancel').exists() else 'end_turn'}
-        elif method == 'session/new': result = {'sessionId': 'native-session'}
-        else: result = {}
-        if 'id' in message:
-            # Observed from the real Cursor CLI before its initialize reply.
-            # Losing this reply strands startup even though the peer is ready.
-            if method == 'initialize': sys.stdout.write('\x1bM\x1b[K')
-            print(json.dumps({'jsonrpc':'2.0','id':message['id'],'result':result}), flush=True)
-    else:
-        print(json.dumps({'event':'init','conversation_id':'native-session'}), flush=True)
+    # Cursor and Antigravity both run as ACP agents (`agy acp`).
+    method = message.get('method')
+    if method == 'session/prompt':
         while (root / 'hold').exists(): time.sleep(.02)
-        print(json.dumps({'event':'result','result':{'status': 'FAILED' if (root / 'cancel').exists() else 'SUCCESS','response':'done','conversation_id':'native-session'}}), flush=True)
+        result = {'stopReason': 'cancelled' if (root / 'cancel').exists() else 'end_turn'}
+    elif method == 'session/new': result = {'sessionId': 'native-session'}
+    else: result = {}
+    if 'id' in message:
+        # Observed from the real Cursor CLI before its initialize reply.
+        # Losing this reply strands startup even though the peer is ready.
+        if method == 'initialize' and backend == 'cursor': sys.stdout.write('\x1bM\x1b[K')
+        print(json.dumps({'jsonrpc':'2.0','id':message['id'],'result':result}), flush=True)
 '''
 
 def wait(predicate, label, timeout=12):
@@ -95,7 +91,7 @@ def main():
                 return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
             def prompts():
-                return [v for v in requests() if v.get('method') == 'session/prompt' or v.get('event') == 'user']
+                return [v for v in requests() if v.get('method') == 'session/prompt']
 
             try:
                 (root / 'hold').touch()
@@ -119,17 +115,12 @@ def main():
                 replay = prompts()[1:]
                 assert len(replay) == 2
                 for p in replay:
-                    text = p['params']['prompt'][0]['text'] if backend == 'cursor' else p['message']['content']
+                    text = p['params']['prompt'][0]['text']
                     assert 'fresh after compaction and restart' in text and 'durable-proof' in text
                     assert 'OMAR coordination event (not operator input)' in text
                 assert first in json.dumps(replay[0]) and second in json.dumps(replay[1])
                 assert text.index('OMAR COORDINATION STATE') > text.index('OMAR coordination event (not operator input)')
-                if backend == 'cursor':
-                    assert any(p.get('method') == 'session/load' and p['params']['sessionId'] == 'native-session' for p in requests())
-                if backend == 'agy':
-                    launches = [json.loads(line) for line in (root / 'launches.jsonl').read_text().splitlines()]
-                    assert launches[-1][-4:] == ['--input-format', 'stream-json', '--output-format', 'stream-json']
-                    assert launches[-1][launches[-1].index('--conversation') + 1] == 'native-session'
+                assert any(p.get('method') == 'session/load' and p['params']['sessionId'] == 'native-session' for p in requests())
                 assert json.loads(inbox.read_text())['session'] == 'native-session'
                 count = len(prompts())
                 send('wake again after idle')

@@ -12,9 +12,11 @@ import {
 import {
   formatCountdown,
   formatDuration,
+  lifetimeLabel,
   runClockAt,
   webAgents,
   type DiagramSnapshot,
+  type Lifetime,
 } from "../lib/protocol";
 
 /**
@@ -22,6 +24,8 @@ import {
  * ELK computes the layered layout; SVG task cards apply the workflow design
  * without changing the topology or its connections.
  */
+
+import { charUnits, taskCopy, taskTitleLines } from "../lib/task-copy";
 
 type Point = { x: number; y: number };
 
@@ -61,7 +65,13 @@ type ElkNode = {
 
 type Box = { x: number; y: number; width: number; height: number };
 
-const REACTION_SIZE = { width: 210, height: 88 };
+const REACTION_SIZE = { width: 300, height: 110 };
+/**
+ * How far a task card's chevron ends reach in: the left notch and the right
+ * point. Shallow, so the shape only says which way work flows and the text
+ * keeps nearly all the width.
+ */
+const CHEVRON_DEPTH = 12;
 /** Task text starts after the order badge and leaves room for the deadline. */
 const REACTION_TEXT_X = 48;
 /**
@@ -74,8 +84,10 @@ const REACTION_TEXT_X = 48;
  */
 const WITHIN_RADIUS = 7;
 const WITHIN_ROOM = 40;
-const REACTION_MAX_WIDTH = 340;
-const ACTION_SIZE = { width: 26, height: 26 };
+/** Plus the chevron's point, which takes no room from the text. */
+const REACTION_MAX_WIDTH = 380 + CHEVRON_DEPTH;
+/** An action's triangle: wider than tall, so its letter has room. */
+const ACTION_SIZE = { width: 28, height: 24 };
 /** A timer's clock face. Larger than an action: it carries two hands. */
 const CLOCK_SIZE = { width: 34, height: 34 };
 const PORT_SIZE = { width: 12, height: 12 };
@@ -90,17 +102,18 @@ const CLOCK_CAPTIONS = 14;
 const CANVAS_MARGIN = 28;
 /** Feedback edges leave and re-enter horizontally before dropping to a lane. */
 /**
- * How far above its box a container's name sits.
+ * Room at the top of a container for its name and subtitle, drawn inside it.
  *
- * The name used to live inside, which meant keeping ports away from the top of
- * the border. Every way of doing that desynchronised the layout: moving ports
- * afterwards left edges on a staircase, and `spacing.portsSurrounding` moves
- * the ports without moving the children ELK routes to, which orphans the
- * task cards. Outside the box there is nothing to avoid.
+ * Reserved as top padding before layout, so ELK places the children and the
+ * ports they connect to below it. Moving ports after layout instead leaves
+ * edges on a staircase, and `spacing.portsSurrounding` moves the ports without
+ * the children ELK routes to.
  */
-const TITLE_BAND = 30;
+const TITLE_BAND = 34;
 /** Least vertical gap between two ports on the same side. */
 const PORT_GAP = 16;
+/** The same, for where edges meet a task card's sides. */
+const CARD_PORT_GAP = 12;
 
 /** How long the view takes to settle when it is fitted. */
 const GLIDE_MS = 320;
@@ -164,6 +177,8 @@ type ReactionView = {
   /** One line of what the task asks, from its prompt; the contract for a code reaction. */
   summary: string;
   backend: string;
+  /** How long its agent's conversation lives, when the program says: `per tag`. */
+  lifetime: string | null;
   status: string;
   box: Box;
   /** The agent that runs it, which is whose terminal opens on double click. */
@@ -272,8 +287,43 @@ function portTriangle({ x, y }: Point): string {
   return `${x - 5},${y - 6.5} ${x + 6.5},${y} ${x - 5},${y + 6.5}`;
 }
 
-function diamondPoints({ x, y }: Point, radius: number): string {
-  return `${x},${y - radius} ${x + radius},${y} ${x},${y + radius} ${x - radius},${y}`;
+/** A task card's outline: a right-pointing chevron, notched left, pointed right. */
+function chevronPath(width: number, height: number): string {
+  const d = CHEVRON_DEPTH;
+  return `M0 0 H${width - d} L${width} ${height / 2} L${width - d} ${height} H0 L${d} ${height / 2} Z`;
+}
+
+/**
+ * Where a task card's outline is at height `y` on the given side: on the
+ * notch's slope for a trigger arriving, on the point's for an effect leaving.
+ */
+function chevronX(width: number, height: number, y: number, side: "in" | "out"): number {
+  const half = height / 2;
+  const reach = CHEVRON_DEPTH * (1 - clamp(Math.abs(y - half) / half, 0, 1));
+  return side === "in" ? reach : width - CHEVRON_DEPTH + reach;
+}
+
+/**
+ * An action, the way Lingua Franca draws one: a triangle standing on its base,
+ * with the letter for its kind inside.
+ */
+function actionTriangle({ x, y }: Point): string {
+  const { width, height } = ACTION_SIZE;
+  return `${x - width / 2},${y + height / 2} ${x},${y - height / 2} ${x + width / 2},${y + height / 2}`;
+}
+
+/**
+ * Where a line at height `y` meets the triangle's slope, on the given side.
+ *
+ * ELK routes to the box around the triangle, whose sides the triangle only
+ * touches at the bottom corners; a line stopped at the box would end in the
+ * air beside the slope.
+ */
+function actionEdgeX(center: Point, y: number, side: "left" | "right"): number {
+  const { width, height } = ACTION_SIZE;
+  const down = clamp((y - (center.y - height / 2)) / height, 0, 1);
+  const half = (width / 2) * down;
+  return side === "left" ? center.x - half : center.x + half;
 }
 
 function distance(a: Point, b: Point): number {
@@ -425,6 +475,11 @@ function flattenLayout(
 
 type ReactionLabels = { name: string; meta: string };
 
+/** `per tag`, or nothing for an agent that keeps one conversation for the run. */
+function lifetimeOf(lifetime: Lifetime | null | undefined): string | null {
+  return lifetime ? lifetimeLabel(lifetime) : null;
+}
+
 /**
  * Labels are needed before layout (to size the task card) and after it (to draw
  * them), so they are derived once here rather than computed twice.
@@ -433,37 +488,33 @@ function reactionLabels(snapshot: DiagramSnapshot): Map<string, ReactionLabels> 
   const agents = new Map(
     snapshot.agents.map((agent) => [
       agent.id,
-      { name: agent.name, backend: agent.backend },
+      agent,
     ]),
   );
   return new Map(
     snapshot.reactions.map((reaction) => {
       const owner = agents.get(reaction.agent);
-      // The agent's own name: the instance it belongs to is the box around it.
-      const agent = localName(owner?.name ?? reaction.agent, reaction.instance);
       // Which model is behind an agent changes how you read what it did, and
       // the program picked it deliberately, so it belongs on the task card.
-      const detail = [owner?.backend, reaction.status]
-        .filter(Boolean)
-        .join(" \u00b7 ");
-      // The runtime names reactions `reaction.N` because OMAR prompts are
-      // anonymous, which makes a poor headline. Lead with the agent and let the
-      // contract say what it writes; honour a real name if one ever arrives.
-      const generated = /(?:^|\.)reaction\.\d+$/.test(reaction.name);
+      const detail = [owner?.backend, owner?.model, reaction.status].filter(Boolean).join(" · ");
       return [
         reaction.id,
         {
-          name: generated ? agent : reaction.name,
-          meta: generated ? detail : `${agent} \u00b7 ${detail}`,
+          name: taskCopy(reaction, owner, snapshot).title,
+          meta: owner ? detail : `Code · ${reaction.status}`,
         },
       ];
     }),
   );
 }
 
+function charWidth(char: string, perChar: number): number {
+  return perChar * charUnits(char);
+}
+
 /** Rough advance width; contracts vary in length and must not overflow. */
 function textWidth(text: string, perChar: number): number {
-  return text.length * perChar;
+  return Array.from(text).reduce((sum, char) => sum + charWidth(char, perChar), 0);
 }
 
 /**
@@ -480,10 +531,20 @@ export function summarisePrompt(prompt: string): string {
   return sentence.replace(/[.!?:;,]+$/, "");
 }
 
-/** Cut to what a width holds at a per-character advance, ending in an ellipsis. */
+/**
+ * Cut to what a width holds at a per-character advance, ending in an ellipsis.
+ * A wide (CJK) character counts as wide, so Chinese stays inside too.
+ */
 export function fitText(text: string, width: number, perChar: number): string {
-  const room = Math.max(1, Math.floor(width / perChar));
-  return text.length <= room ? text : `${text.slice(0, Math.max(0, room - 1)).trimEnd()}…`;
+  if (textWidth(text, perChar) <= width) return text;
+  let kept = "";
+  let used = perChar; // the ellipsis
+  for (const char of Array.from(text)) {
+    used += charWidth(char, perChar);
+    if (used > width) break;
+    kept += char;
+  }
+  return `${kept.trimEnd()}…`;
 }
 
 /**
@@ -569,6 +630,17 @@ function BackendMark({ backend }: { backend: string }) {
   );
 }
 
+/** Width a task card's text may take: inside its chevron ends and deadline. */
+function textRoom(reaction: ReactionView): number {
+  return (
+    reaction.box.width -
+    REACTION_TEXT_X -
+    CHEVRON_DEPTH -
+    CARD_END_PADDING -
+    (reaction.within === null ? 0 : WITHIN_ROOM)
+  );
+}
+
 function reactionWidth(labels: ReactionLabels, within: number | null): number {
   const widest = Math.max(
     textWidth(labels.name, 8.1),
@@ -578,8 +650,8 @@ function reactionWidth(labels: ReactionLabels, within: number | null): number {
   // wider for it rather than the stopwatch sitting on top of the name.
   const deadline = within === null ? 0 : WITHIN_ROOM;
   return clamp(
-    Math.ceil(REACTION_TEXT_X + widest + deadline + CARD_END_PADDING + 10),
-    REACTION_SIZE.width + deadline,
+    Math.ceil(REACTION_TEXT_X + widest + deadline + CHEVRON_DEPTH + CARD_END_PADDING + 10),
+    REACTION_SIZE.width + CHEVRON_DEPTH + deadline,
     REACTION_MAX_WIDTH,
   );
 }
@@ -645,6 +717,20 @@ function containerId(instance: string, snapshot: DiagramSnapshot): string {
 function shortSandbox(name: string): string {
   const id = name.startsWith("omar-team-") ? name.slice("omar-team-".length) : name;
   return id.split("-")[0] || id;
+}
+
+/**
+ * Where one of a task card's edges meets it, for ELK to route to: a trigger
+ * arriving or an effect leaving. One per edge, so a task that reads three
+ * ports gets three lines that each end on their own, rather than every line
+ * converging on one dot. Nothing is drawn there: a task has no ports.
+ */
+function cardIn(edgeId: string): string {
+  return `card-in::${edgeId}`;
+}
+
+function cardOut(edgeId: string): string {
+  return `card-out::${edgeId}`;
 }
 
 function localName(name: string, instance: string): string {
@@ -719,6 +805,7 @@ async function runElk(
     }
     return deepest;
   };
+  const reactionIds = new Set(snapshot.reactions.map((reaction) => reaction.id));
   const edgesFor = (container: string | null) =>
     snapshot.edges
       .filter(
@@ -728,8 +815,9 @@ async function runElk(
       )
       .map((edge) => ({
         id: edge.id,
-        sources: [edge.source],
-        targets: [edge.target],
+        // An edge at a task card ends on that card's own port for it.
+        sources: [reactionIds.has(edge.source) ? cardOut(edge.id) : edge.source],
+        targets: [reactionIds.has(edge.target) ? cardIn(edge.id) : edge.target],
       }));
 
   // A container's children are its own nodes plus the containers it holds.
@@ -785,7 +873,7 @@ async function runElk(
           "elk.direction": "RIGHT",
           "elk.portConstraints": "FIXED_SIDE",
           "elk.spacing.portPort": `${PORT_GAP}`,
-          "elk.padding": `[top=${TEAM_PADDING.top},left=${
+          "elk.padding": `[top=${TEAM_PADDING.top + TITLE_BAND},left=${
             TEAM_PADDING.left + room("input")
           },bottom=${TEAM_PADDING.bottom + (timers.length > 0 ? CLOCK_CAPTIONS : 0)},right=${
             TEAM_PADDING.right + room("output")
@@ -818,14 +906,38 @@ async function runElk(
             width: ACTION_SIZE.width,
             height: ACTION_SIZE.height,
           })),
-          ...reactions.map((reaction) => ({
-            id: reaction.id,
-            width: reactionWidth(
+          ...reactions.map((reaction) => {
+            const width = reactionWidth(
               labels.get(reaction.id) ?? { name: reaction.name, meta: "" },
               reaction.within,
-            ),
-            height: REACTION_SIZE.height,
-          })),
+            );
+            const ins = snapshot.edges.filter((edge) => edge.target === reaction.id);
+            const outs = snapshot.edges.filter((edge) => edge.source === reaction.id);
+            const port = (id: string, side: string) => ({
+              id,
+              width: PORT_SIZE.width,
+              height: PORT_SIZE.height,
+              layoutOptions: { "elk.port.side": side },
+            });
+            return {
+              id: reaction.id,
+              width,
+              height: REACTION_SIZE.height,
+              layoutOptions: {
+                // ELK orders each side's ports to keep lines from crossing.
+                "elk.portConstraints": "FIXED_SIDE",
+                "elk.spacing.portPort": `${CARD_PORT_GAP}`,
+                // A task with many edges grows taller rather than stacking
+                // them past the card's edge.
+                "elk.nodeSize.constraints": "[PORTS, MINIMUM_SIZE]",
+                "elk.nodeSize.minimum": `(${width},${REACTION_SIZE.height})`,
+              },
+              ports: [
+                ...ins.map((edge) => port(cardIn(edge.id), "WEST")),
+                ...outs.map((edge) => port(cardOut(edge.id), "EAST")),
+              ],
+            };
+          }),
           ...childrenOf(container.id),
         ],
         edges: edgesFor(container.id),
@@ -892,6 +1004,7 @@ function buildLayout(
       },
     };
   });
+  const actionCenters = new Map(actions.map((action) => [action.id, action.center]));
 
   // The hand's position is derived from the run's own clock rather than from
   // wall time: logical time only moves when the runtime says so, and a hand
@@ -920,6 +1033,25 @@ function buildLayout(
     };
   });
 
+  // An edge at a task card ends on the chevron's outline: y where ELK routed
+  // the line to, x on the notch (trigger) or the point (effect) at that y.
+  const cardCenters = new Map<string, Point>();
+  for (const edge of snapshot.edges) {
+    for (const [id, reaction, side] of [
+      [cardIn(edge.id), edge.target, "in"],
+      [cardOut(edge.id), edge.source, "out"],
+    ] as const) {
+      const port = portBoxes.get(id);
+      const card = nodeBoxes.get(reaction);
+      if (!port || !card) continue;
+      const y = port.y + port.height / 2;
+      cardCenters.set(id, {
+        x: card.x + chevronX(card.width, card.height, y - card.y, side),
+        y,
+      });
+    }
+  }
+
   const labels = reactionLabels(snapshot);
   const web = webAgents(snapshot);
   // Numbered within each team instance, in declaration order: the card says
@@ -940,8 +1072,9 @@ function buildLayout(
       name: label.name,
       meta: label.meta,
       contract: reaction.contract,
-      summary: reaction.prompt ? summarisePrompt(reaction.prompt) : reaction.contract,
-      backend: snapshot.agents.find((agent) => agent.id === reaction.agent)?.backend ?? "Agent",
+      summary: taskCopy(reaction, snapshot.agents.find((agent) => agent.id === reaction.agent), snapshot).description,
+      backend: snapshot.agents.find((agent) => agent.id === reaction.agent)?.backend ?? "Code",
+      lifetime: lifetimeOf(snapshot.agents.find((agent) => agent.id === reaction.agent)?.lifetime),
       status: reaction.status,
       box: nodeBoxes.get(reaction.id) ?? { x: 0, y: 0, ...REACTION_SIZE },
       agent: componentName(reaction.agent),
@@ -965,9 +1098,13 @@ function buildLayout(
    * of its source and arrive at the left of its target, wrapping under the row
    * rather than doubling back through it with a leftward arrowhead.
    */
-  const wrapRoute = (from: Box, to: Box, lane: number): Point[] => {
-    const start = { x: from.x + from.width, y: from.y + from.height / 2 };
-    const end = { x: to.x, y: to.y + to.height / 2 };
+  const wrapRoute = (
+    from: Box,
+    to: Box,
+    lane: number,
+    start: Point = { x: from.x + from.width, y: from.y + from.height / 2 },
+    end: Point = { x: to.x, y: to.y + to.height / 2 },
+  ): Point[] => {
     const exit = start.x + WRAP_STUB;
     const entry = end.x - WRAP_STUB;
     return [
@@ -1042,8 +1179,10 @@ function buildLayout(
     const points = edgePoints.get(edge.id);
     if (!points || points.length < 2) return [];
     let routed = points.map((point) => ({ ...point }));
-    const sourcePort = portCenters.get(edge.source);
-    const targetPort = portCenters.get(edge.target);
+    // Either end may be a container's port or a task card's outline; both
+    // are points the line has to reach exactly.
+    const sourcePort = portCenters.get(edge.source) ?? cardCenters.get(cardOut(edge.id));
+    const targetPort = portCenters.get(edge.target) ?? cardCenters.get(cardIn(edge.id));
     if (sourcePort) routed[0] = { ...sourcePort };
     if (targetPort) routed[routed.length - 1] = { ...targetPort };
 
@@ -1057,11 +1196,14 @@ function buildLayout(
     // second would be dragged under the whole team by it.
     const first = routed[0];
     const last = routed[routed.length - 1];
+    // A task card's edges meet its chevron, up to its depth inside the box.
+    const outSlack = cardCenters.has(cardOut(edge.id)) ? CHEVRON_DEPTH : 0;
+    const inSlack = cardCenters.has(cardIn(edge.id)) ? CHEVRON_DEPTH : 0;
     const backwards =
       from &&
       to &&
-      (first.x < from.x + from.width - AXIS_EPSILON ||
-        last.x > to.x + AXIS_EPSILON);
+      (first.x < from.x + from.width - outSlack - AXIS_EPSILON ||
+        last.x > to.x + inSlack + AXIS_EPSILON);
     if (from && to && to.x + to.width <= from.x + from.width && backwards) {
       // Stagger lanes so several feedback edges do not sit on top of each other.
       const span = {
@@ -1083,11 +1225,21 @@ function buildLayout(
       if (owner) {
         deepestLane.set(owner, Math.max(deepestLane.get(owner) ?? lane, lane));
       }
-      routed = wrapRoute(from, to, lane);
+      routed = wrapRoute(from, to, lane, sourcePort, targetPort);
     }
 
-    const start = sourcePort ? 8 : 0;
-    const end = targetPort ? 9 : 0;
+    // Stop short of a port's triangle; a task card's outline is met exactly.
+    const start = portCenters.has(edge.source) ? 8 : 0;
+    const end = portCenters.has(edge.target) ? 9 : 0;
+    const fromAction = actionCenters.get(edge.source);
+    const toAction = actionCenters.get(edge.target);
+    if (fromAction) {
+      routed[0] = { ...routed[0], x: actionEdgeX(fromAction, routed[0].y, "right") };
+    }
+    if (toAction) {
+      const last = routed[routed.length - 1];
+      routed[routed.length - 1] = { ...last, x: actionEdgeX(toAction, last.y, "left") };
+    }
     const drawn = adjustEnds(squareOff(routed), start, end);
     // A delay is a fact about the connection, so it is written on it. Only for
     // connections: a trigger or an effect is a reaction's own wiring and has
@@ -1319,7 +1471,7 @@ function layoutKey(snapshot: DiagramSnapshot): string {
 }
 
 /**
- * The runtime's name for a node, which is what the operator and the EA both
+ * The runtime's name for a node, which is what the operator and the OMAR agent both
  * call it. Diagram ids carry a kind prefix that means nothing outside the
  * protocol, so `port::n1.out` selects as `n1.out`.
  */
@@ -1341,6 +1493,8 @@ export function DiagramCanvas({
   onInspectComponent,
   onOpenTerminal,
   onOpenPanel,
+  blocked,
+  agentKey = (agent) => agent,
   highlight,
   focus,
 }: {
@@ -1352,6 +1506,10 @@ export function DiagramCanvas({
   onOpenTerminal?: (agent: string) => void;
   /** A web agent has no pane, so its double-click opens its panel instead. */
   onOpenPanel?: (agent: string) => void;
+  /** Agents waiting on a terminal prompt, keyed by `agentKey`: what it asks. */
+  blocked?: ReadonlyMap<string, string>;
+  /** How `blocked` spells a reaction's agent. */
+  agentKey?: (agent: string) => string;
   /**
    * Ids the timeline is pointing at: what carries a value and what fires at
    * the tag being shown. Separate from selection, which is what the operator
@@ -1394,6 +1552,9 @@ export function DiagramCanvas({
   const glideRef = useRef(0);
   // A click that panned the canvas is not a click on what sits under it.
   const draggedRef = useRef(false);
+  // Touch: every finger on the canvas, and the two-finger pinch in progress.
+  const pointersRef = useRef(new Map<number, Point>());
+  const pinchRef = useRef<{ distance: number; mid: Point; view: Viewport } | null>(null);
   const inspectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelInspection = () => {
     if (inspectTimerRef.current !== null) clearTimeout(inspectTimerRef.current);
@@ -1623,10 +1784,29 @@ export function DiagramCanvas({
     });
   }
 
+  /** Distance and midpoint (in canvas coordinates) of the first two fingers. */
+  function pinchOf(canvas: SVGSVGElement) {
+    const [a, b] = [...pointersRef.current.values()];
+    const rect = canvas.getBoundingClientRect();
+    return {
+      distance: Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1),
+      mid: { x: (a.x + b.x) / 2 - rect.left, y: (a.y + b.y) / 2 - rect.top },
+    };
+  }
+
   function handlePointerDown(event: ReactPointerEvent<SVGSVGElement>) {
     if (!view || event.button !== 0) return;
     // Touching the canvas ends any glide; the operator's hand wins.
     cancelAnimationFrame(glideRef.current);
+    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointersRef.current.size === 2) {
+      // A second finger turns the pan into a pinch, anchored where it began.
+      dragRef.current = null;
+      draggedRef.current = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      pinchRef.current = { ...pinchOf(event.currentTarget), view };
+      return;
+    }
     dragRef.current = { x: event.clientX, y: event.clientY, view };
     draggedRef.current = false;
     // Capture is claimed on first movement, not here: a captured pointer
@@ -1635,6 +1815,22 @@ export function DiagramCanvas({
   }
 
   function handlePointerMove(event: ReactPointerEvent<SVGSVGElement>) {
+    if (pointersRef.current.has(event.pointerId)) {
+      pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
+    const pinch = pinchRef.current;
+    if (pinch && pointersRef.current.size >= 2) {
+      const now = pinchOf(event.currentTarget);
+      const scale = clamp(pinch.view.scale * (now.distance / pinch.distance), MIN_SCALE, MAX_SCALE);
+      const ratio = scale / pinch.view.scale;
+      // The point that was under the fingers stays under them as they move.
+      setUserView({
+        scale,
+        x: now.mid.x - (pinch.mid.x - pinch.view.x) * ratio,
+        y: now.mid.y - (pinch.mid.y - pinch.view.y) * ratio,
+      });
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) return;
     if (
@@ -1654,11 +1850,12 @@ export function DiagramCanvas({
   }
 
   function endDrag(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!dragRef.current) return;
-    dragRef.current = null;
+    pointersRef.current.delete(event.pointerId);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    dragRef.current = null;
   }
 
   return (
@@ -1709,38 +1906,36 @@ export function DiagramCanvas({
                 {sandbox ? (
                   // A second frame outside the status border, so running,
                   // done and failed still read on the box itself. It takes
-                  // in the title too: the whole team is in the sandbox.
+                  // around the whole box, title included.
                   <rect
                     className="omar-team-sandbox"
                     x={container.box.x - 6}
-                    // Only 2 above the name: a nested team's title band is its
-                    // parent's top padding, just under the parent's subtitle.
-                    y={container.box.y - TITLE_BAND - 2}
+                    y={container.box.y - 6}
                     width={container.box.width + 12}
-                    height={container.box.height + TITLE_BAND + 8}
+                    height={container.box.height + 12}
                     rx={12}
                     ry={12}
                   >
                     <title>{`Runs in Docker Sandbox ${sandbox}`}</title>
                   </rect>
                 ) : null}
-                <text
-                  className="omar-team-name"
-                  x={container.box.x + 2}
-                  y={container.box.y - TITLE_BAND + 12}
-                >
-                  {container.name}
+                {/* `SPLITTER split` over the run's status: the team it came
+                    from, then this instance, so two instances of one team
+                    read apart. */}
+                <text x={container.box.x + 14} y={container.box.y + 20}>
+                  {container.team ? (
+                    <tspan className="omar-team-class">{container.team.toUpperCase()}</tspan>
+                  ) : null}
+                  <tspan className="omar-team-name" dx={container.team ? 6 : 0}>
+                    {container.name}
+                  </tspan>
                 </text>
                 <text
                   className="omar-team-kind"
-                  x={container.box.x + 2}
-                  y={container.box.y - TITLE_BAND + 25}
+                  x={container.box.x + 14}
+                  y={container.box.y + 34}
                 >
-                  {/* An instance is drawn as itself; the team it came from is
-                      the subtitle, so two instances of one team read apart. */}
-                  {container.team
-                    ? `${container.team} · ${layout.status}`
-                    : `team · ${layout.status}`}
+                  {layout.status.replace("_", " ")}
                   {sandbox ? (
                     <tspan className="omar-team-sandbox-name">
                       {` · sandbox ${shortSandbox(sandbox)}`}
@@ -1754,7 +1949,7 @@ export function DiagramCanvas({
 
             <g className="omar-edges">
               {layout.edges.map((edge) => (
-                <g key={edge.id} className={edgeFocusClass(edge.id).trim() || undefined}>
+                <g key={edge.id} className={(edgeFocusClass(edge.id) + (highlight?.has(edge.id) ? " at-tag" : "")).trim() || undefined}>
                   <path
                     data-id={edge.id}
                     className={`omar-edge ${edge.kind}`}
@@ -1788,9 +1983,14 @@ export function DiagramCanvas({
                 >
                   <polygon
                     className={`omar-action${action.hasValue ? " filled" : ""}`}
-                    points={diamondPoints(ORIGIN, ACTION_SIZE.width / 2)}
+                    points={actionTriangle(ORIGIN)}
                   />
-                  <text className="omar-action-label" y={27} textAnchor="middle">
+                  {/* L for logical, as Lingua Franca marks it. OMAR has only
+                      logical actions; LF's physical ones would read P. */}
+                  <text className="omar-action-kind" y={8} textAnchor="middle">
+                    L
+                  </text>
+                  <text className="omar-action-label" y={26} textAnchor="middle">
                     {action.name}
                   </text>
                 </g>
@@ -1862,13 +2062,17 @@ export function DiagramCanvas({
             </g>
 
             <g className="omar-reactions">
-              {layout.reactions.map((reaction) => (
+              {layout.reactions.map((reaction) => {
+                const prompt = reaction.web ? undefined : blocked?.get(agentKey(reaction.agent));
+                return (
                 <g
                   key={reaction.id}
                   {...selectable(
                     reaction.id,
-                    `omar-reaction ${reaction.status}${reaction.web ? " web" : ""}`,
+                    `omar-reaction ${reaction.status}${reaction.web ? " web" : ""}${reaction.lifetime ? " resets" : ""}${prompt === undefined ? "" : " blocked-on-prompt"}`,
                   )}
+                  aria-label={`Inspect ${reaction.name}`}
+                  data-component={componentName(reaction.id)}
                   onDoubleClick={(event) => {
                     // The canvas resets the view on double click; a reaction
                     // opens the agent that runs it. A web agent has no pane to
@@ -1881,10 +2085,9 @@ export function DiagramCanvas({
                   }}
                   transform={`translate(${reaction.box.x},${reaction.box.y})`}
                 >
-                  <rect className="omar-reaction-body" width={reaction.box.width} height={reaction.box.height} rx={9} />
-                  <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - 9}`} />
-                  <circle className="node-connection" cx={0} cy={reaction.box.height / 2} r={4} />
-                  <circle className="node-connection" cx={reaction.box.width} cy={reaction.box.height / 2} r={4} />
+                  <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}${prompt === undefined ? "" : `\nWaiting on a prompt (double-click to answer):\n${prompt}`}`}</title>
+                  <path className="omar-reaction-body" d={chevronPath(reaction.box.width, reaction.box.height)} />
+                  <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - CHEVRON_DEPTH - 2}`} />
                   <rect
                     className="omar-reaction-badge"
                     x={17}
@@ -1907,16 +2110,28 @@ export function DiagramCanvas({
                     x={REACTION_TEXT_X}
                     y={29}
                   >
-                    {reaction.name}
+                    {taskTitleLines(reaction.name, textRoom(reaction)).map((line, index, lines) => <tspan key={index} x={REACTION_TEXT_X} dy={index ? 18 : 0}>{line}{index < lines.length - 1 ? " " : ""}</tspan>)}
                   </text>
-                  <text className="omar-reaction-description" x={REACTION_TEXT_X} y={46}>
-                    {fitText(reaction.summary, reaction.box.width - REACTION_TEXT_X - CARD_END_PADDING, 6.7)}
+                  <text className="omar-reaction-description" x={REACTION_TEXT_X} y={68}>
+                    {fitText(reaction.summary, textRoom(reaction), 6.7)}
                   </text>
-                  <rect className="omar-model-badge" x={REACTION_TEXT_X} y={57} width={16} height={16} rx={5} />
-                  <g className="omar-model-mark" transform={`translate(${REACTION_TEXT_X + 2} 59) scale(0.5)`}>
+                  <rect className="omar-model-badge" x={REACTION_TEXT_X} y={80} width={16} height={16} rx={5} />
+                  <g className="omar-model-mark" transform={`translate(${REACTION_TEXT_X + 2} 82) scale(0.5)`}>
                     <BackendMark backend={reaction.backend} />
                   </g>
-                  <text className="omar-reaction-meta" x={REACTION_TEXT_X + 22} y={68}>{reaction.meta}</text>
+                  <text className="omar-reaction-meta" x={REACTION_TEXT_X + 22} y={91}>{fitText(reaction.meta, textRoom(reaction) - 22, 6.4)}</text>
+                  {/* An agent that resets its conversation says when, small and
+                      apart from the backend and status it would crowd. */}
+                  {reaction.lifetime ? (
+                    <text
+                      className="omar-reaction-lifetime"
+                      x={reaction.box.width - CHEVRON_DEPTH - CARD_END_PADDING}
+                      y={14}
+                      textAnchor="end"
+                    >
+                      {reaction.lifetime}
+                    </text>
+                  ) : null}
                   {/* A deadline the program set for itself. A stopwatch rather
                       than a clock: a timer fires on its own, this counts down
                       against work already running. */}
@@ -1924,7 +2139,7 @@ export function DiagramCanvas({
                     <g
                       className="omar-within"
                       transform={`translate(${
-                        reaction.box.width - CARD_END_PADDING - WITHIN_ROOM / 2
+                        reaction.box.width - CHEVRON_DEPTH - CARD_END_PADDING - WITHIN_ROOM / 2
                       },${reaction.box.height / 2})`}
                     >
                       <title>{`must answer within ${formatDuration(reaction.within)}`}</title>
@@ -1949,8 +2164,17 @@ export function DiagramCanvas({
                       </text>
                     </g>
                   )}
+                  {/* Stopped on a prompt in its terminal: said on the card's
+                      edge, above anything the card already shows. */}
+                  {prompt === undefined ? null : (
+                    <g className="omar-prompt-badge" transform={`translate(${reaction.box.width - 104},-10)`}>
+                      <rect width={96} height={20} rx={10} />
+                      <text x={48} y={14} textAnchor="middle">Needs answer</text>
+                    </g>
+                  )}
                 </g>
-              ))}
+                );
+              })}
             </g>
 
             <g className="omar-ports">
@@ -2000,7 +2224,10 @@ export function DiagramCanvas({
         </span>
         <span>
           <svg viewBox="0 0 12 12" aria-hidden="true">
-            <polygon className="omar-action" points="6,1 11,6 6,11 1,6" />
+            <polygon className="omar-action" points="0.5,11.5 6,0.5 11.5,11.5" />
+            <text className="omar-action-kind" x="6" y="10.5" textAnchor="middle" fontSize="6">
+              L
+            </text>
           </svg>
           action
         </span>
@@ -2013,15 +2240,21 @@ export function DiagramCanvas({
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
-            <rect className="omar-reaction-body" x="1" y="1" width="16" height="10" rx="2" />
+            <path className="omar-reaction-body" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
           reaction
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
-            <rect className="omar-reaction-body running" x="1" y="1" width="16" height="10" rx="2" />
+            <path className="omar-reaction-body running" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
           running
+        </span>
+        <span>
+          <svg viewBox="0 0 18 12" aria-hidden="true">
+            <path className="omar-reaction-body resets" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
+          </svg>
+          resets conversation
         </span>
         {sandboxOf.size ? (
           <span>

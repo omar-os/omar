@@ -2,7 +2,8 @@ name: Install
 
 # What a new user runs: `curl -fsSL https://omar.rs/install.sh | sh`. omar.rs
 # serves a shim (omar-os/omar.rs, public/install.sh) that runs the latest
-# release's install.sh with OMAR_VERSION set to that release.
+# release's install.sh with --version set to that release (and OMAR_VERSION,
+# for releases whose install.sh predates flags).
 #
 # Two sources, same checks:
 # - head: this commit's install.sh, run the way the shim will run it once
@@ -20,6 +21,10 @@ on:
       script:
         type: string
         default: hosted
+      # JSON list of runners for the install matrix; unset means both Linux ones.
+      os:
+        type: string
+        required: false
   workflow_dispatch:
     inputs:
       script:
@@ -49,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,7 +76,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if [ "$SCRIPT" = head ]; then
-              OMAR_VERSION="$LATEST" sh -c "$(cat install.sh)" && exit 0
+              sh -c "$(cat install.sh)" sh --version "$LATEST" && exit 0
             else
               curl -fsSL https://omar.rs/install.sh | sh && exit 0
             fi
@@ -97,9 +102,12 @@ jobs:
 
   # Closer to a fresh server than a runner: dash as sh, root, no sudo. Steps
   # run under sh here, so no bashisms.
+  # Runs on ubuntu-latest, so it goes with that leg of the matrix.
   minimal:
     name: Install ${{ inputs.script || 'hosted' }} (debian:stable-slim)
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') &&
+      (!inputs.os || contains(fromJSON(inputs.os), 'ubuntu-latest'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: debian:stable-slim
@@ -122,7 +130,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if [ "$SCRIPT" = head ]; then
-              OMAR_VERSION="$LATEST" sh -c "$(cat install.sh)" && exit 0
+              sh -c "$(cat install.sh)" sh --version "$LATEST" && exit 0
             else
               curl -fsSL https://omar.rs/install.sh | sh && exit 0
             fi

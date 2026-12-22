@@ -136,14 +136,14 @@ jobs:
           done
           rm -rf "$OMAR_HOME"
 
-  # Omar-backed ultracode: a Claude EA's Workflow agents run as real Omar
+  # Claude workflows on Omar: a Claude OMAR agent's Workflow agents run as real Omar
   # workers, one on codex. Asserts from disk (see the script's docstring).
-  ultracode-live:
-    name: Live Ultracode
+  claude-live:
+    name: Live Claude
     runs-on: [self-hosted, omar-live]
     timeout-minutes: 20
     concurrency:
-      group: live-ultracode
+      group: live-claude
       cancel-in-progress: false
     env:
       CARGO_TERM_COLOR: always
@@ -173,8 +173,8 @@ jobs:
           codex login status
           claude auth status >/dev/null
 
-      - name: Run live ultracode smoke
-        run: env -u TMUX -u TMUX_PANE python3 tests/topology/ultracode_live.py
+      - name: Run live Claude smoke
+        run: env -u TMUX -u TMUX_PANE python3 tests/topology/claude_live.py
 
       - name: Stop run's agents
         if: always()
@@ -185,11 +185,11 @@ jobs:
           rm -rf "$OMAR_HOME"
 
   report:
-    name: Report nightly failure
-    # Scheduled runs belong to the merge-queue bot, so GitHub tells no one when
-    # they fail. Comment on the tracking issue instead; it mentions assignees.
-    needs: [live-topology, ultracode-live]
-    if: failure() && github.event_name == 'schedule'
+    name: Report nightly run
+    # Scheduled runs belong to the merge-queue bot, so GitHub tells no one how
+    # they went. always(): also after a cancel or timeout, e.g. no runner.
+    needs: [live-topology, claude-live]
+    if: always() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -199,8 +199,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Comment on the tracking issue
+      - name: Report the run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: .github/scripts/report-nightly-failure.sh
+        run: .github/scripts/report-nightly.sh "Nightly Live Topology failures"

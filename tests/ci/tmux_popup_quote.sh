@@ -137,7 +137,7 @@ try:
 
     # A dashboard that has just started can drop the first Enter (seen on
     # loaded CI runners: a second Enter always opened the popup). Resend only
-    # while the popup is still closed, so no key reaches the EA's shell.
+    # while the popup is still closed, so no key reaches the OMAR agent's shell.
     for _ in range(3):
         os.write(fd, b"\r")
         if wait_for_attached("omar-agent-ea-0", timeout=2.0):
@@ -145,12 +145,12 @@ try:
 
     if not wait_for_attached("omar-agent-ea-0"):
         fail(
-            "EA popup did not stay attached. "
+            "OMAR agent popup did not stay attached. "
             "This usually means the popup shell misparsed the exact tmux target "
             "(=omar-agent-ea-0)."
         )
 
-    print("PASS: Enter opens the EA popup under zsh with exact tmux target quoting")
+    print("PASS: Enter opens the OMAR agent popup under zsh with exact tmux target quoting")
 finally:
     try:
         os.kill(pid, signal.SIGHUP)

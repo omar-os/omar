@@ -37,6 +37,9 @@ session_id=""
 export HOME="$test_root/home"
 export OMAR_BINARY="$OMAR_BIN"
 unset OMAR_MCP_CONTEXT_FILE OMAR_DIR OMAR_EA_ID OMAR_TMUX_SERVER OMAR_SESSION_ID OMAR_STATE_DIR OMAR_HOME TMUX TMUX_PANE
+# The interactive Pi bridge (draft kept in its composer, its own socket):
+# the TUI fallback kept for a release. The protocol path is pi_invocation_scope.py.
+export OMAR_TUI_AGENTS=all
 export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
 export PI_CODING_AGENT_SESSION_DIR="$HOME/.pi/agent/sessions"
 export PATH="$HOME/bin:$PATH"
@@ -89,7 +92,7 @@ if [ "${PI_E2E_LIVE:-0}" != "1" ]; then
 fi
 pi --version
 
-# A runtime session owns the EA-scoped state and the tmux server; the MCP
+# A runtime session owns the OMAR-agent-scoped state and the tmux server; the MCP
 # protocol below is the one the extension uses, pointed at that session.
 session_json="$(cd "$test_root" && "$OMAR_BIN" up --no-ea -s pi-tree --json)"
 session_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<<"$session_json")"
@@ -312,8 +315,9 @@ def check_leaves():
         client.connect(stamp.split("=pi:", 1)[1])
         client.sendall(b'{"session":true}\n')
         native = json.loads(client.makefile().readline())
-    # Workers run with --no-session, so Pi keeps no session file to list or resume.
-    assert "session" not in native, native
+    # Workers run with --no-session, so Pi keeps no session file to list or
+    # resume; the conversation is known only by its in-memory id.
+    assert native.get("session") is None and native.get("id"), native
     print("PASS: idle Pi receives an OMAR event without submitting its draft; worker session is not persisted", flush=True)
 
 

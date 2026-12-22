@@ -1,8 +1,13 @@
 import { expect, test } from "@playwright/test";
-import { FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
+import { APP_URL, FAKE_SERVE_PORT, FAKE_SERVE_URL } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
 
-type FakeServe = { url: string; viewUrl: string; viewTerminalFrames: number; close(): Promise<void> };
+// These drive agents' terminals, which Settings → Advanced → Show terminal turns on.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+});
+
+type FakeServe = { url: string; viewUrl: string; viewKeystrokes: number; close(): Promise<void> };
 
 let fake: FakeServe;
 
@@ -68,21 +73,23 @@ test("a view port watches conversations and runs without offering a write", asyn
   await expect(page.getByLabel("OMAR program")).toHaveAttribute("contenteditable", "false");
   await expect(page.getByRole("button", { name: "Apply edits" })).toHaveCount(0);
 
-  // A terminal can be watched, not typed into or resized.
+  // A terminal can be watched and fits the screen, but is not typed into.
   await page.getByRole("button", { name: "Inspect terminal" }).click();
   const terminal = page.getByRole("dialog", { name: "Terminal for the assistant" });
   await expect(terminal).toContainText("the assistant $");
   await expect(terminal).toContainText("View only");
+  const shape = terminal.getByText(/^\d+×\d+ · attached$/);
+  const before = await shape.textContent();
   await terminal.locator(".terminal-screen").click();
   await page.keyboard.type("rm -rf /");
   await page.setViewportSize({ width: 900, height: 600 });
-  await page.waitForTimeout(500);
-  expect(fake.viewTerminalFrames).toBe(0);
+  await expect(shape).not.toHaveText(before ?? "");
+  expect(fake.viewKeystrokes).toBe(0);
   await page.getByRole("button", { name: "Close terminal" }).click();
 
   // Every request went to the view port, read only, and the run's loopback
   // diagram server was never asked directly.
-  const daemon = requests.filter((request) => request.url.startsWith("http") && !request.url.startsWith("http://127.0.0.1:3100"));
+  const daemon = requests.filter((request) => request.url.startsWith("http") && !request.url.startsWith(APP_URL));
   expect(daemon.length).toBeGreaterThan(0);
   for (const request of daemon) {
     expect(request.url.startsWith(FAKE_SERVE_URL), request.url).toBe(true);

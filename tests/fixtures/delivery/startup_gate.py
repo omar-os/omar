@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import select
+import subprocess
 import sys
 import time
 import tty
@@ -12,9 +13,34 @@ import tty
 bypass = sys.argv[1] == 'claude-bypass'
 if bypass:
     sys.argv[1] = 'claude'
+# `claude-repo` shows the v2.1.353 dialog for a git worktree, which names
+# the repository's common dir and has no "Accessing workspace:" line.
+repo = sys.argv[1] == 'claude-repo'
+if repo:
+    sys.argv[1] = 'claude'
 backend, log_path = sys.argv[1:]
 log = Path(log_path)
 tty.setraw(sys.stdin.fileno())
+# `claude-unknown` stops on a dialog OMAR has no startup gate for, and
+# starts only once a person answers it with Enter.
+if backend == 'claude-unknown':
+    sys.stdout.write('\x1b[2J\x1b[H' + "Allow external CLAUDE.md file imports?\r\n\r\n"
+                     "\u276f 1. Yes, allow external imports\r\n"
+                     "  2. No, disable external imports\r\n\r\n"
+                     "Enter to confirm \u00b7 Esc to exit")
+    sys.stdout.flush()
+    data = b''
+    while not data.endswith(b'\r'):
+        data += os.read(sys.stdin.fileno(), 1024)
+    log.write_bytes(data)
+    # Through its launch, as Claude Code says by running OMAR's
+    # SessionStart hook, which clears the launch.
+    subprocess.run(['tmux', 'set-option', '-u', '-t', os.environ['TMUX_PANE'],
+                    '@omar_launch_since'], check=True)
+    sys.stdout.write('\x1b[2J\x1b[HClaude Code\r\n\u276f ')
+    sys.stdout.flush()
+    while True:
+        time.sleep(1)
 # `claude-deaf` paints its dialog before it reads keys, as Claude Code
 # sometimes does, and loses whatever arrives in that window.
 deaf = backend == 'claude-deaf'
@@ -25,6 +51,13 @@ if backend == 'claude':
               "Claude Code'll be able to read, edit, and execute files here.\r\n"
               "❯ No, exit\r\n  Yes, I trust this folder\r\n"
               "Enter to confirm · Esc to cancel")
+    if repo:
+        dialog = (" Trust this repository?\r\n\r\n"
+                  " /tmp/team/workspace-history/u1/repository.git\r\n"
+                  " Opened from /tmp/team/workspaces/u1/worktree\r\n\r\n"
+                  " Files here can run code without asking. Learn more\r\n\r\n"
+                  " ❯ No, exit\r\n   Yes, I trust this repository\r\n\r\n"
+                  " enter to confirm · esc to cancel")
     expected = b'\x1b[B\r'
     ready = "Claude Code\r\n❯ "
 elif backend == 'codex':
@@ -58,7 +91,7 @@ if backend == 'claude':
         raise RuntimeError(f'Confirmed before selection repainted: {data!r}')
     time.sleep(0.2)
     dialog = dialog.replace('❯ No, exit', '  No, exit').replace(
-        '  Yes, I trust this folder', '❯ Yes, I trust this folder')
+        '  Yes, I trust this', '❯ Yes, I trust this')
     sys.stdout.write('\x1b[2J\x1b[H' + dialog)
     sys.stdout.flush()
 while len(data) < len(expected):

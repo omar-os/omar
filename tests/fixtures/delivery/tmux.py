@@ -20,5 +20,8 @@ elif args[0] == 'show-options':
     sys.exit(0)
 elif args[0] == 'display-message' and args[-1] == '#{pane_pid}':
     print(1)
+elif args[0] == 'display-message' and args[-1] == '#{pane_dead}|#{pane_dead_status}':
+    # The pane's process is running.
+    print('0|')
 else:
     raise RuntimeError('agent delivery touched terminal: ' + repr(args))
