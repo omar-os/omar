@@ -1003,9 +1003,8 @@ jobs:
     uses: ./.github/workflows/install.yml
     with:
       script: head
-      os: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel"]'
+      os: '["ubuntu-latest", "ubuntu-24.04-arm"]'
 
-  # macOS arm64 legs of install-script and build live in macos.yml.
   build:
     name: Build
     runs-on: ${{ matrix.os }}
