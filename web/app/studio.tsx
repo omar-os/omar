@@ -2030,36 +2030,20 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setPane("source");
   }
 
-  // The assistant's own activity, its narration included, which the chat
-  // leaves out. With Show terminal on, its terminal is beside it.
-  const assistantTerminal = (
-    <>
-      {showTerminal ? (
-        <button
-          type="button"
-          className="terminal-button"
-          onClick={() => setTerminalAgent(ASSISTANT)}
-          disabled={daemon.state !== "live" || switchingChat || !conversationId}
-          aria-haspopup="dialog"
-          aria-label="Inspect terminal"
-          title="Inspect terminal"
-        >
-          <WorkflowIcon name="terminal" size={18} />
-        </button>
-      ) : null}
-      <button
-        type="button"
-        className="terminal-button"
-        onClick={() => setChatAgent(ASSISTANT)}
-        disabled={daemon.state !== "live" || switchingChat || !conversationId}
-        aria-haspopup="dialog"
-        aria-label="Assistant details"
-        title="Assistant details: everything it says and does"
-      >
-        <WorkflowIcon name="robot" size={18} />
-      </button>
-    </>
-  );
+  // With Show terminal on, the assistant's terminal. Its actions are in the chat.
+  const assistantTerminal = showTerminal ? (
+    <button
+      type="button"
+      className="terminal-button"
+      onClick={() => setTerminalAgent(ASSISTANT)}
+      disabled={daemon.state !== "live" || switchingChat || !conversationId}
+      aria-haspopup="dialog"
+      aria-label="Inspect terminal"
+      title="Inspect terminal"
+    >
+      <WorkflowIcon name="terminal" size={18} />
+    </button>
+  ) : null;
 
   // The workers the chat's OMAR agent spawned, each attached like the assistant.
   const agentsPanel = (
