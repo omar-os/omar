@@ -4424,7 +4424,10 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .diff-stat { flex: none; margin-left: auto; font-size: 0.8125rem; }
 
 .agent-thinking .agent-tool-name { font-weight: 500; font-style: italic; color: var(--text-3); }
+/* Open by default, so a long one scrolls rather than pushing the reply away. */
 .agent-thinking-text {
+  max-height: min(40vh, 24em);
+  overflow-y: auto;
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
