@@ -7,19 +7,22 @@
 //! `steer` refuses with `Unsupported`, and the message waits for the next
 //! turn.
 
+pub(crate) mod events;
+
 use std::ops::ControlFlow;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::{Config, Driver, Engine, Sessions};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
+use crate::backend::runner::{Config, Engine, Sessions};
 use crate::manager::McpLaunchContext;
 
 pub(crate) struct Acp {
     engine: Engine,
     session: String,
-    mapper: super::acp_events::Mapper,
+    mapper: events::Mapper,
     /// The agent's name, for the pane and errors.
     name: &'static str,
     /// Whether a permission request goes to Mission Control: for agents an
@@ -120,7 +123,7 @@ impl Acp {
         // ACP opens or loads a session; a `per` lifetime's attempt needs
         // one shown fresh, which it cannot prove.
         if sessions.attempt().is_some() {
-            super::fresh_start()?;
+            crate::backend::runner::fresh_start()?;
         }
         let (name, capabilities) = if config.backend == "agy" {
             ("Antigravity", &AGY)
@@ -157,7 +160,7 @@ impl Acp {
             Ok::<_, anyhow::Error>(session)
         }).await.context("ACP startup timed out")??;
         Ok(Self {
-            mapper: super::acp_events::Mapper::new(&session),
+            mapper: events::Mapper::new(&session),
             engine,
             session,
             name,
@@ -215,9 +218,9 @@ impl Driver for Acp {
         message: Value,
         _sessions: &Sessions<'_>,
         trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let mapped = self.mapper.map(&message);
         if message["id"] == self.turn.request && message.get("method").is_none() {
             io.emit_all(mapped);
@@ -269,7 +272,7 @@ impl Driver for Acp {
             }
             Some("session/request_permission") => {
                 let options = message["params"]["options"].clone();
-                let id = super::codex_events::request_id(&message["id"]);
+                let id = crate::backend::codex::events::request_id(&message["id"]);
                 io.emit_all(mapped);
                 if self.engine.allow_permissions {
                     self.answer(&message["id"], &options, "allow_once").await?;
@@ -311,8 +314,8 @@ impl Driver for Acp {
     async fn steer(&mut self, _text: &str) -> Result<()> {
         Err(self.capabilities.mid_turn.unsupported().into())
     }
-    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+        use crate::backend::events::Event;
         self.turn.interrupted = true;
         for (id, (request, _)) in std::mem::take(&mut self.turn.asked) {
             self.engine
@@ -339,7 +342,10 @@ impl Driver for Acp {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
     }
-    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         self.exited().await
     }
 }
@@ -372,7 +378,7 @@ mod tests {
     /// cancelled turn ends cleanly.
     #[tokio::test]
     async fn approval_and_interrupt_use_the_protocol() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let log = shell_single_quote(&dir.path().join("log").to_string_lossy());
         let script = format!(
@@ -403,7 +409,7 @@ cat >/dev/null
             initial_session: None,
             events: None,
         };
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -417,23 +423,23 @@ cat >/dev/null
         let mut acp = Acp {
             engine: Engine::start(&config.command, &config, &context).unwrap(),
             session: "s".into(),
-            mapper: super::super::acp_events::Mapper::new("s"),
+            mapper: events::Mapper::new("s"),
             name: "Cursor",
             host_approvals: true,
             capabilities: &CURSOR,
             turn: Turn::default(),
         };
-        let (mut io, controls, _events) = super::super::TurnIo::test();
+        let (mut io, controls, _events) = crate::backend::runner::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
         let (steer, refusal) = tokio::sync::oneshot::channel();
         let (result, ()) = tokio::join!(
-            super::super::turn(&mut acp, "go", &sessions, None, &mut io),
+            crate::backend::runner::turn(&mut acp, "go", &sessions, None, &mut io),
             async {
                 pause().await;
                 // A steer is refused, why says so, and nothing reaches the
                 // backend: a second `session/prompt` would cancel the turn.
                 controls
-                    .send(super::super::Control::Steer {
+                    .send(crate::backend::runner::Control::Steer {
                         id: "s1".into(),
                         text: "also X".into(),
                         reply: steer,
@@ -441,10 +447,12 @@ cat >/dev/null
                     .unwrap();
                 assert_eq!(refusal.await.unwrap(), Err(CURSOR.mid_turn.unsupported().0));
                 controls
-                    .send(super::super::Control::approve("0", true))
+                    .send(crate::backend::runner::Control::approve("0", true))
                     .unwrap();
                 pause().await;
-                controls.send(super::super::Control::interrupt()).unwrap();
+                controls
+                    .send(crate::backend::runner::Control::interrupt())
+                    .unwrap();
             }
         );
         let _ = acp.engine.child.kill().await;

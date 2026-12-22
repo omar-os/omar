@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::tool_line::text_of;
-use crate::agent_events::{added_diff, bounded, hunks_diff, Event};
+use crate::backend::events::{added_diff, bounded, hunks_diff, Event};
+use crate::backend::tool_line::text_of;
 
 /// Record types (`type`, `message_update/<event>` for streaming updates,
 /// `message_start|end/<role>` for messages) deliberately not mapped.
@@ -392,7 +392,7 @@ mod tests {
     fn map_all(fixture: &str) -> Vec<Event> {
         let mut mapper = Mapper::default();
         let (unmapped, events) =
-            super::super::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
+            crate::backend::runner::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
         assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
         events
     }
@@ -404,9 +404,9 @@ mod tests {
     #[test]
     fn a_recorded_turn_loses_nothing() {
         let events = map_all(include_str!(
-            "../../tests/fixtures/protocol/pi/full_detail.jsonl"
+            "../../../tests/fixtures/protocol/pi/full_detail.jsonl"
         ));
-        super::super::capabilities::assert_stream(&super::super::pi::PI, &events);
+        crate::backend::driver::assert_stream(&super::super::driver::PI, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "bash" && input["command"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,

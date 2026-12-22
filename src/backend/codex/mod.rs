@@ -1,6 +1,10 @@
 //! Codex: a per-agent app-server the TUI attaches to, or a native exec
 //! runner when the TUI would refuse the flags.
 
+pub(crate) mod driver;
+pub(crate) mod events;
+pub(crate) mod exec;
+
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
@@ -734,7 +738,7 @@ const NO_APPROVALS: &str =
     "-c 'approval_policy=\"never\"' -c 'sandbox_mode=\"danger-full-access\"'";
 
 /// A workflow agent's app-server line, for the protocol runner
-/// (`backend_runner::codex`): the worker's flags in the form the server takes
+/// (`backend::codex::driver`): the worker's flags in the form the server takes
 /// them, OMAR's MCP server, and for an attempt no memories. The runner adds
 /// the vault key's provider and opens the thread with the instructions.
 /// `None` for a word the server has no form of (a profile, `--search`, a
@@ -1895,7 +1899,7 @@ mod tests {
         assert_eq!(Codex.readiness(&line), super::super::Readiness::Channel);
         let config = line.rsplit_once("--config-file ").unwrap().1;
         let config = managed::unquote_single(config).unwrap();
-        let config: crate::backend_runner::Config =
+        let config: crate::backend::runner::Config =
             serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
         assert_eq!(config.backend, "codex");
         assert_eq!(config.socket, socket);
@@ -1923,7 +1927,7 @@ mod tests {
             stamp: Some(&stamp),
         };
         assert_eq!(Codex.conversation_id(&target), None);
-        std::fs::write(crate::backend_runner::session_file(&socket), "thread-1").unwrap();
+        std::fs::write(crate::backend::runner::session_file(&socket), "thread-1").unwrap();
         assert_eq!(Codex.conversation_id(&target).as_deref(), Some("thread-1"));
         // Shown new from what `thread/start` said of it, as a TUI's thread
         // is from `thread/read`.

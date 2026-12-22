@@ -1,5 +1,8 @@
 //! Claude Code: a system prompt on the line, hooks and the peer socket
 //! through one `--settings`, and OMAR's tools over MCP.
+
+pub(crate) mod driver;
+pub(crate) mod events;
 use std::path::{Path, PathBuf};
 
 use super::{connection, managed, Connection, Login};
@@ -412,7 +415,7 @@ fn ea_protocol_launch(
 }
 
 /// A worker's or workflow agent's launch: the worker's line, which the runner puts in
-/// print mode on the conversation it chooses (see `backend_runner::claude`).
+/// print mode on the conversation it chooses (see `backend::claude::driver`).
 /// The instructions go in by file, as the system prompt; each turn carries
 /// only its message.
 fn protocol_launch(launch: &Launch<'_>) -> Result<String> {
@@ -483,7 +486,7 @@ pub fn ensure_claude_inbound_settings(command: &str) -> String {
 /// `with_coordination_hooks`) denies scripts that skip this agent. Workers
 /// run ephemeral: Omar clears their session history at teardown.
 fn omar_agent_flag(context: &McpLaunchContext) -> Option<String> {
-    let prompt = include_str!("../../prompts/claude-workflow-agent.md");
+    let prompt = include_str!("../../../prompts/claude-workflow-agent.md");
     let tools: Vec<_> = crate::mcp::HOLD_TOOLS
         .iter()
         .map(|tool| format!("mcp__omar-hold__{tool}"))
@@ -1189,7 +1192,7 @@ mod tests {
         assert_eq!(Claude.readiness(&line), super::super::Readiness::Channel);
         let config = line.rsplit_once("--config-file ").unwrap().1;
         let config = managed::unquote_single(config).unwrap();
-        let config: crate::backend_runner::Config =
+        let config: crate::backend::runner::Config =
             serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
         assert_eq!(config.backend, "claude");
         assert_eq!(config.socket, socket);
@@ -1218,7 +1221,7 @@ mod tests {
             stamp: Some(&stamp),
         };
         assert_eq!(Claude.conversation_id(&target), None);
-        std::fs::write(crate::backend_runner::session_file(&socket), "abc").unwrap();
+        std::fs::write(crate::backend::runner::session_file(&socket), "abc").unwrap();
         assert_eq!(Claude.conversation_id(&target).as_deref(), Some("abc"));
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }

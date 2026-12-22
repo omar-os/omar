@@ -1,9 +1,7 @@
-mod agent_events;
 mod agent_stream;
 mod app;
 mod backend;
 mod backend_probe;
-mod backend_runner;
 mod chat_history;
 mod check;
 mod checkpoint;
@@ -798,7 +796,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
         Some(Commands::Backends {
             capabilities: true, ..
         }) => {
-            print!("{}", backend_runner::capabilities::matrix());
+            print!("{}", backend::driver::matrix());
             Ok(())
         }
         Some(Commands::Backends {
@@ -872,7 +870,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
         Some(Commands::BackendRunner {
             backend: _,
             config_file,
-        }) => backend_runner::run(&config_file).await,
+        }) => backend::runner::run(&config_file).await,
         Some(Commands::AgentHook {
             context_file,
             format,

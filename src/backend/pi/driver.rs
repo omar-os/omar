@@ -9,9 +9,10 @@ use std::ops::ControlFlow;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::tool_line::{first_line, summary, text_of, Calls};
-use super::{Config, Driver, Engine, Sessions};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
+use crate::backend::runner::{Config, Engine, Sessions};
+use crate::backend::tool_line::{first_line, summary, text_of, Calls};
 use crate::manager::McpLaunchContext;
 
 /// The flag that puts Pi in its machine protocol, appended to the launch
@@ -23,7 +24,7 @@ pub(crate) struct Pi {
     next_id: u64,
     /// Why no turn may run: an attempt's Pi opened some other conversation.
     refused: Option<String>,
-    mapper: super::pi_events::Mapper,
+    mapper: super::events::Mapper,
     /// Whether an extension's confirm dialog goes to Mission Control: only
     /// for agents an operator chats with. A workflow agent's is cancelled,
     /// as it always was.
@@ -361,9 +362,9 @@ impl Driver for Pi {
         event: Value,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let mapped = self.mapper.map(&event);
         let confirm = (event["type"] == "extension_ui_request" && event["method"] == "confirm")
             .then(|| event["id"].as_str().unwrap_or_default().to_owned());
@@ -470,8 +471,8 @@ impl Driver for Pi {
         self.turn.steering.insert(sent, text.to_owned());
         Ok(())
     }
-    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+        use crate::backend::events::Event;
         self.turn.interrupted = true;
         for id in std::mem::take(&mut self.turn.asked) {
             self.engine
@@ -498,7 +499,10 @@ impl Driver for Pi {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
     }
-    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         self.exited().await
     }
 }
@@ -533,7 +537,7 @@ mod tests {
     #[test]
     fn two_turns_each_run_to_their_own_settled_end() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/pi/two_turns.jsonl"
+            "../../../tests/fixtures/protocol/pi/two_turns.jsonl"
         ));
         assert_eq!(steps[0], Step::Notice("OMAR: loaded 3 MCP tools".into()));
         let state = response(&steps, "s").clone().unwrap();
@@ -599,7 +603,7 @@ mod tests {
     #[test]
     fn a_signed_out_pi_is_refused_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/pi/signed_out.jsonl"
+            "../../../tests/fixtures/protocol/pi/signed_out.jsonl"
         ));
         let state = response(&steps, "s").clone().unwrap();
         let (id, model) = conversation(&state).unwrap();
@@ -620,7 +624,7 @@ mod tests {
     #[test]
     fn a_rejected_key_fails_the_turn_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/pi/unauthorized.jsonl"
+            "../../../tests/fixtures/protocol/pi/unauthorized.jsonl"
         ));
         let error = steps
             .iter()
@@ -657,8 +661,8 @@ mod tests {
         (config, context)
     }
 
-    fn queue(dir: &std::path::Path) -> super::super::Queue {
-        super::super::Queue {
+    fn queue(dir: &std::path::Path) -> crate::backend::runner::Queue {
+        crate::backend::runner::Queue {
             path: dir.join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -704,12 +708,12 @@ mod tests {
             std::fs::read_to_string(dir.path().join("session")).unwrap(),
             "other"
         );
-        let error = super::super::turn(
+        let error = crate::backend::runner::turn(
             &mut pi,
             "secret",
             &sessions,
             None,
-            &mut crate::backend_runner::TurnIo::test().0,
+            &mut crate::backend::runner::TurnIo::test().0,
         )
         .await
         .unwrap_err();
@@ -755,21 +759,21 @@ mod tests {
             "other"
         );
         // A retried error that then succeeds is a clean turn.
-        super::super::turn(
+        crate::backend::runner::turn(
             &mut pi,
             "one",
             &sessions,
             None,
-            &mut crate::backend_runner::TurnIo::test().0,
+            &mut crate::backend::runner::TurnIo::test().0,
         )
         .await
         .unwrap();
-        let error = super::super::turn(
+        let error = crate::backend::runner::turn(
             &mut pi,
             "two",
             &sessions,
             None,
-            &mut crate::backend_runner::TurnIo::test().0,
+            &mut crate::backend::runner::TurnIo::test().0,
         )
         .await
         .unwrap_err();
@@ -782,7 +786,7 @@ mod tests {
     /// settled turn ends cleanly.
     #[tokio::test]
     async fn steer_confirm_and_abort_use_the_protocol() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let log = shell_single_quote(&log.to_string_lossy());
@@ -814,21 +818,23 @@ cat >/dev/null
             host_approvals: true,
             turn: Turn::default(),
         };
-        let (mut io, controls, _events) = crate::backend_runner::TurnIo::test();
+        let (mut io, controls, _events) = crate::backend::runner::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
         let (result, ()) = tokio::join!(
-            super::super::turn(&mut pi, "go", &sessions, None, &mut io),
+            crate::backend::runner::turn(&mut pi, "go", &sessions, None, &mut io),
             async {
                 pause().await;
                 controls
-                    .send(super::super::Control::steer("s1", "also X"))
+                    .send(crate::backend::runner::Control::steer("s1", "also X"))
                     .unwrap();
                 pause().await;
                 controls
-                    .send(super::super::Control::approve("u1", true))
+                    .send(crate::backend::runner::Control::approve("u1", true))
                     .unwrap();
                 pause().await;
-                controls.send(super::super::Control::interrupt()).unwrap();
+                controls
+                    .send(crate::backend::runner::Control::interrupt())
+                    .unwrap();
             }
         );
         let _ = pi.engine.child.kill().await;

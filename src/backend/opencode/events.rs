@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::agent_events::{added_diff, hunks_diff, Event};
+use crate::backend::events::{added_diff, hunks_diff, Event};
 
 /// Event types (`type`, with a part's type and a tool's status, or a
 /// message's role) deliberately not mapped.
@@ -404,7 +404,7 @@ mod tests {
     fn map_all(fixture: &str, session: &str) -> Vec<Event> {
         let mut mapper = Mapper::new(session);
         let roles = std::cell::RefCell::new(HashMap::new());
-        let (unmapped, events) = super::super::unmapped(
+        let (unmapped, events) = crate::backend::runner::unmapped(
             fixture,
             |line| {
                 let info = &line["properties"]["info"];
@@ -429,10 +429,10 @@ mod tests {
     #[test]
     fn a_recorded_turn_loses_nothing() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/opencode/full_detail.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/opencode/full_detail.jsonl"),
             SESSION,
         );
-        super::super::capabilities::assert_stream(&super::super::opencode::OPENCODE, &events);
+        crate::backend::driver::assert_stream(&super::super::driver::OPENCODE, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "bash" && input["command"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,
@@ -475,7 +475,7 @@ mod tests {
         // Another session's events are not this turn's.
         let mut other = Mapper::new("other");
         assert!(
-            include_str!("../../tests/fixtures/protocol/opencode/full_detail.jsonl")
+            include_str!("../../../tests/fixtures/protocol/opencode/full_detail.jsonl")
                 .lines()
                 .all(|line| other.map(&serde_json::from_str(line).unwrap()).is_empty())
         );

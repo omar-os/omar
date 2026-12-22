@@ -424,7 +424,7 @@ pub(crate) fn managed_agent_command(
         materialize_mcp_context_file(context).context("cannot write agent context")?;
     let directory = short_protocol_dir()?;
     let socket = directory.join("agent.sock");
-    let config = crate::backend_runner::Config {
+    let config = crate::backend::runner::Config {
         backend: backend.into(),
         command: command.into(),
         context_file,
@@ -1084,7 +1084,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn managed_config(command: &str) -> crate::backend_runner::Config {
+    fn managed_config(command: &str) -> crate::backend::runner::Config {
         let words = shlex::split(command).unwrap();
         let index = words.iter().position(|v| v == "--config-file").unwrap();
         serde_json::from_slice(&std::fs::read(&words[index + 1]).unwrap()).unwrap()

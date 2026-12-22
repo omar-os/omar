@@ -10,12 +10,13 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::tool_line::{first_line, summary, Calls};
-use super::{start_server, Config, Driver, Sessions, Started};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
 use crate::backend::opencode::{
     create_session, free_port, http_json, served_by_worker, PROVISION_TIMEOUT,
 };
+use crate::backend::runner::{start_server, Config, Sessions, Started};
+use crate::backend::tool_line::{first_line, summary, Calls};
 use crate::manager::McpLaunchContext;
 
 pub(crate) struct Opencode {
@@ -36,7 +37,7 @@ pub(crate) struct Opencode {
 /// One turn: its event stream, and what it has seen so far.
 struct Turn {
     events: Events,
-    mapper: super::opencode_events::Mapper,
+    mapper: super::events::Mapper,
     /// Whether the session went busy with this message.
     busy: bool,
     /// The first error opencode reported.
@@ -126,7 +127,11 @@ impl Opencode {
         // error"): one that exits before it answers is started again.
         let (child, port) = start_server("opencode", async || {
             let port = free_port().context("no free loopback port for opencode serve")?;
-            let mut child = super::spawn(&launch_line(&config.command, port), config, context)?;
+            let mut child = crate::backend::runner::spawn(
+                &launch_line(&config.command, port),
+                config,
+                context,
+            )?;
             match answered(&mut child, port).await {
                 Ok(()) => Ok(Started::Up((child, port))),
                 Err(Exited(status)) => Ok(Started::Exited(anyhow::anyhow!(
@@ -415,7 +420,7 @@ impl Driver for Opencode {
         self.post(prompt).await?;
         self.turn = Some(Turn {
             events,
-            mapper: super::opencode_events::Mapper::new(&self.session),
+            mapper: super::events::Mapper::new(&self.session),
             busy: false,
             error: None,
             interrupted: false,
@@ -436,9 +441,9 @@ impl Driver for Opencode {
         event: Value,
         _sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let turn = self.turn.as_mut().context("no turn runs")?;
         // An idle from before this message took is not its end, nor are
         // its events this turn's.
@@ -537,8 +542,8 @@ impl Driver for Opencode {
     async fn steer(&mut self, text: &str) -> Result<()> {
         self.post(text).await
     }
-    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+        use crate::backend::events::Event;
         let asked = match self.turn.as_mut() {
             Some(turn) => {
                 turn.interrupted = true;
@@ -573,7 +578,10 @@ impl Driver for Opencode {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.child.wait().await?)
     }
-    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         self.exited().await
     }
 }
@@ -611,7 +619,7 @@ mod tests {
     #[test]
     fn two_turns_say_the_text_and_end_idle_each() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/two_turns.sse"
+            "../../../tests/fixtures/protocol/opencode/two_turns.sse"
         ));
         assert_eq!(
             said(&steps),
@@ -633,7 +641,7 @@ mod tests {
     #[test]
     fn a_tool_call_is_reported_through_to_its_end() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/tool_call.sse"
+            "../../../tests/fixtures/protocol/opencode/tool_call.sse"
         ));
         let tool: Vec<_> = steps
             .iter()
@@ -661,7 +669,7 @@ mod tests {
     #[test]
     fn a_permission_request_is_reported_for_refusal() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/permission_rejected.sse"
+            "../../../tests/fixtures/protocol/opencode/permission_rejected.sse"
         ));
         assert!(steps.contains(&Step::Ask {
             id: "per_2916c3bca001TA4Trzt2pGGmGi".into(),
@@ -681,7 +689,7 @@ mod tests {
     #[test]
     fn a_refused_key_fails_the_turn_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/unauthorized.sse"
+            "../../../tests/fixtures/protocol/opencode/unauthorized.sse"
         ));
         let Some(Step::Error(error)) = steps.iter().find(|s| matches!(s, Step::Error(_))) else {
             panic!("no error in {steps:?}");
@@ -698,7 +706,7 @@ mod tests {
     #[test]
     fn a_model_without_a_signed_in_provider_fails_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/opencode/model_not_found.sse"
+            "../../../tests/fixtures/protocol/opencode/model_not_found.sse"
         ));
         let errors: Vec<_> = steps
             .iter()
@@ -723,11 +731,11 @@ mod tests {
     #[test]
     fn a_model_no_loaded_provider_offers_is_caught_before_any_turn() {
         let signed_in: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/protocol/opencode/providers_signed_in.json"
+            "../../../tests/fixtures/protocol/opencode/providers_signed_in.json"
         ))
         .unwrap();
         let signed_out: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/protocol/opencode/providers_signed_out.json"
+            "../../../tests/fixtures/protocol/opencode/providers_signed_out.json"
         ))
         .unwrap();
         assert_eq!(unavailable(Some("omar_mock/mock"), &signed_in), None);

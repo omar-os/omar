@@ -1,6 +1,8 @@
-//! What each protocol backend can do, declared once, next to its driver.
+//! The one interface the protocol runner drives every backend through
+//! ([`Driver`]), and what each backend can do ([`Capabilities`]), declared
+//! once, in its driver.
 //!
-//! Every [`super::Driver`] must return a [`Capabilities`] (no default), so a
+//! Every [`Driver`] must return a [`Capabilities`] (no default), so a
 //! new backend does not compile until it states each one. The declarations
 //! are the record of the capability audit: `omar backends --capabilities`
 //! prints them as a table, and tests hold each backend's declared stream to
@@ -12,7 +14,60 @@
 //! runner answers `Unsupported` as it always did: a message waits for the
 //! next turn, and an interrupt or approval reports why it cannot be done.
 
-/// One kind of event a backend's stream can carry, as `agent_events` maps
+use super::runner::{Sessions, TurnIo};
+use anyhow::Result;
+
+/// One backend's machine protocol, as the runner drives it: the one
+/// interface every backend implements, and the only way the runner and the
+/// API reach a backend. Nothing here has a default, so a new backend does
+/// not compile until it says how it does each, or that it cannot
+/// ([`Unsupported`]).
+///
+/// A turn is [`turn`]: `begin`, then the backend's events through `receive`
+/// and `handle` until `handle` breaks, with each operator control handed to
+/// `steer`, `interrupt` or `answer_approval` between two events.
+///
+/// A driver is started before the inbox opens, so a backend that cannot
+/// start (missing, signed out, refusing its flags) fails the launch with its
+/// own words.
+pub(crate) trait Driver {
+    /// One thing the backend says.
+    type Event;
+    /// What this backend can do, as audited; declared next to the driver.
+    fn capabilities(&self) -> &'static Capabilities;
+    /// Whether the agent's instructions reach the backend as a system prompt
+    /// (at launch, or with every message), so a turn carries only its message.
+    fn instructions_at_launch(&self) -> bool;
+    /// Send a turn's message.
+    async fn begin(&mut self, prompt: &str, sessions: &Sessions<'_>) -> Result<()>;
+    /// The backend's next event. Cancel-safe: raced with the controls.
+    async fn receive(&mut self) -> Result<Self::Event>;
+    /// Map one event into `io`'s events and act on it; `Break` ends the
+    /// turn. An interrupted turn ends `Ok`. An error leaves the message
+    /// pending.
+    async fn handle(
+        &mut self,
+        event: Self::Event,
+        sessions: &Sessions<'_>,
+        trace: Option<&mut crate::trace::ProviderTurn>,
+        io: &mut TurnIo,
+    ) -> Result<std::ops::ControlFlow<()>>;
+    /// Add the operator's message to the running turn.
+    async fn steer(&mut self, text: &str) -> Result<()>;
+    /// Stop the running turn; it then ends through `handle`.
+    async fn interrupt(&mut self, io: &mut TurnIo) -> Result<()>;
+    /// Answer approval `id`; `false` when the turn is not waiting on it.
+    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool>;
+    /// Resolves when a long-lived backend process exits while idle. A driver
+    /// that starts a process per turn never resolves.
+    async fn exited(&mut self) -> Result<std::process::ExitStatus>;
+    /// Between turns: what a backend does on its own (a background task's
+    /// result can start a turn nobody sent) goes to `io`'s events, so the
+    /// next turn never reads it as its own. Resolves when the backend exits.
+    async fn idle(&mut self, io: &mut TurnIo) -> Result<std::process::ExitStatus>;
+}
+
+/// One kind of event a backend's stream can carry, as `backend::events` maps
 /// it. The runner's own events (`user`, `status`, `error`) and approvals
 /// (see [`Capabilities::approvals`]) are not listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,8 +93,8 @@ impl Kind {
     ];
     /// The kind of a mapped event, when it is one of a stream's.
     #[cfg(test)]
-    pub(crate) fn of(event: &crate::agent_events::Event) -> Option<Kind> {
-        use crate::agent_events::Event;
+    pub(crate) fn of(event: &crate::backend::events::Event) -> Option<Kind> {
+        use crate::backend::events::Event;
         Some(match event {
             Event::Message { .. } => Kind::Message,
             Event::Thinking { .. } => Kind::Thinking,
@@ -150,13 +205,13 @@ impl std::error::Error for Unsupported {}
 
 /// Every protocol backend's declaration, in `omar backends` order.
 pub(crate) const ALL: [&Capabilities; 7] = [
-    &super::claude::CLAUDE,
-    &super::codex::CODEX,
-    &super::codex_exec::CODEX_EXEC,
-    &super::opencode::OPENCODE,
-    &super::pi::PI,
-    &super::acp::CURSOR,
-    &super::acp::AGY,
+    &crate::backend::claude::driver::CLAUDE,
+    &crate::backend::codex::driver::CODEX,
+    &crate::backend::codex::exec::CODEX_EXEC,
+    &crate::backend::opencode::driver::OPENCODE,
+    &crate::backend::pi::driver::PI,
+    &crate::backend::acp::CURSOR,
+    &crate::backend::acp::AGY,
 ];
 
 fn cell(support: Support) -> String {
@@ -218,7 +273,7 @@ pub(crate) fn matrix() -> String {
 /// backend declares: a kind declared but never recorded, or recorded but
 /// not declared, fails.
 #[cfg(test)]
-pub(crate) fn assert_stream(caps: &Capabilities, events: &[crate::agent_events::Event]) {
+pub(crate) fn assert_stream(caps: &Capabilities, events: &[crate::backend::events::Event]) {
     let recorded: std::collections::BTreeSet<Kind> = events.iter().filter_map(Kind::of).collect();
     let declared: std::collections::BTreeSet<Kind> = caps.stream.iter().copied().collect();
     assert_eq!(
@@ -252,7 +307,7 @@ mod tests {
     /// runner reads it back as `Unsupported`.
     #[test]
     fn a_backend_that_cannot_steer_says_why() {
-        for caps in [&super::super::acp::CURSOR, &super::super::acp::AGY] {
+        for caps in [&crate::backend::acp::CURSOR, &crate::backend::acp::AGY] {
             assert!(matches!(caps.mid_turn, MidTurn::Preempt(_)));
             let error: anyhow::Error = caps.mid_turn.unsupported().into();
             let why = error.downcast_ref::<Unsupported>().unwrap();

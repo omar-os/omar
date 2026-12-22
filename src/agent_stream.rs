@@ -1,4 +1,4 @@
-//! Mission Control's side of an agent's event log (`agent_events`): a page
+//! Mission Control's side of an agent's event log (`backend::events`): a page
 //! of history, a live tail as server-sent events, and the controls that go
 //! to the agent's protocol runner over its inbox socket (a steering message,
 //! an interrupt, an approval's answer).
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use crate::agent_events::{self, Record};
+use crate::backend::events::{self as agent_events, Record};
 
 /// How often the live tail looks for new lines.
 const TAIL_POLL: Duration = Duration::from_millis(120);
@@ -198,7 +198,7 @@ pub fn request(action: &str, body: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_events::{Event, Log};
+    use crate::backend::events::{Event, Log};
 
     #[test]
     fn the_tail_follows_appends_across_a_rotation() {

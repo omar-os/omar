@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::tool_line::text_of;
-use crate::agent_events::{added_diff, deleted_diff, hunks_diff, Event};
+use crate::backend::events::{added_diff, deleted_diff, hunks_diff, Event};
+use crate::backend::tool_line::text_of;
 
 /// Notification types (`method`, or `item/started/<type>` for an item)
 /// deliberately not mapped.
@@ -593,7 +593,8 @@ mod tests {
 
     fn map_all(fixture: &str, thread: &str) -> Vec<Event> {
         let mut mapper = Mapper::new(thread, Some("gpt".into()));
-        let unmapped = super::super::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
+        let unmapped =
+            crate::backend::runner::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
         assert!(unmapped.0.is_empty(), "unmapped types: {:?}", unmapped.0);
         unmapped.1
     }
@@ -605,16 +606,16 @@ mod tests {
     #[test]
     fn a_recorded_turn_loses_nothing() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/codex/full_detail.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/full_detail.jsonl"),
             THREAD,
         );
         // Command output streams in the controls recording.
         let controls = map_all(
-            include_str!("../../tests/fixtures/protocol/codex/controls.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/controls.jsonl"),
             "01a29abd-8d57-7473-8de1-2862eeb030da",
         );
-        super::super::capabilities::assert_stream(
-            &super::super::codex::CODEX,
+        crate::backend::driver::assert_stream(
+            &super::super::driver::CODEX,
             &[events.as_slice(), &controls].concat(),
         );
         let call = events.iter().find_map(|e| match e {
@@ -667,7 +668,7 @@ mod tests {
         // Another thread's (a subagent's) notifications are not this turn's.
         let mut other = Mapper::new("other", None);
         assert!(
-            include_str!("../../tests/fixtures/protocol/codex/full_detail.jsonl")
+            include_str!("../../../tests/fixtures/protocol/codex/full_detail.jsonl")
                 .lines()
                 .all(|line| other.map(&serde_json::from_str(line).unwrap()).is_empty())
         );
@@ -678,7 +679,7 @@ mod tests {
     #[test]
     fn recorded_approvals_carry_what_they_ask() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/codex/approvals.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/approvals.jsonl"),
             "01a29abe-89d7-7c20-9b67-b3ea42b50815",
         );
         let asked: Vec<_> = events
@@ -710,7 +711,7 @@ mod tests {
     #[test]
     fn recorded_controls_stream_output_and_end_interrupted_turns() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/codex/controls.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/controls.jsonl"),
             "01a29abd-8d57-7473-8de1-2862eeb030da",
         );
         assert!(events.iter().any(|e| matches!(e,

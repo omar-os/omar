@@ -1,6 +1,6 @@
 //! One event stream for every backend: what an agent says, thinks and does,
 //! in a shape that does not depend on which CLI runs it. Each protocol driver
-//! (`backend_runner::*`) maps everything its backend's stream carries into
+//! (`backend::*::driver`) maps everything its backend's stream carries into
 //! [`Event`]s; the runner appends them to the agent's log; Mission Control
 //! pages and tails that log (`GET /v1/agents/<name>/events`) to render the
 //! agent's chat with its tool cards, diffs, thinking and approvals.

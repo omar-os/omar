@@ -22,7 +22,7 @@ pub(crate) fn from_stamp(stamp: &str) -> Option<PathBuf> {
 /// The native conversation the runner behind `stamp` holds, once it has one.
 pub(crate) fn conversation_id(stamp: &str) -> Option<String> {
     let socket = from_stamp(stamp)?;
-    std::fs::read_to_string(crate::backend_runner::session_file(&socket))
+    std::fs::read_to_string(crate::backend::runner::session_file(&socket))
         .ok()
         .filter(|id| !id.trim().is_empty())
 }
@@ -79,7 +79,7 @@ pub(crate) fn runner_command(line: &str) -> String {
         .nth(1)
         .and_then(unquote_single)
         .expect("a runner launch");
-    let config: crate::backend_runner::Config =
+    let config: crate::backend::runner::Config =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     config.command
 }

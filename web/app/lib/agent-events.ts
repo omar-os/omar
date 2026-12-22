@@ -1,5 +1,5 @@
 /**
- * An agent's event log (`src/agent_events.rs`), folded into what its chat
+ * An agent's event log (`src/backend/events.rs`), folded into what its chat
  * shows: messages and thinking assembled from their deltas, a tool call with
  * the output it streamed and its result, approvals with their answers, and
  * the latest status and usage.

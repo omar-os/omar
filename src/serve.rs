@@ -345,7 +345,7 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, type = "Array<ChatFile>")]
     pub files: Vec<ChatFile>,
-    /// The assistant's last event (`agent_events`) when this message was
+    /// The assistant's last event (`backend::events`) when this message was
     /// added, so Mission Control can show the assistant's own actions
     /// between the messages they came between. Optional, like `runtime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,7 +660,7 @@ impl Context_ {
 
     fn publish_message(&self, mut draft: ChatMessage) -> Result<ChatMessage> {
         let _admission = self.admit()?;
-        draft.agent_seq = crate::agent_events::last(&crate::agent_events::log_path(
+        draft.agent_seq = crate::backend::events::last(&crate::backend::events::log_path(
             &self.omar_dir,
             &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
         ));
@@ -2365,7 +2365,7 @@ fn handle_client(
         let session = agent_session(&context, agent);
         match (method.as_str(), op) {
             ("GET", "events") => {
-                let log = crate::agent_events::log_path(&context.omar_dir, &session);
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
                 return write_json(
                     &mut stream,
                     200,
@@ -2374,7 +2374,7 @@ fn handle_client(
                 );
             }
             ("GET", "events/stream") => {
-                let log = crate::agent_events::log_path(&context.omar_dir, &session);
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
                 let after = query_value(query, "after").and_then(|after| after.parse().ok());
                 drop(admission);
                 return crate::agent_stream::stream(
@@ -5013,7 +5013,7 @@ fn stream_chat(
     // Where the live tail starts, before anything is sent: a record written
     // while the opening is on its way is then sent, not lost.
     let mut assistant = follow.map(|after| {
-        let log = crate::agent_events::log_path(
+        let log = crate::backend::events::log_path(
             &context.omar_dir,
             &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
         );
@@ -5066,7 +5066,7 @@ fn stream_chat(
         serde_json::to_string(&conversation)?
     )?;
     if let Some((log, _, Some(after))) = &assistant {
-        for record in crate::agent_events::after(log, *after) {
+        for record in crate::backend::events::after(log, *after) {
             crate::agent_stream::send(&mut stream, &record)?;
         }
     }
@@ -8232,12 +8232,12 @@ mod tests {
     fn the_chat_stream_carries_the_assistants_events_when_asked() {
         let server = test_server();
         let context = &server.context;
-        let log = crate::agent_events::log_path(
+        let log = crate::backend::events::log_path(
             &context.omar_dir,
             &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
         );
-        let mut events = crate::agent_events::Log::open(&log).unwrap();
-        events.push(crate::agent_events::Event::status("busy", None));
+        let mut events = crate::backend::events::Log::open(&log).unwrap();
+        events.push(crate::backend::events::Event::status("busy", None));
         events.flush();
         let open = |query: &str| {
             let mut browser = TcpStream::connect(server.address()).unwrap();
@@ -8269,7 +8269,7 @@ mod tests {
         let mut live = open("?agent=1");
         let start = read_until(&mut live, "event: chat_state");
         assert!(!start.contains("agent_event"), "{start}");
-        events.push(crate::agent_events::Event::status("idle", None));
+        events.push(crate::backend::events::Event::status("idle", None));
         events.flush();
         let next = read_until(&mut live, "\"state\":\"idle\"");
         assert!(next.contains("event: agent_event\nid: 2\n"), "{next}");

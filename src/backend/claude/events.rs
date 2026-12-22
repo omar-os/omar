@@ -12,8 +12,8 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-use super::tool_line::text_of;
-use crate::agent_events::Event;
+use crate::backend::events::Event;
+use crate::backend::tool_line::text_of;
 
 /// Stream event types (`type` or `type/subtype`) deliberately not mapped.
 #[cfg(test)]
@@ -400,9 +400,9 @@ mod tests {
     #[test]
     fn a_recorded_turn_loses_nothing() {
         let (events, unmapped) = map_all(include_str!(
-            "../../tests/fixtures/protocol/claude/full_detail.jsonl"
+            "../../../tests/fixtures/protocol/claude/full_detail.jsonl"
         ));
-        super::super::capabilities::assert_stream(&super::super::claude::CLAUDE, &events);
+        crate::backend::driver::assert_stream(&super::super::driver::CLAUDE, &events);
         // A line that mapped to nothing must be a listed type: a content
         // block delta of a kind that carries no text (a signature) is fine.
         let unmapped: Vec<_> = unmapped

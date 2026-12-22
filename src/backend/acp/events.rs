@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::agent_events::{text_diff, Event};
+use crate::backend::events::{text_diff, Event};
 
 /// Update types (`session/update/<sessionUpdate>`) deliberately not mapped.
 #[cfg(test)]
@@ -102,7 +102,7 @@ impl Mapper {
                 let call = &params["toolCall"];
                 let (name, input) = self.tool(call);
                 vec![Event::ApprovalRequest {
-                    id: super::codex_events::request_id(&message["id"]),
+                    id: crate::backend::codex::events::request_id(&message["id"]),
                     tool: name,
                     input: if input.as_object().is_some_and(|o| !o.is_empty()) {
                         input
@@ -425,10 +425,10 @@ mod tests {
     #[test]
     fn a_recorded_cursor_turn_loses_nothing() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/cursor/full_detail.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/cursor/full_detail.jsonl"),
             "65f0593f-b492-451e-9d01-81d99bacba32",
         );
-        super::super::capabilities::assert_stream(&super::super::acp::CURSOR, &events);
+        crate::backend::driver::assert_stream(&crate::backend::acp::CURSOR, &events);
         finals_replace_deltas(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "Terminal" && input["command"].as_str().is_some_and(|c| c.ends_with("echo hi")))));
@@ -455,10 +455,10 @@ mod tests {
     #[test]
     fn a_recorded_antigravity_turn_loses_nothing() {
         let events = map_all(
-            include_str!("../../tests/fixtures/protocol/agy/full_detail.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/agy/full_detail.jsonl"),
             "77b51a0d-24f2-4bbe-9fc1-422cec475cd9",
         );
-        super::super::capabilities::assert_stream(&super::super::acp::AGY, &events);
+        crate::backend::driver::assert_stream(&crate::backend::acp::AGY, &events);
         finals_replace_deltas(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "run_command" && input["CommandLine"] == "echo hi")));

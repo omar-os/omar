@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::tool_line::{first_line, summary, text_of, Calls};
-use super::{Config, Driver, Engine, Sessions};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
+use crate::backend::runner::{Config, Engine, Sessions};
+use crate::backend::tool_line::{first_line, summary, text_of, Calls};
 use crate::manager::{shell_single_quote, McpLaunchContext};
 
 /// The flags that put Claude Code in its machine protocol, appended to the
@@ -27,7 +28,7 @@ pub(crate) const HOST_APPROVALS: &str = "--permission-prompt-tool stdio";
 
 pub(crate) struct Claude {
     engine: Engine,
-    mapper: super::claude_events::Mapper,
+    mapper: super::events::Mapper,
     /// The conversation this process was opened on.
     session: String,
     /// Whether the conversation must stay the one OMAR chose: an attempt's.
@@ -276,9 +277,9 @@ impl Driver for Claude {
         event: Value,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         for mapped in self.mapper.map(&event) {
             if let Event::ApprovalRequest {
                 id, input, tool, ..
@@ -342,8 +343,8 @@ impl Driver for Claude {
             .write(json!({"type":"user","message":{"role":"user","content":text}}))
             .await
     }
-    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+        use crate::backend::events::Event;
         self.turn.interrupted = true;
         for (id, _) in std::mem::take(&mut self.turn.asked) {
             self.answer(&id, false, Value::Null).await?;
@@ -370,8 +371,11 @@ impl Driver for Claude {
     /// A background task (a Workflow, a backgrounded command) that finishes
     /// while no turn runs makes Claude Code start a turn of its own: shown
     /// like any other, and over by its `result`.
-    async fn idle(&mut self, io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
-        use crate::agent_events::Event;
+    async fn idle(
+        &mut self,
+        io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
+        use crate::backend::events::Event;
         let mut busy = false;
         loop {
             let event = match self.engine.next().await {
@@ -421,7 +425,7 @@ mod tests {
     #[test]
     fn two_turns_report_the_session_text_and_a_clean_end_each() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/claude/two_turns.jsonl"
+            "../../../tests/fixtures/protocol/claude/two_turns.jsonl"
         ));
         let session = Step::Session {
             id: "85eb3bcd-02fb-45cf-ad09-a6068fe88325".into(),
@@ -449,7 +453,7 @@ mod tests {
     #[test]
     fn a_hook_stopped_turn_is_a_clean_end() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/claude/hook_stopped.jsonl"
+            "../../../tests/fixtures/protocol/claude/hook_stopped.jsonl"
         ));
         let ends: Vec<_> = steps.iter().filter(|s| matches!(s, Step::End(_))).collect();
         assert_eq!(ends, [&Step::End(Ok(())), &Step::End(Ok(()))]);
@@ -492,7 +496,7 @@ mod tests {
     #[test]
     fn a_signed_out_cli_fails_the_turn_with_a_sign_in_hint() {
         let steps = replay(include_str!(
-            "../../tests/fixtures/protocol/claude/signed_out.jsonl"
+            "../../../tests/fixtures/protocol/claude/signed_out.jsonl"
         ));
         assert!(steps.contains(&Step::Error("authentication_failed".into())));
         let said = match steps.last() {
@@ -509,7 +513,7 @@ mod tests {
     /// is in the agent's events.
     #[tokio::test]
     async fn approvals_steering_and_an_interrupt_reach_a_running_turn() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude.sh");
         let seen = dir.path().join("seen");
@@ -545,7 +549,7 @@ sleep 5
             initial_session: None,
             events: None,
         };
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -563,10 +567,10 @@ sleep 5
             pinned: true,
             turn: Turn::default(),
         };
-        let (mut io, control, log_dir) = crate::backend_runner::TurnIo::test();
+        let (mut io, control, log_dir) = crate::backend::runner::TurnIo::test();
         let log = log_dir.path().join("events.jsonl");
         let events = || {
-            crate::agent_events::read_all(&log)
+            crate::backend::events::read_all(&log)
                 .into_iter()
                 .map(|r| r.event)
                 .collect::<Vec<_>>()
@@ -580,22 +584,24 @@ sleep 5
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             control
-                .send(super::super::Control::approve("r1", true))
+                .send(crate::backend::runner::Control::approve("r1", true))
                 .unwrap();
             while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "allowed")) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             control
-                .send(super::super::Control::steer("s1", "go left"))
+                .send(crate::backend::runner::Control::steer("s1", "go left"))
                 .unwrap();
             while !wait_for(&|e| matches!(e, Event::Message { text, .. } if text == "steered")) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            control.send(super::super::Control::interrupt()).unwrap();
+            control
+                .send(crate::backend::runner::Control::interrupt())
+                .unwrap();
         };
         let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             tokio::join!(
-                super::super::turn(&mut claude, "hi", &sessions, None, &mut io),
+                crate::backend::runner::turn(&mut claude, "hi", &sessions, None, &mut io),
                 operator
             )
         })
@@ -633,7 +639,7 @@ sleep 5
     /// Workflow finished) is shown, and the next turn ends at its own result.
     #[tokio::test]
     async fn a_turn_claude_starts_on_its_own_is_shown_and_not_taken_for_the_next() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude.sh");
         std::fs::write(
@@ -665,7 +671,7 @@ sleep 5
             initial_session: None,
             events: None,
         };
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -683,8 +689,8 @@ sleep 5
             pinned: false,
             turn: Turn::default(),
         };
-        let (mut io, _control, _log) = crate::backend_runner::TurnIo::test();
-        super::super::turn(&mut claude, "one", &sessions, None, &mut io)
+        let (mut io, _control, _log) = crate::backend::runner::TurnIo::test();
+        crate::backend::runner::turn(&mut claude, "one", &sessions, None, &mut io)
             .await
             .unwrap();
         // Idle for a while, as the runner is between messages.
@@ -692,7 +698,7 @@ sleep 5
             _ = claude.idle(&mut io) => panic!("the backend exited"),
             _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {}
         }
-        super::super::turn(&mut claude, "two", &sessions, None, &mut io)
+        crate::backend::runner::turn(&mut claude, "two", &sessions, None, &mut io)
             .await
             .unwrap();
         let _ = claude.engine.child.kill().await;
@@ -738,7 +744,7 @@ sleep 5
             initial_session: None,
             events: None,
         };
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -756,12 +762,12 @@ sleep 5
             pinned: true,
             turn: Turn::default(),
         };
-        let error = super::super::turn(
+        let error = crate::backend::runner::turn(
             &mut claude,
             "hi",
             &sessions,
             None,
-            &mut crate::backend_runner::TurnIo::test().0,
+            &mut crate::backend::runner::TurnIo::test().0,
         )
         .await
         .unwrap_err();

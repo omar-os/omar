@@ -245,7 +245,7 @@ selection: Array<string>,
  */
 files?: Array<ChatFile>,
 /**
- * The assistant's last event (`agent_events`) when this message was
+ * The assistant's last event (`backend::events`) when this message was
  * added, so Mission Control can show the assistant's own actions
  * between the messages they came between. Optional, like `runtime`.
  */

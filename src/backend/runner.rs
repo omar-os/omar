@@ -14,21 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-mod acp;
-mod acp_events;
-pub(crate) mod capabilities;
-mod claude;
-mod claude_events;
-mod codex;
-mod codex_events;
-mod codex_exec;
-mod opencode;
-mod opencode_events;
-mod pi;
-mod pi_events;
-mod tool_line;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
+
+use super::driver::{self, Driver};
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -39,14 +28,14 @@ pub struct Config {
     pub socket: PathBuf,
     #[serde(default)]
     pub initial_session: Option<String>,
-    /// The agent's event log (`agent_events`). When absent the runner keeps
+    /// The agent's event log (`backend::events`). When absent the runner keeps
     /// it under its tmux session's name.
     #[serde(default)]
     pub events: Option<PathBuf>,
 }
 
 /// The agent's event log, shared by the runner and the turn in progress.
-pub(crate) type Events = Arc<std::sync::Mutex<crate::agent_events::Log>>;
+pub(crate) type Events = Arc<std::sync::Mutex<crate::backend::events::Log>>;
 
 /// What the operator asks of a turn in progress, through the inbox socket.
 /// The runner hands each to the [`Driver`] method of the same name between
@@ -70,7 +59,7 @@ pub(crate) enum Control {
 }
 
 /// Where a control's outcome goes: `Err` when the backend cannot do it
-/// ([`capabilities::Unsupported`]). Dropped unanswered when the turn ended
+/// ([`driver::Unsupported`]). Dropped unanswered when the turn ended
 /// first, or failed.
 pub(crate) type Reply = tokio::sync::oneshot::Sender<std::result::Result<(), &'static str>>;
 
@@ -112,8 +101,8 @@ pub(crate) struct TurnIo {
 }
 
 impl TurnIo {
-    pub(crate) fn emit(&mut self, event: crate::agent_events::Event) {
-        use crate::agent_events::Event;
+    pub(crate) fn emit(&mut self, event: crate::backend::events::Event) {
+        use crate::backend::events::Event;
         match &event {
             Event::ApprovalRequest { id, tool, .. } => {
                 self.asked.insert(
@@ -156,7 +145,7 @@ impl TurnIo {
         };
         let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
-    pub(crate) fn emit_all(&mut self, events: Vec<crate::agent_events::Event>) {
+    pub(crate) fn emit_all(&mut self, events: Vec<crate::backend::events::Event>) {
         for event in events {
             self.emit(event);
         }
@@ -170,7 +159,7 @@ impl TurnIo {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let log = crate::agent_events::Log::open(&dir.path().join("events.jsonl")).unwrap();
+        let log = crate::backend::events::Log::open(&dir.path().join("events.jsonl")).unwrap();
         let (sender, control) = tokio::sync::mpsc::unbounded_channel();
         (
             TurnIo {
@@ -185,12 +174,12 @@ impl TurnIo {
     }
     /// What a test turn recorded.
     #[cfg(test)]
-    pub(crate) fn recorded(&self) -> Vec<crate::agent_events::Event> {
+    pub(crate) fn recorded(&self) -> Vec<crate::backend::events::Event> {
         let log = self.events.lock().unwrap();
         let path = log.path().to_owned();
         drop(log);
         self.events.lock().unwrap().flush();
-        crate::agent_events::read_all(&path)
+        crate::backend::events::read_all(&path)
             .into_iter()
             .map(|r| r.event)
             .collect()
@@ -211,14 +200,14 @@ struct Message {
     operator: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
-struct Inbox {
+pub(super) struct Inbox {
     session: Option<String>,
     pending: VecDeque<Message>,
 }
-struct Queue {
-    path: PathBuf,
-    state: Mutex<Inbox>,
-    changed: Notify,
+pub(super) struct Queue {
+    pub(super) path: PathBuf,
+    pub(super) state: Mutex<Inbox>,
+    pub(super) changed: Notify,
 }
 fn save(path: &Path, state: &Inbox) -> Result<()> {
     use std::io::Write;
@@ -236,7 +225,7 @@ fn save(path: &Path, state: &Inbox) -> Result<()> {
     Ok(())
 }
 impl Queue {
-    async fn push(&self, text: String, operator: bool) -> Result<String> {
+    pub(super) async fn push(&self, text: String, operator: bool) -> Result<String> {
         let mut state = self.state.lock().await;
         // A scheduled event can be retried while a long turn is still using it.
         if !operator {
@@ -261,11 +250,11 @@ impl Queue {
 
 /// A backend process that speaks newline-delimited JSON on stdin/stdout.
 pub(crate) struct Engine {
-    child: tokio::process::Child,
-    input: tokio::process::ChildStdin,
-    output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    next_id: u64,
-    allow_permissions: bool,
+    pub(super) child: tokio::process::Child,
+    pub(super) input: tokio::process::ChildStdin,
+    pub(super) output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    pub(super) next_id: u64,
+    pub(super) allow_permissions: bool,
 }
 
 /// Start `command` the way every runner launches its backend: through `env`,
@@ -364,17 +353,17 @@ impl Engine {
             output: BufReader::new(child.stdout.take().context("backend stdout")?).lines(),
             child,
             next_id: 0,
-            allow_permissions: acp::allows_everything(&config.command),
+            allow_permissions: super::acp::allows_everything(&config.command),
         })
     }
-    async fn write(&mut self, value: Value) -> Result<()> {
+    pub(super) async fn write(&mut self, value: Value) -> Result<()> {
         self.input
             .write_all(format!("{value}\n").as_bytes())
             .await?;
         self.input.flush().await?;
         Ok(())
     }
-    async fn next(&mut self) -> Result<Value> {
+    pub(super) async fn next(&mut self) -> Result<Value> {
         loop {
             let line = self
                 .output
@@ -387,11 +376,11 @@ impl Engine {
             }
         }
     }
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         self.rpc_with_trace(method, params, None).await
     }
 
-    async fn rpc_with_trace(
+    pub(super) async fn rpc_with_trace(
         &mut self,
         method: &str,
         params: Value,
@@ -577,10 +566,10 @@ pub(crate) fn session_file(socket: &Path) -> PathBuf {
 /// runner resumes it, and beside the socket, so OMAR can see which one it is
 /// before it delivers anything.
 pub(crate) struct Sessions<'a> {
-    queue: &'a Queue,
-    context: &'a crate::manager::McpLaunchContext,
-    backend: &'a str,
-    file: PathBuf,
+    pub(super) queue: &'a Queue,
+    pub(super) context: &'a crate::manager::McpLaunchContext,
+    pub(super) backend: &'a str,
+    pub(super) file: PathBuf,
 }
 
 impl Sessions<'_> {
@@ -599,56 +588,6 @@ impl Sessions<'_> {
     pub(crate) fn attempt(&self) -> Option<&crate::manager::TopologyAttempt> {
         self.context.topology.as_ref()?.attempt.as_ref()
     }
-}
-
-/// One backend's machine protocol, as the runner drives it: the one
-/// interface every backend implements, and the only way the runner and the
-/// API reach a backend. Nothing here has a default, so a new backend does
-/// not compile until it says how it does each, or that it cannot
-/// ([`capabilities::Unsupported`]).
-///
-/// A turn is [`turn`]: `begin`, then the backend's events through `receive`
-/// and `handle` until `handle` breaks, with each operator control handed to
-/// `steer`, `interrupt` or `answer_approval` between two events.
-///
-/// A driver is started before the inbox opens, so a backend that cannot
-/// start (missing, signed out, refusing its flags) fails the launch with its
-/// own words.
-pub(crate) trait Driver {
-    /// One thing the backend says.
-    type Event;
-    /// What this backend can do, as audited; declared next to the driver.
-    fn capabilities(&self) -> &'static capabilities::Capabilities;
-    /// Whether the agent's instructions reach the backend as a system prompt
-    /// (at launch, or with every message), so a turn carries only its message.
-    fn instructions_at_launch(&self) -> bool;
-    /// Send a turn's message.
-    async fn begin(&mut self, prompt: &str, sessions: &Sessions<'_>) -> Result<()>;
-    /// The backend's next event. Cancel-safe: raced with the controls.
-    async fn receive(&mut self) -> Result<Self::Event>;
-    /// Map one event into `io`'s events and act on it; `Break` ends the
-    /// turn. An interrupted turn ends `Ok`. An error leaves the message
-    /// pending.
-    async fn handle(
-        &mut self,
-        event: Self::Event,
-        sessions: &Sessions<'_>,
-        trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut TurnIo,
-    ) -> Result<std::ops::ControlFlow<()>>;
-    /// Add the operator's message to the running turn.
-    async fn steer(&mut self, text: &str) -> Result<()>;
-    /// Stop the running turn; it then ends through `handle`.
-    async fn interrupt(&mut self, io: &mut TurnIo) -> Result<()>;
-    /// Answer approval `id`; `false` when the turn is not waiting on it.
-    async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool>;
-    /// Resolves when a long-lived backend process exits while idle. A driver
-    /// that starts a process per turn never resolves.
-    async fn exited(&mut self) -> Result<std::process::ExitStatus>;
-    /// Between turns: what a backend does on its own (a background task's
-    /// result can start a turn nobody sent) goes to `io`'s events, so the
-    /// next turn never reads it as its own. Resolves when the backend exits.
-    async fn idle(&mut self, io: &mut TurnIo) -> Result<std::process::ExitStatus>;
 }
 
 /// Run one turn to its end through `driver`, handing it each operator
@@ -688,8 +627,8 @@ pub(crate) async fn turn(
 /// the caller (a message then waits for the next turn); any other error
 /// fails the turn.
 async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -> Result<()> {
-    use crate::agent_events::Event;
-    use capabilities::{MidTurn, Support};
+    use crate::backend::events::Event;
+    use driver::{MidTurn, Support};
     let declared = driver.capabilities();
     // What the declaration says this control gets, for the check below.
     let refused = match &control {
@@ -727,7 +666,7 @@ async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -
         outcome
             .as_ref()
             .err()
-            .is_some_and(|error| error.is::<capabilities::Unsupported>()),
+            .is_some_and(|error| error.is::<driver::Unsupported>()),
         refused,
         "{}: a control's outcome contradicts the declared capabilities",
         declared.backend
@@ -737,8 +676,8 @@ async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -
             let _ = reply.send(Ok(()));
             Ok(())
         }
-        Err(error) => match error.downcast::<capabilities::Unsupported>() {
-            Ok(capabilities::Unsupported(why)) => {
+        Err(error) => match error.downcast::<driver::Unsupported>() {
+            Ok(driver::Unsupported(why)) => {
                 let _ = reply.send(Err(why));
                 Ok(())
             }
@@ -788,28 +727,31 @@ pub async fn run(path: &Path) -> Result<()> {
     };
     match config.backend.as_str() {
         "claude" => {
-            let mut driver = claude::Claude::start(&config, &context, &sessions).await?;
+            let mut driver =
+                super::claude::driver::Claude::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
         "opencode" => {
-            let mut driver = opencode::Opencode::start(&config, &context, &sessions).await?;
+            let mut driver =
+                super::opencode::driver::Opencode::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
         "pi" => {
-            let mut driver = pi::Pi::start(&config, &context, &sessions).await?;
+            let mut driver = super::pi::driver::Pi::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
-        "codex" if codex::is_app_server(&config.command) => {
-            let mut driver = codex::Codex::start(&config, &context, &sessions).await?;
+        "codex" if super::codex::driver::is_app_server(&config.command) => {
+            let mut driver =
+                super::codex::driver::Codex::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
         // Antigravity speaks ACP too (`agy acp`).
         "cursor" | "agy" => {
-            let mut driver = acp::Acp::start(&config, &context, &sessions).await?;
+            let mut driver = super::acp::Acp::start(&config, &context, &sessions).await?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
         _ => {
-            let mut driver = codex_exec::CodexExec::start(&config, &context, &sessions)?;
+            let mut driver = super::codex::exec::CodexExec::start(&config, &context, &sessions)?;
             serve(&mut driver, &config, &context, &queue, &sessions).await
         }
     }
@@ -850,7 +792,7 @@ fn events_path(
             None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
         });
     (
-        crate::agent_events::log_path(&context.omar_dir, &session),
+        crate::backend::events::log_path(&context.omar_dir, &session),
         pane_session,
     )
 }
@@ -864,10 +806,12 @@ async fn serve(
     queue: &Arc<Queue>,
     sessions: &Sessions<'_>,
 ) -> Result<()> {
-    use crate::agent_events::Event;
+    use crate::backend::events::Event;
     let instructions = std::fs::read_to_string(&config.prompt_file)?;
     let (log, session) = events_path(config, context);
-    let events: Events = Arc::new(std::sync::Mutex::new(crate::agent_events::Log::open(&log)?));
+    let events: Events = Arc::new(std::sync::Mutex::new(crate::backend::events::Log::open(
+        &log,
+    )?));
     let (control, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut io = TurnIo {
         events,
@@ -974,8 +918,8 @@ pub(crate) fn unmapped(
     fixture: &str,
     kind: impl Fn(&Value) -> String,
     ignored: &[(&str, &str)],
-    mut map: impl FnMut(&Value) -> Vec<crate::agent_events::Event>,
-) -> (Vec<String>, Vec<crate::agent_events::Event>) {
+    mut map: impl FnMut(&Value) -> Vec<crate::backend::events::Event>,
+) -> (Vec<String>, Vec<crate::backend::events::Event>) {
     let mut events = Vec::new();
     let mut silent = std::collections::BTreeSet::new();
     let mut mapped = std::collections::BTreeSet::new();
@@ -1041,7 +985,8 @@ mod protocol_tests {
                 backend: "codex",
                 file: dir.path().join("session"),
             };
-            let mut driver = codex_exec::CodexExec::start(&config, &context, &sessions).unwrap();
+            let mut driver =
+                super::super::codex::exec::CodexExec::start(&config, &context, &sessions).unwrap();
             let result = turn(
                 &mut driver,
                 "quote",

@@ -7,8 +7,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::{spawn, Config, Driver, Sessions};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
+use crate::backend::runner::{spawn, Config, Sessions};
 use crate::manager::McpLaunchContext;
 
 pub(crate) struct CodexExec<'a> {
@@ -50,7 +51,7 @@ impl<'a> CodexExec<'a> {
         sessions: &Sessions<'_>,
     ) -> Result<Self> {
         if sessions.attempt().is_some() {
-            super::fresh_start()?;
+            crate::backend::runner::fresh_start()?;
         }
         Ok(Self {
             config,
@@ -98,7 +99,7 @@ impl Driver for CodexExec<'_> {
         line: Option<String>,
         sessions: &Sessions<'_>,
         trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
         let Some(line) = line else {
             let mut turn = self.turn.take().context("no turn runs")?;
@@ -140,7 +141,7 @@ impl Driver for CodexExec<'_> {
         Err(CODEX_EXEC.mid_turn.unsupported().into())
     }
     /// Cannot interrupt: see [`CODEX_EXEC`]'s `interrupt`.
-    async fn interrupt(&mut self, _io: &mut super::TurnIo) -> Result<()> {
+    async fn interrupt(&mut self, _io: &mut crate::backend::runner::TurnIo) -> Result<()> {
         Err(CODEX_EXEC.interrupt.unsupported().into())
     }
     /// Never asked: see [`CODEX_EXEC`]'s `approvals`.
@@ -150,7 +151,10 @@ impl Driver for CodexExec<'_> {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         std::future::pending().await
     }
-    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         self.exited().await
     }
 }
@@ -175,9 +179,9 @@ const IGNORED: &[(&str, &str)] = &[
 /// and reports a file change by path and kind only (no content), so a
 /// change's diff is its headers.
 ///
-/// [`Event`]: crate::agent_events::Event
-fn map(event: &Value) -> Vec<crate::agent_events::Event> {
-    use crate::agent_events::Event;
+/// [`Event`]: crate::backend::events::Event
+fn map(event: &Value) -> Vec<crate::backend::events::Event> {
+    use crate::backend::events::Event;
     let item = &event["item"];
     let id = item["id"].as_str().unwrap_or_default();
     let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
@@ -304,7 +308,7 @@ fn map(event: &Value) -> Vec<crate::agent_events::Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_events::Event;
+    use crate::backend::events::Event;
 
     fn kind(event: &Value) -> String {
         match event["item"]["type"].as_str() {
@@ -317,14 +321,14 @@ mod tests {
     /// command, a file added with apply_patch, the answer and usage.
     #[test]
     fn a_recorded_exec_turn_loses_nothing() {
-        let (unmapped, events) = super::super::unmapped(
-            include_str!("../../tests/fixtures/protocol/codex/exec_full_detail.jsonl"),
+        let (unmapped, events) = crate::backend::runner::unmapped(
+            include_str!("../../../tests/fixtures/protocol/codex/exec_full_detail.jsonl"),
             kind,
             IGNORED,
             map,
         );
         assert!(unmapped.is_empty(), "unmapped: {unmapped:?}");
-        super::super::capabilities::assert_stream(&CODEX_EXEC, &events);
+        crate::backend::driver::assert_stream(&CODEX_EXEC, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "commandExecution" && input["command"].as_str().is_some_and(|c| c.contains("echo hi")))));
         assert!(events.iter().any(|e| matches!(e,

@@ -1,10 +1,15 @@
 //! Everything OMAR knows about an agent backend, in one place.
 //!
-//! Each backend is one file in this directory implementing [`Backend`]. The
-//! rest of the tree reaches a backend only through the registry here: it asks
-//! for one by name or detects one from a command line, and never names one
-//! itself. Adding a backend is one variant of [`Kind`], one file, and one
-//! entry in [`ALL`].
+//! Each backend implements [`Backend`] (how it launches, in its own file or
+//! folder here). The rest of the tree reaches a backend only through the
+//! registry here: it asks for one by name or detects one from a command
+//! line, and never names one itself. Adding a backend is one variant of
+//! [`Kind`], its module, and one entry in [`ALL`].
+//!
+//! A backend OMAR drives through its machine protocol also has a
+//! [`driver::Driver`] (`<backend>/driver.rs`, ACP's in `acp/`) that the
+//! protocol runner ([`runner`]) runs turns through, and a mapper
+//! (`<backend>/events.rs`) from its stream into [`events::Event`]s.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,18 +21,23 @@ use serde_json::Value;
 use crate::manager::McpLaunchContext;
 pub use connection::{Connection, KeyCheck};
 
+pub(crate) mod acp;
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod connect;
 pub(crate) mod connection;
 pub(crate) mod cursor;
+pub(crate) mod driver;
+pub(crate) mod events;
 pub(crate) mod jev;
 pub(crate) mod managed;
 pub(crate) mod opencode;
 pub(crate) mod pi;
+pub(crate) mod runner;
 pub(crate) mod spool;
 pub(crate) mod stub;
+mod tool_line;
 pub(crate) mod version;
 
 /// How long to wait on a socket that has accepted the connection but is not
@@ -1079,7 +1089,7 @@ mod tests {
                 .nth(1)
                 .and_then(managed::unquote_single)
                 .unwrap();
-            let config: crate::backend_runner::Config =
+            let config: crate::backend::runner::Config =
                 serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
             let saved = if backend == "claude" {
                 "11111111-1111-4111-8111-111111111111"
@@ -1154,7 +1164,7 @@ mod tests {
                     .starts_with("protocol-")
             })
             .unwrap();
-        let config: crate::backend_runner::Config =
+        let config: crate::backend::runner::Config =
             serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
         assert_eq!(config.initial_session.as_deref(), Some("cursor-thread"));
     }

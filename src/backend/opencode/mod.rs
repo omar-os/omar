@@ -1,6 +1,9 @@
 //! opencode: launched bare on a port, configured through the environment,
 //! and given its prompt as the first message over HTTP.
 
+pub(crate) mod driver;
+pub(crate) mod events;
+
 use super::managed;
 use super::{connection, Connection, Login};
 use super::{Backend, Kind, Launch};
@@ -97,7 +100,7 @@ impl Backend for Opencode {
     /// Asked of the live server just before delivery, not only the stamp:
     /// it is this worker's own, and the conversation is there, still empty.
     /// The protocol runner asks the same of its own server before it records
-    /// the session (`backend_runner::opencode`).
+    /// the session (`backend::opencode::driver`).
     fn prove_fresh(
         &self,
         target: &super::Target<'_>,
@@ -220,7 +223,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
 }
 
 /// A workflow agent's launch: `opencode serve`, configured as the TUI is, on
-/// a port and session the runner chooses (see `backend_runner::opencode`).
+/// a port and session the runner chooses (see `backend::opencode::driver`).
 /// The instructions go in by file, as each message's system prompt.
 fn protocol_launch(launch: &Launch<'_>) -> Result<String> {
     let rendered = materialize_prompt_file(launch.prompt_file, launch.substitutions);
@@ -292,7 +295,7 @@ pub(crate) fn materialize_opencode_coordination_plugin(
         "const exe = {};\nconst contextFile = {};\n{}",
         serde_json::to_string(&exe).ok()?,
         serde_json::to_string(&context_file).ok()?,
-        include_str!("opencode/plugin.mjs")
+        include_str!("plugin.mjs")
     );
     write_private_file(&path, body.as_bytes()).ok()?;
     let encoded: String = path
@@ -1041,7 +1044,7 @@ mod tests {
         assert_eq!(Opencode.readiness(&line), Readiness::Channel);
         let socket = managed::managed_launch_socket(&line).expect("a runner socket");
         let config = line.rsplit_once("--config-file ").unwrap().1;
-        let config: crate::backend_runner::Config = serde_json::from_slice(
+        let config: crate::backend::runner::Config = serde_json::from_slice(
             &std::fs::read(managed::unquote_single(config).unwrap()).unwrap(),
         )
         .unwrap();
@@ -1072,7 +1075,7 @@ mod tests {
             stamp: Some(&stamp),
         };
         assert_eq!(Opencode.conversation_id(&target), None);
-        std::fs::write(crate::backend_runner::session_file(&socket), "ses_abc").unwrap();
+        std::fs::write(crate::backend::runner::session_file(&socket), "ses_abc").unwrap();
         assert_eq!(
             Opencode.conversation_id(&target).as_deref(),
             Some("ses_abc")

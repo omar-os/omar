@@ -9,14 +9,15 @@ use std::ops::ControlFlow;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::capabilities::{Capabilities, Kind, MidTurn, Support};
-use super::tool_line::{first_line, summary, text_of, Calls};
-use super::{start_server, Config, Driver, Engine, Sessions, Started};
 use crate::backend::codex::{api_key_flags, thread_file, API_KEY_VAR};
+use crate::backend::driver::Driver;
+use crate::backend::driver::{Capabilities, Kind, MidTurn, Support};
+use crate::backend::runner::{start_server, Config, Engine, Sessions, Started};
+use crate::backend::tool_line::{first_line, summary, text_of, Calls};
 use crate::manager::McpLaunchContext;
 
 /// Whether a runner's Codex line starts its app-server (this driver), rather
-/// than `codex exec` turn by turn (`codex_exec`).
+/// than `codex exec` turn by turn (`exec`).
 pub(crate) fn is_app_server(command: &str) -> bool {
     command.split_whitespace().any(|word| word == "app-server")
 }
@@ -35,7 +36,7 @@ pub(crate) struct Codex {
     engine: Engine,
     /// The thread every turn runs in.
     thread: String,
-    mapper: super::codex_events::Mapper,
+    mapper: super::events::Mapper,
     /// Whether approvals the server asks go to Mission Control: only for
     /// agents an operator chats with. A workflow agent nobody watches is
     /// refused, as it always was (its launch bypasses approvals anyway).
@@ -168,7 +169,7 @@ impl Codex {
         sessions.record(&thread).await?;
         Ok(Self {
             engine,
-            mapper: super::codex_events::Mapper::new(&thread, model),
+            mapper: super::events::Mapper::new(&thread, model),
             thread,
             host_approvals: context.topology.is_none(),
             turn: Turn::default(),
@@ -419,9 +420,9 @@ impl Driver for Codex {
         message: Value,
         sessions: &Sessions<'_>,
         mut trace: Option<&mut crate::trace::ProviderTurn>,
-        io: &mut super::TurnIo,
+        io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         if message.get("method").is_none() {
             let id = message["id"].as_u64();
             if id == Some(self.turn.request) {
@@ -552,8 +553,8 @@ impl Driver for Codex {
             }
         }
     }
-    async fn interrupt(&mut self, io: &mut super::TurnIo) -> Result<()> {
-        use crate::agent_events::Event;
+    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+        use crate::backend::events::Event;
         self.turn.interrupted = true;
         for (id, request) in std::mem::take(&mut self.turn.asked) {
             self.answer(&request, false).await?;
@@ -585,7 +586,10 @@ impl Driver for Codex {
     async fn exited(&mut self) -> Result<std::process::ExitStatus> {
         Ok(self.engine.child.wait().await?)
     }
-    async fn idle(&mut self, _io: &mut super::TurnIo) -> Result<std::process::ExitStatus> {
+    async fn idle(
+        &mut self,
+        _io: &mut crate::backend::runner::TurnIo,
+    ) -> Result<std::process::ExitStatus> {
         self.exited().await
     }
 }
@@ -612,7 +616,7 @@ mod tests {
     #[test]
     fn two_turns_say_their_text_and_end_cleanly_each() {
         let steps = replay(
-            include_str!("../../tests/fixtures/protocol/codex/two_turns.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/two_turns.jsonl"),
             THREAD,
         );
         assert_eq!(
@@ -629,7 +633,7 @@ mod tests {
         // Another thread's events (a subagent's) never end this turn.
         assert_eq!(
             replay(
-                include_str!("../../tests/fixtures/protocol/codex/two_turns.jsonl"),
+                include_str!("../../../tests/fixtures/protocol/codex/two_turns.jsonl"),
                 "other"
             ),
             vec![]
@@ -641,7 +645,7 @@ mod tests {
     #[test]
     fn tool_calls_start_and_finish_under_their_names() {
         let steps = replay(
-            include_str!("../../tests/fixtures/protocol/codex/tools.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/tools.jsonl"),
             "01a2916a-d215-7872-8071-c28faa955f11",
         );
         let tools: Vec<_> = steps
@@ -725,7 +729,7 @@ mod tests {
             None
         );
         let steps = replay(
-            include_str!("../../tests/fixtures/protocol/codex/signed_out.jsonl"),
+            include_str!("../../../tests/fixtures/protocol/codex/signed_out.jsonl"),
             "01a2916a-e0fd-75b0-9a87-7574154dafa1",
         );
         let error = match steps.last() {
@@ -782,7 +786,7 @@ cat >/dev/null
             initial_session: None,
             events: None,
         };
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -829,7 +833,7 @@ cat >/dev/null
         let codex = Codex {
             engine: Engine::start(&config.command, &config, &context).unwrap(),
             thread: "t-1".into(),
-            mapper: super::super::codex_events::Mapper::new("t-1", Some("gpt".into())),
+            mapper: super::super::events::Mapper::new("t-1", Some("gpt".into())),
             host_approvals,
             turn: Turn::default(),
         };
@@ -849,7 +853,7 @@ cat >/dev/null
     /// `turn/interrupt`, after which the turn ends cleanly.
     #[tokio::test]
     async fn steer_approval_and_interrupt_use_the_protocol() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let script = format!(
@@ -867,7 +871,7 @@ cat >/dev/null
             log = log.display()
         );
         let (mut codex, _config) = fake(dir.path(), &script, true);
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -883,21 +887,23 @@ cat >/dev/null
             backend: "codex",
             file: dir.path().join("session"),
         };
-        let (mut io, controls, _events) = super::super::TurnIo::test();
+        let (mut io, controls, _events) = crate::backend::runner::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
         let (result, ()) = tokio::join!(
-            super::super::turn(&mut codex, "go", &sessions, None, &mut io),
+            crate::backend::runner::turn(&mut codex, "go", &sessions, None, &mut io),
             async {
                 pause().await;
                 controls
-                    .send(super::super::Control::steer("s1", "also X"))
+                    .send(crate::backend::runner::Control::steer("s1", "also X"))
                     .unwrap();
                 pause().await;
                 controls
-                    .send(super::super::Control::approve("0", true))
+                    .send(crate::backend::runner::Control::approve("0", true))
                     .unwrap();
                 pause().await;
-                controls.send(super::super::Control::interrupt()).unwrap();
+                controls
+                    .send(crate::backend::runner::Control::interrupt())
+                    .unwrap();
             }
         );
         let _ = codex.engine.child.kill().await;
@@ -943,7 +949,7 @@ cat >/dev/null
     /// says so.
     #[tokio::test]
     async fn a_workflow_agents_approval_is_declined_by_policy() {
-        use crate::agent_events::Event;
+        use crate::backend::events::Event;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let script = format!(
@@ -957,7 +963,7 @@ cat >/dev/null
             log = log.display()
         );
         let (mut codex, _config) = fake(dir.path(), &script, false);
-        let queue = super::super::Queue {
+        let queue = crate::backend::runner::Queue {
             path: dir.path().join("inbox"),
             state: tokio::sync::Mutex::new(Default::default()),
             changed: tokio::sync::Notify::new(),
@@ -973,8 +979,8 @@ cat >/dev/null
             backend: "codex",
             file: dir.path().join("session"),
         };
-        let (mut io, _controls, _events) = super::super::TurnIo::test();
-        super::super::turn(&mut codex, "go", &sessions, None, &mut io)
+        let (mut io, _controls, _events) = crate::backend::runner::TurnIo::test();
+        crate::backend::runner::turn(&mut codex, "go", &sessions, None, &mut io)
             .await
             .unwrap();
         let _ = codex.engine.child.kill().await;
