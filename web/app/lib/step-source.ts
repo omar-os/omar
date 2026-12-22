@@ -9,6 +9,7 @@ export type StepSource = {
   metadataSpans: Span[];
   declarationStart: number;
   team: string;
+  owner: string;
   backend: string;
   prompt: string;
   triggers: string[];
@@ -165,7 +166,7 @@ export function locateStep(source: string, snapshot: DiagramSnapshot, reaction: 
       description: declaration.annotations?.description,
       metadataSpans: declaration.annotations?.spans ?? [],
       declarationStart: declaration.start,
-      team, backend: backend.text, prompt: all[body].text,
+      team, owner, backend: backend.text, prompt: all[body].text,
       triggers: source.slice(triggersSpan.start, triggersSpan.end).split(",").map((s) => s.trim()).filter(Boolean),
       contract: source.slice(contractSpan.start, contractSpan.end),
       backendSpan: backend, promptSpan: all[body], triggersSpan, contractSpan,
@@ -175,6 +176,20 @@ export function locateStep(source: string, snapshot: DiagramSnapshot, reaction: 
 
 function quotedPrompt(prompt: string): string {
   return '"' + prompt.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
+export function insertStep(source: string, step: StepSource, output: string, instructions: string): string {
+  if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(output)) throw new Error("Use a name like checked_text.");
+  const input = step.triggers[0];
+  const start = step.metadataSpans[0]?.start ?? step.declarationStart;
+  const indent = source.slice(source.lastIndexOf("\n", start - 1) + 1, start).match(/^[ \t]*/)?.[0] ?? "";
+  const prompt = quotedPrompt(instructions.trim() + "\n$(" + input + ")");
+  const insert = `action ${output}:string\n${indent}task ${step.owner}(${input}) -> ${output} ${prompt}\n${indent}`;
+  // Only substitute the input in this prompt. Keep its quoting, annotations and deadline.
+  return source.slice(0, start) + insert + source.slice(start, step.triggersSpan.start) + output
+    + source.slice(step.triggersSpan.end, step.promptSpan.start)
+    + source.slice(step.promptSpan.start, step.promptSpan.end).replaceAll(`$(${input})`, `$(${output})`)
+    + source.slice(step.promptSpan.end);
 }
 
 export function replacePrompt(source: string, step: StepSource, prompt: string): string {

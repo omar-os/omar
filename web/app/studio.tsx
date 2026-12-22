@@ -348,6 +348,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [insertion, setInsertion] = useState<{ before: string; after: string } | null>(null);
   const [inspected, setInspected] = useState<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
@@ -668,6 +669,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setSourceErrors([]);
     setSelection([]);
     setInspected(null);
+    setInsertion(null);
     setFilesOpen(false);
     setConfirming(false);
     setPhase("idle");
@@ -1512,7 +1514,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   }
 
-  async function applyStepConfiguration(nextSource: string) {
+  async function applyStepConfiguration(nextSource: string, edit?: "insert" | "undo") {
     if (applyingConfiguration) throw new Error("Another configuration update is being validated.");
     const scope = scopeRef.current;
     const original = source;
@@ -1523,6 +1525,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (scope !== scopeRef.current || sourceRef.current !== original) throw new Error("The workflow changed during validation. Reopen this step and try again.");
       if (runRef.current && !isRunFinished(runRef.current.status)) throw new Error("The workflow started during validation. Apply these changes after it finishes.");
       if (!checked.ok) throw new Error((checked.errors ?? ["The configuration did not compile."]).join("\n"));
+      setInsertion(edit === "insert" ? { before: original, after: nextSource } : null);
+      if (edit) { setInspected(null); setSelection([]); }
       setSource(nextSource);
       setSourceErrors([]);
       if (checked.preview && !runRef.current) setSnapshot(checked.preview);
@@ -2444,6 +2448,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             </div>
           ) : null}
           {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus}
+            {insertion?.after === source && !run && !readOnly ? <button disabled={!canRun || switchingChat || applyingConfiguration}
+              onClick={() => void applyStepConfiguration(insertion.before, "undo").catch(cause => setError(describeError(cause)))}>Undo insertion</button> : null}
             {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>Retry save</button><button onClick={() => void restoreSavedDraft()}>Use saved version</button></> : null}
           </div> : null}
           <div className="topology-body">
@@ -2463,7 +2469,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // answered through instead, which is the only thing there is.
             onOpenPanel={run ? setPanelAgent : undefined}
           />
-          {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep} /> : null}
+          {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))}
+            onInsert={!run && design && !isDemo ? next => applyStepConfiguration(next, "insert") : undefined}
+            onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep} /> : null}
           </div>
           {timelineOpen ? (
             <Timeline
