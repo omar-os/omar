@@ -251,7 +251,8 @@ def check_leaves():
             status = Path(os.environ["OMAR_DIR"]) / "ea/0/status" / f"{session}.md"
             ready = status.exists() and status.read_text().strip() == "PI_LEAF_READY"
             loaded = re.search(r"OMAR: loaded [1-9][0-9]* MCP tools", text)
-            if ready and loaded and "pi v" in text:
+            # Leaves run under OMAR's protocol runner: its ready line, not the TUI banner.
+            if ready and loaded and "OMAR pi protocol session ready" in text:
                 screen = subprocess.check_output(tmux + ["capture-pane", "-p", "-t", session], text=True)
                 assert not re.search(r"trust this|trust project folder|trust.*directory|project trust|project is not trusted|OMAR MCP unavailable", screen, re.I), screen
                 # Linux sh -lc may remain the pane's foreground process even
