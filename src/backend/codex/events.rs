@@ -5,125 +5,15 @@
 //! unified diffs, approvals the server asks, the turn's summed usage, and
 //! errors.
 //!
-//! [`IGNORED`] lists what the stream carries that the model leaves out, with
+//! The tests' `IGNORED` lists what the stream carries that the model leaves out, with
 //! the reason; a recording's type that is in neither is a test failure.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::backend::events::{added_diff, deleted_diff, hunks_diff, Event};
+use crate::backend::events::{added_diff, deleted_diff, hunks_diff, plan_step, Event};
 use crate::backend::tool_line::text_of;
-
-/// Notification types (`method`, or `item/started/<type>` for an item)
-/// deliberately not mapped.
-#[cfg(test)]
-pub(crate) const IGNORED: &[(&str, &str)] = &[
-    ("thread/started", "the runner records the thread it opened"),
-    (
-        "thread/status/changed",
-        "the runner tracks busy and idle; approvals are events of their own",
-    ),
-    ("turn/started", "the runner marks the turn busy itself"),
-    (
-        "item/started/userMessage",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "item/completed/userMessage",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "item/started/agentMessage",
-        "empty: its deltas and its final follow",
-    ),
-    (
-        "item/started/reasoning",
-        "empty: its deltas and its final follow",
-    ),
-    (
-        "item/started/plan",
-        "empty: its deltas and its final follow",
-    ),
-    (
-        "item/started/hookPrompt",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "item/completed/hookPrompt",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "item/started/contextCompaction",
-        "its completion is shown as a status",
-    ),
-    (
-        "item/completed/reasoning (hidden)",
-        "reasoning the model does not show: no text to render",
-    ),
-    (
-        "item/reasoning/summaryPartAdded",
-        "a summary part's start: parts after the first become a paragraph break",
-    ),
-    (
-        "item/fileChange/patchUpdated",
-        "a patch still being written: the completed item carries its diff",
-    ),
-    (
-        "thread/tokenUsage/updated",
-        "per model call: summed into the turn's usage at turn/completed",
-    ),
-    (
-        "turn/diff/updated",
-        "the turn's aggregate of its fileChange items, each already a file change",
-    ),
-    (
-        "serverRequest/resolved",
-        "the runner logs how it answered each approval",
-    ),
-    (
-        "hook/started",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "hook/completed",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "account/rateLimits/updated",
-        "quota bookkeeping; a limit that stops a turn arrives as an error",
-    ),
-    ("account/updated", "the sign-in, checked at launch"),
-    (
-        "remoteControl/status/changed",
-        "Codex's remote control, unused",
-    ),
-    (
-        "thread/compacted",
-        "the compaction item is shown as a status",
-    ),
-    (
-        "mcpServer/startupStatus/updated",
-        "starting and ready mean nothing to show; a failure maps to an error",
-    ),
-    (
-        "configWarning",
-        "about the launch's config, printed at startup",
-    ),
-    (
-        "deprecationNotice",
-        "about the launch's config, printed at startup",
-    ),
-    (
-        "skills/changed",
-        "Codex's skill catalog, not the turn's work",
-    ),
-    (
-        "app/list/updated",
-        "Codex's app catalog, not the turn's work",
-    ),
-    ("thread/name/updated", "a title Codex gave the thread"),
-];
 
 /// The tool items, by `type`.
 const TOOLS: &[&str] = &[
@@ -198,22 +88,12 @@ impl Mapper {
         match message["method"].as_str().unwrap_or_default() {
             "item/started" => self.started(item),
             "item/completed" => self.completed(item),
-            "item/agentMessage/delta" | "item/plan/delta" => vec![Event::Message {
-                id: id(),
-                text: text(),
-                delta: true,
-            }],
-            "item/reasoning/summaryTextDelta" => vec![Event::Thinking {
-                id: id(),
-                text: text(),
-                delta: true,
-            }],
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                vec![Event::message(id(), text(), true)]
+            }
+            "item/reasoning/summaryTextDelta" => vec![Event::thinking(id(), text(), true)],
             "item/reasoning/summaryPartAdded" if params["summaryIndex"].as_u64() > Some(0) => {
-                vec![Event::Thinking {
-                    id: id(),
-                    text: "\n\n".into(),
-                    delta: true,
-                }]
+                vec![Event::thinking(id(), "\n\n", true)]
             }
             "item/reasoning/textDelta" => vec![Event::Thinking {
                 id: format!("{}-content", id()),
@@ -265,15 +145,10 @@ impl Mapper {
                     .map(|why| format!("{why}\n"))
                     .unwrap_or_default();
                 for step in params["plan"].as_array().into_iter().flatten() {
-                    let mark = match step["status"].as_str() {
-                        Some("completed") => "[x]",
-                        Some("inProgress") => "[~]",
-                        _ => "[ ]",
-                    };
-                    plan.push_str(&format!(
-                        "{mark} {}\n",
-                        step["step"].as_str().unwrap_or_default()
-                    ));
+                    plan += &plan_step(
+                        step["status"].as_str(),
+                        step["step"].as_str().unwrap_or_default(),
+                    );
                 }
                 vec![Event::status("busy", Some(plan.trim_end().to_owned()))]
             }
@@ -359,16 +234,12 @@ impl Mapper {
         let status = item["status"].as_str();
         let failed = matches!(status, Some("failed" | "declined"));
         match item["type"].as_str().unwrap_or_default() {
-            "agentMessage" | "plan" => final_text(item, "text", |id, text| Event::Message {
-                id,
-                text,
-                delta: false,
-            }),
-            "exitedReviewMode" => final_text(item, "review", |id, text| Event::Message {
-                id,
-                text,
-                delta: false,
-            }),
+            "agentMessage" | "plan" => {
+                final_text(item, "text", |id, text| Event::message(id, text, false))
+            }
+            "exitedReviewMode" => {
+                final_text(item, "review", |id, text| Event::message(id, text, false))
+            }
             "reasoning" => {
                 let join = |key: &str| {
                     item[key]
@@ -386,11 +257,7 @@ impl Mapper {
                 ] {
                     let text = join(key);
                     if !text.is_empty() {
-                        events.push(Event::Thinking {
-                            id,
-                            text,
-                            delta: false,
-                        });
+                        events.push(Event::thinking(id, text, false));
                     }
                 }
                 events
@@ -559,44 +426,153 @@ fn file_change(id: &str, change: &Value) -> Option<Event> {
     Some(Event::file_change(Some(id), path, &unified))
 }
 
-/// The type a recording's line is listed under: its method, with an item's
-/// type for item notifications.
-#[cfg(test)]
-pub(crate) fn kind(message: &Value) -> String {
-    let method = message["method"].as_str().unwrap_or("?");
-    match method {
-        "item/started" | "item/completed" => {
-            let item = &message["params"]["item"];
-            let hidden = item["type"] == "reasoning"
-                && ["summary", "content"]
-                    .iter()
-                    .all(|key| item[*key].as_array().is_none_or(Vec::is_empty));
-            format!(
-                "{method}/{}{}",
-                item["type"].as_str().unwrap_or("?"),
-                if hidden && method == "item/completed" {
-                    " (hidden)"
-                } else {
-                    ""
-                }
-            )
-        }
-        _ => method.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Notification types (`method`, or `item/started/<type>` for an item)
+    /// deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        ("thread/started", "the runner records the thread it opened"),
+        (
+            "thread/status/changed",
+            "the runner tracks busy and idle; approvals are events of their own",
+        ),
+        ("turn/started", "the runner marks the turn busy itself"),
+        (
+            "item/started/userMessage",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "item/completed/userMessage",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "item/started/agentMessage",
+            "empty: its deltas and its final follow",
+        ),
+        (
+            "item/started/reasoning",
+            "empty: its deltas and its final follow",
+        ),
+        (
+            "item/started/plan",
+            "empty: its deltas and its final follow",
+        ),
+        (
+            "item/started/hookPrompt",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "item/completed/hookPrompt",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "item/started/contextCompaction",
+            "its completion is shown as a status",
+        ),
+        (
+            "item/completed/reasoning (hidden)",
+            "reasoning the model does not show: no text to render",
+        ),
+        (
+            "item/reasoning/summaryPartAdded",
+            "a summary part's start: parts after the first become a paragraph break",
+        ),
+        (
+            "item/fileChange/patchUpdated",
+            "a patch still being written: the completed item carries its diff",
+        ),
+        (
+            "thread/tokenUsage/updated",
+            "per model call: summed into the turn's usage at turn/completed",
+        ),
+        (
+            "turn/diff/updated",
+            "the turn's aggregate of its fileChange items, each already a file change",
+        ),
+        (
+            "serverRequest/resolved",
+            "the runner logs how it answered each approval",
+        ),
+        (
+            "hook/started",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "hook/completed",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "account/rateLimits/updated",
+            "quota bookkeeping; a limit that stops a turn arrives as an error",
+        ),
+        ("account/updated", "the sign-in, checked at launch"),
+        (
+            "remoteControl/status/changed",
+            "Codex's remote control, unused",
+        ),
+        (
+            "thread/compacted",
+            "the compaction item is shown as a status",
+        ),
+        (
+            "mcpServer/startupStatus/updated",
+            "starting and ready mean nothing to show; a failure maps to an error",
+        ),
+        (
+            "configWarning",
+            "about the launch's config, printed at startup",
+        ),
+        (
+            "deprecationNotice",
+            "about the launch's config, printed at startup",
+        ),
+        (
+            "skills/changed",
+            "Codex's skill catalog, not the turn's work",
+        ),
+        (
+            "app/list/updated",
+            "Codex's app catalog, not the turn's work",
+        ),
+        ("thread/name/updated", "a title Codex gave the thread"),
+    ];
+    /// The type a recording's line is listed under: its method, with an item's
+    /// type for item notifications.
+    fn kind(message: &Value) -> String {
+        let method = message["method"].as_str().unwrap_or("?");
+        match method {
+            "item/started" | "item/completed" => {
+                let item = &message["params"]["item"];
+                let hidden = item["type"] == "reasoning"
+                    && ["summary", "content"]
+                        .iter()
+                        .all(|key| item[*key].as_array().is_none_or(Vec::is_empty));
+                format!(
+                    "{method}/{}{}",
+                    item["type"].as_str().unwrap_or("?"),
+                    if hidden && method == "item/completed" {
+                        " (hidden)"
+                    } else {
+                        ""
+                    }
+                )
+            }
+            _ => method.to_owned(),
+        }
+    }
 
     const THREAD: &str = "01a29abb-b886-7243-b142-b7c91d9ab122";
 
     fn map_all(fixture: &str, thread: &str) -> Vec<Event> {
         let mut mapper = Mapper::new(thread, Some("gpt".into()));
-        let unmapped =
-            crate::backend::runner::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
-        assert!(unmapped.0.is_empty(), "unmapped types: {:?}", unmapped.0);
-        unmapped.1
+        crate::backend::events::replay(
+            fixture,
+            IGNORED,
+            |line, _| kind(line),
+            |line| mapper.map(line),
+        )
     }
 
     /// Recorded from codex-cli 0.163.0: reasoning, a shell command, a file
@@ -639,19 +615,7 @@ mod tests {
             Event::ToolResult { output, .. } if output == "pong x")));
         assert!(events.iter().any(|e| matches!(e,
             Event::Thinking { text, delta: false, .. } if text == "**Patching update text**")));
-        // Deltas, then a final of the same id.
-        for event in &events {
-            if let Event::Message {
-                id, delta: true, ..
-            } = event
-            {
-                assert!(
-                    events.iter().any(|e| matches!(e,
-                        Event::Message { id: final_id, delta: false, .. } if final_id == id)),
-                    "deltas of {id} have no final"
-                );
-            }
-        }
+        crate::backend::events::assert_finals(&events);
         let usage: Vec<_> = events
             .iter()
             .filter(|e| matches!(e, Event::Usage { .. }))

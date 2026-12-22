@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  agentBase,
   diffStats,
   foldRecords,
   inMainChat,
@@ -17,6 +16,7 @@ import {
   toolSummary,
   usageLine,
 } from "../app/lib/agent-events.ts";
+import { agentEventsBase, ASSISTANT } from "../app/lib/runtime-client.ts";
 
 let seq = 0;
 const at = (event) => ({ seq: ++seq, ts: 1_800_000_000_000 + seq, ...event });
@@ -153,6 +153,6 @@ test("records off the wire are checked and summaries read like Claude Code's", (
   assert.equal(toolSummary("Other", { a: 1 }), '{"a":1}');
   assert.equal(toolSummary("Other", null), "");
   assert.deepEqual(diffStats("--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-old\n+new\n+more\n ctx"), { added: 2, removed: 1 });
-  assert.equal(agentBase("http://h:1/", null), "http://h:1/v1/agent");
-  assert.equal(agentBase("http://h:1", "team.a/b"), "http://h:1/v1/agents/team.a%2Fb");
+  assert.equal(agentEventsBase("http://h:1/", ASSISTANT), "http://h:1/v1/agent");
+  assert.equal(agentEventsBase("http://h:1", "team.a/b"), "http://h:1/v1/agents/team.a%2Fb");
 });

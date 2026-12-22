@@ -5,83 +5,15 @@
 //! unified diffs, approvals asked over `--permission-prompt-tool stdio`,
 //! usage, and errors.
 //!
-//! [`IGNORED`] lists what the stream carries that the model leaves out, with
+//! The tests' `IGNORED` lists what the stream carries that the model leaves out, with
 //! the reason; a recording's event type that is in neither is a test failure.
 
 use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-use crate::backend::events::Event;
+use crate::backend::events::{added_diff, tokens, Event};
 use crate::backend::tool_line::text_of;
-
-/// Stream event types (`type` or `type/subtype`) deliberately not mapped.
-#[cfg(test)]
-pub(crate) const IGNORED: &[(&str, &str)] = &[
-    (
-        "system/init",
-        "session id and model: the runner records the session; usage carries the model",
-    ),
-    (
-        "system/status",
-        "`requesting` while the API call runs: the turn is already busy",
-    ),
-    (
-        "system/thinking_tokens",
-        "an estimate of hidden thinking; thinking text arrives as a block",
-    ),
-    (
-        "system/task_started",
-        "a tool's process started: its tool_call is already shown",
-    ),
-    (
-        "system/task_progress",
-        "a tool's process is running: its tool_call is already shown",
-    ),
-    (
-        "system/task_notification",
-        "a tool's process ended: its tool_result carries the output",
-    ),
-    (
-        "system/hook_started",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "system/hook_progress",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    (
-        "system/hook_response",
-        "OMAR's own coordination hooks, not the agent's work",
-    ),
-    ("system/compact_boundary", "context compaction bookkeeping"),
-    ("system/files_persisted", "transcript bookkeeping"),
-    (
-        "stream_event/message_start",
-        "the message's text and usage arrive in later events",
-    ),
-    (
-        "stream_event/message_delta",
-        "per-call usage; the turn's total arrives with `result`",
-    ),
-    (
-        "stream_event/message_stop",
-        "the final assistant event follows",
-    ),
-    (
-        "stream_event/content_block_stop",
-        "the final assistant event follows",
-    ),
-    (
-        "control_response",
-        "the answer to the runner's own interrupt request",
-    ),
-    ("keep_alive", "a heartbeat"),
-    (
-        "rate_limit_event",
-        "an `allowed` limit means nothing to show; any other status maps to status",
-    ),
-];
 
 /// Maps one turn's events. Text and thinking deltas get ids of their own,
 /// which the final block (in a separate `assistant` event) takes over, in
@@ -191,16 +123,10 @@ impl Mapper {
                     _ => None,
                 };
                 match text.filter(|t| !t.is_empty()) {
-                    Some(text) if *kind == "message" => vec![Event::Message {
-                        id: id.clone(),
-                        text: text.into(),
-                        delta: true,
-                    }],
-                    Some(text) => vec![Event::Thinking {
-                        id: id.clone(),
-                        text: text.into(),
-                        delta: true,
-                    }],
+                    Some(text) if *kind == "message" => {
+                        vec![Event::message(id.clone(), text, true)]
+                    }
+                    Some(text) => vec![Event::thinking(id.clone(), text, true)],
                     None => Vec::new(),
                 }
             }
@@ -230,21 +156,13 @@ impl Mapper {
                 Some("text") => {
                     let id = self.final_id("message");
                     if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
-                        events.push(Event::Message {
-                            id,
-                            text: text.into(),
-                            delta: false,
-                        });
+                        events.push(Event::message(id, text, false));
                     }
                 }
                 Some("thinking") => {
                     let id = self.final_id("thinking");
                     if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
-                        events.push(Event::Thinking {
-                            id,
-                            text: text.into(),
-                            delta: false,
-                        });
+                        events.push(Event::thinking(id, text, false));
                     }
                 }
                 // Thinking the model does not show: nothing to render.
@@ -326,29 +244,21 @@ fn file_change(id: &str, detail: &Value) -> Option<Event> {
         }
     } else {
         // A new file: every line added.
-        let content = detail["content"].as_str()?;
-        diff = format!("--- /dev/null\n+++ b/{path}\n");
-        let lines: Vec<&str> = content.lines().collect();
-        diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
-        for line in lines {
-            diff.push('+');
-            diff.push_str(line);
-            diff.push('\n');
-        }
+        diff = added_diff(path, detail["content"].as_str()?);
     }
     Some(Event::file_change(Some(id), path, &diff))
 }
 
 fn result(event: &Value, model: Option<String>) -> Vec<Event> {
     let usage = &event["usage"];
-    let input = [
-        "input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .iter()
-    .filter_map(|key| usage[*key].as_u64())
-    .sum::<u64>();
+    let input = tokens(
+        usage,
+        &[
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ],
+    );
     vec![Event::Usage {
         model,
         input_tokens: Some(input),
@@ -357,40 +267,103 @@ fn result(event: &Value, model: Option<String>) -> Vec<Event> {
     }]
 }
 
-/// The type a recording's line is listed under: `type`, or `type/subtype`
-/// for system and stream events.
-#[cfg(test)]
-pub(crate) fn kind(event: &Value) -> String {
-    let kind = event["type"].as_str().unwrap_or("?");
-    match kind {
-        "system" => format!("system/{}", event["subtype"].as_str().unwrap_or("?")),
-        "stream_event" => format!(
-            "stream_event/{}",
-            event["event"]["type"].as_str().unwrap_or("?")
-        ),
-        _ => kind.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn map_all(fixture: &str) -> (Vec<Event>, Vec<String>) {
-        let mut mapper = Mapper::default();
-        let mut events = Vec::new();
-        let mut unmapped = Vec::new();
-        for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
-            let value: Value = serde_json::from_str(line).unwrap();
-            let mapped = mapper.map(&value);
-            let kind = kind(&value);
-            if mapped.is_empty() && !IGNORED.iter().any(|(k, _)| *k == kind) {
-                unmapped.push(kind);
-            }
-            events.extend(mapped);
+    /// Stream event types (`type` or `type/subtype`) deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        (
+            "system/init",
+            "session id and model: the runner records the session; usage carries the model",
+        ),
+        (
+            "system/status",
+            "`requesting` while the API call runs: the turn is already busy",
+        ),
+        (
+            "system/thinking_tokens",
+            "an estimate of hidden thinking; thinking text arrives as a block",
+        ),
+        (
+            "system/task_started",
+            "a tool's process started: its tool_call is already shown",
+        ),
+        (
+            "system/task_progress",
+            "a tool's process is running: its tool_call is already shown",
+        ),
+        (
+            "system/task_notification",
+            "a tool's process ended: its tool_result carries the output",
+        ),
+        (
+            "system/hook_started",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "system/hook_progress",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        (
+            "system/hook_response",
+            "OMAR's own coordination hooks, not the agent's work",
+        ),
+        ("system/compact_boundary", "context compaction bookkeeping"),
+        ("system/files_persisted", "transcript bookkeeping"),
+        (
+            "stream_event/message_start",
+            "the message's text and usage arrive in later events",
+        ),
+        (
+            "stream_event/message_delta",
+            "per-call usage; the turn's total arrives with `result`",
+        ),
+        (
+            "stream_event/content_block_start",
+            "a block's start: its deltas and its final carry the text",
+        ),
+        (
+            "stream_event/message_stop",
+            "the final assistant event follows",
+        ),
+        (
+            "stream_event/content_block_stop",
+            "the final assistant event follows",
+        ),
+        (
+            "control_response",
+            "the answer to the runner's own interrupt request",
+        ),
+        ("keep_alive", "a heartbeat"),
+        (
+            "rate_limit_event",
+            "an `allowed` limit means nothing to show; any other status maps to status",
+        ),
+    ];
+    /// The type a recording's line is listed under: `type`, or `type/subtype`
+    /// for system and stream events.
+    fn kind(event: &Value) -> String {
+        let kind = event["type"].as_str().unwrap_or("?");
+        match kind {
+            "system" => format!("system/{}", event["subtype"].as_str().unwrap_or("?")),
+            "stream_event" => format!(
+                "stream_event/{}",
+                event["event"]["type"].as_str().unwrap_or("?")
+            ),
+            _ => kind.to_owned(),
         }
-        (events, unmapped)
+    }
+
+    fn map_all(fixture: &str) -> Vec<Event> {
+        let mut mapper = Mapper::default();
+        crate::backend::events::replay(
+            fixture,
+            IGNORED,
+            |line, _| kind(line),
+            |line| mapper.map(line),
+        )
     }
 
     /// Recorded from Claude Code 2.1.353 with `--include-partial-messages`:
@@ -399,25 +372,10 @@ mod tests {
     /// through in full.
     #[test]
     fn a_recorded_turn_loses_nothing() {
-        let (events, unmapped) = map_all(include_str!(
+        let events = map_all(include_str!(
             "../../../tests/fixtures/protocol/claude/full_detail.jsonl"
         ));
         crate::backend::driver::assert_stream(&super::super::driver::CLAUDE, &events);
-        // A line that mapped to nothing must be a listed type: a content
-        // block delta of a kind that carries no text (a signature) is fine.
-        let unmapped: Vec<_> = unmapped
-            .into_iter()
-            .filter(|k| {
-                !matches!(
-                    k.as_str(),
-                    "stream_event/content_block_delta"
-                        | "stream_event/content_block_start"
-                        | "assistant"
-                        | "user"
-                )
-            })
-            .collect();
-        assert!(unmapped.is_empty(), "unmapped event types: {unmapped:?}");
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "Bash" && input["command"].as_str().is_some_and(|c| c.contains("echo hi")))));
         assert!(events.iter().any(|e| matches!(e,
@@ -437,19 +395,7 @@ mod tests {
                 ..
             }
         )));
-        // Every final message replaced deltas of the same id.
-        for event in &events {
-            if let Event::Message {
-                id, delta: true, ..
-            } = event
-            {
-                assert!(
-                    events.iter().any(|e| matches!(e,
-                        Event::Message { id: final_id, delta: false, .. } if final_id == id)),
-                    "deltas of {id} have no final"
-                );
-            }
-        }
+        crate::backend::events::assert_finals(&events);
     }
 
     #[test]

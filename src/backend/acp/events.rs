@@ -7,51 +7,14 @@
 //! where the agent reports one (Antigravity; Cursor reports none), and
 //! errors.
 //!
-//! [`IGNORED`] lists what the stream carries that the model leaves out, with
+//! The tests' `IGNORED` lists what the stream carries that the model leaves out, with
 //! the reason; a recording's type that is in neither is a test failure.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::backend::events::{text_diff, Event};
-
-/// Update types (`session/update/<sessionUpdate>`) deliberately not mapped.
-#[cfg(test)]
-pub(crate) const IGNORED: &[(&str, &str)] = &[
-    (
-        "session/update/available_commands_update",
-        "the agent's slash commands, not the turn's work",
-    ),
-    (
-        "session/update/session_info_update",
-        "a title the agent gave the session",
-    ),
-    (
-        "session/update/current_mode_update",
-        "a setting, not the turn's work",
-    ),
-    (
-        "session/update/config_option_update",
-        "a setting, not the turn's work",
-    ),
-    (
-        "session/update/user_message_chunk",
-        "the runner logs the message it sent; on load, the history it replays",
-    ),
-    (
-        "session/update/usage_update",
-        "the context's fill: the turn's usage arrives with the prompt's answer",
-    ),
-    (
-        "session/update/tool_call (no input yet)",
-        "a call whose input the agent sends in a later update",
-    ),
-    (
-        "session/update/tool_call_update (no news)",
-        "a repeat of what the call already showed",
-    ),
-];
+use crate::backend::events::{plan_step, text_diff, tokens, Event};
 
 /// What the mapper knows of one tool call.
 #[derive(Default)]
@@ -120,16 +83,8 @@ impl Mapper {
     /// Close the run of chunks in progress with its final.
     fn close(&mut self) -> Vec<Event> {
         match self.open.take() {
-            Some(("message", id, text)) => vec![Event::Message {
-                id,
-                text,
-                delta: false,
-            }],
-            Some((_, id, text)) => vec![Event::Thinking {
-                id,
-                text,
-                delta: false,
-            }],
+            Some(("message", id, text)) => vec![Event::message(id, text, false)],
+            Some((_, id, text)) => vec![Event::thinking(id, text, false)],
             None => Vec::new(),
         }
     }
@@ -152,16 +107,8 @@ impl Mapper {
             buffered.push_str(text);
             if !text.is_empty() {
                 events.push(match kind {
-                    "message" => Event::Message {
-                        id: id.clone(),
-                        text: text.into(),
-                        delta: true,
-                    },
-                    _ => Event::Thinking {
-                        id: id.clone(),
-                        text: text.into(),
-                        delta: true,
-                    },
+                    "message" => Event::message(id.clone(), text, true),
+                    _ => Event::thinking(id.clone(), text, true),
                 });
             }
         }
@@ -178,18 +125,17 @@ impl Mapper {
                 events
             }
             "plan" => {
-                let mut plan = String::new();
-                for entry in update["entries"].as_array().into_iter().flatten() {
-                    let mark = match entry["status"].as_str() {
-                        Some("completed") => "[x]",
-                        Some("in_progress") => "[~]",
-                        _ => "[ ]",
-                    };
-                    plan.push_str(&format!(
-                        "{mark} {}\n",
-                        entry["content"].as_str().unwrap_or_default()
-                    ));
-                }
+                let plan: String = update["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| {
+                        plan_step(
+                            e["status"].as_str(),
+                            e["content"].as_str().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
                 vec![Event::status("busy", Some(plan.trim_end().to_owned()))]
             }
             "usage_update" => {
@@ -320,13 +266,12 @@ impl Mapper {
         };
         self.usage = None;
         if let Some(usage) = usage {
-            let input = ["inputTokens", "cachedReadTokens", "cachedWriteTokens"]
-                .iter()
-                .filter_map(|key| usage[*key].as_u64())
-                .sum();
             events.push(Event::Usage {
                 model: None,
-                input_tokens: Some(input),
+                input_tokens: Some(tokens(
+                    &usage,
+                    &["inputTokens", "cachedReadTokens", "cachedWriteTokens"],
+                )),
                 output_tokens: usage["outputTokens"].as_u64(),
                 cost_usd: None,
             });
@@ -350,73 +295,70 @@ fn cursor_new_file<'a>(old: Option<&'a str>, new: &'a str) -> (Option<&'a str>, 
     }
 }
 
-/// The type a recording's line is listed under.
-#[cfg(test)]
-pub(crate) fn kind(message: &Value, quiet: bool) -> String {
-    match message["method"].as_str() {
-        Some("session/update") => {
-            let update = &message["params"]["update"];
-            let kind = format!(
-                "session/update/{}",
-                update["sessionUpdate"].as_str().unwrap_or("?")
-            );
-            match (kind.as_str(), quiet) {
-                ("session/update/tool_call", true) => format!("{kind} (no input yet)"),
-                ("session/update/tool_call_update", true) => format!("{kind} (no news)"),
-                _ => kind,
-            }
-        }
-        Some(method) => method.to_owned(),
-        None => "result".to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Update types (`session/update/<sessionUpdate>`) deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        (
+            "session/update/available_commands_update",
+            "the agent's slash commands, not the turn's work",
+        ),
+        (
+            "session/update/session_info_update",
+            "a title the agent gave the session",
+        ),
+        (
+            "session/update/current_mode_update",
+            "a setting, not the turn's work",
+        ),
+        (
+            "session/update/config_option_update",
+            "a setting, not the turn's work",
+        ),
+        (
+            "session/update/user_message_chunk",
+            "the runner logs the message it sent; on load, the history it replays",
+        ),
+        (
+            "session/update/usage_update",
+            "the context's fill: the turn's usage arrives with the prompt's answer",
+        ),
+        (
+            "session/update/tool_call (no input yet)",
+            "a call whose input the agent sends in a later update",
+        ),
+        (
+            "session/update/tool_call_update (no news)",
+            "a repeat of what the call already showed",
+        ),
+    ];
+    /// The type a recording's line is listed under.
+    fn kind(message: &Value, quiet: bool) -> String {
+        match message["method"].as_str() {
+            Some("session/update") => {
+                let update = &message["params"]["update"];
+                let kind = format!(
+                    "session/update/{}",
+                    update["sessionUpdate"].as_str().unwrap_or("?")
+                );
+                match (kind.as_str(), quiet) {
+                    ("session/update/tool_call", true) => format!("{kind} (no input yet)"),
+                    ("session/update/tool_call_update", true) => format!("{kind} (no news)"),
+                    _ => kind,
+                }
+            }
+            Some(method) => method.to_owned(),
+            None => "result".to_owned(),
+        }
+    }
 
     /// Replay a recording: the updates, permission requests and the
     /// prompt's answer (the other answers are the runner's own startup).
     fn map_all(fixture: &str, session: &str) -> Vec<Event> {
         let mut mapper = Mapper::new(session);
-        let mut events = Vec::new();
-        let mut silent = std::collections::BTreeSet::new();
-        let mut mapped = std::collections::BTreeSet::new();
-        for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
-            let value: Value = serde_json::from_str(line).unwrap();
-            let out = mapper.map(&value);
-            let kind = kind(&value, out.is_empty());
-            if out.is_empty() {
-                silent.insert(kind);
-            } else {
-                mapped.insert(kind);
-            }
-            events.extend(out);
-        }
-        let unmapped: Vec<_> = silent
-            .into_iter()
-            .filter(|k| !mapped.contains(k) && !IGNORED.iter().any(|(i, _)| i == k))
-            .collect();
-        assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
-        events
-    }
-
-    fn finals_replace_deltas(events: &[Event]) {
-        for event in events {
-            if let Event::Message {
-                id, delta: true, ..
-            }
-            | Event::Thinking {
-                id, delta: true, ..
-            } = event
-            {
-                assert!(
-                    events.iter().any(|e| matches!(e,
-                        Event::Message { id: f, delta: false, .. } | Event::Thinking { id: f, delta: false, .. } if f == id)),
-                    "deltas of {id} have no final"
-                );
-            }
-        }
+        crate::backend::events::replay(fixture, IGNORED, kind, |line| mapper.map(line))
     }
 
     /// Recorded from cursor-agent 2026.12.15 (`acp`, gpt-5.3-codex): a
@@ -429,7 +371,7 @@ mod tests {
             "65f0593f-b492-451e-9d01-81d99bacba32",
         );
         crate::backend::driver::assert_stream(&crate::backend::acp::CURSOR, &events);
-        finals_replace_deltas(&events);
+        crate::backend::events::assert_finals(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "Terminal" && input["command"].as_str().is_some_and(|c| c.ends_with("echo hi")))));
         assert!(events.iter().any(|e| matches!(e,
@@ -459,7 +401,7 @@ mod tests {
             "77b51a0d-24f2-4bbe-9fc1-422cec475cd9",
         );
         crate::backend::driver::assert_stream(&crate::backend::acp::AGY, &events);
-        finals_replace_deltas(&events);
+        crate::backend::events::assert_finals(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "run_command" && input["CommandLine"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,

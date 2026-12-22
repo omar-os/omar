@@ -5,87 +5,14 @@
 //! truncation, edits as unified diffs, permission prompts, the turn's summed
 //! usage and cost, and errors.
 //!
-//! [`IGNORED`] lists what the stream carries that the model leaves out, with
+//! The tests' `IGNORED` lists what the stream carries that the model leaves out, with
 //! the reason; a recording's type that is in neither is a test failure.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::backend::events::{added_diff, hunks_diff, Event};
-
-/// Event types (`type`, with a part's type and a tool's status, or a
-/// message's role) deliberately not mapped.
-#[cfg(test)]
-pub(crate) const IGNORED: &[(&str, &str)] = &[
-    ("server.connected", "the stream's transport"),
-    ("server.heartbeat", "the stream's transport"),
-    (
-        "session.created",
-        "the runner records the session it opened",
-    ),
-    ("session.updated", "the session's title and metadata"),
-    (
-        "session.status",
-        "the runner tracks busy and idle; a retry maps to a status",
-    ),
-    (
-        "session.diff",
-        "the session's changed files, each already a file change of its tool",
-    ),
-    (
-        "message.updated/user",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "message.updated/assistant",
-        "per model call: summed into the turn's usage at session.idle",
-    ),
-    (
-        "message.part.updated/step-start",
-        "a model call's start: framing",
-    ),
-    (
-        "message.part.updated/step-finish",
-        "a model call's tokens: message.updated carries them",
-    ),
-    (
-        "message.part.updated/text (open)",
-        "a text part still being written: its deltas and its final follow",
-    ),
-    (
-        "message.part.updated/text (user)",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "message.part.updated/reasoning (open)",
-        "reasoning still being written: its deltas and its final follow",
-    ),
-    (
-        "message.part.updated/reasoning (hidden)",
-        "reasoning the provider does not show: no text to render",
-    ),
-    (
-        "message.part.updated/tool/pending",
-        "a call whose input is still being written: running carries it",
-    ),
-    (
-        "file.edited",
-        "a file a tool wrote: the tool's part carries its diff",
-    ),
-    (
-        "file.watcher.updated",
-        "a file changed on disk: as file.edited",
-    ),
-    (
-        "permission.replied",
-        "the runner logs how it answered each permission",
-    ),
-    ("plugin.added", "opencode's startup inventory"),
-    ("catalog.updated", "opencode's startup inventory"),
-    ("reference.updated", "opencode's startup inventory"),
-    ("integration.updated", "opencode's startup inventory"),
-];
+use crate::backend::events::{added_diff, hunks_diff, streamed, Event};
 
 /// Maps one session's events. Another session's (a subagent's) are not this
 /// agent's turn.
@@ -159,16 +86,8 @@ impl Mapper {
                     return Vec::new();
                 }
                 match self.parts.get(&id).map(String::as_str) {
-                    Some("reasoning") => vec![Event::Thinking {
-                        id,
-                        text,
-                        delta: true,
-                    }],
-                    _ => vec![Event::Message {
-                        id,
-                        text,
-                        delta: true,
-                    }],
+                    Some("reasoning") => vec![Event::thinking(id, text, true)],
+                    _ => vec![Event::message(id, text, true)],
                 }
             }
             "message.part.updated" => self.part(&properties["part"]),
@@ -255,16 +174,8 @@ impl Mapper {
         let ended = !part["time"]["end"].is_null();
         let text = part["text"].as_str().unwrap_or_default().to_owned();
         match kind {
-            "text" if !user && ended && !text.is_empty() => vec![Event::Message {
-                id,
-                text,
-                delta: false,
-            }],
-            "reasoning" if ended && !text.is_empty() => vec![Event::Thinking {
-                id,
-                text,
-                delta: false,
-            }],
+            "text" if !user && ended && !text.is_empty() => vec![Event::message(id, text, false)],
+            "reasoning" if ended && !text.is_empty() => vec![Event::thinking(id, text, false)],
             "tool" => self.tool(part),
             _ => Vec::new(),
         }
@@ -292,13 +203,7 @@ impl Mapper {
             "running" => {
                 let output = metadata["output"].as_str().unwrap_or_default();
                 let seen = self.tools.entry(id.clone()).or_default();
-                if let Some(new) = output.get(*seen..).filter(|new| !new.is_empty()) {
-                    events.push(Event::ToolOutput {
-                        id,
-                        text: new.to_owned(),
-                    });
-                    *seen = output.len();
-                }
+                events.extend(streamed(&id, seen, output));
             }
             "completed" => {
                 self.tools.remove(&id);
@@ -361,66 +266,134 @@ fn patch_diff(path: &str, patch: &str) -> String {
     }
 }
 
-/// The type a recording's line is listed under.
-#[cfg(test)]
-pub(crate) fn kind(event: &Value, roles: &HashMap<String, String>) -> String {
-    let kind = event["type"].as_str().unwrap_or("?");
-    let properties = &event["properties"];
-    match kind {
-        "message.updated" => format!(
-            "{kind}/{}",
-            properties["info"]["role"].as_str().unwrap_or("?")
-        ),
-        "message.part.updated" => {
-            let part = &properties["part"];
-            let ptype = part["type"].as_str().unwrap_or("?");
-            let user = part["messageID"]
-                .as_str()
-                .and_then(|m| roles.get(m))
-                .is_some_and(|r| r == "user");
-            let ended = !part["time"]["end"].is_null();
-            let empty = part["text"].as_str().is_none_or(str::is_empty);
-            match ptype {
-                "tool" => format!(
-                    "{kind}/tool/{}",
-                    part["state"]["status"].as_str().unwrap_or("?")
-                ),
-                "text" if user => format!("{kind}/text (user)"),
-                "text" | "reasoning" if !ended => format!("{kind}/{ptype} (open)"),
-                "reasoning" if empty => format!("{kind}/reasoning (hidden)"),
-                _ => format!("{kind}/{ptype}"),
-            }
-        }
-        _ => kind.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Event types (`type`, with a part's type and a tool's status, or a
+    /// message's role) deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        ("server.connected", "the stream's transport"),
+        ("server.heartbeat", "the stream's transport"),
+        (
+            "session.created",
+            "the runner records the session it opened",
+        ),
+        ("session.updated", "the session's title and metadata"),
+        (
+            "session.status",
+            "the runner tracks busy and idle; a retry maps to a status",
+        ),
+        (
+            "session.diff",
+            "the session's changed files, each already a file change of its tool",
+        ),
+        (
+            "message.updated/user",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "message.updated/assistant",
+            "per model call: summed into the turn's usage at session.idle",
+        ),
+        (
+            "message.part.updated/step-start",
+            "a model call's start: framing",
+        ),
+        (
+            "message.part.updated/step-finish",
+            "a model call's tokens: message.updated carries them",
+        ),
+        (
+            "message.part.updated/text (open)",
+            "a text part still being written: its deltas and its final follow",
+        ),
+        (
+            "message.part.updated/text (user)",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "message.part.updated/reasoning (open)",
+            "reasoning still being written: its deltas and its final follow",
+        ),
+        (
+            "message.part.updated/reasoning (hidden)",
+            "reasoning the provider does not show: no text to render",
+        ),
+        (
+            "message.part.updated/tool/pending",
+            "a call whose input is still being written: running carries it",
+        ),
+        (
+            "file.edited",
+            "a file a tool wrote: the tool's part carries its diff",
+        ),
+        (
+            "file.watcher.updated",
+            "a file changed on disk: as file.edited",
+        ),
+        (
+            "permission.replied",
+            "the runner logs how it answered each permission",
+        ),
+        ("plugin.added", "opencode's startup inventory"),
+        ("catalog.updated", "opencode's startup inventory"),
+        ("reference.updated", "opencode's startup inventory"),
+        ("integration.updated", "opencode's startup inventory"),
+    ];
+    /// The type a recording's line is listed under.
+    fn kind(event: &Value, roles: &HashMap<String, String>) -> String {
+        let kind = event["type"].as_str().unwrap_or("?");
+        let properties = &event["properties"];
+        match kind {
+            "message.updated" => format!(
+                "{kind}/{}",
+                properties["info"]["role"].as_str().unwrap_or("?")
+            ),
+            "message.part.updated" => {
+                let part = &properties["part"];
+                let ptype = part["type"].as_str().unwrap_or("?");
+                let user = part["messageID"]
+                    .as_str()
+                    .and_then(|m| roles.get(m))
+                    .is_some_and(|r| r == "user");
+                let ended = !part["time"]["end"].is_null();
+                let empty = part["text"].as_str().is_none_or(str::is_empty);
+                match ptype {
+                    "tool" => format!(
+                        "{kind}/tool/{}",
+                        part["state"]["status"].as_str().unwrap_or("?")
+                    ),
+                    "text" if user => format!("{kind}/text (user)"),
+                    "text" | "reasoning" if !ended => format!("{kind}/{ptype} (open)"),
+                    "reasoning" if empty => format!("{kind}/reasoning (hidden)"),
+                    _ => format!("{kind}/{ptype}"),
+                }
+            }
+            _ => kind.to_owned(),
+        }
+    }
 
     const SESSION: &str = "ses_d653d3097ffeK8MW8NJjnlHFob";
 
     fn map_all(fixture: &str, session: &str) -> Vec<Event> {
         let mut mapper = Mapper::new(session);
-        let roles = std::cell::RefCell::new(HashMap::new());
-        let (unmapped, events) = crate::backend::runner::unmapped(
+        let mut roles = HashMap::new();
+        crate::backend::events::replay(
             fixture,
-            |line| {
+            IGNORED,
+            |line, _| {
                 let info = &line["properties"]["info"];
                 if line["type"] == "message.updated" {
-                    roles.borrow_mut().insert(
+                    roles.insert(
                         info["id"].as_str().unwrap_or_default().to_owned(),
                         info["role"].as_str().unwrap_or_default().to_owned(),
                     );
                 }
-                kind(line, &roles.borrow())
+                kind(line, &roles)
             },
-            IGNORED,
             |line| mapper.map(line),
-        );
-        assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
-        events
+        )
     }
 
     /// Recorded from opencode 1.19.5 serve (openai/gpt-6.1-terra, reasoning
@@ -448,18 +421,7 @@ mod tests {
             Event::ToolResult { output, .. } if output == "pong x")));
         assert!(events.iter().any(|e| matches!(e,
             Event::Thinking { text, delta: false, .. } if text == "**Applying file patch**")));
-        for event in &events {
-            if let Event::Message {
-                id, delta: true, ..
-            } = event
-            {
-                assert!(
-                    events.iter().any(|e| matches!(e,
-                        Event::Message { id: final_id, delta: false, .. } if final_id == id)),
-                    "deltas of {id} have no final"
-                );
-            }
-        }
+        crate::backend::events::assert_finals(&events);
         // The user's own message is not echoed as the agent's.
         assert!(!events.iter().any(|e| matches!(e,
             Event::Message { text, .. } if text.contains("Think briefly first"))));

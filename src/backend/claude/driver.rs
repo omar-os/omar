@@ -324,8 +324,7 @@ impl Driver for Claude {
                         turn.usage(&event);
                     }
                     if self.turn.interrupted {
-                        println!("[interrupted]");
-                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        io.interrupted();
                         return Ok(ControlFlow::Break(()));
                     }
                     return outcome.map(ControlFlow::Break).map_err(|said| {
@@ -336,23 +335,15 @@ impl Driver for Claude {
         }
         Ok(ControlFlow::Continue(()))
     }
-    /// A user message written while a turn runs joins that turn: Claude Code
-    /// reads it at its next step.
     async fn steer(&mut self, text: &str) -> Result<()> {
         self.engine
             .write(json!({"type":"user","message":{"role":"user","content":text}}))
             .await
     }
-    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
-        use crate::backend::events::Event;
+    async fn interrupt(&mut self) -> Result<()> {
         self.turn.interrupted = true;
         for (id, _) in std::mem::take(&mut self.turn.asked) {
             self.answer(&id, false, Value::Null).await?;
-            io.emit(Event::ApprovalResolution {
-                id,
-                decision: "deny".into(),
-                by: "cancelled".into(),
-            });
         }
         self.engine
             .write(json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))
@@ -364,9 +355,6 @@ impl Driver for Claude {
         };
         self.answer(id, allow, input).await?;
         Ok(true)
-    }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.engine.child.wait().await?)
     }
     /// A background task (a Workflow, a backgrounded command) that finishes
     /// while no turn runs makes Claude Code start a turn of its own: shown
@@ -535,33 +523,14 @@ sleep 5
             ),
         )
         .unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "claude".into(),
-            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
-            context_file: dir.path().join("context"),
-            prompt_file: dir.path().join("prompt"),
-            socket: dir.path().join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "claude",
-            file: dir.path().join("session"),
-        };
+        let fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "claude",
+            crate::backend::runner::sh(&script),
+        );
+        let sessions = fake.sessions();
         let mut claude = Claude {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: true,
@@ -622,11 +591,7 @@ sleep 5
         assert_eq!(wire[1]["message"]["content"], "go left");
         assert_eq!(wire[2]["request"]["subtype"], "interrupt");
         let recorded = io.recorded();
-        assert!(recorded.contains(&Event::ApprovalResolution {
-            id: "r1".into(),
-            decision: "allow".into(),
-            by: "operator".into()
-        }));
+        assert!(recorded.contains(&Event::resolution("r1", true, "operator")));
         assert!(recorded.contains(&Event::User {
             id: "s1".into(),
             text: "go left".into(),
@@ -657,33 +622,14 @@ sleep 5
 "#,
         )
         .unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "claude".into(),
-            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
-            context_file: dir.path().join("context"),
-            prompt_file: dir.path().join("prompt"),
-            socket: dir.path().join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "claude",
-            file: dir.path().join("session"),
-        };
+        let fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "claude",
+            crate::backend::runner::sh(&script),
+        );
+        let sessions = fake.sessions();
         let mut claude = Claude {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: false,
@@ -730,33 +676,14 @@ sleep 5
             "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"other\"}'\n",
         )
         .unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "claude".into(),
-            command: format!("sh {}", shell_single_quote(&script.to_string_lossy())),
-            context_file: dir.path().join("context"),
-            prompt_file: dir.path().join("prompt"),
-            socket: dir.path().join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "claude",
-            file: dir.path().join("session"),
-        };
+        let fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "claude",
+            crate::backend::runner::sh(&script),
+        );
+        let sessions = fake.sessions();
         let mut claude = Claude {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             mapper: Default::default(),
             session: "chosen".into(),
             pinned: true,

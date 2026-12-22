@@ -108,7 +108,7 @@ fn deliver_stamped(
         if !socket.exists() {
             return Err(NotReady("the runner socket is gone").into());
         }
-        return managed::deliver(&socket, text)
+        return managed::deliver(&socket, text, false)
             .with_context(|| delivery_failed(target, "managed backend protocol"));
     }
     if let Some(path) = spool::from_stamp(stamp) {

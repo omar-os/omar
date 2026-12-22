@@ -491,11 +491,7 @@ impl Driver for Opencode {
                     let (path, body) = if question {
                         (format!("/question/{id}/reject"), json!({}))
                     } else {
-                        io.emit(Event::ApprovalResolution {
-                            id: id.clone(),
-                            decision: "deny".into(),
-                            by: "policy".into(),
-                        });
+                        io.emit(Event::resolution(id.clone(), false, "policy"));
                         (
                             format!("/permission/{id}/reply"),
                             json!({"reply": "reject", "message": "No one answers permission prompts in an OMAR workflow agent."}),
@@ -514,17 +510,9 @@ impl Driver for Opencode {
                     }
                 }
                 Step::Idle if turn.busy || turn.error.is_some() => {
-                    for id in turn.asked.drain() {
-                        io.emit(Event::ApprovalResolution {
-                            id,
-                            decision: "deny".into(),
-                            by: "cancelled".into(),
-                        });
-                    }
                     let turn = self.turn.take().context("no turn runs")?;
                     if turn.interrupted {
-                        println!("[interrupted]");
-                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        io.interrupted();
                         return Ok(ControlFlow::Break(()));
                     }
                     return match turn.error {
@@ -537,13 +525,10 @@ impl Driver for Opencode {
         }
         Ok(ControlFlow::Continue(()))
     }
-    /// A message posted while the session is busy joins the running turn
-    /// at its next step.
     async fn steer(&mut self, text: &str) -> Result<()> {
         self.post(text).await
     }
-    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
-        use crate::backend::events::Event;
+    async fn interrupt(&mut self) -> Result<()> {
         let asked = match self.turn.as_mut() {
             Some(turn) => {
                 turn.interrupted = true;
@@ -553,11 +538,6 @@ impl Driver for Opencode {
         };
         for id in asked {
             self.reply(&id, false).await?;
-            io.emit(Event::ApprovalResolution {
-                id,
-                decision: "deny".into(),
-                by: "cancelled".into(),
-            });
         }
         http(
             self.port,
@@ -575,14 +555,11 @@ impl Driver for Opencode {
         self.reply(id, allow).await?;
         Ok(true)
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.child.wait().await?)
-    }
     async fn idle(
         &mut self,
         _io: &mut crate::backend::runner::TurnIo,
     ) -> Result<std::process::ExitStatus> {
-        self.exited().await
+        Ok(self.child.wait().await?)
     }
 }
 

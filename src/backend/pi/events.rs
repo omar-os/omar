@@ -5,103 +5,15 @@
 //! and truncation, edits as unified diffs, an extension's confirm dialog as
 //! an approval, the run's summed usage, and errors.
 //!
-//! [`IGNORED`] lists what the stream carries that the model leaves out, with
+//! The tests' `IGNORED` lists what the stream carries that the model leaves out, with
 //! the reason; a recording's type that is in neither is a test failure.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::backend::events::{added_diff, bounded, hunks_diff, Event};
+use crate::backend::events::{added_diff, bounded, hunks_diff, streamed, tokens, Event};
 use crate::backend::tool_line::text_of;
-
-/// Record types (`type`, `message_update/<event>` for streaming updates,
-/// `message_start|end/<role>` for messages) deliberately not mapped.
-#[cfg(test)]
-pub(crate) const IGNORED: &[(&str, &str)] = &[
-    (
-        "response",
-        "a command's acknowledgement: the runner reads it",
-    ),
-    ("agent_start", "the runner marks the turn busy itself"),
-    (
-        "agent_end",
-        "a low-level run's end; `agent_settled` ends the turn",
-    ),
-    ("turn_start", "one model call's start: its message follows"),
-    (
-        "turn_end",
-        "one model call's end: its message and results were mapped",
-    ),
-    (
-        "message_start/system",
-        "the system prompt OMAR gave, not the agent's work",
-    ),
-    (
-        "message_end/system",
-        "the system prompt OMAR gave, not the agent's work",
-    ),
-    (
-        "message_start/user",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "message_end/user",
-        "the runner logs the message it sent, or the steer it injected",
-    ),
-    (
-        "message_start/assistant",
-        "empty: its updates and its end follow",
-    ),
-    (
-        "message_start/toolResult",
-        "the tool's result is mapped from tool_execution_end",
-    ),
-    (
-        "message_end/toolResult",
-        "the tool's result is mapped from tool_execution_end",
-    ),
-    (
-        "message_update/start",
-        "the provider stream's start: framing",
-    ),
-    ("message_update/text_start", "a block's start: framing"),
-    ("message_update/thinking_start", "a block's start: framing"),
-    (
-        "message_update/text_end",
-        "the block's whole text: message_end carries it as the final",
-    ),
-    (
-        "message_update/thinking_end",
-        "the block's whole text: message_end carries it as the final",
-    ),
-    (
-        "message_update/toolcall_start",
-        "arguments being written: tool_execution_start carries them whole",
-    ),
-    (
-        "message_update/toolcall_delta",
-        "arguments being written: tool_execution_start carries them whole",
-    ),
-    (
-        "message_update/toolcall_end",
-        "arguments being written: tool_execution_start carries them whole",
-    ),
-    (
-        "message_update/done",
-        "the provider stream's end: message_end follows",
-    ),
-    (
-        "queue_update",
-        "Pi's own steering queue: the runner logs each steer it sends",
-    ),
-    (
-        "entry_appended",
-        "an extension's bookkeeping in the session file",
-    ),
-    ("session_info_changed", "a title Pi gave the session"),
-    ("thinking_level_changed", "a setting, not the agent's work"),
-];
 
 /// Maps one process's events.
 #[derive(Default)]
@@ -135,16 +47,8 @@ impl Mapper {
                 let text = update["delta"].as_str().unwrap_or_default().to_owned();
                 let id = self.block(&update["contentIndex"]);
                 match update["type"].as_str() {
-                    Some("text_delta") => vec![Event::Message {
-                        id,
-                        text,
-                        delta: true,
-                    }],
-                    Some("thinking_delta") => vec![Event::Thinking {
-                        id,
-                        text,
-                        delta: true,
-                    }],
+                    Some("text_delta") => vec![Event::message(id, text, true)],
+                    Some("thinking_delta") => vec![Event::thinking(id, text, true)],
                     // The operator's interrupt: the turn's end says so.
                     Some("error") if update["reason"] == "aborted" => Vec::new(),
                     Some("error") => vec![Event::error(
@@ -172,17 +76,7 @@ impl Mapper {
                 let id = event["toolCallId"].as_str().unwrap_or_default();
                 let output = text_of(&event["partialResult"]["content"]);
                 let seen = self.streamed.entry(id.to_owned()).or_default();
-                match output.get(*seen..).filter(|new| !new.is_empty()) {
-                    Some(new) => {
-                        let new = new.to_owned();
-                        *seen = output.len();
-                        vec![Event::ToolOutput {
-                            id: id.to_owned(),
-                            text: new,
-                        }]
-                    }
-                    None => Vec::new(),
-                }
+                streamed(id, seen, &output).into_iter().collect()
             }
             "tool_execution_end" => self.tool_end(event),
             "agent_settled" => {
@@ -261,10 +155,7 @@ impl Mapper {
     fn said(&mut self, message: &Value) -> Vec<Event> {
         self.message = stamp(message);
         let usage = &message["usage"];
-        self.used[0] += ["input", "cacheRead", "cacheWrite"]
-            .iter()
-            .filter_map(|key| usage[*key].as_u64())
-            .sum::<u64>();
+        self.used[0] += tokens(usage, &["input", "cacheRead", "cacheWrite"]);
         self.used[1] += usage["output"].as_u64().unwrap_or(0);
         self.cost += usage["cost"]["total"].as_f64().unwrap_or(0.0);
         if let (Some(provider), Some(model)) =
@@ -285,21 +176,14 @@ impl Mapper {
                     block["text"]
                         .as_str()
                         .filter(|t| !t.is_empty())
-                        .map(|text| Event::Message {
-                            id,
-                            text: text.into(),
-                            delta: false,
-                        }),
+                        .map(|text| Event::message(id, text, false)),
                 ),
-                Some("thinking") => {
-                    events.extend(block["thinking"].as_str().filter(|t| !t.is_empty()).map(
-                        |text| Event::Thinking {
-                            id,
-                            text: text.into(),
-                            delta: false,
-                        },
-                    ))
-                }
+                Some("thinking") => events.extend(
+                    block["thinking"]
+                        .as_str()
+                        .filter(|t| !t.is_empty())
+                        .map(|text| Event::thinking(id, text, false)),
+                ),
                 _ => {}
             }
         }
@@ -362,39 +246,126 @@ fn stamp(message: &Value) -> String {
     format!("pi-{}", message["timestamp"].as_u64().unwrap_or(0))
 }
 
-/// The type a recording's line is listed under.
-#[cfg(test)]
-pub(crate) fn kind(event: &Value) -> String {
-    let kind = event["type"].as_str().unwrap_or("?");
-    match kind {
-        "message_update" => format!(
-            "message_update/{}",
-            event["assistantMessageEvent"]["type"]
-                .as_str()
-                .unwrap_or("?")
-        ),
-        "message_start" | "message_end" => format!(
-            "{kind}/{}",
-            event["message"]["role"].as_str().unwrap_or("?")
-        ),
-        "extension_ui_request" => format!(
-            "extension_ui_request/{}",
-            event["method"].as_str().unwrap_or("?")
-        ),
-        _ => kind.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Record types (`type`, `message_update/<event>` for streaming updates,
+    /// `message_start|end/<role>` for messages) deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        (
+            "response",
+            "a command's acknowledgement: the runner reads it",
+        ),
+        ("agent_start", "the runner marks the turn busy itself"),
+        (
+            "agent_end",
+            "a low-level run's end; `agent_settled` ends the turn",
+        ),
+        ("turn_start", "one model call's start: its message follows"),
+        (
+            "turn_end",
+            "one model call's end: its message and results were mapped",
+        ),
+        (
+            "message_start/system",
+            "the system prompt OMAR gave, not the agent's work",
+        ),
+        (
+            "message_end/system",
+            "the system prompt OMAR gave, not the agent's work",
+        ),
+        (
+            "message_start/user",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "message_end/user",
+            "the runner logs the message it sent, or the steer it injected",
+        ),
+        (
+            "message_start/assistant",
+            "empty: its updates and its end follow",
+        ),
+        (
+            "message_start/toolResult",
+            "the tool's result is mapped from tool_execution_end",
+        ),
+        (
+            "message_end/toolResult",
+            "the tool's result is mapped from tool_execution_end",
+        ),
+        (
+            "message_update/start",
+            "the provider stream's start: framing",
+        ),
+        ("message_update/text_start", "a block's start: framing"),
+        ("message_update/thinking_start", "a block's start: framing"),
+        (
+            "message_update/text_end",
+            "the block's whole text: message_end carries it as the final",
+        ),
+        (
+            "message_update/thinking_end",
+            "the block's whole text: message_end carries it as the final",
+        ),
+        (
+            "message_update/toolcall_start",
+            "arguments being written: tool_execution_start carries them whole",
+        ),
+        (
+            "message_update/toolcall_delta",
+            "arguments being written: tool_execution_start carries them whole",
+        ),
+        (
+            "message_update/toolcall_end",
+            "arguments being written: tool_execution_start carries them whole",
+        ),
+        (
+            "message_update/done",
+            "the provider stream's end: message_end follows",
+        ),
+        (
+            "queue_update",
+            "Pi's own steering queue: the runner logs each steer it sends",
+        ),
+        (
+            "entry_appended",
+            "an extension's bookkeeping in the session file",
+        ),
+        ("session_info_changed", "a title Pi gave the session"),
+        ("thinking_level_changed", "a setting, not the agent's work"),
+    ];
+    /// The type a recording's line is listed under.
+    fn kind(event: &Value) -> String {
+        let kind = event["type"].as_str().unwrap_or("?");
+        match kind {
+            "message_update" => format!(
+                "message_update/{}",
+                event["assistantMessageEvent"]["type"]
+                    .as_str()
+                    .unwrap_or("?")
+            ),
+            "message_start" | "message_end" => format!(
+                "{kind}/{}",
+                event["message"]["role"].as_str().unwrap_or("?")
+            ),
+            "extension_ui_request" => format!(
+                "extension_ui_request/{}",
+                event["method"].as_str().unwrap_or("?")
+            ),
+            _ => kind.to_owned(),
+        }
+    }
+
     fn map_all(fixture: &str) -> Vec<Event> {
         let mut mapper = Mapper::default();
-        let (unmapped, events) =
-            crate::backend::runner::unmapped(fixture, kind, IGNORED, |line| mapper.map(line));
-        assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
-        events
+        crate::backend::events::replay(
+            fixture,
+            IGNORED,
+            |line, _| kind(line),
+            |line| mapper.map(line),
+        )
     }
 
     /// Recorded from pi 1.4.0 in RPC mode (a scripted OpenAI-compatible
@@ -419,28 +390,13 @@ mod tests {
             Event::FileChange { diff, .. } if diff.contains("-hello\n") && diff.contains("+hello world\n"))));
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolResult { output, .. } if output == "pong x")));
-        for (kind, delta) in [("message", true), ("thinking", true)] {
-            let deltas: Vec<_> = events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Message { id, delta: d, .. } if kind == "message" && *d == delta => {
-                        Some(id)
-                    }
-                    Event::Thinking { id, delta: d, .. } if kind == "thinking" && *d == delta => {
-                        Some(id)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert!(!deltas.is_empty(), "no {kind} deltas");
-            for id in deltas {
-                assert!(
-                    events.iter().any(|e| matches!(e,
-                        Event::Message { id: f, delta: false, .. } | Event::Thinking { id: f, delta: false, .. } if f == id)),
-                    "{kind} deltas of {id} have no final"
-                );
-            }
-        }
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Message { delta: true, .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Thinking { delta: true, .. })));
+        crate::backend::events::assert_finals(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::Usage { model: Some(model), input_tokens: Some(500), output_tokens: Some(100), .. } if model == "mock/mock")));
     }

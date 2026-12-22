@@ -122,6 +122,28 @@ impl Event {
             message: message.into(),
         }
     }
+    pub fn message(id: impl Into<String>, text: impl Into<String>, delta: bool) -> Self {
+        Event::Message {
+            id: id.into(),
+            text: text.into(),
+            delta,
+        }
+    }
+    pub fn thinking(id: impl Into<String>, text: impl Into<String>, delta: bool) -> Self {
+        Event::Thinking {
+            id: id.into(),
+            text: text.into(),
+            delta,
+        }
+    }
+    /// An approval's answer: `allow` or deny, `by` whom.
+    pub fn resolution(id: impl Into<String>, allow: bool, by: &str) -> Self {
+        Event::ApprovalResolution {
+            id: id.into(),
+            decision: if allow { "allow" } else { "deny" }.into(),
+            by: by.into(),
+        }
+    }
     /// A tool's end, its output cut to `MAX_TEXT`.
     pub fn tool_result(id: &str, output: &str, exit_code: Option<i64>, error: bool) -> Self {
         let (output, truncated) = bounded(output);
@@ -246,6 +268,31 @@ pub fn hunks_diff(path: &str, new_path: &str, hunks: &str) -> String {
     diff
 }
 
+/// What a tool streamed since the `seen` bytes of its cumulative `output`.
+pub fn streamed(id: &str, seen: &mut usize, output: &str) -> Option<Event> {
+    let new = output.get(*seen..).filter(|new| !new.is_empty())?;
+    *seen = output.len();
+    Some(Event::ToolOutput {
+        id: id.into(),
+        text: new.into(),
+    })
+}
+
+/// The sum of the token counts `usage` reports under `keys`.
+pub fn tokens(usage: &Value, keys: &[&str]) -> u64 {
+    keys.iter().filter_map(|key| usage[*key].as_u64()).sum()
+}
+
+/// One step of a plan as a checklist line.
+pub fn plan_step(status: Option<&str>, text: &str) -> String {
+    let mark = match status {
+        Some("completed") => "[x]",
+        Some("in_progress" | "inProgress") => "[~]",
+        _ => "[ ]",
+    };
+    format!("{mark} {text}\n")
+}
+
 /// `text` within `MAX_TEXT`, its middle cut out when it is longer.
 pub fn bounded(text: &str) -> (String, bool) {
     if text.len() <= MAX_TEXT {
@@ -316,7 +363,7 @@ impl Log {
                 .mode(0o700)
                 .create(parent)?;
         }
-        let last = last_seq(path).or_else(|| last_seq(&rotated(path)));
+        let last = last(path);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -502,6 +549,54 @@ pub fn compact(records: Vec<Record>) -> Vec<Record> {
             None => true,
         })
         .collect()
+}
+
+/// Replays a recording through `map` and returns every event mapped. Fails
+/// when a type of line (as `kind` names it, told whether the line mapped to
+/// nothing) never maps to anything and `ignored` does not list it.
+#[cfg(test)]
+pub(crate) fn replay(
+    fixture: &str,
+    ignored: &[(&str, &str)],
+    mut kind: impl FnMut(&Value, bool) -> String,
+    mut map: impl FnMut(&Value) -> Vec<Event>,
+) -> Vec<Event> {
+    let (mut silent, mut mapped) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    let mut events = Vec::new();
+    for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line).unwrap();
+        let out = map(&value);
+        let kind = kind(&value, out.is_empty());
+        if out.is_empty() {
+            silent.insert(kind);
+        } else {
+            mapped.insert(kind);
+        }
+        events.extend(out);
+    }
+    let unmapped: Vec<_> = silent
+        .difference(&mapped)
+        .filter(|kind| !ignored.iter().any(|(k, _)| k == kind))
+        .collect();
+    assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
+    events
+}
+
+/// Every message or thinking block that streamed deltas has its final.
+#[cfg(test)]
+pub(crate) fn assert_finals(events: &[Event]) {
+    for event in events {
+        if let Some((kind @ ("message" | "thinking"), id, _)) = event.delta() {
+            assert!(
+                events.iter().any(|e| matches!(e,
+                    Event::Message { id: f, delta: false, .. } | Event::Thinking { id: f, delta: false, .. } if f == id)),
+                "{kind} deltas of {id} have no final"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

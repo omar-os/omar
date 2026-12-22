@@ -145,6 +145,25 @@ impl TurnIo {
         };
         let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
+    /// Record every approval still waiting as cancelled: its turn ended or
+    /// was interrupted, so nobody can answer it now.
+    fn cancel_approvals(&mut self) {
+        for id in std::mem::take(&mut self.asked).into_keys() {
+            self.emit(crate::backend::events::Event::resolution(
+                id,
+                false,
+                "cancelled",
+            ));
+        }
+    }
+    /// The turn ended because the operator interrupted it.
+    pub(crate) fn interrupted(&mut self) {
+        println!("[interrupted]");
+        self.emit(crate::backend::events::Event::status(
+            "idle",
+            Some("interrupted".into()),
+        ));
+    }
     pub(crate) fn emit_all(&mut self, events: Vec<crate::backend::events::Event>) {
         for event in events {
             self.emit(event);
@@ -591,7 +610,8 @@ impl Sessions<'_> {
 }
 
 /// Run one turn to its end through `driver`, handing it each operator
-/// control between the backend's events.
+/// control between the backend's events. Approvals still waiting when it
+/// ends are recorded cancelled.
 pub(crate) async fn turn(
     driver: &mut impl Driver,
     prompt: &str,
@@ -603,24 +623,29 @@ pub(crate) async fn turn(
         Event(E),
         Control(Control),
     }
-    driver.begin(prompt, sessions).await?;
-    loop {
-        let next = tokio::select! {
-            event = driver.receive() => Next::Event(event?),
-            control = io.control() => Next::Control(control),
-        };
-        match next {
-            Next::Event(event) => {
-                let flow = driver
-                    .handle(event, sessions, trace.as_deref_mut(), io)
-                    .await?;
-                if flow.is_break() {
-                    return Ok(());
+    let outcome = async {
+        driver.begin(prompt, sessions).await?;
+        loop {
+            let next = tokio::select! {
+                event = driver.receive() => Next::Event(event?),
+                control = io.control() => Next::Control(control),
+            };
+            match next {
+                Next::Event(event) => {
+                    let flow = driver
+                        .handle(event, sessions, trace.as_deref_mut(), io)
+                        .await?;
+                    if flow.is_break() {
+                        return Ok(());
+                    }
                 }
+                Next::Control(control) => dispatch(driver, control, io).await?,
             }
-            Next::Control(control) => dispatch(driver, control, io).await?,
         }
     }
+    .await;
+    io.cancel_approvals();
+    outcome
 }
 
 /// Hand one control to `driver` and answer it. `Unsupported` goes back to
@@ -648,7 +673,13 @@ async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -
             }
             (outcome, reply)
         }
-        Control::Interrupt { reply } => (driver.interrupt(io).await, reply),
+        Control::Interrupt { reply } => {
+            let outcome = driver.interrupt().await;
+            if outcome.is_ok() {
+                io.cancel_approvals();
+            }
+            (outcome, reply)
+        }
         Control::Approve { id, allow, reply } => {
             let outcome = driver.answer_approval(&id, allow).await;
             if matches!(outcome, Ok(true)) {
@@ -910,35 +941,64 @@ async fn serve(
     result
 }
 
-/// Replays a recording through `map`: the types whose every line mapped to
-/// nothing and that `ignored` does not list (a mapper that drops them is a
-/// failure), and every event mapped.
+/// A runner's surroundings for a driver's test, in `dir`: the launch
+/// context, a config that runs `command`, and an empty inbox.
 #[cfg(test)]
-pub(crate) fn unmapped(
-    fixture: &str,
-    kind: impl Fn(&Value) -> String,
-    ignored: &[(&str, &str)],
-    mut map: impl FnMut(&Value) -> Vec<crate::backend::events::Event>,
-) -> (Vec<String>, Vec<crate::backend::events::Event>) {
-    let mut events = Vec::new();
-    let mut silent = std::collections::BTreeSet::new();
-    let mut mapped = std::collections::BTreeSet::new();
-    for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
-        let value: Value = serde_json::from_str(line).unwrap();
-        let kind = kind(&value);
-        let out = map(&value);
-        if out.is_empty() {
-            silent.insert(kind);
-        } else {
-            mapped.insert(kind);
+pub(crate) struct Fake {
+    dir: PathBuf,
+    pub(crate) context: crate::manager::McpLaunchContext,
+    pub(crate) config: Config,
+    queue: Queue,
+}
+
+#[cfg(test)]
+impl Fake {
+    pub(crate) fn new(dir: &Path, backend: &str, command: String) -> Self {
+        Fake {
+            dir: dir.to_owned(),
+            context: serde_json::from_value(json!({
+                "omar_dir": dir, "ea_id": 0, "session_prefix": "test",
+                "default_command": "", "default_workdir": dir, "health_idle_warning": 0
+            }))
+            .unwrap(),
+            config: Config {
+                backend: backend.into(),
+                command,
+                context_file: dir.join("context"),
+                prompt_file: dir.join("prompt"),
+                socket: dir.join("socket"),
+                initial_session: None,
+                events: None,
+            },
+            queue: Queue {
+                path: dir.join("inbox"),
+                state: Mutex::new(Inbox::default()),
+                changed: Notify::new(),
+            },
         }
-        events.extend(out);
     }
-    let unmapped = silent
-        .into_iter()
-        .filter(|kind| !mapped.contains(kind) && !ignored.iter().any(|(k, _)| k == kind))
-        .collect();
-    (unmapped, events)
+    /// The config's command, started.
+    pub(crate) fn engine(&self) -> Engine {
+        Engine::start(&self.config.command, &self.config, &self.context).unwrap()
+    }
+    /// The inbox's sessions, recorded in `<dir>/session`.
+    pub(crate) fn sessions(&self) -> Sessions<'_> {
+        Sessions {
+            queue: &self.queue,
+            context: &self.context,
+            backend: &self.config.backend,
+            file: self.dir.join("session"),
+        }
+    }
+}
+
+/// `sh <script>`, as a fake backend's command.
+#[cfg(test)]
+pub(crate) fn sh(script: &Path) -> String {
+    format!(
+        "sh {}",
+        crate::manager::shell_single_quote(&script.to_string_lossy())
+    )
 }
 
 #[cfg(test)]
@@ -948,45 +1008,20 @@ mod protocol_tests {
     #[tokio::test]
     async fn codex_trace_uses_reported_usage_and_the_process_outcome() {
         let dir = tempfile::tempdir().unwrap();
-        let context: crate::manager::McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir":dir.path(), "ea_id":0, "session_prefix":"test", "default_command":"",
-            "default_workdir":dir.path(), "health_idle_warning":0
-        }))
-        .unwrap();
-        let queue = Queue {
-            path: dir.path().join("inbox"),
-            state: Mutex::new(Inbox::default()),
-            changed: Notify::new(),
-        };
         for exit in [0, 1] {
             let script = dir.path().join("engine.sh");
             std::fs::write(&script, format!("cat >/dev/null\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"output_tokens\":3}}}}'\nexit {exit}\n")).unwrap();
-            let config = Config {
-                backend: "codex".into(),
-                command: format!(
-                    "sh {}",
-                    crate::manager::shell_single_quote(&script.to_string_lossy())
-                ),
-                context_file: dir.path().join("context"),
-                prompt_file: dir.path().join("prompt"),
-                socket: dir.path().join("socket"),
-                initial_session: None,
-                events: None,
-            };
+            let fake = Fake::new(dir.path(), "codex", sh(&script));
             let mut trace = crate::trace::ProviderTurn::begin(
                 Some(dir.path()),
                 &format!("OMAR INVOCATION\ntask_id: {exit}\n"),
                 "codex",
             )
             .unwrap();
-            let sessions = Sessions {
-                queue: &queue,
-                context: &context,
-                backend: "codex",
-                file: dir.path().join("session"),
-            };
+            let sessions = fake.sessions();
             let mut driver =
-                super::super::codex::exec::CodexExec::start(&config, &context, &sessions).unwrap();
+                super::super::codex::exec::CodexExec::start(&fake.config, &fake.context, &sessions)
+                    .unwrap();
             let result = turn(
                 &mut driver,
                 "quote",

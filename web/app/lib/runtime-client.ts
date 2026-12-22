@@ -17,7 +17,7 @@ import {
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
 import { parseChatAgents, type ChatAgent } from "./agents.ts";
-import { agentBase, parseRecord, type AgentRecord } from "./agent-events.ts";
+import { parseRecord, type AgentRecord } from "./agent-events.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -36,12 +36,17 @@ export function normalizeRuntimeUrl(value: string): string {
 export function terminalUrlFor(serveUrl: string, agent: string): string {
   const base = new URL(normalizeRuntimeUrl(serveUrl));
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  const root = base.toString().replace(/\/$/, "");
-  // The assistant is not one of the agents — its tmux session is named
-  // differently — so it has a route of its own.
-  if (agent === ASSISTANT) return `${root}/v1/agent/terminal`;
-  // An agent name is instance-qualified, so it has to survive the path.
-  return `${root}/v1/agents/${encodeURIComponent(agent)}/terminal`;
+  return `${agentRoutes(base.toString(), agent)}/terminal`;
+}
+
+/**
+ * Where `agent`'s routes live under `root`. The assistant is not one of the
+ * agents — its tmux session is named differently — so it has routes of its
+ * own; an agent name is instance-qualified, so it has to survive the path.
+ */
+function agentRoutes(root: string, agent: string): string {
+  root = root.replace(/\/$/, "");
+  return agent === ASSISTANT ? `${root}/v1/agent` : `${root}/v1/agents/${encodeURIComponent(agent)}`;
 }
 
 /** The terminal a backend's sign-in runs in. */
@@ -1086,7 +1091,7 @@ export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | n
 
 /** Where `agent`'s event log and controls are served; `ASSISTANT` is the chat's own. */
 export function agentEventsBase(serveUrl: string, agent: string): string {
-  return agentBase(normalizeRuntimeUrl(serveUrl), agent === ASSISTANT ? null : agent);
+  return agentRoutes(normalizeRuntimeUrl(serveUrl), agent);
 }
 
 /** The newest `limit` events of an agent before `before`, oldest first; `null` where the runtime has no event log. */

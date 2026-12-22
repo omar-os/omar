@@ -2,11 +2,9 @@
 //! ([`Driver`]), and what each backend can do ([`Capabilities`]), declared
 //! once, in its driver.
 //!
-//! Every [`Driver`] must return a [`Capabilities`] (no default), so a
-//! new backend does not compile until it states each one. The declarations
-//! are the record of the capability audit: `omar backends --capabilities`
-//! prints them as a table, and tests hold each backend's declared stream to
-//! its recorded fixture (`tests/fixtures/protocol/<backend>/`).
+//! The declarations are the record of the capability audit: `omar backends
+//! --capabilities` prints them as a table, and tests hold each backend's
+//! declared stream to its recorded fixture (`tests/fixtures/protocol/`).
 //!
 //! An operation a backend cannot do is refused with [`Unsupported`], an error
 //! and not a panic: a panic would end the runner, and with it the agent's
@@ -54,13 +52,11 @@ pub(crate) trait Driver {
     ) -> Result<std::ops::ControlFlow<()>>;
     /// Add the operator's message to the running turn.
     async fn steer(&mut self, text: &str) -> Result<()>;
-    /// Stop the running turn; it then ends through `handle`.
-    async fn interrupt(&mut self, io: &mut TurnIo) -> Result<()>;
+    /// Stop the running turn; it then ends through `handle`. Approvals it
+    /// leaves waiting are refused here; the runner records them cancelled.
+    async fn interrupt(&mut self) -> Result<()>;
     /// Answer approval `id`; `false` when the turn is not waiting on it.
     async fn answer_approval(&mut self, id: &str, allow: bool) -> Result<bool>;
-    /// Resolves when a long-lived backend process exits while idle. A driver
-    /// that starts a process per turn never resolves.
-    async fn exited(&mut self) -> Result<std::process::ExitStatus>;
     /// Between turns: what a backend does on its own (a background task's
     /// result can start a turn nobody sent) goes to `io`'s events, so the
     /// next turn never reads it as its own. Resolves when the backend exits.

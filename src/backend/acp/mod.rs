@@ -2,10 +2,6 @@
 //! acp`) and Antigravity (`agy acp`). One session, a `session/prompt` per
 //! turn, `session/cancel` to stop it, `session/request_permission` asked of
 //! the host.
-//!
-//! Neither agent takes a message into a running turn ([`CURSOR`], [`AGY`]):
-//! `steer` refuses with `Unsupported`, and the message waits for the next
-//! turn.
 
 pub(crate) mod events;
 
@@ -225,19 +221,12 @@ impl Driver for Acp {
         if message["id"] == self.turn.request && message.get("method").is_none() {
             io.emit_all(mapped);
             let turn = std::mem::take(&mut self.turn);
-            for (id, _) in turn.asked {
-                io.emit(Event::ApprovalResolution {
-                    id,
-                    decision: "deny".into(),
-                    by: "cancelled".into(),
-                });
-            }
             if let Some(error) = message.get("error") {
                 bail!("{} refused the turn: {error}", self.name);
             }
             if turn.interrupted {
-                println!("\n[interrupted]");
-                io.emit(Event::status("idle", Some("interrupted".into())));
+                println!();
+                io.interrupted();
                 return Ok(ControlFlow::Break(()));
             }
             anyhow::ensure!(
@@ -276,11 +265,7 @@ impl Driver for Acp {
                 io.emit_all(mapped);
                 if self.engine.allow_permissions {
                     self.answer(&message["id"], &options, "allow_once").await?;
-                    io.emit(Event::ApprovalResolution {
-                        id,
-                        decision: "allow".into(),
-                        by: "policy".into(),
-                    });
+                    io.emit(Event::resolution(id, true, "policy"));
                 } else if self.host_approvals && !self.turn.interrupted {
                     println!(
                         "\n? {} asks for permission; answer it in Mission Control",
@@ -292,11 +277,7 @@ impl Driver for Acp {
                     self.engine
                         .write(json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"cancelled"}}}))
                         .await?;
-                    io.emit(Event::ApprovalResolution {
-                        id,
-                        decision: "deny".into(),
-                        by: "policy".into(),
-                    });
+                    io.emit(Event::resolution(id, false, "policy"));
                 }
             }
             Some(_) if message.get("id").is_some() => {
@@ -308,24 +289,15 @@ impl Driver for Acp {
         }
         Ok(ControlFlow::Continue(()))
     }
-    /// Cannot steer: a second `session/prompt` cancels the running turn
-    /// (the declaration's `mid_turn` says where this was seen), so the
-    /// runner queues the message for the next turn.
     async fn steer(&mut self, _text: &str) -> Result<()> {
         Err(self.capabilities.mid_turn.unsupported().into())
     }
-    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
-        use crate::backend::events::Event;
+    async fn interrupt(&mut self) -> Result<()> {
         self.turn.interrupted = true;
-        for (id, (request, _)) in std::mem::take(&mut self.turn.asked) {
+        for (request, _) in std::mem::take(&mut self.turn.asked).into_values() {
             self.engine
                 .write(json!({"jsonrpc":"2.0","id":request,"result":{"outcome":{"outcome":"cancelled"}}}))
                 .await?;
-            io.emit(Event::ApprovalResolution {
-                id,
-                decision: "deny".into(),
-                by: "cancelled".into(),
-            });
         }
         self.engine
             .write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}))
@@ -339,14 +311,11 @@ impl Driver for Acp {
         self.answer(&request, &options, kind).await?;
         Ok(true)
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.engine.child.wait().await?)
-    }
     async fn idle(
         &mut self,
         _io: &mut crate::backend::runner::TurnIo,
     ) -> Result<std::process::ExitStatus> {
-        self.exited().await
+        Ok(self.engine.child.wait().await?)
     }
 }
 
@@ -392,36 +361,14 @@ cat >/dev/null
 "#
         );
         std::fs::write(dir.path().join("acp.sh"), script).unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "cursor".into(),
-            command: format!(
-                "sh {}",
-                shell_single_quote(&dir.path().join("acp.sh").to_string_lossy())
-            ),
-            context_file: dir.path().join("context"),
-            prompt_file: dir.path().join("prompt"),
-            socket: dir.path().join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "cursor",
-            file: dir.path().join("session"),
-        };
+        let fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "cursor",
+            crate::backend::runner::sh(&dir.path().join("acp.sh")),
+        );
+        let sessions = fake.sessions();
         let mut acp = Acp {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             session: "s".into(),
             mapper: events::Mapper::new("s"),
             name: "Cursor",
@@ -473,11 +420,7 @@ cat >/dev/null
         );
         let events = io.recorded();
         for wanted in [
-            Event::ApprovalResolution {
-                id: "0".into(),
-                decision: "allow".into(),
-                by: "operator".into(),
-            },
+            Event::resolution("0", true, "operator"),
             Event::tool_result("t", "turn cancelled", None, true),
             Event::status("idle", Some("interrupted".into())),
         ] {

@@ -377,11 +377,7 @@ impl Driver for Pi {
                 self.engine
                     .write(json!({"type":"extension_ui_response","id":dialog,"cancelled":true}))
                     .await?;
-                io.emit(Event::ApprovalResolution {
-                    id: dialog,
-                    decision: "deny".into(),
-                    by: "policy".into(),
-                });
+                io.emit(Event::resolution(dialog, false, "policy"));
             }
             return Ok(ControlFlow::Continue(()));
         }
@@ -440,16 +436,8 @@ impl Driver for Pi {
                         "cost_usd": turn.cost,
                     }));
                 }
-                for id in turn.asked {
-                    io.emit(Event::ApprovalResolution {
-                        id,
-                        decision: "deny".into(),
-                        by: "cancelled".into(),
-                    });
-                }
                 if turn.interrupted {
-                    println!("[interrupted]");
-                    io.emit(Event::status("idle", Some("interrupted".into())));
+                    io.interrupted();
                     return Ok(ControlFlow::Break(()));
                 }
                 return match turn.error {
@@ -462,8 +450,6 @@ impl Driver for Pi {
         }
         Ok(ControlFlow::Continue(()))
     }
-    /// `steer` reaches the running turn after its current tool calls,
-    /// before the model's next call.
     async fn steer(&mut self, text: &str) -> Result<()> {
         let sent = self
             .send(&mut json!({"type":"steer","message":text}))
@@ -471,18 +457,12 @@ impl Driver for Pi {
         self.turn.steering.insert(sent, text.to_owned());
         Ok(())
     }
-    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
-        use crate::backend::events::Event;
+    async fn interrupt(&mut self) -> Result<()> {
         self.turn.interrupted = true;
         for id in std::mem::take(&mut self.turn.asked) {
             self.engine
                 .write(json!({"type":"extension_ui_response","id":id,"cancelled":true}))
                 .await?;
-            io.emit(Event::ApprovalResolution {
-                id,
-                decision: "deny".into(),
-                by: "cancelled".into(),
-            });
         }
         self.send(&mut json!({"type":"abort"})).await?;
         Ok(())
@@ -496,14 +476,11 @@ impl Driver for Pi {
             .await?;
         Ok(true)
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.engine.child.wait().await?)
-    }
     async fn idle(
         &mut self,
         _io: &mut crate::backend::runner::TurnIo,
     ) -> Result<std::process::ExitStatus> {
-        self.exited().await
+        Ok(self.engine.child.wait().await?)
     }
 }
 
@@ -641,32 +618,10 @@ mod tests {
         assert!(failure("overloaded").starts_with("Pi turn failed: overloaded"));
     }
 
-    fn fake(dir: &std::path::Path, script: &str) -> (Config, McpLaunchContext) {
+    fn fake(dir: &std::path::Path, script: &str) -> crate::backend::runner::Fake {
         let path = dir.join("pi.sh");
         std::fs::write(&path, script).unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir, "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir, "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "pi".into(),
-            command: format!("sh {}", shell_single_quote(&path.to_string_lossy())),
-            context_file: dir.join("context"),
-            prompt_file: dir.join("prompt"),
-            socket: dir.join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        (config, context)
-    }
-
-    fn queue(dir: &std::path::Path) -> crate::backend::runner::Queue {
-        crate::backend::runner::Queue {
-            path: dir.join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        }
+        crate::backend::runner::Fake::new(dir, "pi", crate::backend::runner::sh(&path))
     }
 
     const STATE: &str = r#"{"id":"omar-1","type":"response","command":"get_state","success":true,"data":{"model":{"provider":"p","id":"m"},"sessionId":"other"}}"#;
@@ -678,14 +633,14 @@ mod tests {
     async fn an_attempt_in_another_conversation_takes_no_turn() {
         let dir = tempfile::tempdir().unwrap();
         let handed = dir.path().join("handed");
-        let (config, mut context) = fake(
+        let mut fake = fake(
             dir.path(),
             &format!(
                 "read line\nprintf '%s\\n' '{STATE}'\ncat > {}\n",
                 shell_single_quote(&handed.to_string_lossy())
             ),
         );
-        context.topology = Some(crate::manager::TopologyMcpContext {
+        fake.context.topology = Some(crate::manager::TopologyMcpContext {
             team: "T".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
@@ -696,14 +651,10 @@ mod tests {
                 native_session: "chosen".into(),
             }),
         });
-        let queue = queue(dir.path());
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "pi",
-            file: dir.path().join("session"),
-        };
-        let mut pi = Pi::start(&config, &context, &sessions).await.unwrap();
+        let sessions = fake.sessions();
+        let mut pi = Pi::start(&fake.config, &fake.context, &sessions)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("session")).unwrap(),
             "other"
@@ -745,15 +696,11 @@ mod tests {
             said("stop"),
             said("error"),
         );
-        let (config, context) = fake(dir.path(), &script);
-        let queue = queue(dir.path());
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "pi",
-            file: dir.path().join("session"),
-        };
-        let mut pi = Pi::start(&config, &context, &sessions).await.unwrap();
+        let fake = fake(dir.path(), &script);
+        let sessions = fake.sessions();
+        let mut pi = Pi::start(&fake.config, &fake.context, &sessions)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("session")).unwrap(),
             "other"
@@ -802,16 +749,10 @@ echo '{{"type":"agent_settled","aborted":true}}'
 cat >/dev/null
 "#
         );
-        let (config, context) = fake(dir.path(), &script);
-        let queue = queue(dir.path());
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "pi",
-            file: dir.path().join("session"),
-        };
+        let fake = fake(dir.path(), &script);
+        let sessions = fake.sessions();
         let mut pi = Pi {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             next_id: 0,
             refused: None,
             mapper: Default::default(),
@@ -861,11 +802,7 @@ cat >/dev/null
                 text: "also X".into(),
                 origin: "steer".into(),
             },
-            Event::ApprovalResolution {
-                id: "u1".into(),
-                decision: "allow".into(),
-                by: "operator".into(),
-            },
+            Event::resolution("u1", true, "operator"),
             Event::status("idle", Some("interrupted".into())),
         ] {
             assert!(events.contains(&wanted), "{wanted:?} not in {events:?}");

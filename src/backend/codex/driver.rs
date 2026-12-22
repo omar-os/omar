@@ -484,11 +484,7 @@ impl Driver for Codex {
                     io.emit_all(mapped);
                     if let Some((key, _)) = approval {
                         self.answer(id, false).await?;
-                        io.emit(Event::ApprovalResolution {
-                            id: key,
-                            decision: "deny".into(),
-                            by: "policy".into(),
-                        });
+                        io.emit(Event::resolution(key, false, "policy"));
                     } else {
                         self.engine
                             .write(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "OMAR workflow agents answer no requests"}}))
@@ -522,18 +518,9 @@ impl Driver for Codex {
                         let [input, cached, output] = self.turn.used;
                         turn.usage(&json!({"usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output}}));
                     }
-                    // Approvals the turn ended without: nobody can answer them now.
-                    for (id, _) in self.turn.asked.drain() {
-                        io.emit(Event::ApprovalResolution {
-                            id,
-                            decision: "deny".into(),
-                            by: "cancelled".into(),
-                        });
-                    }
                     if self.turn.interrupted || message["params"]["turn"]["status"] == "interrupted"
                     {
-                        println!("[interrupted]");
-                        io.emit(Event::status("idle", Some("interrupted".into())));
+                        io.interrupted();
                     }
                     return outcome
                         .map(ControlFlow::Break)
@@ -553,16 +540,10 @@ impl Driver for Codex {
             }
         }
     }
-    async fn interrupt(&mut self, io: &mut crate::backend::runner::TurnIo) -> Result<()> {
-        use crate::backend::events::Event;
+    async fn interrupt(&mut self) -> Result<()> {
         self.turn.interrupted = true;
-        for (id, request) in std::mem::take(&mut self.turn.asked) {
+        for request in std::mem::take(&mut self.turn.asked).into_values() {
             self.answer(&request, false).await?;
-            io.emit(Event::ApprovalResolution {
-                id,
-                decision: "deny".into(),
-                by: "cancelled".into(),
-            });
         }
         match self.turn.id.clone() {
             Some(turn) => {
@@ -583,14 +564,11 @@ impl Driver for Codex {
         self.answer(&request, allow).await?;
         Ok(true)
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.engine.child.wait().await?)
-    }
     async fn idle(
         &mut self,
         _io: &mut crate::backend::runner::TurnIo,
     ) -> Result<std::process::ExitStatus> {
-        self.exited().await
+        Ok(self.engine.child.wait().await?)
     }
 }
 
@@ -769,75 +747,44 @@ cat >/dev/null
         )
         .unwrap();
         std::fs::write(dir.path().join("prompt"), "instructions").unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "codex".into(),
-            command: format!(
-                "sh {} app-server",
-                crate::manager::shell_single_quote(&script.to_string_lossy())
-            ),
-            context_file: dir.path().join("context"),
-            prompt_file: dir.path().join("prompt"),
-            socket: dir.path().join("socket"),
-            initial_session: None,
-            events: None,
-        };
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "codex",
-            file: dir.path().join("session"),
-        };
-        let mut codex = Codex::start(&config, &context, &sessions).await.unwrap();
+        let fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "codex",
+            crate::backend::runner::sh(&script) + " app-server",
+        );
+        let sessions = fake.sessions();
+        let mut codex = Codex::start(&fake.config, &fake.context, &sessions)
+            .await
+            .unwrap();
         let _ = codex.engine.child.kill().await;
         assert!(lost.exists());
         assert_eq!(codex.thread, "t-1");
         assert_eq!(sessions.current().await.as_deref(), Some("t-1"));
         assert_eq!(
-            std::fs::read_to_string(thread_file(&config.socket)).unwrap(),
+            std::fs::read_to_string(thread_file(&fake.config.socket)).unwrap(),
             r#"{"id":"t-1"}"#
         );
     }
 
     /// A fake app-server running `script` (which logs what it reads to
     /// `log`), and the turn's io: for the controls' tests.
-    fn fake(dir: &std::path::Path, script: &str, host_approvals: bool) -> (Codex, Config) {
+    fn fake(
+        dir: &std::path::Path,
+        script: &str,
+        host_approvals: bool,
+    ) -> (Codex, crate::backend::runner::Fake) {
         let path = dir.join("codex.sh");
         std::fs::write(&path, script).unwrap();
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir, "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir, "health_idle_warning": 0
-        }))
-        .unwrap();
-        let config = Config {
-            backend: "codex".into(),
-            command: format!(
-                "sh {}",
-                crate::manager::shell_single_quote(&path.to_string_lossy())
-            ),
-            context_file: dir.join("context"),
-            prompt_file: dir.join("prompt"),
-            socket: dir.join("socket"),
-            initial_session: None,
-            events: None,
-        };
+        let fake =
+            crate::backend::runner::Fake::new(dir, "codex", crate::backend::runner::sh(&path));
         let codex = Codex {
-            engine: Engine::start(&config.command, &config, &context).unwrap(),
+            engine: fake.engine(),
             thread: "t-1".into(),
             mapper: super::super::events::Mapper::new("t-1", Some("gpt".into())),
             host_approvals,
             turn: Turn::default(),
         };
-        (codex, config)
+        (codex, fake)
     }
 
     fn lines(log: &std::path::Path) -> Vec<Value> {
@@ -870,23 +817,8 @@ cat >/dev/null
 "#,
             log = log.display()
         );
-        let (mut codex, _config) = fake(dir.path(), &script, true);
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "codex",
-            file: dir.path().join("session"),
-        };
+        let (mut codex, fake) = fake(dir.path(), &script, true);
+        let sessions = fake.sessions();
         let (mut io, controls, _events) = crate::backend::runner::TurnIo::test();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
         let (result, ()) = tokio::join!(
@@ -932,11 +864,7 @@ cat >/dev/null
             input: json!({"command":"touch x","cwd":"/w","commandActions":null}),
             reason: Some("writes".into()),
         });
-        let answered = position(&Event::ApprovalResolution {
-            id: "0".into(),
-            decision: "allow".into(),
-            by: "operator".into(),
-        });
+        let answered = position(&Event::resolution("0", true, "operator"));
         let idle = position(&Event::status("idle", Some("interrupted".into())));
         assert!(asked.is_some(), "{events:?}");
         assert!(
@@ -962,23 +890,8 @@ cat >/dev/null
 "#,
             log = log.display()
         );
-        let (mut codex, _config) = fake(dir.path(), &script, false);
-        let queue = crate::backend::runner::Queue {
-            path: dir.path().join("inbox"),
-            state: tokio::sync::Mutex::new(Default::default()),
-            changed: tokio::sync::Notify::new(),
-        };
-        let context: McpLaunchContext = serde_json::from_value(json!({
-            "omar_dir": dir.path(), "ea_id": 0, "session_prefix": "test",
-            "default_command": "", "default_workdir": dir.path(), "health_idle_warning": 0
-        }))
-        .unwrap();
-        let sessions = Sessions {
-            queue: &queue,
-            context: &context,
-            backend: "codex",
-            file: dir.path().join("session"),
-        };
+        let (mut codex, fake) = fake(dir.path(), &script, false);
+        let sessions = fake.sessions();
         let (mut io, _controls, _events) = crate::backend::runner::TurnIo::test();
         crate::backend::runner::turn(&mut codex, "go", &sessions, None, &mut io)
             .await
@@ -988,11 +901,9 @@ cat >/dev/null
             lines(&log),
             [json!({"jsonrpc":"2.0","id":7,"result":{"decision":"decline"}})]
         );
-        assert!(io.recorded().contains(&Event::ApprovalResolution {
-            id: "7".into(),
-            decision: "deny".into(),
-            by: "policy".into(),
-        }));
+        assert!(io
+            .recorded()
+            .contains(&Event::resolution("7", false, "policy")));
     }
 
     #[test]

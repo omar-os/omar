@@ -27,21 +27,15 @@ pub(crate) fn conversation_id(stamp: &str) -> Option<String> {
         .filter(|id| !id.trim().is_empty())
 }
 
-/// Hand a message to the runner's inbox. A reply names the accepted message;
-/// anything else is a rejection, and nothing was queued.
-pub(crate) fn deliver(socket: &std::path::Path, text: &str) -> Result<()> {
-    let reply = request(socket, &serde_json::json!({"text": text}))?;
-    anyhow::ensure!(
-        reply["accepted"].is_string(),
-        "protocol inbox rejected message: {reply}"
-    );
-    Ok(())
-}
-
-/// Hand a message from the operator to the runner: it joins the running
+/// Hand a message to the runner's inbox. The `operator`'s joins the running
 /// turn when the backend can take it mid-turn, else waits for the next one.
-pub(crate) fn deliver_operator(socket: &std::path::Path, text: &str) -> Result<()> {
-    let reply = request(socket, &serde_json::json!({"text": text, "operator": true}))?;
+/// A reply names the accepted message; anything else is a rejection, and
+/// nothing was queued.
+pub(crate) fn deliver(socket: &std::path::Path, text: &str, operator: bool) -> Result<()> {
+    let reply = request(
+        socket,
+        &serde_json::json!({"text": text, "operator": operator}),
+    )?;
     anyhow::ensure!(
         reply["accepted"].is_string(),
         "protocol inbox rejected message: {reply}"
@@ -59,9 +53,16 @@ pub(crate) fn interrupt(socket: &std::path::Path) -> Result<super::Interrupt> {
     })
 }
 
-fn request(socket: &std::path::Path, request: &serde_json::Value) -> Result<serde_json::Value> {
+/// Send one request to the runner's inbox socket and return its answer, an
+/// `error` field included.
+pub(crate) fn request(
+    socket: &std::path::Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use anyhow::Context;
     use std::io::BufRead;
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream =
+        UnixStream::connect(socket).context("the agent's protocol runner is not running")?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
     writeln!(stream, "{request}")?;

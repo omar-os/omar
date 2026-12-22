@@ -6,7 +6,7 @@
 //! Who may reach which agent is decided by `serve`, the same way as for the
 //! agent's terminal.
 
-use std::io::{BufRead, Read, Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -155,19 +155,6 @@ pub fn send(stream: &mut TcpStream, record: &Record) -> Result<()> {
         crate::redact::text(&data)
     )?;
     Ok(())
-}
-
-/// Send one request to a protocol runner's inbox socket and return its
-/// answer, an `error` field included.
-pub fn control(socket: &Path, request: &Value) -> Result<Value> {
-    let mut connection = std::os::unix::net::UnixStream::connect(socket)
-        .context("the agent's protocol runner is not running")?;
-    connection.set_write_timeout(Some(crate::backend::WRITE_TIMEOUT))?;
-    connection.set_read_timeout(Some(crate::backend::WRITE_TIMEOUT))?;
-    writeln!(connection, "{request}")?;
-    let mut reply = String::new();
-    std::io::BufReader::new(connection).read_line(&mut reply)?;
-    Ok(serde_json::from_str(&reply)?)
 }
 
 /// The request a `POST …/message|interrupt|approval` body becomes on the

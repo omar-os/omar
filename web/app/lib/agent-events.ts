@@ -290,9 +290,3 @@ export function usageLine(usage: AgentUsage | null): string {
     .filter(Boolean)
     .join(" · ");
 }
-
-/** Where an agent's event routes live: the assistant's own, or a worker's. */
-export function agentBase(serveUrl: string, agent: string | null): string {
-  const root = serveUrl.replace(/\/$/, "");
-  return agent === null ? `${root}/v1/agent` : `${root}/v1/agents/${encodeURIComponent(agent)}`;
-}

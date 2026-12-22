@@ -136,44 +136,23 @@ impl Driver for CodexExec<'_> {
         }
         Ok(ControlFlow::Continue(()))
     }
-    /// Cannot steer: see [`CODEX_EXEC`]'s `mid_turn`.
     async fn steer(&mut self, _text: &str) -> Result<()> {
         Err(CODEX_EXEC.mid_turn.unsupported().into())
     }
-    /// Cannot interrupt: see [`CODEX_EXEC`]'s `interrupt`.
-    async fn interrupt(&mut self, _io: &mut crate::backend::runner::TurnIo) -> Result<()> {
+    async fn interrupt(&mut self) -> Result<()> {
         Err(CODEX_EXEC.interrupt.unsupported().into())
     }
-    /// Never asked: see [`CODEX_EXEC`]'s `approvals`.
     async fn answer_approval(&mut self, _id: &str, _allow: bool) -> Result<bool> {
         Err(CODEX_EXEC.approvals.unsupported().into())
     }
-    async fn exited(&mut self) -> Result<std::process::ExitStatus> {
-        std::future::pending().await
-    }
+    /// A process per turn: nothing runs between turns.
     async fn idle(
         &mut self,
         _io: &mut crate::backend::runner::TurnIo,
     ) -> Result<std::process::ExitStatus> {
-        self.exited().await
+        std::future::pending().await
     }
 }
-
-/// `codex exec --json` events deliberately not mapped.
-#[cfg(test)]
-const IGNORED: &[(&str, &str)] = &[
-    ("thread.started", "the runner records the thread"),
-    ("turn.started", "the runner reports the turn busy"),
-    (
-        "item.started/agent_message",
-        "exec sends no deltas: the completed item carries the text",
-    ),
-    (
-        "item.started/reasoning",
-        "the completed item carries the text",
-    ),
-    ("item.updated/todo_list", "the completed list is reported"),
-];
 
 /// One `codex exec --json` event as OMAR [`Event`]s. Exec streams no deltas
 /// and reports a file change by path and kind only (no content), so a
@@ -189,16 +168,8 @@ fn map(event: &Value) -> Vec<crate::backend::events::Event> {
         event["type"].as_str().unwrap_or_default(),
         item["type"].as_str(),
     ) {
-        ("item.completed", Some("agent_message")) => vec![Event::Message {
-            id: id.into(),
-            text: text("text"),
-            delta: false,
-        }],
-        ("item.completed", Some("reasoning")) => vec![Event::Thinking {
-            id: id.into(),
-            text: text("text"),
-            delta: false,
-        }],
+        ("item.completed", Some("agent_message")) => vec![Event::message(id, text("text"), false)],
+        ("item.completed", Some("reasoning")) => vec![Event::thinking(id, text("text"), false)],
         ("item.started", Some("command_execution")) => vec![Event::ToolCall {
             id: id.into(),
             name: "commandExecution".into(),
@@ -310,6 +281,21 @@ mod tests {
     use super::*;
     use crate::backend::events::Event;
 
+    /// `codex exec --json` events deliberately not mapped.
+    const IGNORED: &[(&str, &str)] = &[
+        ("thread.started", "the runner records the thread"),
+        ("turn.started", "the runner reports the turn busy"),
+        (
+            "item.started/agent_message",
+            "exec sends no deltas: the completed item carries the text",
+        ),
+        (
+            "item.started/reasoning",
+            "the completed item carries the text",
+        ),
+        ("item.updated/todo_list", "the completed list is reported"),
+    ];
+
     fn kind(event: &Value) -> String {
         match event["item"]["type"].as_str() {
             Some(item) => format!("{}/{item}", event["type"].as_str().unwrap_or("?")),
@@ -321,13 +307,12 @@ mod tests {
     /// command, a file added with apply_patch, the answer and usage.
     #[test]
     fn a_recorded_exec_turn_loses_nothing() {
-        let (unmapped, events) = crate::backend::runner::unmapped(
+        let events = crate::backend::events::replay(
             include_str!("../../../tests/fixtures/protocol/codex/exec_full_detail.jsonl"),
-            kind,
             IGNORED,
+            |line, _| kind(line),
             map,
         );
-        assert!(unmapped.is_empty(), "unmapped: {unmapped:?}");
         crate::backend::driver::assert_stream(&CODEX_EXEC, &events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "commandExecution" && input["command"].as_str().is_some_and(|c| c.contains("echo hi")))));

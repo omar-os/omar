@@ -2397,7 +2397,7 @@ fn handle_client(
                 let reply = crate::agent_stream::request(op, &body).and_then(|request| {
                     let socket = agent_socket(&context, &session)
                         .context("this agent does not run under OMAR's protocol runner")?;
-                    crate::agent_stream::control(&socket, &request)
+                    crate::backend::managed::request(&socket, &request)
                 });
                 let (status, body) = match reply {
                     Ok(reply) if reply.get("error").is_some() => (409, reply),
@@ -4851,7 +4851,7 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
         .filter(|socket| socket.exists())
     {
-        return crate::backend::managed::deliver_operator(&socket, &envelope);
+        return crate::backend::managed::deliver(&socket, &envelope, true);
     }
     client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
