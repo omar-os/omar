@@ -68,7 +68,11 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .conversation-crumb strong { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8125rem; font-weight: 600; }
 .conversation-actions { display: flex; flex-shrink: 0; align-items: center; gap: 7px; }
 .files-button { padding: 0 10px; font-size: 0.75rem; white-space: nowrap; }
-.conversation-fold { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid var(--line); border-radius: 9px; }
+.conversation-fold { display: grid; width: 34px; height: 34px; place-items: center; border: 0; border-radius: 9px; background: transparent; }
+/* The header's icon buttons sit on the bar itself: no box, a rounded tint
+   under the pointer or finger, and a ring only for keyboard focus. */
+:is(.history-button, .settings-trigger, .conversation-fold):is(:active, [aria-expanded="true"]) { background: color-mix(in srgb, var(--text) 9%, transparent); }
+@media (hover: hover) { :is(.history-button, .settings-trigger, .conversation-fold):hover { background: color-mix(in srgb, var(--text) 9%, transparent); } }
 .conversation-fold svg { transform: rotate(180deg); }
 .messages { width: 100%; min-height: 0; align-self: center; padding: 24px 30px 12px; overscroll-behavior: contain; }
 .date-divider { display: flex; align-items: center; gap: 10px; margin-bottom: 30px; font-size: 0.75rem; text-transform: uppercase; }
@@ -132,7 +136,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 :root:not([data-theme="light"]) .chat-history .status-completed { color: #64cd9b; }
 :root:not([data-theme="light"]) .conversation-crumb strong { color: #d8d4de; }
 :root:not([data-theme="light"]) .files-button { background: #18181d; }
-:root:not([data-theme="light"]) .conversation-fold { color: #bbb7c4; background: #18181d; }
+:root:not([data-theme="light"]) .conversation-fold { color: #bbb7c4; }
 :root:not([data-theme="light"]) .date-divider { color: #88818f; }
 :root:not([data-theme="light"]) .date-divider::before, :root:not([data-theme="light"]) .date-divider::after { background: #2b2831; }
 :root:not([data-theme="light"]) .message > span { color: #bea9f8; background: #2a1c47; }
@@ -150,7 +154,8 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 /* The light theme's shell. */
 :root[data-theme="light"] .history-actions .new-workflow { border: 1px solid #cdbff5; background: linear-gradient(180deg, #f1ebff, #e9e1fb); color: #3b2a7a; box-shadow: none; }
 :root[data-theme="light"] .workflow-search { color: var(--muted); background: var(--panel); }
-:root[data-theme="light"] .chat-history header .history-fold, :root[data-theme="light"] .conversation-fold, :root[data-theme="light"] .files-button, :root[data-theme="light"] .terminal-button { color: var(--text-2); background: var(--panel-2); }
+:root[data-theme="light"] .conversation-fold { color: var(--text-2); }
+:root[data-theme="light"] .chat-history header .history-fold, :root[data-theme="light"] .files-button, :root[data-theme="light"] .terminal-button { color: var(--text-2); background: var(--panel-2); }
 :root[data-theme="light"] .eyebrow, :root[data-theme="light"] .history-label, :root[data-theme="light"] .workflow-search input::placeholder, :root[data-theme="light"] .workflow-sort-heading, :root[data-theme="light"] .date-divider, :root[data-theme="light"] .prompt-box textarea::placeholder { color: var(--muted); }
 :root[data-theme="light"] .conversation-crumb strong, :root[data-theme="light"] .message-author, :root[data-theme="light"] .prompt-box textarea { color: var(--text); }
 :root[data-theme="light"] .message p, :root[data-theme="light"] .message-body { color: var(--text-2); }

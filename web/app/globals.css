@@ -3549,9 +3549,9 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   gap: 6px;
   padding: 7px 10px;
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 8px;
-  background: var(--panel);
+  background: transparent;
   font-size: 0.875rem;
   white-space: nowrap;
 }
@@ -3581,7 +3581,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 }
 .chat-history header button { padding: 4px 10px; font-size: 1.25rem; }
 .chat-history button:disabled { opacity: 0.5; cursor: default; }
-.chat-history button:hover:not(:disabled), .history-button:hover { border-color: var(--purple); }
+.chat-history button:hover:not(:disabled) { border-color: var(--purple); }
 .history-actions { display: grid; gap: 10px; }
 .history-actions input { width: 100%; min-width: 0; font-size: 1rem; }
 .history-actions button { text-align: left; font-size: 1rem; }
@@ -3725,13 +3725,13 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   width: 34px;
   height: 34px;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 8px;
-  background: var(--panel-2);
+  background: transparent;
   color: var(--text-3);
 }
 .settings-trigger:hover,
-.settings-trigger[aria-expanded="true"] { border-color: var(--purple); color: var(--accent-text); }
+.settings-trigger[aria-expanded="true"] { color: var(--accent-text); }
 .settings-options {
   position: absolute;
   top: calc(100% + 6px);
