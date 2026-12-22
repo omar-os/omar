@@ -37,6 +37,9 @@ session_id=""
 export HOME="$test_root/home"
 export OMAR_BINARY="$OMAR_BIN"
 unset OMAR_MCP_CONTEXT_FILE OMAR_DIR OMAR_EA_ID OMAR_TMUX_SERVER OMAR_SESSION_ID OMAR_STATE_DIR OMAR_HOME TMUX TMUX_PANE
+# The interactive Pi bridge (draft kept in its composer, its own socket):
+# the TUI fallback kept for a release. The protocol path is pi_invocation_scope.py.
+export OMAR_TUI_AGENTS=all
 export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
 export PI_CODING_AGENT_SESSION_DIR="$HOME/.pi/agent/sessions"
 export PATH="$HOME/bin:$PATH"
@@ -251,8 +254,7 @@ def check_leaves():
             status = Path(os.environ["OMAR_DIR"]) / "ea/0/status" / f"{session}.md"
             ready = status.exists() and status.read_text().strip() == "PI_LEAF_READY"
             loaded = re.search(r"OMAR: loaded [1-9][0-9]* MCP tools", text)
-            # Leaves run under OMAR's protocol runner: its ready line, not the TUI banner.
-            if ready and loaded and "OMAR pi protocol session ready" in text:
+            if ready and loaded and "pi v" in text:
                 screen = subprocess.check_output(tmux + ["capture-pane", "-p", "-t", session], text=True)
                 assert not re.search(r"trust this|trust project folder|trust.*directory|project trust|project is not trusted|OMAR MCP unavailable", screen, re.I), screen
                 # Linux sh -lc may remain the pane's foreground process even
