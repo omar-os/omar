@@ -20,7 +20,7 @@ import { SecretsPage } from "./secrets-page";
 import { MemoryManager } from "./memory-manager";
 import { UpgradeDialog } from "./upgrade-dialog";
 import { SettingsMenu, type Account } from "./settings-menu";
-import { DiagramCanvas } from "./diagram/diagram-canvas";
+import { componentName, DiagramCanvas } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
 import { PortPanel } from "./port-panel";
 import { WorkflowDraftStore } from "./lib/workflow-state";
@@ -115,6 +115,16 @@ const HEALTH_POLL_MS = 5000;
 const BLOCKED_POLL_MS = 3000;
 /** How often a live run's snapshot and panel are refetched, at most. */
 const SNAPSHOT_REFRESH_MS = 1000;
+const PANEL_READ_TIMEOUT_MS = 5000;
+
+/** A diagram reaction can be opened before its invocation arrives. */
+type PanelTarget = { agent: string; reaction: string; task_id?: number };
+function matchesTask(target: PanelTarget | null, task: PendingInvocation) {
+  return target?.agent === task.agent && (target.task_id !== undefined
+    ? target.task_id === task.task_id
+    : componentName(target.reaction) === componentName(task.reaction));
+}
+
 /** Events that change what the run is, not only what it shows: applied and
     refetched at once rather than with the next frame or refresh. */
 const CONTROL_EVENTS = new Set<DiagramEvent["kind"]>(["run_started", "run_completed", "run_failed", "run_paused", "run_hard_stopped", "run_checkpointed"]);
@@ -285,9 +295,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     const submitted = accepted.current;
     if (submitted?.runId !== runId) return;
     accepted.current = null;
-    const agent = submitted.task.agent;
-    const following = next.find(item => item.agent === agent) ?? next[0];
-    setPanelAgent(open => open === agent ? following?.agent ?? null : open);
+    const following = next.find(item => item.agent === submitted.task.agent) ?? next[0];
+    // A delayed read must not move a different question the operator opened.
+    setPanelTarget(open => matchesTask(open, submitted.task) ? following ?? null : open);
     setReceipt({ runId, status: "received", nextId: following?.task_id });
   }, []);
 
@@ -406,10 +416,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const composerReady = !selectingChat && (isDemo || selectedId !== null || conversationId !== "");
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
-  /** The web agent whose port panel is open. A program may declare several,
-      each with its own ports and prompts, so this names one rather than
-      merging them into a shared view. */
-  const [panelAgent, setPanelAgent] = useState<string | null>(null);
+  const [panelTarget, setPanelTarget] = useState<PanelTarget | null>(null);
 
   /**
    * Which inputs the projection should treat as arriving.
@@ -664,7 +671,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setPhase("idle");
     setError("");
     setTerminalAgent(null);
-    setPanelAgent(null);
+    setPanelTarget(null);
     setSteps([]);
     setStepIndex(0);
     setTimelineOpen(false);
@@ -840,7 +847,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           if (!current()) return;
         }
         try {
-          const next = await fetchPanel(serveUrl, runId, signal);
+          // A stalled read must also reach Retry. Only the read gets a deadline.
+          let readSignal = signal;
+          if (accepted.current?.runId === runId) {
+            const deadline = AbortSignal.timeout(PANEL_READ_TIMEOUT_MS);
+            readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+          }
+          const next = await fetchPanel(serveUrl, runId, readSignal);
           if (!current()) return;
           const submitted = accepted.current;
           if (submitted?.runId !== runId || !next.some(item => item.task_id === submitted.task.task_id)) {
@@ -865,6 +878,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (readOnly) throw new Error("This view cannot submit responses.");
     if (!run) throw new Error("This run is no longer waiting for a response.");
     setAnswering(true);
+    setReceipt(null);
     const scope = scopeRef.current;
     setError("");
     try {
@@ -936,7 +950,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             else {
               accepted.current = null;
               setReceipt(null);
-              setPanelAgent(null);
+              setPanelTarget(null);
             }
             if (latest.error) setError(latest.error);
             return;
@@ -982,7 +996,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           setRun(runRef.current);
           setPhase("failed");
           setPending([]);
-          setPanelAgent(null);
+          setPanelTarget(null);
           const message = (event.payload as { message?: unknown }).message;
           setError(typeof message === "string" ? message : "The run failed.");
           void settle();
@@ -1159,7 +1173,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         setRun(null);
         setEvents([]);
         setPending([]);
-        setPanelAgent(null);
+        setPanelTarget(null);
         setSelection([]);
         setTab("source");
         setError("");
@@ -1671,6 +1685,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const failureDetails = failedRun ? (run.error || error || "The run failed.") : "";
   const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? []) : null;
   const waiting = phase === "observing" ? pending : [];
+  const activeTask = pending.find(item => matchesTask(panelTarget, item));
   const response = receipt && receipt.runId === run?.run_id ? receipt : null;
   const refreshNotice = response && response.status !== "received" && phase === "observing" ? (
     <div className="response-refresh" role="status">
@@ -1979,7 +1994,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     requestAnimationFrame(() => composerRef.current?.focus());
   }
 
-  const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? setTraceReaction : undefined}/>;
+  const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelTarget}} onFocus={splitMode ? setTraceReaction : undefined}/>;
 
   return (
     <main className="studio-shell">
@@ -2352,7 +2367,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             agentKey={sessionAgentName}
             // A web agent has no pane; double-clicking it opens the panel it is
             // answered through instead, which is the only thing there is.
-            onOpenPanel={run ? setPanelAgent : undefined}
+            onOpenPanel={run ? (agent, reaction) => {
+              const target = { agent, reaction };
+              setPanelTarget(pending.find(item => matchesTask(target, item)) ?? target);
+            } : undefined}
           />
           {inspected ? <StepInspector key={`${serveUrl}:${inspected}`} component={inspected} snapshot={snapshot} source={source} readOnly={readOnly} editable={canRun && !readOnly && !switchingChat && (!run || isRunFinished(run.status))} onApply={applyStepConfiguration} onClose={() => setInspected(null)} onEdit={editSource} onAsk={askAboutStep} /> : null}
           </div>
@@ -2549,14 +2567,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       ) : null}
 
       {/* Stays on top until every waiting step is answered; each row leaves once handled. */}
-      {refreshNotice && !panelAgent ? <aside className="response-notice">{refreshNotice}</aside> : waiting.length ? (
+      {refreshNotice && !panelTarget ? <aside className="response-notice">{refreshNotice}</aside> : waiting.length ? (
         <aside className="response-notice" role="status" aria-label="Responses needed">
           <strong>{waiting.length === 1 ? "A step needs your response" : `${waiting.length} steps need your response`}</strong>
           <ul>
             {waiting.map((item) => (
               <li key={item.task_id}>
                 <span>{responseGuide(item).title} · {item.agent}</span>
-                <button type="button" className="primary-button" onClick={() => setPanelAgent(item.agent)}>Review</button>
+                <button type="button" className="primary-button" onClick={() => setPanelTarget(item)}>Review</button>
               </li>
             ))}
           </ul>
@@ -2569,19 +2587,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <button type="button" aria-label="Dismiss confirmation" onClick={() => setReceipt(null)}>×</button>
         </div>
       ) : null}
-      {panelAgent && snapshot ? (
+      {snapshot && (panelTarget || pending.length > 0) ? (
         <PortPanel
-          agent={panelAgent}
+          key={run?.run_id}
+          agent={panelTarget?.agent}
           snapshot={snapshot}
-          pending={pending.filter((item) => item.agent === panelAgent)}
-          remaining={pending.length}
+          pending={pending}
+          active={activeTask}
           nextId={response?.nextId}
           refreshNotice={refreshNotice}
-          next={waiting.find((item) => item.agent !== panelAgent)}
           sending={answering}
           onAnswer={answer}
-          onOpen={setPanelAgent}
-          onClose={() => setPanelAgent(null)}
+          onOpen={setPanelTarget}
+          onClose={() => setPanelTarget(null)}
         />
       ) : null}
 
