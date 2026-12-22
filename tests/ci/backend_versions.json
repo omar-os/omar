@@ -15,6 +15,20 @@
         "date": "2026-12-20",
         "commit": "3cb07628cad726e7559d520bfe11aa031e9ebd87",
         "run": "https://github.com/omar-os/omar/actions/runs/50597772092"
+      },
+      {
+        "version": "2.1.354",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "2.1.355",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
       }
     ]
   },
@@ -34,6 +48,76 @@
         "date": "2026-12-20",
         "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
         "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "0.165.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.166.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.167.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.167.1",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.167.2",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.168.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.169.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.169.1",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.170.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "0.171.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
       }
     ]
   },
@@ -79,6 +163,76 @@
         "date": "2026-12-20",
         "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
         "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "1.5.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.5.1",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.5.2",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.6.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.6.1",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.7.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.8.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.9.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.9.1",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
+      },
+      {
+        "version": "1.10.0",
+        "result": "compatible",
+        "date": "2026-12-22",
+        "commit": "4ee33dc73c393643f30f9d2446cb628233c0b34c",
+        "run": "https://github.com/omar-os/omar/actions/runs/51063064510"
       }
     ]
   }
