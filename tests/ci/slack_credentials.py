@@ -47,7 +47,7 @@ def terminal_login(env, cancel=False, password=b"vault-pw"):
                 output += chunk
                 assert len(output) < 16384
                 # No vault yet: the first store asks for root's new password.
-                if b"New password for root: " in output and not sent_new:
+                if b"New password for " in output and not sent_new:
                     wait_hidden()
                     os.write(fd, password + b"\n")
                     sent_new = True
@@ -55,7 +55,7 @@ def terminal_login(env, cancel=False, password=b"vault-pw"):
                     wait_hidden()
                     os.write(fd, password + b"\n")
                     sent_again = True
-                if b"Password for root (opens the vault): " in output and not sent_password:
+                if b" (opens the vault): " in output and not sent_password:
                     wait_hidden()
                     os.write(fd, password + b"\n")
                     sent_password = True
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="omar-slack-login-") as folder:
     vault = root / "state/vault"
     assert not vault.exists()
     output = terminal_login(env)
-    assert b"No password is set yet" in output and b"New password for root" in output, output
+    assert b"No password is set yet" in output and b"New password for " in output, output
     assert b"vault" in output
     assert stat.S_IMODE(vault.stat().st_mode) == 0o600
     saved = json.loads(vault.read_text())
@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="omar-slack-login-") as folder:
     assert not (root / "config/omar/credentials/slack.json").exists()
     print("PASS: with no password, login asks for one first, hides both tokens and seals them in the vault")
     output = terminal_login(env)
-    assert b"New password" not in output and b"Password for root (opens the vault)" in output
+    assert b"New password" not in output and b" (opens the vault): " in output
     print("PASS: with a password, login asks for it, not a new one")
     original = vault.read_bytes()
     terminal_login(env, cancel=True)

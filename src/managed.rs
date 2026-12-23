@@ -72,7 +72,7 @@ impl Managed {
     pub fn check_start(&self, home: &Path) -> Result<()> {
         anyhow::ensure!(
             !self.require_password || crate::vault::Vault::at(home).exists(),
-            "this server requires a password before OMAR starts: set root's password first with omar passwd"
+            "this server requires a password before OMAR starts: set a password first with omar passwd"
         );
         Ok(())
     }

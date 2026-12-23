@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::VaultError;
-use crate::login::{Login, SignIn, USER};
+use crate::login::{user, Login, SignIn};
 
 /// A saved workflow's program, wherever Mission Control keeps one: a chat's
 /// workflow (its draft) or one it approved and ran.
@@ -51,7 +51,10 @@ pub enum Reply {
 
 /// The message `omar passwd` prints, so both ways of setting it say who signs in.
 pub fn password_set_message() -> String {
-    format!("Password set. Sign in to Mission Control with username {USER} and this password.")
+    format!(
+        "Password set. Sign in to Mission Control with username {} and this password.",
+        user()
+    )
 }
 
 /// Fields borrowed from the wiped body where JSON needs no unescaping.
@@ -99,7 +102,7 @@ pub fn handle(
     if !vault.has_password() {
         return Reply::Json(
             409,
-            json!({"error": "no password is set yet: set one for root first", "password": false}),
+            json!({"error": "no password is set yet: set one first", "password": false}),
         );
     }
     let value = Zeroizing::new(form.value.into_owned());
@@ -177,7 +180,7 @@ fn list(login: &Login, workflows: impl FnOnce() -> Vec<Workflow>) -> Result<Valu
     Ok(json!({
         "password": password,
         "unlocked": unlocked,
-        "user": password.then_some(USER),
+        "user": password.then_some(user()),
         "secrets": secrets,
         "backends": backends,
     }))
@@ -205,7 +208,7 @@ fn set_password(login: &Login, password: &str) -> Reply {
     if vault.has_password() {
         return Reply::Json(
             409,
-            json!({"error": "root already has a password; change it with omar passwd"}),
+            json!({"error": "a password is already set; change it with omar passwd"}),
         );
     }
     if password.is_empty() {
@@ -215,12 +218,12 @@ fn set_password(login: &Login, password: &str) -> Reply {
         return failure(&error);
     }
     let message = password_set_message();
-    match login.sign_in(USER, password) {
+    match login.sign_in(user(), password) {
         Ok(SignIn::Token(token)) => {
-            Reply::SignedIn(json!({"user": USER, "message": message}), token)
+            Reply::SignedIn(json!({"user": user(), "message": message}), token)
         }
         // Set, but this browser is not signed in: the login screen follows.
-        Ok(_) => Reply::Json(200, json!({"user": USER, "message": message})),
+        Ok(_) => Reply::Json(200, json!({"user": user(), "message": message})),
         Err(error) => failure(&error),
     }
 }

@@ -1,8 +1,8 @@
 /**
  * The login screen, against a real `omar up` session. With no password set,
- * Mission Control opens as before. Once root has one (`omar passwd`, which
- * tells the username; the login screen doesn't) every browser, this
- * machine's too, signs in as root; signing in unlocks the
+ * Mission Control opens as before. Once root has one (`omar passwd`) every
+ * browser, this machine's too, signs in as the Linux account running the
+ * daemon, which the login screen fills in (`root` still works); signing in unlocks the
  * session's vault; `omar passwd` again signs every browser out and locks it.
  *
  * Needs a runtime built with the bundle in it:
@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
 
@@ -26,6 +26,8 @@ const OMAR_BIN = process.env.OMAR_BIN ?? resolve("../target/debug/omar");
 const VIDEO = process.env.LOGIN_UI_VIDEO;
 const PASSWORD = "correct horse battery";
 const NEW_PASSWORD = "a different one";
+/** This Linux account, by uid as the daemon finds it. */
+const ACCOUNT = userInfo().username;
 const root = mkdtempSync(resolve(tmpdir(), "omar-login-ui-"));
 const env = { ...process.env, HOME: root, OMAR_HOME: join(root, "omar"), TMUX_TMPDIR: join(root, "tmux") };
 delete env.TMUX;
@@ -95,8 +97,8 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
   /** A request from the page itself, with its cookie, as Mission Control makes them. */
   const status = () => page.evaluate(() => fetch("/v1/chats").then((response) => response.status));
 
-  async function signIn(password) {
-    await page.getByLabel("Username").fill("root");
+  async function signIn(password, user = ACCOUNT) {
+    await page.getByLabel("Username").fill(user);
     await page.getByLabel("Password").fill(password);
     await signInButton().click();
   }
@@ -112,18 +114,16 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
 
   test("once a password is set, the open page asks for it, and only it unlocks", async () => {
     const set = omar(["passwd"], `${PASSWORD}\n`);
-    // Setting the password tells the username; the login screen never does.
-    assert.match(set, /username root/);
-    // The page notices by itself.
+    // Setting the password tells the username: this account's.
+    assert.ok(set.includes(`username ${ACCOUNT} `), set);
+    // The page notices by itself, with the username filled in and the
+    // password to type.
     await signInButton().waitFor({ timeout: 15_000 });
-    assert.doesNotMatch(await page.locator("body").innerText(), /root/i);
-    const username = page.getByLabel("Username");
-    assert.equal(await username.inputValue(), "");
-    assert.equal(await username.getAttribute("placeholder"), null);
-    assert.doesNotMatch(await page.title(), /root/i);
-    // Nor does the daemon before sign-in: a wrong username and a wrong
-    // password get the same answer.
-    assert.doesNotMatch(await (await fetch(`${url}/auth/me`)).text(), /root/);
+    assert.equal(await page.getByLabel("Username").inputValue(), ACCOUNT);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("name")), "password");
+    // Before sign-in the daemon tells that name and nothing else; a wrong
+    // username and a wrong password get the same answer.
+    assert.deepEqual(await (await fetch(`${url}/auth/me`)).json(), { error: "sign in", user: ACCOUNT });
     const refusal = async (user) => {
       const response = await fetch(`${url}/auth/login`, {
         method: "POST",
@@ -140,6 +140,9 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
     assert.equal((await fetch(`${url}/v1/chats`, { headers: { authorization: "Bearer forged" } })).status, 401);
 
     await signIn("not the password");
+    await page.getByRole("alert").filter({ hasText: "wrong username or password" }).waitFor();
+    // The right password under another name is refused too.
+    await signIn(PASSWORD, "admin");
     await page.getByRole("alert").filter({ hasText: "wrong username or password" }).waitFor();
     assert.equal(unlocked(), false);
     await signIn(PASSWORD);

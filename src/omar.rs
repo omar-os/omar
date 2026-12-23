@@ -159,7 +159,8 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
-    /// Set root's password. The first time, this makes the encrypted vault
+    /// Set the password to sign in with (as this Linux account's name, or
+    /// root). The first time, this makes the encrypted vault
     /// (~/.omar/vault) it unlocks; after that it changes the password
     Passwd,
     /// Unlock the vault in a running session (`-s NAME`). Every session

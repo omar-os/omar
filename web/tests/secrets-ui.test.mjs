@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
 
@@ -182,10 +182,10 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     assert.match(await dialog.getByRole("note").innerText(), /Isolation holds only in the sandbox/);
 
     // No password yet: set one, and the page says who signs in.
-    await dialog.getByLabel("New password for root").fill(PASSWORD);
+    await dialog.getByLabel("New password", { exact: true }).fill(PASSWORD);
     await dialog.getByLabel("Again").fill(PASSWORD);
     await dialog.getByRole("button", { name: "Set a password" }).click();
-    await dialog.getByRole("status").filter({ hasText: "username root" }).waitFor({ timeout: 30_000 });
+    await dialog.getByRole("status").filter({ hasText: `username ${userInfo().username}` }).waitFor({ timeout: 30_000 });
     // This browser was signed in by it; others now need the password.
     assert.equal((await fetch(`${url}/v1/secrets`)).status, 401);
 
