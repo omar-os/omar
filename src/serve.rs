@@ -1887,7 +1887,8 @@ fn handle_client(
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
-    if admin::is_admin(path.split('?').next().unwrap_or("")) {
+    let admin_route = path.split('?').next().unwrap_or("");
+    if admin::is_admin(admin_route) {
         let login = &workspaces.login;
         let credentialed = bearer.as_deref().is_some_and(|token| login.is_local(token))
             || cookie.as_deref().is_some_and(|token| login.resolve(token));
@@ -1897,7 +1898,7 @@ fn handle_client(
             access,
             listener,
             &method,
-            path.split('?').next().unwrap_or(""),
+            admin_route,
             credentialed,
         );
     }

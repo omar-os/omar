@@ -56,11 +56,11 @@ fn answer(
     if access == Access::View {
         return error(403, "the admin API is not served on the view port");
     }
-    if method != "GET" {
-        return error(405, "the admin API is read-only");
-    }
     if !credentialed {
         return error(401, "sign in or send the local token");
+    }
+    if method != "GET" {
+        return error(405, "the admin API is read-only");
     }
     let rest = &route[PREFIX.len()..];
     if rest == "/status" {
@@ -211,7 +211,8 @@ mod tests {
         )
         .unwrap();
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
+        // A TLS peer may close without close_notify: keep what was read.
+        let _ = stream.read_to_string(&mut response);
         let status = response.split_whitespace().nth(1).unwrap().parse().unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(!head.contains("Access-Control-Allow-Origin"), "{head}");
@@ -262,6 +263,11 @@ mod tests {
                 assert_eq!(status, 401, "{route} {headers}");
                 assert_eq!(body["api"], ADMIN_API);
             }
+        }
+        for method in ["POST", "DELETE"] {
+            let stream = TcpStream::connect(server.address()).unwrap();
+            let (status, body) = send(stream, "/v1/admin/chats", method, "");
+            assert_eq!((status, &body["api"]), (401, &json!(1)), "{method}");
         }
         // Once root has one, still 401, still versioned.
         server.vault().create("pw").unwrap();
@@ -382,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn chats_are_served_on_the_unix_socket_to_a_signed_in_user_but_not_over_public_https() {
+    fn chats_are_served_on_the_unix_socket_to_a_signed_in_user() {
         use std::os::unix::fs::PermissionsExt;
         let home = scratch();
         let server = server(home.path());
@@ -416,22 +422,98 @@ mod tests {
         let (status, body) = unix("/v1/admin/chats", &cookie);
         assert_eq!(status, 200, "{body}");
         assert_eq!(unix("/v1/admin/status", &cookie).0, 200);
+    }
 
-        // The public HTTPS listener: status, but not chats.
-        let https = |route: &str| {
-            answer(
-                &server.workspaces,
-                Access::Full,
-                Listener::Https,
-                "GET",
-                route,
-                true,
+    #[test]
+    fn the_public_https_listener_serves_status_but_not_chats() {
+        let home = scratch();
+        let server = server(home.path());
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["omar.example.com".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let tls_dir = home.path().join("tls");
+        std::fs::create_dir(&tls_dir).unwrap();
+        std::fs::write(tls_dir.join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(tls_dir.join("key.pem"), key.serialize_pem()).unwrap();
+        let https = server
+            .serve_https(
+                "127.0.0.1:0".parse().unwrap(),
+                crate::tls::Source::SelfSigned {
+                    host: "omar.example.com".into(),
+                    dir: tls_dir,
+                },
             )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let token = bearer(&server);
+        let tls_get = |route: &str, headers: &str| {
+            let connection = rustls::ClientConnection::new(
+                config.clone(),
+                "omar.example.com".try_into().unwrap(),
+            )
+            .unwrap();
+            let tls = rustls::StreamOwned::new(connection, TcpStream::connect(https).unwrap());
+            send(tls, route, "GET", headers)
         };
-        assert_eq!(https("/v1/admin/status").0, 200);
-        for route in ["/v1/admin/chats", "/v1/admin/chats/any"] {
-            let (status, body) = https(route);
-            assert_eq!((status, &body["api"]), (403, &json!(1)), "{route}");
+        let id = server.context.conversation_id.clone();
+        let chat = format!("/v1/admin/chats/{id}");
+        for route in ["/v1/admin/status", "/v1/admin/chats", chat.as_str()] {
+            let (status, body) = tls_get(route, "");
+            assert_eq!((status, &body["api"]), (401, &json!(1)), "{route}");
         }
+        let (status, body) = tls_get("/v1/admin/status", &token);
+        assert_eq!((status, &body["api"]), (200, &json!(1)), "{body}");
+        for route in ["/v1/admin/chats", chat.as_str()] {
+            let (status, body) = tls_get(route, &token);
+            assert_eq!((status, &body["api"]), (403, &json!(1)), "{route}: {body}");
+            assert!(body.get("chats").is_none() && body.get("chat").is_none());
+        }
+        // The same chat is there on loopback: HTTPS is what refuses it.
+        assert_eq!(get(server.address(), &chat, &token).0, 200);
+    }
+
+    /// Kills tmux sessions on drop, so a failing test leaves none behind.
+    struct Sessions(Vec<String>);
+    impl Drop for Sessions {
+        fn drop(&mut self) {
+            let client = TmuxClient::new("");
+            for name in &self.0 {
+                let _ = client.kill_session(name);
+            }
+        }
+    }
+
+    #[test]
+    fn status_counts_the_live_agents_under_this_daemons_prefix_only() {
+        let home = scratch();
+        let prefix = format!("admin-live-{}-", uuid::Uuid::new_v4().simple());
+        let mut config = Config::default();
+        config.dashboard.session_prefix = prefix.clone();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, home.path(), 0).unwrap();
+        let sessions = Sessions(vec![
+            format!("{prefix}one"),
+            format!("{prefix}two"),
+            format!("other-{}", uuid::Uuid::new_v4().simple()),
+        ]);
+        let client = TmuxClient::new("");
+        for name in &sessions.0 {
+            client.new_session(name, "sleep 300", None).unwrap();
+        }
+        let (status, body) = get(server.address(), "/v1/admin/status", &bearer(&server));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["agents"]["live"], 2, "{body}");
+        drop(sessions);
+        let (_, body) = get(server.address(), "/v1/admin/status", &bearer(&server));
+        assert_eq!(body["agents"]["live"], 0, "{body}");
     }
 }
