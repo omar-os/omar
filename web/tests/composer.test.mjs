@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { attachmentName, attachmentRefusal, enterSends, splitAttachments, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
+import { attachmentName, attachmentRefusal, draftKey, enterSends, loadDraft, saveDraft, splitAttachments, splitQuotes, withAttachments, withQuotes } from "../app/lib/composer.ts";
 
 test("a quote without a comment is a single blockquote ahead of the message", () => {
   assert.equal(withQuotes([{ quote: "Which agent", comment: "" }], "The planner"), "> Which agent\n\nThe planner");
@@ -107,4 +107,34 @@ test("Enter sends on a desktop and is a new line on a touch screen", () => {
     assert.equal(enterSends(key({ keyCode: 229 }), touch), false);
     assert.equal(enterSends(key({ key: "a" }), touch), false);
   }
+});
+
+/** An in-memory Storage, for the draft functions. */
+function memoryStorage() {
+  const items = new Map();
+  return { items, getItem: (key) => items.get(key) ?? null, setItem: (key, value) => items.set(key, String(value)), removeItem: (key) => items.delete(key) };
+}
+
+test("a chat's draft is kept per session and chat, and forgotten once empty", () => {
+  const storage = memoryStorage();
+  const draft = { text: "half a thought", quotes: [{ quote: "q", comment: "c" }], attachments: [{ name: "a.png", path: "/x/a.png", isImage: true }] };
+  saveDraft(storage, "http://127.0.0.1:7461", "chat-1", draft);
+  assert.deepEqual(loadDraft(storage, "http://127.0.0.1:7461", "chat-1"), draft);
+  assert.equal(loadDraft(storage, "http://127.0.0.1:7461", "chat-2"), null);
+  assert.equal(loadDraft(storage, "http://127.0.0.1:7462", "chat-1"), null);
+  // Sending empties the composer, which forgets the draft.
+  saveDraft(storage, "http://127.0.0.1:7461", "chat-1", { text: "", quotes: [], attachments: [] });
+  assert.equal(storage.items.size, 0);
+});
+
+test("a damaged or unreadable draft reads as none", () => {
+  const storage = memoryStorage();
+  storage.setItem(draftKey("s", "c"), "{not json");
+  assert.equal(loadDraft(storage, "s", "c"), null);
+  storage.setItem(draftKey("s", "c"), JSON.stringify({ text: 3, quotes: [{ quote: 1 }], attachments: [{ name: "a" }] }));
+  assert.equal(loadDraft(storage, "s", "c"), null);
+  assert.equal(loadDraft(null, "s", "c"), null);
+  const throwing = { getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("QuotaExceededError"); }, removeItem() {} };
+  assert.equal(loadDraft(throwing, "s", "c"), null);
+  assert.doesNotThrow(() => saveDraft(throwing, "s", "c", { text: "x", quotes: [], attachments: [] }));
 });

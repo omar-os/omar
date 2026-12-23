@@ -4,7 +4,7 @@ import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, us
 import { ChatMessage as ChatMessageView } from "./chat-message";
 import { QuoteSelection } from "./quote-selection";
 import { ComposerQuotes } from "./composer-quotes";
-import { attachmentRefusal, enterSends, TOUCH_TYPING, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
+import { attachmentRefusal, enterSends, loadDraft, saveDraft, TOUCH_TYPING, withAttachments, withQuotes, type QuoteItem } from "./lib/composer";
 import { ChatHistory, OmarLogo, useHistoryDrawer, useMediaQuery } from "./chat-history";
 import { Artifacts } from "./artifacts";
 import { DeployConfirmation, type DeployOptions } from "./deploy-confirmation";
@@ -94,6 +94,8 @@ import {
   checkProperties,
   openProofEditor,
   describeError,
+  isUnreachable,
+  reconnectNow,
 } from "./lib/runtime-client";
 
 /**
@@ -117,6 +119,8 @@ type Daemon =
   | { state: "offline"; reason: string };
 
 const HEALTH_POLL_MS = 5000;
+/** A chat stream down this long is shown as reconnecting: shorter is a blink. */
+const STREAM_DOWN_MS = 1500;
 /** Scrolled this close to the top of the thread, older messages are paged in. */
 const NEAR_TOP = 600;
 /** How long "Jump to latest" glides. */
@@ -248,6 +252,15 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     readOnly={readOnly} onReadOnly={setReadOnly} account={account} />;
 }
 
+/** The browser's lasting storage, or null where it is off (some private windows throw). */
+function browserStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** Where Esc already means something: closing a menu, popover or dialog. */
 const ESC_OWNERS = 'dialog, [role="dialog"], [role="menu"], [role="listbox"], .quote-popover, .quote-comment';
 /** Open overlays that take Esc wherever focus is; a native dialog closes on it. */
@@ -349,6 +362,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [healthProbe, setHealthProbe] = useState(0);
   const [phase, setPhase] = useState<Phase>("idle");
   const [assistantBusy, setAssistantBusy] = useState(false);
+  /** The chat's stream dropped and is reopening in place. */
+  const [streamDown, setStreamDown] = useState(false);
   const [selectingChat, setSelectingChat] = useState(false);
   const [hydratedUrl, setHydratedUrl] = useState(isDemo ? serveUrl : null);
   const switchingChat = selectingChat || hydratedUrl !== serveUrl;
@@ -454,6 +469,36 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       addressed to the selected chat's own URL, so it can never reach the chat
       still on screen, and its echo waits in that chat's replay. */
   const composerReady = !selectingChat && (isDemo || selectedId !== null || conversationId !== "");
+  /**
+   * The chat the composer writes to (it changes at the click, before that
+   * chat loads), and the one whose saved draft it has taken up: a draft is
+   * kept per chat in the browser, so a reload, a discarded tab or a sign-in
+   * does not lose it. Not saved mid-switch, when the composer is being emptied.
+   */
+  const draftChat = isDemo || readOnly ? null : selectedId ?? (conversationId || null);
+  const [draftFor, setDraftFor] = useState<string | null>(null);
+  // Taken up as the chat changes, while rendering: an effect would first
+  // show the composer without it.
+  if (draftChat && draftFor !== draftChat) {
+    setDraftFor(draftChat);
+    const saved = loadDraft(browserStorage(), historyUrl, draftChat);
+    if (saved) {
+      // Anything typed since the click is kept over what was saved.
+      setPrompt((current) => current || saved.text);
+      setQuotes((current) => (current.length ? current : saved.quotes));
+      setAttachments((current) => (current.length ? current : saved.attachments.map((file) => ({
+        ...file,
+        key: `draft:${file.path}`,
+        // The browser's copy is gone; the runtime serves the saved one.
+        preview: file.isImage ? attachmentUrl(historyUrl, file.path) ?? "" : "",
+      }))));
+    }
+  }
+  useEffect(() => {
+    if (!draftChat || draftFor !== draftChat || selectingChat) return;
+    const files = attachments.flatMap(({ name, path, isImage }) => (path ? [{ name, path, isImage }] : []));
+    saveDraft(browserStorage(), historyUrl, draftChat, { text: prompt, quotes, attachments: files });
+  }, [draftChat, draftFor, selectingChat, historyUrl, prompt, quotes, attachments]);
   const workflowNames = useWorkflowNames(historyUrl);
   const [conversationTitle, setConversationTitle] = useState("What should the team do?");
   /** The web agent whose port panel is open. A program may declare several,
@@ -648,9 +693,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   useEffect(() => {
     if (isDemo) return;
     let cancelled = false;
+    let unreachable = false;
     const probe = async () => {
       const health = await checkServeHealth(serveUrl);
       if (cancelled) return;
+      // Back after an outage: dropped streams reopen now, not at their next retry.
+      if (health.ok && unreachable) reconnectNow();
+      unreachable = !health.ok;
       setDaemon(health.ok ? { state: "live" } : { state: "offline", reason: health.reason });
       if (health.ok) onReadOnly(health.access === "view");
     };
@@ -915,6 +964,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (readOnly || (!request && quotes.length === 0 && attachments.length === 0) || uploading || !composerReady || phase === "spawning") return;
     const selected = selection;
     const quoted = withAttachments(withQuotes(quotes, request), attachments.map((attachment) => attachment.path!));
+    const draft = { prompt, quotes, attachments };
     // Sent mid-turn, the message queues behind the reply in progress, which
     // a failed send must not appear to end.
     const wasBusy = assistantBusy;
@@ -935,6 +985,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
+      // It never reached the runtime: the words go back in the box, unless
+      // something new was typed there meanwhile.
+      if (isUnreachable(cause)) {
+        setPrompt((current) => current || draft.prompt);
+        setQuotes((current) => (current.length ? current : draft.quotes));
+        setAttachments((current) => (current.length ? current : draft.attachments.map((file) => ({
+          ...file,
+          preview: file.isImage ? attachmentUrl(historyUrl, file.path!) ?? "" : "",
+        }))));
+      }
       if (wasBusy) return;
       // Undelivered, so nothing is running for the next message to queue behind.
       awaitingRef.current.awaiting = false;
@@ -1215,6 +1275,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // replays history on connect, so a reload rejoins rather than starting over.
   useEffect(() => {
     let connected = true;
+    let downTimer: ReturnType<typeof setTimeout> | undefined;
     let revision = 0;
     const abort = new AbortController();
     let subscribedId: string | undefined;
@@ -1337,8 +1398,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         if (restoring) buffered.push(message);
         else if (!subscribedId || subscribedId === conversationIdRef.current) applyMessage(message);
       },
-      () => {
-        /* daemon health is polled separately */
+      (open) => {
+        // Daemon health is polled separately; this only says the chat's own
+        // stream is reopening, once a drop outlasts a blink.
+        clearTimeout(downTimer);
+        if (open) setStreamDown(false);
+        else downTimer = setTimeout(() => { if (connected) setStreamDown(true); }, STREAM_DOWN_MS);
       },
       (conversation) => {
         revision += 1;
@@ -1470,9 +1535,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         offPage.add(message);
         if (restoring) buffered.push(message);
       },
+      // Resumes after the chat on screen, so no more than the tail is missed.
+      () => (shownId === undefined ? undefined : latest || undefined),
     );
     return () => {
       connected = false;
+      clearTimeout(downTimer);
+      setStreamDown(false);
       abort.abort();
       unsubscribe();
       disconnectRef.current?.();
@@ -2228,6 +2297,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <span className="runtime-offline-hint">Start it with <code>omar up -s &lt;session&gt;</code></span>
               <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>Retry now</button>
             </div>
+          ) : streamDown && !isDemo ? (
+            // The runtime answers but the chat's stream is reopening: the
+            // page stays as it is, draft and all, and catches up once it is back.
+            <p className="stream-reconnecting" role="status"><i aria-hidden="true" />Reconnecting…</p>
           ) : null}
           <div className="messages" ref={threadRef} inert={switchingChat} onScroll={followThread}>
             {older !== "done" ? (

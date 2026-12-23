@@ -1794,6 +1794,7 @@ fn handle_client(
     let mut origin = None;
     let mut origin_header = None;
     let mut websocket_key = None;
+    let mut if_none_match = None;
     // Credentials: the login cookie, or the local token. Taken from the
     // original line, as they are case-sensitive.
     let mut cookie = None;
@@ -1810,6 +1811,12 @@ fn handle_client(
         }
         if let Some(value) = lower.strip_prefix("host:") {
             host = Some(value.trim().to_owned());
+        }
+        if let Some(value) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+        {
+            if_none_match = Some(value.1.trim().to_owned());
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
@@ -2267,7 +2274,7 @@ fn handle_client(
     // shadow one, and only for GET: the API owns the verbs.
     if method == "GET" && !path.starts_with("/v1/") && path != "/health" {
         if let Some(asset) = crate::web_assets::lookup(&path) {
-            return write_asset(&mut stream, asset);
+            return write_asset(&mut stream, asset, if_none_match.as_deref());
         }
     }
 
@@ -2277,6 +2284,9 @@ fn handle_client(
     // `?tail=N` replays only the newest N messages; older ones are paged in
     // from `/v1/chat/messages` as the operator scrolls up.
     let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    // `?after=<sequence>`: a reconnect, which replays every message after the
+    // last one it holds rather than only the tail.
+    let after = query_value(query, "after").and_then(|after| after.parse::<u64>().ok());
     // `agent=1`, or `agent_after=<seq>` to resume: the stream carries the
     // assistant's own events too, so a tab holds one connection, not two.
     let follow = match query_value(query, "agent_after").and_then(|after| after.parse().ok()) {
@@ -2286,7 +2296,7 @@ fn handle_client(
             .map(|_| None),
     };
     if access == Access::View && method == "GET" && route == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission, tail, follow);
+        return stream_chat(stream, &context, None, admission, tail, after, follow);
     }
     // Streams for as long as the operator keeps Mission Control open.
     if method == "GET" && route == "/v1/chat/events" {
@@ -2319,7 +2329,7 @@ fn handle_client(
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission, tail, follow);
+        return stream_chat(stream, &context, origin, admission, tail, after, follow);
     }
 
     if method == "GET" {
@@ -5073,12 +5083,16 @@ fn compile_preview(program: &str, files: &BTreeMap<String, String>) -> Result<Vm
     staged.finish(outcome).map_err(anyhow::Error::msg)
 }
 
+/// The most messages a reconnecting stream replays to catch up.
+const CHAT_RESUME: usize = 200;
+
 fn stream_chat(
     mut stream: TcpStream,
     context: &Arc<Context_>,
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
     tail: Option<usize>,
+    after: Option<u64>,
     // The assistant's events: from now on (`Some(None)`), or after a seq.
     follow: Option<Option<u64>>,
 ) -> Result<()> {
@@ -5103,7 +5117,15 @@ fn stream_chat(
         chat.subscribers.push(sender);
         let history = context.history.lock().expect("history poisoned");
         let saved = history.conversation(&context.conversation_id);
-        let tail = tail.unwrap_or(usize::MAX);
+        let mut tail = tail.unwrap_or(usize::MAX);
+        if let Some(after) = after {
+            let all = saved.page(None, usize::MAX).0;
+            let since = all.len() - all.partition_point(|message| message.sequence <= after);
+            // Beyond that the client opens on the tail and pages in, as on opening.
+            if since <= CHAT_RESUME {
+                tail = tail.max(since);
+            }
+        }
         let proposal = saved.proposal_before_tail(tail).cloned();
         (
             saved.summary(),
@@ -7309,13 +7331,26 @@ fn write_attachment(
 /// Hands out an embedded Mission Control file.
 ///
 /// Stored gzipped and sent gzipped: the bundle is 2.2MB raw and 0.65MB
-/// compressed, and this only ever answers loopback, where every client
-/// understands the encoding. `no-store` because the bundle changes whenever the
-/// binary does and the two carry no version between them.
-fn write_asset(stream: &mut TcpStream, asset: &crate::web_assets::Asset) -> Result<()> {
+/// compressed, and every browser understands the encoding. `no-cache` with
+/// an ETag rather than `no-store`: the browser keeps its copy but asks before
+/// each use, so a reload costs a bodiless 304 per file instead of the whole
+/// bundle (seconds on a phone), and a new build is still fetched at once.
+fn write_asset(
+    stream: &mut TcpStream,
+    asset: &crate::web_assets::Asset,
+    if_none_match: Option<&str>,
+) -> Result<()> {
+    let etag = crate::web_assets::etag(asset);
+    if if_none_match.is_some_and(|tags| crate::web_assets::matches(tags, etag)) {
+        write!(
+            stream,
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )?;
+        return Ok(stream.flush()?);
+    }
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         asset.content_type,
         asset.gzipped.len()
     )?;
@@ -8407,6 +8442,15 @@ mod tests {
         let within = replay("?tail=10");
         assert!(!within.contains("event: latest_proposal"));
         assert!(within.contains("event: design_proposed") && within.contains("id: 1\n"));
+        // A reconnect holding up to 5 catches up on everything since,
+        // however far past the tail; one already current gets the tail.
+        let ids = |seen: &str| -> Vec<String> {
+            seen.lines()
+                .filter_map(|line| line.strip_prefix("id: ").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&replay("?tail=3&after=5")), ["6", "7", "8", "9", "10"]);
+        assert_eq!(ids(&replay("?tail=3&after=10")), ["8", "9", "10"]);
         // Without `tail`, the whole history, as before.
         let all = replay("");
         assert_eq!(
@@ -10487,6 +10531,42 @@ while True:
         let mut response = Vec::new();
         stream.read_to_end(&mut response).expect("response");
         response
+    }
+
+    /// A reload revalidates the bundle instead of downloading it again.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn mission_control_revalidates_with_a_304() {
+        let server = test_server();
+        let first = get_bytes(server.address(), "/app.js");
+        let (head, body) = split_response(&first);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Cache-Control: no-cache"), "{head}");
+        assert!(!body.is_empty());
+        let etag = head
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .expect("an ETag")
+            .to_owned();
+        let again = |tag: &str| {
+            let mut stream = TcpStream::connect(server.address()).unwrap();
+            write!(
+                stream,
+                "GET /app.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        };
+        let current = again(&etag);
+        let (head, body) = split_response(&current);
+        assert!(head.starts_with("HTTP/1.1 304"), "{head}");
+        assert!(head.contains(&format!("ETag: {etag}")), "{head}");
+        assert!(body.is_empty());
+        // Another build's copy is replaced.
+        let stale = again("\"0000\"");
+        assert!(split_response(&stale).0.starts_with("HTTP/1.1 200"));
     }
 
     #[test]

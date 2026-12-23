@@ -202,6 +202,11 @@ export async function switchBackend(
     runtime did not answer. */
 const UNREACHABLE = /^(load failed|failed to fetch|networkerror\b|network error)/i;
 
+/** Whether a failed call never reached the runtime. */
+export function isUnreachable(cause: unknown): boolean {
+  return UNREACHABLE.test(cause instanceof Error ? cause.message : String(cause));
+}
+
 /** What to show for a failed call: the runtime's own message, or one plain
     sentence when the request never reached it. */
 export function describeError(cause: unknown): string {
@@ -349,13 +354,15 @@ export function subscribeToChat(
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
   onProposal?: (message: ChatMessage) => void,
+  /** The newest message already shown, which a reopened stream resumes after. */
+  resumeAfter?: () => number | undefined,
 ): () => void {
   // Every tab holds this stream; a hidden one gives its connection back.
-  return whileVisible(() => {
+  return whileVisible(() => keepOpen(() => {
     const assistant = assistantSeq === undefined ? "agent=1" : `agent_after=${assistantSeq}`;
-    const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}&${assistant}`,
-    );
+    const after = resumeAfter?.();
+    return `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}&${assistant}${after ? `&after=${after}` : ""}`;
+  }, (stream) => {
     stream.addEventListener("agent_event", (raw) => {
       const data = (raw as MessageEvent<string>).data;
       const seq = Number((raw as MessageEvent<string>).lastEventId);
@@ -375,8 +382,6 @@ export function subscribeToChat(
         JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
       );
     });
-    stream.onopen = () => onConnectionChange(true);
-    stream.onerror = () => onConnectionChange(false);
     for (const kind of ["message", "design_proposed"]) {
       stream.addEventListener(kind, (raw) => {
         onMessage(
@@ -384,8 +389,85 @@ export function subscribeToChat(
         );
       });
     }
-    return () => stream.close();
-  }, () => onConnectionChange(false));
+  }, onConnectionChange), () => onConnectionChange(false));
+}
+
+/** The first wait before reopening a dropped stream, and the longest. */
+const RETRY_FIRST_MS = 500;
+const RETRY_MAX_MS = 5_000;
+
+/**
+ * How long to wait before attempt `attempt` (from 0): doubling up to the cap,
+ * then a random point in its upper half, so tabs that lost the runtime
+ * together do not all knock at once when it comes back.
+ */
+export function retryDelay(attempt: number, random: () => number = Math.random): number {
+  const ceiling = Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** attempt);
+  return ceiling / 2 + random() * (ceiling / 2);
+}
+
+/** Streams waiting to reopen, so a sign-in, the network's return or the
+    runtime answering again reopens them at once. */
+const reopening = new Set<() => void>();
+
+/** Reopen every dropped stream now rather than at its next retry. */
+export function reconnectNow(): void {
+  for (const reopen of [...reopening]) reopen();
+}
+
+if (typeof window !== "undefined") window.addEventListener("online", reconnectNow);
+
+/**
+ * An EventSource that reopens itself in place when it drops, with backoff.
+ *
+ * The browser's own retry is not enough: it reconnects to the URL it first
+ * opened, so it cannot resume after what was seen since, and it gives up for
+ * good on any answer but a stream, such as the 401 a restarted runtime gives
+ * until the operator signs in again, or a proxy's 502. Here every reopen
+ * asks `url` afresh. `listen` adds the stream's listeners each time it opens.
+ */
+export function keepOpen(
+  url: () => string,
+  listen: (stream: EventSource) => void,
+  onConnectionChange: (connected: boolean) => void,
+): () => void {
+  let stream: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let attempt = 0;
+  const reopen = () => {
+    clearTimeout(timer);
+    reopening.delete(now);
+    open();
+  };
+  // Told the runtime is back: at once, and from the shortest wait again.
+  const now = () => {
+    attempt = 0;
+    reopen();
+  };
+  const open = () => {
+    const current = new EventSource(url());
+    stream = current;
+    listen(current);
+    current.onopen = () => {
+      attempt = 0;
+      onConnectionChange(true);
+    };
+    current.onerror = () => {
+      if (stream !== current) return;
+      current.close();
+      stream = null;
+      onConnectionChange(false);
+      reopening.add(now);
+      timer = setTimeout(reopen, retryDelay(attempt++));
+    };
+  };
+  open();
+  return () => {
+    clearTimeout(timer);
+    reopening.delete(now);
+    stream?.close();
+    stream = null;
+  };
 }
 
 /** Older messages of a chat, oldest first, and whether there are more. */

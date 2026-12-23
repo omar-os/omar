@@ -19,6 +19,8 @@ export type DesignAgent = {
     onConversation?: (conversation: ConversationSummary) => void,
     onState?: (conversation: ConversationSummary) => void,
     onProposal?: (message: ChatMessage) => void,
+    /** The newest message shown, which a reconnect resumes after. */
+    resumeAfter?: () => number | undefined,
   ): () => void;
   /** Older messages, before sequence `before`. Absent offline, where the
       whole conversation is replayed. */
@@ -31,11 +33,11 @@ export function eaDesignAgent(serveUrl: string): DesignAgent {
   return {
     send: (text, selection) => sendChat(serveUrl, text, selection ?? [], undefined, conversationId),
     stop: () => stopChat(serveUrl),
-    subscribe: (onMessage, onConnectionChange, onConversation, onState, onProposal) =>
+    subscribe: (onMessage, onConnectionChange, onConversation, onState, onProposal, resumeAfter) =>
       subscribeToChat(serveUrl, onMessage, onConnectionChange, (conversation) => {
         conversationId = conversation.id;
         onConversation?.(conversation);
-      }, onState, onProposal),
+      }, onState, onProposal, resumeAfter),
     page: (before, signal) => fetchChatPage(serveUrl, before, signal),
   };
 }
