@@ -995,11 +995,7 @@ impl App {
                 self.refresh()?;
                 continue;
             }
-            match self.client.new_session(
-                &candidate,
-                &self.config.agent.default_command,
-                Some(&workdir),
-            ) {
+            match self.launch_manual_agent(&candidate, &workdir) {
                 Ok(()) => {
                     name = Some(candidate);
                     break;
@@ -1041,6 +1037,74 @@ impl App {
         );
 
         Ok(())
+    }
+
+    /// Start an agent the operator spawned from the dashboard the way the
+    /// OMAR agent's `spawn_agent` starts a worker: OMAR's tools and worker
+    /// prompt, under the protocol runner unless `OMAR_TUI_AGENTS` keeps its
+    /// backend on the terminal UI. It has no task; it works on what the
+    /// operator sends it. A command no backend claims starts as it is.
+    fn launch_manual_agent(&self, session: &str, workdir: &str) -> Result<()> {
+        let Some((command, backend)) = self.manual_agent_command(session, workdir)? else {
+            let base = &self.config.agent.default_command;
+            return self.client.new_session(session, base, Some(workdir));
+        };
+        self.client
+            .launch_session(session, &command, Some(workdir), Some(backend))?;
+        if let Err(error) = self
+            .client
+            .wait_backend_ready(session, std::time::Duration::from_secs(60))
+        {
+            let _ = self.client.kill_session(session);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The launch line of `launch_manual_agent`, and its backend; `None` for
+    /// a command no backend claims.
+    fn manual_agent_command(
+        &self,
+        session: &str,
+        workdir: &str,
+    ) -> Result<Option<(String, &'static str)>> {
+        use anyhow::Context;
+        let base = &self.config.agent.default_command;
+        let Some(backend) = crate::backend::command_name(base) else {
+            return Ok(None);
+        };
+        let short = self.short_session_name(session).to_string();
+        let mut context = std::fs::read(crate::manager::ea_mcp_context_path(
+            &self.omar_dir,
+            self.active_ea,
+        ))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::manager::McpLaunchContext>(&bytes).ok())
+        .unwrap_or_else(|| crate::manager::McpLaunchContext {
+            omar_dir: self.omar_dir.clone(),
+            ea_id: self.active_ea,
+            session_prefix: self.base_prefix.clone(),
+            default_command: base.clone(),
+            default_workdir: workdir.to_string(),
+            health_idle_warning: self.health_threshold,
+            agent_name: None,
+            tmux_server: std::env::var("OMAR_TMUX_SERVER")
+                .ok()
+                .map(|server| server.trim().to_string())
+                .filter(|server| !server.is_empty()),
+            topology: None,
+            serve: None,
+        });
+        context.agent_name = Some(short.clone());
+        context.serve = None;
+        crate::manager::materialize_mcp_context_file(&context)
+            .context("could not persist the agent's MCP context")?;
+        let prompt = crate::manager::prompts_dir(&self.omar_dir).join("agent.md");
+        let command = crate::manager::build_agent_command(base, &prompt, &[], &context);
+        Ok(Some((
+            crate::manager::scope_agent_command(&command, self.active_ea, &short, &self.omar_dir),
+            backend,
+        )))
     }
 
     /// Set status message (persists for 3 seconds before auto-clearing)
@@ -2644,6 +2708,44 @@ default_workdir = "."
             focus_view_index(&agents, &focus_child_indices, "omar-agent-ghost").is_none(),
             "unrelated sessions must not appear in the current view"
         );
+    }
+
+    /// `n` in the dashboard starts a backend's agent under the protocol
+    /// runner, named and with OMAR's tools, so Enter chats with it; a command
+    /// no backend claims starts as it is.
+    #[test]
+    fn a_dashboard_spawn_runs_under_the_protocol_runner() {
+        let _env = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let omar_dir = dir.path().join(".omar");
+        ea::ensure_default_ea(&omar_dir).unwrap();
+        let scheduler = Arc::new(Scheduler::with_store(scheduler::events_store_path(
+            &omar_dir,
+        )));
+        let mut config =
+            test_config_with_prefix(format!("omar-test-spawn-{}-", uuid::Uuid::new_v4()));
+        let raw = App::new_with_omar_dir(
+            &config,
+            TickerBuffer::new(),
+            scheduler.clone(),
+            omar_dir.clone(),
+        );
+        assert!(raw.manual_agent_command("x", "/").unwrap().is_none());
+
+        config.agent.default_command = "claude --dangerously-skip-permissions".into();
+        let app = App::new_with_omar_dir(&config, TickerBuffer::new(), scheduler, omar_dir.clone());
+        let session = format!("{}{}", app.active_session_prefix(), "helper");
+        let (line, backend) = app.manual_agent_command(&session, "/").unwrap().unwrap();
+        assert_eq!(backend, "claude");
+        assert!(line.contains("backend-runner"), "{line}");
+        assert!(crate::backend::managed::stamp(&line).is_some(), "{line}");
+        assert!(line.contains("OMAR_AGENT_NAME='helper'"), "{line}");
+        let file = omar_dir
+            .join("mcp/ea-0")
+            .join(crate::manager::actor_file(Some("helper"), "context"));
+        let context: crate::manager::McpLaunchContext =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(context.agent_name.as_deref(), Some("helper"));
     }
 
     #[test]
