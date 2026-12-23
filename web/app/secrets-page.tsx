@@ -67,11 +67,11 @@ export function SetPasswordForm({
   return (
     <form className="secrets-form" aria-label="Set a password" onSubmit={(event) => void submit(event)}>
       <p>
-        No password is set yet. Set one for root first: it encrypts the vault, and from then on every browser
+        No password is set yet. Set one first: it encrypts the vault, and from then on every browser
         signs in to Mission Control with it.
       </p>
       <label>
-        New password for root
+        New password
         <input type="password" autoComplete="new-password" value={password} onChange={(event) => setPasswordValue(event.target.value)} />
       </label>
       <label>

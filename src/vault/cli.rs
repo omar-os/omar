@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::{harden_process, Entry, Holder, Vault, ROOT};
+use crate::login::user;
 use crate::sessions::{rpc, Session};
 
 #[derive(clap::Subcommand)]
@@ -87,7 +88,7 @@ pub fn read_password(prompt: &str) -> Result<Zeroizing<String>> {
 }
 
 fn new_password() -> Result<Zeroizing<String>> {
-    let password = read_password(&format!("New password for {ROOT}: "))?;
+    let password = read_password(&format!("New password for {}: ", user()))?;
     ensure!(!password.is_empty(), "the password is empty");
     if std::io::stdin().is_terminal() {
         ensure!(
@@ -105,13 +106,14 @@ pub fn passwd() -> Result<()> {
     harden_process();
     let vault = Vault::at(&crate::sessions::home_root());
     if vault.exists() {
-        let current = read_password(&format!("Current password for {ROOT}: "))?;
+        let current = read_password(&format!("Current password for {}: ", user()))?;
         let new = new_password()?;
         vault.change_password(ROOT, &current, &new)?;
         println!(
-            "Password for {ROOT} changed, and the vault's key with it: running sessions are locked \
+            "Password for {name} changed, and the vault's key with it: running sessions are locked \
              and every browser is signed out. Unlock with omar unlock -s NAME, or sign in \
-             (username {ROOT})."
+             (username {name}).",
+            name = user()
         );
     } else {
         create(&vault)?;
@@ -124,9 +126,10 @@ fn create(vault: &Vault) -> Result<Zeroizing<String>> {
     let password = new_password()?;
     vault.create(&password)?;
     println!(
-        "Password set. Sign in to Mission Control with username {ROOT} and this password.\n\
+        "Password set. Sign in to Mission Control with username {} and this password.\n\
          It also encrypts the vault ({}); each session starts locked: omar unlock -s NAME, or \
          sign in.",
+        user(),
         vault.path().display()
     );
     Ok(password)
@@ -140,8 +143,9 @@ pub fn create_if_missing() -> Result<Option<Zeroizing<String>>> {
         return Ok(None);
     }
     eprintln!(
-        "No password is set yet. Set one for {ROOT} first: it encrypts the secrets, and from \
-         now on every browser signs in to Mission Control with it."
+        "No password is set yet. Set one for {} first: it encrypts the secrets, and from \
+         now on every browser signs in to Mission Control with it.",
+        user()
     );
     create(&vault).map(Some)
 }
@@ -153,7 +157,7 @@ pub fn unlock(session: &Session) -> Result<()> {
         Vault::at(&crate::sessions::home_root()).exists(),
         super::VaultError::Missing
     );
-    let password = read_password(&format!("Password for {ROOT}: "))?;
+    let password = read_password(&format!("Password for {}: ", user()))?;
     unlock_session(session, &password)?;
     println!("Unlocked the vault in session {}.", session.name);
     Ok(())

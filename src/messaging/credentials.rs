@@ -103,12 +103,15 @@ fn with_vault<T>(
         ensure!(store || vault.exists(), crate::vault::VaultError::Missing);
         ensure!(
             std::io::stdin().is_terminal(),
-            "Slack's tokens are in the vault, which needs root's password: run this in a terminal, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN"
+            "Slack's tokens are in the vault, which needs its password: run this in a terminal, or set SLACK_BOT_TOKEN and SLACK_APP_TOKEN"
         );
         crate::vault::harden_process();
         let password = match crate::vault::cli::create_if_missing()? {
             Some(password) => password,
-            None => crate::vault::cli::read_password("Password for root (opens the vault): ")?,
+            None => crate::vault::cli::read_password(&format!(
+                "Password for {} (opens the vault): ",
+                crate::login::user()
+            ))?,
         };
         *key = Some(vault.unlock(crate::vault::ROOT, &password)?);
     }
@@ -125,7 +128,7 @@ pub fn load() -> Result<Credentials> {
 
 pub fn login() -> Result<()> {
     eprintln!(
-        "Save Slack tokens in the OMAR vault (hidden input; encrypted under root's password)."
+        "Save Slack tokens in the OMAR vault (hidden input; encrypted under the sign-in password)."
     );
     with_vault(true, |vault, key| {
         let credentials = Credentials {

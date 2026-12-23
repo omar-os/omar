@@ -3,10 +3,12 @@
 //! no password (no vault), nothing is asked, as before; but a daemon serving
 //! beyond loopback (`--listen`) always asks.
 //!
-//! - One user, `root`, as on a fresh Linux machine. The password is checked
-//!   against the vault's sign-in hash (its own Argon2id salt), which needs no
-//!   key, so it works while the vault is locked; a sign-in then unlocks the
-//!   vault in this daemon if it is locked.
+//! - One user, the vault's `root`, who signs in as the Linux account running
+//!   the daemon (`ubuntu`, say: its effective uid's name) or as `root`, the
+//!   name before. The password is checked against the vault's sign-in hash
+//!   (its own Argon2id salt), which needs no key, so it works while the vault
+//!   is locked; a sign-in then unlocks the vault in this daemon if it is
+//!   locked.
 //! - A sign-in is a 256-bit random token in an `HttpOnly; Secure;
 //!   SameSite=Strict` cookie, 14 days. Only its SHA-256 is kept, in the
 //!   sealed vault record `omar/login/root`, tagged with this daemon's random
@@ -32,8 +34,47 @@ use zeroize::Zeroizing;
 
 use crate::vault::{Holder, VaultError};
 
-/// The one user: the operator, who can do everything.
-pub const USER: &str = crate::vault::ROOT;
+/// The vault's one user: the operator, who can do everything.
+const USER: &str = crate::vault::ROOT;
+
+/// The name to sign in with: the Linux account running this process, by its
+/// effective uid (not `$USER`, which the environment sets), or `root` if it
+/// has no name.
+pub fn user() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| account_name().unwrap_or_else(|| USER.to_string()))
+}
+
+/// Whether `name` signs in as the one user: this account's name, or `root`,
+/// which every release before took (and existing scripts may send).
+pub fn accepts(name: &str) -> bool {
+    name == user() || name == USER
+}
+
+fn account_name() -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 4096];
+    // SAFETY: geteuid cannot fail; getpwuid_r writes only into `entry` and
+    // `buffer`, whose length it is given, and sets `found` to `entry` or null.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: found, so `entry` is filled and its name points into `buffer`.
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.assume_init().pw_name) };
+    let name = name.to_str().ok()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// How long a sign-in lasts (unless the daemon restarts first).
 pub const LOGIN_SECONDS: u64 = 14 * 24 * 60 * 60;
 /// Wrong passwords before anyone must wait, and how long.
@@ -120,7 +161,7 @@ impl Login {
         }
         // Checked against a hash either way, so a wrong name or an unset
         // password takes as long to refuse as a wrong password.
-        if !(self.vault.check_signin(user, password)? && user == USER) {
+        if !(self.vault.check_signin(USER, password)? && accepts(user)) {
             self.failed();
             return Ok(SignIn::WrongPassword);
         }
@@ -337,6 +378,29 @@ mod tests {
         login.end(&other).unwrap();
         assert!(!login.resolve(&other));
         assert!(login.resolve(&token));
+    }
+
+    #[test]
+    fn signs_in_as_this_account_or_root_and_nothing_else() {
+        let home = tempfile::tempdir().unwrap();
+        Vault::at(home.path()).create(PASSWORD).unwrap();
+        let login = login(home.path());
+        // This process's account, by its uid, whatever $USER says.
+        let expected = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        assert_eq!(user(), String::from_utf8(expected.stdout).unwrap().trim());
+        signed_in(login.sign_in(user(), PASSWORD).unwrap());
+        signed_in(login.sign_in("root", PASSWORD).unwrap());
+        for wrong in ["admin", "", "Root", &format!("{} ", user())] {
+            assert!(
+                refused(login.sign_in(wrong, PASSWORD).unwrap()),
+                "{wrong:?}"
+            );
+        }
+        // The account's name with the wrong password is refused like any other.
+        assert!(refused(login.sign_in(user(), "wrong").unwrap()));
     }
 
     #[test]

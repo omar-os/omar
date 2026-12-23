@@ -156,7 +156,7 @@ pub fn check_password(home: &Path, path: &Path) -> Result<()> {
     anyhow::ensure!(
         crate::vault::Vault::at(home).exists(),
         "refusing to serve {} with no password: no browser could sign in. \
-         Set root's password first: omar passwd",
+         Set a password first: omar passwd",
         path.display()
     );
     Ok(())

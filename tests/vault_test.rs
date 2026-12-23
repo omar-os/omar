@@ -173,8 +173,11 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
         first.contains("No password is set yet") && first.contains("Saved secret first"),
         "{first}"
     );
-    // The login screen doesn't name the user; setting the password does.
-    assert!(first.contains("username root"), "{first}");
+    // Setting the password names the user: this Linux account.
+    assert!(
+        first.contains(&format!("username {}", account())),
+        "{first}"
+    );
     let mode = std::fs::metadata(session.vault())
         .unwrap()
         .permissions()
@@ -314,7 +317,8 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     ok(session.omar(&["secret", "ls"], ""));
     let rotated = ok(run(omar(session.home.path()).arg("passwd"), "pw\nnew-pw\n"));
     assert!(
-        rotated.contains("running sessions are locked") && rotated.contains("username root"),
+        rotated.contains("running sessions are locked")
+            && rotated.contains(&format!("username {}", account())),
         "{rotated}"
     );
     fails(session.omar(&["secret", "ls"], ""), "locked");
@@ -335,13 +339,29 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     fails(session.omar(&["secret", "ls"], ""), "changed outside OMAR");
 }
 
-/// The first `omar passwd` tells the username: the login screen doesn't.
+/// The Linux account running the tests, by uid (`id -un`, not `$USER`).
+fn account() -> String {
+    let output = Command::new("id").arg("-un").output().expect("id");
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_string()
+}
+
+/// The first `omar passwd` tells the username: this Linux account's name,
+/// even with `$USER` saying otherwise.
 #[test]
 fn the_first_password_tells_the_username_to_sign_in_with() {
     let home = tempfile::tempdir().expect("tempdir");
-    let set = ok(run(omar(home.path()).arg("passwd"), "pw\n"));
+    let set = ok(run(
+        omar(home.path()).arg("passwd").env("USER", "someone-else"),
+        "pw\n",
+    ));
     assert!(
-        set.contains("Password set. Sign in to Mission Control with username root"),
+        set.contains(&format!(
+            "Password set. Sign in to Mission Control with username {} and",
+            account()
+        )),
         "{set}"
     );
 }

@@ -3035,7 +3035,7 @@ fn auth(
     cookie_name: &str,
     same_origin: bool,
 ) -> Result<()> {
-    use crate::login::{SignIn, USER};
+    use crate::login::SignIn;
     if method == "POST" && !same_origin {
         return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
     }
@@ -3043,10 +3043,20 @@ fn auth(
         ("GET", "me") if !login.required() => {
             write_json(stream, 200, &json!({"user": null, "password": false}), None)
         }
-        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => {
-            write_json(stream, 200, &json!({"user": USER, "password": true}), None)
-        }
-        ("GET", "me") => write_json(stream, 401, &json!({"error": "sign in"}), None),
+        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => write_json(
+            stream,
+            200,
+            &json!({"user": crate::login::user(), "password": true}),
+            None,
+        ),
+        // The name to sign in with, for the login screen to fill in: the
+        // Linux account running this daemon, which its address often shows.
+        ("GET", "me") => write_json(
+            stream,
+            401,
+            &json!({"error": "sign in", "user": crate::login::user()}),
+            None,
+        ),
         ("GET", "notice") => write_json(stream, 200, &json!({"notice": notice}), None),
         ("POST", "login") => {
             /// Borrowed from the wiped body where JSON needs no unescaping.
@@ -3063,7 +3073,7 @@ fn auth(
                 Ok(SignIn::Token(token)) => write_json_with(
                     stream,
                     200,
-                    &json!({"user": USER}),
+                    &json!({"user": crate::login::user()}),
                     None,
                     &login_cookie(cookie_name, &token),
                 ),
@@ -11764,7 +11774,12 @@ while True:
 
         crate::vault::Vault::at(&home).create("pw").unwrap();
         assert_eq!(get(""), 401);
-        assert_eq!(status(&request(address, "GET", "/auth/me", None)), 401);
+        let me = request(address, "GET", "/auth/me", None);
+        assert_eq!(status(&me), 401);
+        // Signed out, it tells the name to sign in with, and nothing else.
+        let user = crate::login::user();
+        let body: Value = serde_json::from_str(me.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"error": "sign in", "user": user}));
         assert_eq!(status(&request(address, "GET", "/health", None)), 200);
         // The assistant's own endpoint checks its token, as before.
         let reply = json!({"token": "forged", "text": "hi"}).to_string();
@@ -11782,19 +11797,23 @@ while True:
         assert_eq!(get("Authorization: Bearer forged\r\n"), 401);
 
         // Browsers: sign in, from this page only.
-        let login = |origin: &str, password: &str| {
+        let login_as = |user: &str, origin: &str, password: &str| {
             request_with(
                 address,
                 "POST",
                 "/auth/login",
                 origin,
-                &json!({"user": "root", "password": password}).to_string(),
+                &json!({"user": user, "password": password}).to_string(),
             )
         };
+        let login = |origin: &str, password: &str| login_as(user, origin, password);
         let evil = "Origin: https://evil.example\r\n";
         assert_eq!(status(&login(evil, "pw")), 403);
         let own = format!("Origin: http://{address}\r\n");
         assert_eq!(status(&login(&own, "wrong")), 401);
+        assert_eq!(status(&login_as("admin", &own, "pw")), 401);
+        // `root`, the name before, still signs in.
+        assert_eq!(status(&login_as("root", &own, "pw")), 200);
         let signed_in = login(&own, "pw");
         assert_eq!(status(&signed_in), 200, "{signed_in}");
         let name = format!("omar_login_{}", address.port());
@@ -11808,9 +11827,8 @@ while True:
         assert!(server.vault().is_unlocked(), "signing in unlocks the vault");
         let with_cookie = format!("Cookie: other=1; {name}={cookie}\r\n");
         assert_eq!(get(&with_cookie), 200);
-        assert!(
-            request_with(address, "GET", "/auth/me", &with_cookie, "").contains(r#""user":"root""#)
-        );
+        assert!(request_with(address, "GET", "/auth/me", &with_cookie, "")
+            .contains(&format!(r#""user":"{user}""#)));
         // Another port's cookie (another session on this host) is not this one's.
         assert_eq!(get(&format!("Cookie: omar_login_1={cookie}\r\n")), 401);
         // Signing out ends it.
@@ -11883,7 +11901,10 @@ while True:
             json!({"password": "pw"}),
         );
         assert_eq!(code, 200, "{raw}");
-        assert!(set["message"].as_str().unwrap().contains("username root"));
+        assert!(set["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("username {}", crate::login::user())));
         assert!(server.vault().is_unlocked());
         let name = format!("omar_login_{}", address.port());
         let cookie = raw

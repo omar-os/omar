@@ -86,13 +86,13 @@ pub struct UpOptions {
     ///                                   so forward 443 to 8443 for issue and renewal
     ///   https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)
     ///   http://localhost:8080           listen 127.0.0.1:8080, plain HTTP
-    /// HTTPS beyond loopback needs root's password set first (omar passwd):
+    /// HTTPS beyond loopback needs a password set first (omar passwd):
     /// every browser signs in. Plain HTTP is for loopback only, in place of --port
     #[arg(long, verbatim_doc_comment, value_parser = Endpoint::parse)]
     pub url: Option<Endpoint>,
     /// Also serve Mission Control on this Unix socket, mode 0660, for a
     /// proxy on this machine that terminates HTTPS and passes the browser's
-    /// Host on. Needs root's password set first (omar passwd): every browser
+    /// Host on. Needs a password set first (omar passwd): every browser
     /// signs in. Its directory must be writable only by this user (or be
     /// sticky). Kept across restarts; giving it again replaces it
     #[arg(long)]
@@ -255,7 +255,7 @@ fn check_public(listen: SocketAddr) -> Result<()> {
     anyhow::ensure!(
         listen.ip().is_loopback() || crate::vault::Vault::at(&home_root()).exists(),
         "refusing to serve {listen} with no password: anyone who reaches it could run programs here. \
-         Set root's password first: omar passwd"
+         Set a password first: omar passwd"
     );
     Ok(())
 }
