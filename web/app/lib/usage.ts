@@ -44,6 +44,11 @@ export type UsageGroup = keyof UsageReport["groups"];
 
 /** Refresh shown usage no more often than this while the page stays open. */
 export const USAGE_REFRESH_MS = 30_000;
+/**
+ * How long after a change to refetch: a turn's usage is written as its reply
+ * arrives, and a burst of changes (older history loading) is one fetch.
+ */
+export const USAGE_SETTLE_MS = 1500;
 
 export async function fetchUsage(serveUrl: string, groups: UsageGroup[], signal?: AbortSignal): Promise<UsageReport> {
   const query = new URLSearchParams({ group_by: groups.join(",") });
@@ -82,12 +87,13 @@ export function totalTokens(totals: UsageTotals): number {
 }
 
 /**
- * Cost as shown: "~" in front when part of it is estimated, null when no
- * turn had a price at all, so only tokens are shown.
+ * Cost as shown: "~" in front when part of it is estimated, "+" after when
+ * some turns had no price (so it is a lower bound), null when no turn had a
+ * price at all, so only tokens are shown.
  */
 export function costLabel(totals: UsageTotals): string | null {
   if (totals.cost_usd === 0 && totals.unpriced_turns > 0) return null;
-  return `${totals.estimated_usd > 0 ? "~" : ""}${formatCost(totals.cost_usd)}`;
+  return `${totals.estimated_usd > 0 ? "~" : ""}${formatCost(totals.cost_usd)}${totals.unpriced_turns > 0 ? "+" : ""}`;
 }
 
 /** "12.3k tokens · ~$0.012", or with `compact` "12.3k · ~$0.012"; null for nothing used. */
@@ -157,7 +163,7 @@ export function usageOverview(report: UsageReport, t: Translate = english): Usag
     credentials: credential.map((c) => row(c.credential, c.credential, c, c.provided ? t("usage.provided") : null)),
     // Newest day first.
     days: [...day].reverse().map((d) => row(d.day, d.day, d)),
-    chats: conversation.map((c) => row(String(c.ea_id), c.title || t("usage.chatGone"), c)),
+    chats: conversation.map((c) => row(String(c.ea_id), c.title || t("usage.noChat", { id: c.ea_id }), c)),
     // A run id is a UUID: its first eight characters tell runs apart here.
     runs: run.map((r) => row(r.run_id, r.team ? `${r.team} · ${r.run_id.slice(0, 8)}` : r.run_id.slice(0, 8), r)),
     pricesNote: t("usage.pricesNote", { date: asOf }),

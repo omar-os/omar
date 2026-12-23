@@ -1,18 +1,20 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fetchUsage, USAGE_REFRESH_MS, usageOverview, type UsageGroup, type UsageReport, type UsageRow } from "./lib/usage";
+import { fetchUsage, USAGE_REFRESH_MS, USAGE_SETTLE_MS, usageOverview, type UsageGroup, type UsageReport, type UsageRow } from "./lib/usage";
 import { describeError } from "./lib/runtime-client";
 import { useT } from "./lib/i18n";
 
 /**
- * `/v1/usage` grouped by `groups`, fetched again whenever `refreshKey`
- * changes (another chat, a run ending, a reply) and every
- * `USAGE_REFRESH_MS` while the page is visible. Null while `enabled` is off.
+ * `/v1/usage` grouped by `groups`, fetched `USAGE_SETTLE_MS` after
+ * `refreshKey` changes (another chat, a reply, a run's status), on return to
+ * the tab, and every `USAGE_REFRESH_MS` while it is visible. Null while
+ * `enabled` is off, and until the first answer from `serveUrl`.
  */
 export function useUsage(serveUrl: string, groups: UsageGroup[], enabled: boolean, refreshKey = ""): UsageReport | null {
-  const [report, setReport] = useState<UsageReport | null>(null);
   const groupList = groups.join(",");
+  const source = `${serveUrl}|${groupList}`;
+  const [shown, setShown] = useState<{ source: string; report: UsageReport } | null>(null);
   useEffect(() => {
     if (!enabled) return;
     const abort = new AbortController();
@@ -20,16 +22,22 @@ export function useUsage(serveUrl: string, groups: UsageGroup[], enabled: boolea
       if (document.visibilityState === "hidden") return;
       // A failed refresh keeps the last answer: usage only grows, and a
       // missed refresh is not worth a banner next to a chat.
-      fetchUsage(serveUrl, groupList.split(",") as UsageGroup[], abort.signal).then(setReport, () => {});
+      fetchUsage(serveUrl, groupList.split(",") as UsageGroup[], abort.signal).then(
+        (report) => setShown({ source: `${serveUrl}|${groupList}`, report }),
+        () => {},
+      );
     };
-    load();
+    const settle = setTimeout(load, USAGE_SETTLE_MS);
     const timer = setInterval(load, USAGE_REFRESH_MS);
+    document.addEventListener("visibilitychange", load);
     return () => {
       abort.abort();
+      clearTimeout(settle);
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
     };
   }, [serveUrl, groupList, enabled, refreshKey]);
-  return enabled ? report : null;
+  return enabled && shown?.source === source ? shown.report : null;
 }
 
 /** Tokens and cost: in total, per credential, per day, per chat and per run. */

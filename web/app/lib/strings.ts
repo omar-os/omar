@@ -867,12 +867,12 @@ export const en = {
   "usage.tokens": "{n} tokens",
   "usage.provided": "provided key",
   "usage.providedHint": "A key the administrator provided to this OMAR",
-  "usage.chatGone": "Removed chat",
+  "usage.noChat": "No chat (OMAR agent {id})",
   "usage.chatLabel": "Usage in this chat, its workers included",
   "usage.split": "{turns} turns: {input} in ({cacheRead} cache read, {cacheWrite} cache write), {output} out",
   "usage.estimatedPart": "~ includes {cost} estimated from the price table as of {date}",
   "usage.unpricedPart": "{n} turns on a model with no known price: tokens only",
-  "usage.pricesNote": "~ marks cost estimated from OMAR's price table as of {date}, for turns whose backend reported none.",
+  "usage.pricesNote": "~ marks cost estimated from OMAR's price table as of {date}, for turns whose backend reported none; + marks turns on a model with no known price, not counted.",
 } as const;
 
 /** Typed by `en`, so a key missing here, or one `en` lacks, fails to compile. */
@@ -1739,10 +1739,10 @@ export const zh: Record<keyof typeof en, string> = {
   "usage.tokens": "{n} token",
   "usage.provided": "管理员提供的密钥",
   "usage.providedHint": "管理员为此 OMAR 提供的密钥",
-  "usage.chatGone": "已删除的聊天",
+  "usage.noChat": "无聊天（OMAR 代理 {id}）",
   "usage.chatLabel": "此聊天的用量，含其工作代理",
   "usage.split": "{turns} 轮：输入 {input}（缓存读取 {cacheRead}，缓存写入 {cacheWrite}），输出 {output}",
   "usage.estimatedPart": "~ 其中 {cost} 按 {date} 的价格表估算",
   "usage.unpricedPart": "{n} 轮所用模型无已知价格：仅显示 token",
-  "usage.pricesNote": "~ 表示费用按 OMAR {date} 的价格表估算，用于后端未报告费用的轮次。",
+  "usage.pricesNote": "~ 表示费用按 OMAR {date} 的价格表估算，用于后端未报告费用的轮次；+ 表示有轮次所用模型无已知价格，未计入。",
 };

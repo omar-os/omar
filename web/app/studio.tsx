@@ -1885,7 +1885,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // How far behind its own schedule the run is. A sequence number counted
   // messages, which told an operator nothing they wanted to know.
   const lag = typeof snapshot?.lag === "number" ? formatDuration(snapshot.lag) : "—";
-  // Fetched again for another chat, each new message and a run's status change.
+  // Fetched again for another chat, a new message and a run's status change.
   const usageReport = useUsage(serveUrl, ["conversation", "run"], daemon.state === "live" && !readOnly && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}`);
   const shownChatUsage = chatUsage(usageReport, conversationId);
   const shownRunUsage = runUsage(usageReport, run?.run_id);

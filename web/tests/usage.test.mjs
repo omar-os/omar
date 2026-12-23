@@ -72,8 +72,9 @@ test("an estimated cost is marked, and a model with no price shows tokens only",
   assert.equal(costLabel(totals({ estimated_usd: 0.002 })), "~$0.012");
   assert.equal(costLabel(totals({ cost_usd: 0, unpriced_turns: 3 })), null);
   assert.equal(usageLine(totals({ cost_usd: 0, unpriced_turns: 3 })), "12.3k tokens");
-  // Some priced turns: their cost still shows.
-  assert.equal(costLabel(totals({ unpriced_turns: 1 })), "$0.012");
+  // Some priced turns: their cost still shows, marked as a lower bound.
+  assert.equal(costLabel(totals({ unpriced_turns: 1 })), "$0.012+");
+  assert.equal(costLabel(totals({ estimated_usd: 0.002, unpriced_turns: 1 })), "~$0.012+");
 });
 
 test("a line says tokens and cost, compact for the run's stats, nothing when unused", () => {
@@ -107,7 +108,7 @@ test("the Usage page lists credentials, days newest first, chats and runs", () =
     key: "total",
     label: "Total",
     badge: null,
-    line: "12.3k tokens · ~$1.50",
+    line: "12.3k tokens · ~$1.50+",
     detail: page.total.detail,
   });
   assert.deepEqual(
@@ -119,9 +120,9 @@ test("the Usage page lists credentials, days newest first, chats and runs", () =
     ],
   );
   assert.deepEqual(page.days.map((row) => row.label), ["2026-12-23", "2026-12-22"]);
-  assert.deepEqual(page.chats.map((row) => row.label), ["Release notes", "Removed chat"]);
+  assert.deepEqual(page.chats.map((row) => row.label), ["Release notes", "No chat (OMAR agent 7)"]);
   assert.deepEqual(page.runs.map((row) => [row.label, row.line]), [["Summarize · run-42", "12.3k tokens · ~$0.012"]]);
-  assert.equal(page.pricesNote, "~ marks cost estimated from OMAR's price table as of 2026-11-03, for turns whose backend reported none.");
+  assert.match(page.pricesNote, /^~ marks cost estimated from OMAR's price table as of 2026-11-03, for turns whose backend reported none; \+ marks/);
   assert.match(usageOverview(report, (key, vars) => translate("zh", key, vars)).pricesNote, /2026-11-03 的价格表估算/);
 });
 
