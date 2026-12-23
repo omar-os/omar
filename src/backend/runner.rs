@@ -542,6 +542,9 @@ impl Inlet {
     }
 }
 
+/// Longest request line, newline included, the inbox accepts.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 1_048_576;
+
 async fn accept_messages(listener: tokio::net::UnixListener, inlet: Arc<Inlet>) -> Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
@@ -552,11 +555,13 @@ async fn accept_messages(listener: tokio::net::UnixListener, inlet: Arc<Inlet>) 
                 let mut line = String::new();
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    (&mut stream).take(1_048_577).read_line(&mut line),
+                    (&mut stream)
+                        .take(MAX_MESSAGE_BYTES as u64 + 1)
+                        .read_line(&mut line),
                 )
                 .await??;
                 anyhow::ensure!(
-                    line.len() <= 1_048_576 && line.ends_with('\n'),
+                    line.len() <= MAX_MESSAGE_BYTES && line.ends_with('\n'),
                     "invalid or oversized message"
                 );
                 let request: Value = serde_json::from_str(&line)?;
@@ -1004,6 +1009,45 @@ pub(crate) fn sh(script: &Path) -> String {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_oversized_message_is_reported_as_too_large_not_a_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let queue = Arc::new(Queue {
+            path: dir.path().join("inbox"),
+            state: Mutex::new(Inbox::default()),
+            changed: Notify::new(),
+        });
+        let (control, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let inlet = Arc::new(Inlet {
+            queue: queue.clone(),
+            control,
+            busy: std::sync::Mutex::new(false),
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(accept_messages(listener, inlet));
+        // `{"operator":false,"text":"…"}` plus the newline: 29 bytes around the text.
+        let deliver = |len: usize| {
+            let socket = socket.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::backend::managed::deliver(&socket, &"x".repeat(len), false)
+            })
+        };
+        deliver(MAX_MESSAGE_BYTES - 29).await.unwrap().unwrap();
+        // Far over: the runner stops reading while the sender still writes.
+        let error = deliver(2_000_000).await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message too large for the assistant's inbox (2000029 bytes > 1048576)"
+        );
+        let error = deliver(MAX_MESSAGE_BYTES - 28).await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message too large for the assistant's inbox (1048577 bytes > 1048576)"
+        );
+        assert_eq!(queue.state.lock().await.pending.len(), 1);
+    }
 
     #[tokio::test]
     async fn codex_trace_uses_reported_usage_and_the_process_outcome() {
