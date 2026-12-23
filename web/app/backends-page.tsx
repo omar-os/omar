@@ -113,16 +113,11 @@ function activeAvailable(status: BackendStatus): boolean {
 }
 
 /** One entry of the credential selector, saying when it is not set up. */
-function optionLabel(
-  option: CredentialChoice,
-  status: BackendStatus,
-  provided: ProvidedKey[],
-  t: Translate,
-): string {
+function optionLabel(option: CredentialChoice, status: BackendStatus, t: Translate): string {
   const credentials = status.credentials!;
   if (option === "automatic") {
     return credentials.choice === "automatic" && credentials.active
-      ? t("backends.choice.automaticNow", { source: sourceLabel(credentials.active, status, provided, t) })
+      ? t("backends.choice.automaticNow", { source: t(`backends.choice.${credentials.active}`) })
       : t("backends.choice.automatic");
   }
   const label = t(`backends.choice.${option}`);
@@ -513,7 +508,7 @@ export function BackendsPage({
                       >
                         {status.credentials.options.map((option) => (
                           <option key={option} value={option}>
-                            {optionLabel(option, status, provided, t)}
+                            {optionLabel(option, status, t)}
                           </option>
                         ))}
                       </select>

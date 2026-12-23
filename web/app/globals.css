@@ -3371,6 +3371,17 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   max-width: 100%;
 }
 
+/* On a phone a backend's details take the row; its buttons go below. */
+@media (max-width: 600px) {
+  .backends-panel li {
+    flex-wrap: wrap;
+  }
+
+  .backends-panel li .backend-name {
+    flex: 1 1 100%;
+  }
+}
+
 .backends-error {
   margin-bottom: 12px;
   color: #e0777f;
