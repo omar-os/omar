@@ -556,7 +556,18 @@ def rejectionCases : Array (String × String × String) := #[
     "team Leaf { input brief : string }
      team Mid { input brief : string leaf = Leaf() }
      team Top[a : Codex] { input go : string mid = Mid() task a(go) -> mid.leaf.brief \"go\" }
-     main { t = Top() }", "unknown output/action production 't.mid.leaf'")
+     main { t = Top() }", "unknown output/action production 't.mid.leaf'"),
+  -- An output is a value for its readers; only a reaction schedules an
+  -- action, as in Lingua Franca.
+  ("a contained output scheduling an action",
+    containedTeam "action review : string ci.done -> review task lead(review) -> ci.brief \"go\"",
+    "connection 'o.ci.done -> o.review' schedules action 'o.review' from output 'o.ci.done'; \
+      an output port cannot schedule an action. Trigger a reaction or task on the output instead \
+      (`reaction(ci.done) -> ...` or `task agent(ci.done) -> ...`) and drop the connection"),
+  ("a team's own output scheduling an action",
+    wireTeam "action mid : int dst -> mid",
+    "an output port cannot schedule an action. Set the action in the effects of the task or \
+      reaction that writes the output (`-> dst, mid`)")
 ]
 
 /-- A task reads its team's state as `$(notes)`, which the runtime looks up

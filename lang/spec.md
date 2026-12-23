@@ -355,6 +355,13 @@ not accepted in `main`.
   (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
   `relay -> inner.brief`). The compiler refuses `relay -> inner.brief` and
   says so.
+- A connection from an output never goes to an action: an output is a value
+  at its tag for whoever reads it, and only a reaction schedules an action, as
+  in Lingua Franca. To react to a contained instance's output, trigger on it
+  (`reaction(gateway.ready) -> spec {= ... =}`,
+  `task reporter(gui.ready) -> report`); for the team's own output, set the
+  action where the output is written (`task a(x) -> out, next`). The compiler
+  refuses `gateway.ready -> review` and `out -> next` and says so.
 - `a -> b after 0` copies it one microstep later. No time passes, but the tag
   moves, which is what lets a cycle close.
 - `a -> b after 3s` copies it three seconds later.
@@ -542,7 +549,8 @@ it is how Lingua Franca's `reaction(t) -> inner.in` writes a contained
 reactor's input. A contained instance's outputs, and the ports of instances
 nested deeper, are not effects. A connection target must be an output or action,
 or an input of a contained instance or, in `main`, of an instance; a connection
-from an action must target an action; its source and target types must match. A port takes at most one incoming connection: it holds
+from an action must target an action, and one from an output must not target an
+action; its source and target types must match. A port takes at most one incoming connection: it holds
 one value per tag, so two would drop one. Give each source its own input and
 merge them in a reaction. Values must match their port types.
 

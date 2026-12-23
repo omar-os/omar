@@ -1212,6 +1212,13 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
                     );
                 }
+                // Nor may an output schedule an action: only a reaction does,
+                // so a reaction triggered on the output sets it instead.
+                if source_port.kind == PortKind::Output && target_port.kind == PortKind::Action {
+                    bail!(
+                        "connection from output '{source}' to action '{target}'; an output port cannot schedule an action, so trigger a reaction on '{source}' instead"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -8838,8 +8845,8 @@ mod tests {
     }
 
     /// A parent writes a contained instance's input directly, as a Lingua
-    /// Franca reaction writes `inner.in`; nobody else may, and an action may
-    /// not relay to a port in its place.
+    /// Franca reaction writes `inner.in`; nobody else may, an action may not
+    /// relay to a port in its place, and an output may not schedule an action.
     #[test]
     fn only_a_parent_writes_a_contained_input() {
         let program = |extra: &str| -> Bytecode {
@@ -8889,6 +8896,17 @@ mod tests {
         .to_string();
         assert!(
             error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
+
+        let error = verify(&program(
+            r#"{"op":"define_port","kind":"output","name":"b.a.done","type":"int","instance":"b.a"},
+               {"op":"connect_ports","source":"b.a.done","target":"b.relay"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from output 'b.a.done' to action 'b.relay'; an output port cannot schedule an action"),
             "{error}"
         );
     }

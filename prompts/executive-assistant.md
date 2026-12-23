@@ -295,8 +295,12 @@ runs once, after all three, with all three values. That holds only while the
 branches stay in the same tag: a branch behind `after`, a delayed action or an
 optional effect can leave `merger` running without it, its value `<absent>`.
 A code `reaction` cannot merge them directly, since its triggers would share the
-name `findings`: connect each to its own `action` in the parent, such as
-`security.findings -> sec`, and trigger on those.
+name `findings`: relay each into its own `action` in the parent with a
+reaction triggered on it, such as
+`reaction(security.findings) -> sec {= sec = findings; =}`, and trigger on
+those. A connection never targets an action from an output
+(`security.findings -> sec` does not compile): an output cannot schedule an
+action, so trigger on the output instead.
 
 A team can keep values between its tasks. `state` is one any task of the team
 reads as `$(name)` and may change with `omar_set_state`. `context` is state the

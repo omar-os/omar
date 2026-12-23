@@ -1399,6 +1399,24 @@ private def validate (program : Program) : Except String Program := do
         '{connection.source}' to {kindName target.kind} '{connection.target}'; \
         write the port directly in the effects of the task or reaction that sets the action \
         (`-> {local_}`) and drop the connection"
+    -- An output is a value at this tag for whoever reads it; only a reaction
+    -- schedules an action, as in Lingua Franca. Scheduling one from an output
+    -- is a hidden relay: trigger on a contained instance's output instead, or
+    -- for the team's own output, set the action where the output is written.
+    if source.kind == .output && target.kind == .action then
+      let local_ (name : String) := if name.startsWith s!"{target.instance_}." then
+          (name.drop (target.instance_.length + 1)).toString
+        else name
+      let src := local_ connection.source
+      let fix := if source.instance_ == target.instance_ then
+          s!"Set the action in the effects of the task or reaction that writes the output \
+            (`-> {src}, {local_ connection.target}`)"
+        else
+          s!"Trigger a reaction or task on the output instead \
+            (`reaction({src}) -> ...` or `task agent({src}) -> ...`)"
+      throw s!"connection '{connection.source} -> {connection.target}' schedules action \
+        '{connection.target}' from output '{connection.source}'; an output port cannot \
+        schedule an action. {fix} and drop the connection"
     -- A port holds one value per tag. Two connections into it would leave
     -- only the last value carried, and drop the other without a word.
     let sources := program.connections.filter (·.target == connection.target) |>.map (·.source)
