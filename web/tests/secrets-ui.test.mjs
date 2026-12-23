@@ -225,7 +225,7 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
   test("the Backends page keeps an API key in the vault as the backend's key", async () => {
     const { context, page } = await open("backend-key");
     // A new browser signs in first.
-    await page.getByLabel("Username").fill("root");
+    await page.getByLabel("Username").fill(userInfo().username);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.getByRole("list", { name: "Saved chats" }).getByRole("listitem").first().waitFor({ timeout: 15_000 });

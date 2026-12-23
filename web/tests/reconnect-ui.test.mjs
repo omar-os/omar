@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
 
@@ -115,7 +115,7 @@ describe("a dropped connection on a phone", { skip: AVAILABLE ? false : "no bund
   const thread = () => page.locator(".messages");
 
   async function signIn() {
-    await page.getByLabel("Username").fill("root");
+    await page.getByLabel("Username").fill(userInfo().username);
     await page.getByLabel("Password").fill(PASSWORD);
     await signInButton().click();
   }

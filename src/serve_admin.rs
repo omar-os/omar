@@ -410,7 +410,12 @@ mod tests {
 
         // A browser's sign-in is this user, too.
         server.vault().create("pw").unwrap();
-        let token = match server.workspaces.login.sign_in("root", "pw").unwrap() {
+        let token = match server
+            .workspaces
+            .login
+            .sign_in(crate::login::user(), "pw")
+            .unwrap()
+        {
             crate::login::SignIn::Token(token) => token,
             _ => panic!("not signed in"),
         };
