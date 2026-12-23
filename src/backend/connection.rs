@@ -319,7 +319,10 @@ pub fn connection(backend: &dyn Backend) -> Connection {
     if super::version::probe(program).is_none() {
         return Connection::NotInstalled;
     }
-    backend.connection(program)
+    let connection = backend.connection(program);
+    // So a launch soon after need not ask again (`crate::credential`).
+    crate::credential::saw_sign_in(backend, matches!(connection, Connection::Connected { .. }));
+    connection
 }
 
 /// Every assistant backend, asked at once so the slowest bounds the wait.
@@ -385,8 +388,9 @@ pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Opti
 }
 
 /// One backend as the CLI, MCP and Mission Control report it: its sign-in,
-/// its release against the range OMAR is tested with, and which of its key
-/// variables were provided where this OMAR runs (`provided`; never values).
+/// its release against the range OMAR is tested with, which of its key
+/// variables were provided where this OMAR runs (`provided`; never values),
+/// and which credential its agents run on (`credentials`).
 pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::Value {
     let mut value = serde_json::to_value(connection).expect("a connection serializes");
     let name = backend.kind().name();
@@ -397,6 +401,9 @@ pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::V
     if !provided.is_empty() {
         value["provided"] = provided.into();
     }
+    // Which credential its agents run on; `status` is the CLI's own sign-in.
+    let signed_in = matches!(connection, Connection::Connected { .. });
+    value["credentials"] = crate::credential::describe(backend, signed_in);
     let version = installed_version(backend, connection);
     super::version::annotate(&mut value, backend, version.as_deref());
     value

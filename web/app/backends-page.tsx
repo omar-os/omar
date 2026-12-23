@@ -232,6 +232,17 @@ export function BackendsPage({
     };
   }, [serveUrl]);
 
+  // What a saved or removed key changes: which credentials each backend
+  // has. The cached listing is enough; its credentials are read anew.
+  async function refreshCredentials() {
+    try {
+      const listing = await fetchBackendListing(serveUrl);
+      if (listing) setStatuses(listing.backends);
+    } catch {
+      // The next refresh shows it.
+    }
+  }
+
   async function storeKey(event: FormEvent, backend: string) {
     event.preventDefault();
     setError("");
@@ -251,6 +262,7 @@ export function BackendsPage({
       setTestingKey(false);
     }
     await refreshVault();
+    await refreshCredentials();
   }
 
   async function dropKey(backend: string) {
@@ -262,6 +274,7 @@ export function BackendsPage({
       setError(cause instanceof Error ? cause.message : String(cause));
     }
     await refreshVault();
+    await refreshCredentials();
   }
 
   /** The API key line under a backend: stored, a form, or the reason there is none. */

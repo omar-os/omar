@@ -196,26 +196,38 @@ fn redact_own(var: &str, value: &str) {
     }
 }
 
+/// What each backend's own sign-in was last found to be, and when.
+static SIGNED_IN: Mutex<BTreeMap<&'static str, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+
+/// Note what a status check found of `backend`'s own sign-in, so a launch
+/// soon after need not run its CLI again.
+pub fn saw_sign_in(backend: &dyn Backend, signed_in: bool) {
+    SIGNED_IN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(backend.kind().name(), (Instant::now(), signed_in));
+}
+
 /// Whether `backend`'s CLI is signed in on its own, without any provided
-/// key (`connection::connection` leaves those out); asked at most once a
-/// minute per backend, as it runs the CLI.
+/// key (`connection::connection` leaves those out): as a status check found
+/// it in the last few minutes, else asked now, which runs the CLI.
 fn signed_in(backend: &dyn Backend) -> bool {
-    const FRESH: Duration = Duration::from_secs(60);
-    static ASKED: Mutex<BTreeMap<&'static str, (Instant, bool)>> = Mutex::new(BTreeMap::new());
-    let name = backend.kind().name();
-    if let Some((asked, signed_in)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    const FRESH: Duration = Duration::from_secs(300);
+    let known = SIGNED_IN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(backend.kind().name())
+        .copied();
+    if let Some((asked, signed_in)) = known {
         if asked.elapsed() < FRESH {
-            return *signed_in;
+            return signed_in;
         }
     }
     let signed_in = matches!(
         crate::backend::connection::connection(backend),
         crate::backend::connection::Connection::Connected { .. }
     );
-    ASKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(name, (Instant::now(), signed_in));
+    saw_sign_in(backend, signed_in);
     signed_in
 }
 
@@ -234,6 +246,12 @@ pub struct Plan {
     pub set: Vec<(String, Zeroizing<String>)>,
     /// Unset in the pane's process (`env -u`).
     pub remove: Vec<&'static str>,
+    /// The variable [`SOURCE_VAR`] in `set` labels: given otherwise, the
+    /// label goes too.
+    pub labels: Option<&'static str>,
+    /// The pane holds none of the backend's provided keys, so it must not
+    /// name them as provided (`crate::provided::VAR`) to what it starts.
+    pub withheld: bool,
 }
 
 /// What `backend`'s next agent runs on, as the user chose.
@@ -267,17 +285,49 @@ fn plan_for(
 ) -> Plan {
     let vars = backend.credential_vars();
     match source {
-        None | Some(Source::Provided) => Plan {
+        None => Plan {
             set: provided,
-            remove: Vec::new(),
+            ..Plan::default()
         },
+        Some(Source::Provided) => {
+            let mut set = provided;
+            // The vendor's key, where this backend reads one: Codex reads
+            // CODEX_API_KEY, the admin provides OPENAI_API_KEY.
+            if let Some(var) = crate::grants::backend_key_var(backend) {
+                let same_vendor = |name: &str| {
+                    name.ends_with("_API_KEY")
+                        && var.ends_with("_API_KEY")
+                        && crate::provided::provider(name) == crate::provided::provider(var)
+                };
+                let value = set
+                    .iter()
+                    .find(|(name, _)| name != var && same_vendor(name))
+                    .map(|(_, value)| value.clone());
+                if let (Some(value), false) = (value, set.iter().any(|(name, _)| name == var)) {
+                    set.push((var.to_string(), value));
+                }
+            }
+            // Nothing but the admin's: no other credential in its place.
+            let remove = vars
+                .iter()
+                .copied()
+                .filter(|var| !set.iter().any(|(name, _)| name == var))
+                .collect();
+            Plan {
+                set,
+                remove,
+                ..Plan::default()
+            }
+        }
         Some(Source::OwnKey) => {
             let mut set = Vec::new();
             let mut remove = Vec::new();
+            let mut labels = None;
             match own {
                 Some((var, value)) => {
                     set.push((var.to_string(), value));
                     set.push((SOURCE_VAR.to_string(), Zeroizing::new(vault_label(backend))));
+                    labels = Some(var);
                     // Any other provided variable could sign it in instead.
                     remove.extend(vars.iter().copied().filter(|other| *other != var));
                 }
@@ -285,11 +335,17 @@ fn plan_for(
                 // saved): no credential of the admin's in its place.
                 None => remove.extend(vars.iter().copied()),
             }
-            Plan { set, remove }
+            Plan {
+                set,
+                remove,
+                labels,
+                withheld: true,
+            }
         }
         Some(Source::Subscription) => Plan {
-            set: Vec::new(),
             remove: vars.to_vec(),
+            withheld: true,
+            ..Plan::default()
         },
     }
 }
@@ -298,13 +354,7 @@ fn plan_for(
 /// chosen, what is available, and what its agents run on. `signed_in` is
 /// its own sign-in, as its status check found it. Never a value.
 pub fn describe(backend: &dyn Backend, signed_in: bool) -> serde_json::Value {
-    let choice = choice(backend);
-    let available = Available {
-        provided: !crate::provided::among(backend.credential_vars()).is_empty(),
-        // As a launch would find it: saved, and the vault open.
-        own_key: own_key(backend).is_some(),
-        subscription: backend.login(false).is_some() && signed_in,
-    };
+    let (choice, available) = state(backend, signed_in);
     let options: Vec<&str> = [
         ("automatic", true),
         ("provided", true),
@@ -320,6 +370,31 @@ pub fn describe(backend: &dyn Backend, signed_in: bool) -> serde_json::Value {
         "active": choice.resolve(available),
         "options": options,
     })
+}
+
+/// `backend`'s choice, and which credentials it has, as a launch would
+/// find them; `signed_in` is its own sign-in.
+fn state(backend: &dyn Backend, signed_in: bool) -> (Choice, Available) {
+    let available = Available {
+        provided: !crate::provided::among(backend.credential_vars()).is_empty(),
+        // Saved, and the vault open.
+        own_key: own_key(backend).is_some(),
+        subscription: backend.login(false).is_some() && signed_in,
+    };
+    (choice(backend), available)
+}
+
+/// Whether `backend`'s agents have a credential to run on: the one chosen
+/// is there. `signed_in` is its own sign-in.
+pub fn usable(backend: &dyn Backend, signed_in: bool) -> bool {
+    let (choice, available) = state(backend, signed_in);
+    match choice.resolve(available) {
+        Some(Source::Provided) => available.provided,
+        Some(Source::OwnKey) => available.own_key,
+        Some(Source::Subscription) => available.subscription,
+        // Nothing for OMAR to decide: as the CLI says.
+        None => signed_in,
+    }
 }
 
 #[cfg(test)]
@@ -382,7 +457,29 @@ mod tests {
     fn each_source_sets_or_unsets_the_backends_variables() {
         let provided = plan_for(claude(), Some(Source::Provided), provided_key(), None);
         assert_eq!(names(&provided.set), [("ANTHROPIC_API_KEY", "admin-key")]);
-        assert!(provided.remove.is_empty());
+        // Nothing but the admin's: Claude's other sign-in variables go.
+        assert_eq!(
+            provided.remove,
+            ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+        );
+        assert!(!provided.withheld);
+
+        // Codex reads its key from CODEX_API_KEY; the admin's OPENAI_API_KEY
+        // is the same vendor's, so it is delivered there too.
+        let codex = crate::backend::by_name("codex").unwrap();
+        let openai = vec![(
+            "OPENAI_API_KEY".to_string(),
+            Zeroizing::new("admin-openai".into()),
+        )];
+        let codex_plan = plan_for(codex, Some(Source::Provided), openai, None);
+        assert_eq!(
+            names(&codex_plan.set),
+            [
+                ("OPENAI_API_KEY", "admin-openai"),
+                ("CODEX_API_KEY", "admin-openai")
+            ]
+        );
+        assert!(codex_plan.remove.is_empty());
 
         let own = plan_for(
             claude(),
@@ -399,6 +496,8 @@ mod tests {
         );
         assert!(!own.remove.contains(&"ANTHROPIC_API_KEY"));
         assert!(own.remove.contains(&"ANTHROPIC_AUTH_TOKEN"));
+        assert_eq!(own.labels, Some("ANTHROPIC_API_KEY"));
+        assert!(own.withheld);
 
         let subscription = plan_for(claude(), Some(Source::Subscription), provided_key(), None);
         assert!(subscription.set.is_empty());
@@ -450,6 +549,12 @@ mod tests {
         set_choice(codex, Choice::Provided).unwrap();
         let chosen = (choice(claude()), choice(codex));
         let text = std::fs::read_to_string(&path).unwrap();
+        // Settings saved from a copy loaded before the choice keep it.
+        let mut stale = crate::config::Config::load(Some(path.to_str().unwrap())).unwrap();
+        stale.credentials.clear();
+        stale.dashboard.sidebar_right = false;
+        stale.save_to_path(&path);
+        let kept = choice(claude());
         set_choice(claude(), Choice::Automatic).unwrap();
         set_choice(codex, Choice::Automatic).unwrap();
         let reset = std::fs::read_to_string(&path).unwrap();
@@ -462,7 +567,10 @@ mod tests {
         assert_eq!(chosen, (Choice::Subscription, Choice::Provided));
         assert!(text.contains("claude = \"subscription\""), "{text}");
         assert!(text.contains("show_quotes = true"), "{text}");
+        assert_eq!(kept, Choice::Subscription);
         assert!(!reset.contains("credentials"), "{reset}");
-        assert!(config.unwrap().dashboard.show_quotes);
+        let config = config.unwrap();
+        assert!(config.dashboard.show_quotes);
+        assert!(!config.dashboard.sidebar_right);
     }
 }

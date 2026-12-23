@@ -3806,6 +3806,9 @@ fn unusable(
     let name = backend.kind().name();
     let state = match status {
         Connection::NotInstalled => "not installed",
+        // Its agents can still run on a key provided where OMAR runs, or the
+        // user's own from the vault (`crate::credential`).
+        Connection::SignedOut if crate::credential::usable(backend, false) => return None,
         Connection::SignedOut => "not signed in",
         Connection::Connected { .. } | Connection::Unknown { .. } => return None,
     };
@@ -10174,6 +10177,8 @@ while True:
         let previous_state = std::env::var_os("OMAR_HOME");
         std::env::set_var("OMAR_HOME", state.path());
         let server = test_server();
+        // Signed out, on the admin's key alone: the assistant may move there.
+        let switchable = unusable(claude, &Connection::SignedOut);
         // The user picks their own sign-in for Claude, then a backend that
         // is no assistant.
         let chose = request(
@@ -10202,6 +10207,8 @@ while True:
         .map(|path| request(server.address(), "GET", path, None))
         .collect();
         let kept = crate::credential::choice(claude);
+        // Their own sign-in, which it lacks: no longer.
+        let unswitchable = unusable(claude, &Connection::SignedOut);
         // The listing says so too, read at once rather than cached.
         let listing = with_credentials(json!({
             "backends": [{"name": "claude", "status": "signed_out"}]
@@ -10219,6 +10226,8 @@ while True:
         assert!(chose.contains(r#""active":"subscription""#), "{chose}");
         assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
         assert_eq!(kept, crate::credential::Choice::Subscription);
+        assert_eq!(switchable, None);
+        assert!(unswitchable.is_some());
         assert!(
             listing.contains(r#""choice":"subscription""#)
                 && listing.contains(r#""provided":true"#),
