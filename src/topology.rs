@@ -1219,6 +1219,13 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         "connection from output '{source}' to action '{target}'; an output port cannot schedule an action, so trigger a reaction on '{source}' instead"
                     );
                 }
+                // What is left with an action at an end targets it (action ->
+                // action, input -> action): no connection touches an action.
+                if target_port.kind == PortKind::Action {
+                    bail!(
+                        "connection from '{source}' to action '{target}'; actions are scheduled only by reactions, so have the reaction write '{target}' itself, or connect ports with `after` if a delay is needed"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -8846,7 +8853,7 @@ mod tests {
 
     /// A parent writes a contained instance's input directly, as a Lingua
     /// Franca reaction writes `inner.in`; nobody else may, an action may not
-    /// relay to a port in its place, and an output may not schedule an action.
+    /// relay to a port in its place, and no connection reaches an action.
     #[test]
     fn only_a_parent_writes_a_contained_input() {
         let program = |extra: &str| -> Bytecode {
@@ -8909,6 +8916,24 @@ mod tests {
             error.contains("connection from output 'b.a.done' to action 'b.relay'; an output port cannot schedule an action"),
             "{error}"
         );
+
+        // Nor may anything else reach an action: `retry -> relay after 0`,
+        // `go -> relay`. No connection has an action at either end.
+        let retry =
+            r#"{"op":"define_port","kind":"action","name":"b.retry","type":"int","instance":"b"},"#;
+        for (source, define) in [("b.retry", retry), ("b.go", "")] {
+            let error = verify(&program(&format!(
+                r#"{define}{{"op":"connect_ports","source":"{source}","target":"b.relay","delay":0}},"#
+            )))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "connection from '{source}' to action 'b.relay'; actions are scheduled only by reactions"
+                )),
+                "{error}"
+            );
+        }
     }
 
     /// One reaction under a contract of the caller's choosing, with or without
@@ -10284,10 +10309,11 @@ mod tests {
                 .push(invocation.reaction_id.clone());
             let writes = match invocation.reaction_id.as_str() {
                 "reaction.0" => {
-                    BTreeMap::from([("immediate".into(), json!(7)), ("fixed".into(), json!(7))])
+                    BTreeMap::from([("connected".into(), json!(7)), ("fixed".into(), json!(7))])
                 }
                 "reaction.1" => BTreeMap::from([("fixed_result".into(), json!(7))]),
                 "reaction.2" => BTreeMap::from([("connected_result".into(), json!(7))]),
+                "reaction.3" => BTreeMap::from([("relayed_result".into(), json!(7))]),
                 other => panic!("unexpected reaction {other}"),
             };
             validate_contract(&invocation.contract, &writes)?;
@@ -10309,13 +10335,15 @@ mod tests {
                 {"op":"define_port","kind":"input","name":"start","type":"int"},
                 {"op":"define_port","kind":"output","name":"fixed_result","type":"int"},
                 {"op":"define_port","kind":"output","name":"connected_result","type":"int"},
-                {"op":"define_port","kind":"action","name":"immediate","type":"int"},
+                {"op":"define_port","kind":"output","name":"relayed_result","type":"int"},
+                {"op":"define_port","kind":"input","name":"relayed","type":"int"},
                 {"op":"define_port","kind":"action","name":"fixed","type":"int","delay":2},
-                {"op":"define_port","kind":"action","name":"connected","type":"int","delay":1},
-                {"op":"connect_ports","source":"immediate","target":"connected","delay":3},
-                {"op":"install_reaction","id":"reaction.0","agent":"producer","triggers":["start"],"effects":["immediate","fixed"],"contract":"immediate , fixed","prompt":"produce"},
+                {"op":"define_port","kind":"action","name":"connected","type":"int"},
+                {"op":"connect_ports","source":"connected_result","target":"relayed","delay":3},
+                {"op":"install_reaction","id":"reaction.0","agent":"producer","triggers":["start"],"effects":["connected","fixed"],"contract":"connected , fixed","prompt":"produce"},
                 {"op":"install_reaction","id":"reaction.1","agent":"fixed_consumer","triggers":["fixed"],"effects":["fixed_result"],"contract":"fixed_result","prompt":"fixed"},
                 {"op":"install_reaction","id":"reaction.2","agent":"connected_consumer","triggers":["connected"],"effects":["connected_result"],"contract":"connected_result","prompt":"connected"},
+                {"op":"install_reaction","id":"reaction.3","agent":"connected_consumer","triggers":["relayed"],"effects":["relayed_result"],"contract":"relayed_result","prompt":"relayed"},
                 {"op":"commit_plan"}
               ]
             }"#,
@@ -10337,11 +10365,14 @@ mod tests {
             BTreeMap::from([
                 ("connected_result".into(), json!(7)),
                 ("fixed_result".into(), json!(7)),
+                ("relayed_result".into(), json!(7)),
             ])
         );
+        // `connected` lands a microstep later at (0, 1), `fixed` at (2, 0),
+        // and `connected_result` reaches `relayed` 3ns on, at (3, 0).
         assert_eq!(
             *executor.calls.lock().unwrap(),
-            vec!["reaction.0", "reaction.1", "reaction.2"]
+            vec!["reaction.0", "reaction.2", "reaction.1", "reaction.3"]
         );
 
         // Delays are where a re-implementation would drift first: a fixed port
