@@ -2451,6 +2451,7 @@ fn panel_context(access: &PanelAccess, team: &str, agent: &str) -> TopologyMcpCo
         endpoint: access.endpoint.clone(),
         token: access.token.clone(),
         attempt: None,
+        run: None,
     }
 }
 
@@ -4403,6 +4404,7 @@ pub fn sandbox_worker() -> Result<()> {
     let runtime_dir = local_root.join("runtime");
     let worktree = init.workspace.worktree(&init.root);
     let config = TopologyRunConfig {
+        run_id: None,
         ea_id: 0,
         omar_dir: &local_root,
         generated: &generated,
@@ -4567,6 +4569,9 @@ pub struct TopologyRunConfig<'a> {
     /// What the run read from the vault for its agents' environments,
     /// resolved before it starts (`grants::Secrets::resolve`).
     pub secrets: Arc<crate::grants::Secrets>,
+    /// The `omar serve` run this is, which its agents' usage is recorded
+    /// against; `None` for `omar run`.
+    pub run_id: Option<String>,
 }
 
 /// Where a run's invocations are answered, and the secret that authorises it.
@@ -5887,6 +5892,8 @@ struct AgentLauncher {
     /// Inside a sandbox VM: the environment is the VM's own plus the grants,
     /// and backend keys are sbx's proxy's to supply.
     sandboxed: bool,
+    /// The `omar serve` run, for the agents' usage.
+    run_id: Option<String>,
 }
 
 impl AgentLauncher {
@@ -5922,6 +5929,7 @@ impl AgentLauncher {
             runtime_dir: runtime_dir.to_path_buf(),
             omar_dir: config.omar_dir.to_path_buf(),
             ea_id: config.ea_id,
+            run_id: config.run_id.clone(),
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
             evidence_directory: invocation_server.registry.evidence_directory.clone(),
@@ -6013,6 +6021,7 @@ impl AgentLauncher {
                 endpoint: self.endpoint.clone(),
                 token: self.token.clone(),
                 attempt: attempt.cloned(),
+                run: self.run_id.clone(),
             }),
         };
         // The model is part of the command the backend launches, not of the
@@ -6037,6 +6046,11 @@ impl AgentLauncher {
         // What the program grants it, and its own backend's key from the
         // vault. On the host it starts without other backends' keys; a VM
         // never had the host's.
+        // Which credential the agent's own backend key came from, by name,
+        // for its usage records.
+        if let Some(source) = self.secrets.credential_source(agent, self.sandboxed) {
+            environment.push((crate::usage::CREDENTIAL_SOURCE_VAR.into(), source));
+        }
         let granted = crate::tmux::Granted {
             set: self.secrets.environment(name, agent, self.sandboxed)?,
             remove: if self.sandboxed {
@@ -9342,6 +9356,7 @@ mod tests {
                 endpoint: server.endpoint.clone(),
                 token: server.token.clone(),
                 attempt: None,
+                run: None,
             };
             let answerer = answer_after.map(|after| {
                 thread::spawn(move || {
@@ -9426,6 +9441,7 @@ mod tests {
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
+            run: None,
         };
 
         let person = thread::spawn(move || {
@@ -11354,6 +11370,7 @@ mod tests {
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
+            run: None,
         };
         let record = InvocationRecord {
             id: 1,
@@ -11395,6 +11412,7 @@ mod tests {
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
+            run: None,
         };
         let completion = server
             .registry
@@ -11446,6 +11464,7 @@ mod tests {
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
+            run: None,
         };
         let completion = server
             .registry
@@ -11588,6 +11607,7 @@ mod tests {
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
             attempt: None,
+            run: None,
         };
         let record = InvocationRecord {
             id: 2,
@@ -13360,6 +13380,7 @@ mod tests {
             &state,
             &bytecode,
             TopologyRunConfig {
+                run_id: None,
                 ea_id: 0,
                 omar_dir: &root,
                 generated: dir.path(),
@@ -13681,6 +13702,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            run_id: None,
             evidence_directory: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),

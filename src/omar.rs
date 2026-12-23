@@ -53,6 +53,7 @@ mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod usage;
 mod vault;
 mod web_assets;
 mod workspace;

@@ -55,8 +55,8 @@ const OUTCOME_FIELDS: &[&str] = &[
 pub(crate) struct Mapper {
     thread: String,
     pub(crate) model: Option<String>,
-    /// Tokens since the turn began: input, output.
-    used: [u64; 2],
+    /// Tokens since the turn began: input, output, cache read, cache write.
+    used: [u64; 4],
     /// Changes of file items, by item id, for their approval requests.
     changes: HashMap<String, Value>,
     /// Tool calls started and not yet ended, in order.
@@ -68,7 +68,7 @@ impl Mapper {
         Mapper {
             thread: thread.to_owned(),
             model,
-            used: [0; 2],
+            used: [0; 4],
             changes: HashMap::new(),
             open: Vec::new(),
         }
@@ -118,6 +118,8 @@ impl Mapper {
                 let last = &params["tokenUsage"]["last"];
                 self.used[0] += last["inputTokens"].as_u64().unwrap_or(0);
                 self.used[1] += last["outputTokens"].as_u64().unwrap_or(0);
+                self.used[2] += last["cachedInputTokens"].as_u64().unwrap_or(0);
+                self.used[3] += last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
                 Vec::new()
             }
             "turn/completed" => {
@@ -130,11 +132,13 @@ impl Mapper {
                         Event::tool_result(id, &format!("turn {status}"), None, true)
                     })
                     .collect();
-                let [input, output] = std::mem::take(&mut self.used);
+                let [input, output, read, write] = std::mem::take(&mut self.used);
                 events.push(Event::Usage {
                     model: self.model.clone(),
                     input_tokens: Some(input),
                     output_tokens: Some(output),
+                    cache_read_tokens: Some(read),
+                    cache_write_tokens: Some(write),
                     cost_usd: None,
                 });
                 events
@@ -626,6 +630,8 @@ mod tests {
                 model: Some("gpt".into()),
                 input_tokens: Some(15884 + 15959 + 16015 + 16117 + 16202 + 16321 + 16388),
                 output_tokens: Some(50 + 33 + 46 + 61 + 35 + 30 + 14),
+                cache_read_tokens: Some(12416 + 15881 + 15956 + 16012 + 16114 + 16199 + 16318),
+                cache_write_tokens: Some(0),
                 cost_usd: None,
             }]
         );

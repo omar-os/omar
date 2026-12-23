@@ -1113,6 +1113,7 @@ mod tests {
             endpoint: "localhost:1".into(),
             token: "t".into(),
             attempt: None,
+            run: None,
         };
         context.topology = Some(topology.clone());
         let launch = |context: &McpLaunchContext| {
@@ -1176,6 +1177,7 @@ mod tests {
             assert!(!launch(&context).contains("backend-runner"));
         }
         context.topology = Some(TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
@@ -1243,6 +1245,7 @@ mod tests {
             endpoint: "localhost:1".into(),
             token: "t".into(),
             attempt: None,
+            run: None,
         });
         assert_eq!(with_coordination_hooks(custom, &topology), custom);
         let task = with_coordination_hooks("claude", &topology);

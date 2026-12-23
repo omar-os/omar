@@ -25,8 +25,8 @@ pub(crate) struct Mapper {
     streamed: HashMap<String, usize>,
     /// Arguments of running tools, by call id, for their file changes.
     args: HashMap<String, Value>,
-    /// The run's tokens and cost: input, output.
-    used: [u64; 2],
+    /// The run's tokens and cost: input, output, cache read, cache write.
+    used: [u64; 4],
     cost: f64,
     pub(crate) model: Option<String>,
 }
@@ -80,7 +80,7 @@ impl Mapper {
             }
             "tool_execution_end" => self.tool_end(event),
             "agent_settled" => {
-                let [input, output] = std::mem::take(&mut self.used);
+                let [input, output, read, write] = std::mem::take(&mut self.used);
                 let cost = std::mem::take(&mut self.cost);
                 let mut events = Vec::new();
                 if event["aborted"] == true {
@@ -90,6 +90,8 @@ impl Mapper {
                     model: self.model.clone(),
                     input_tokens: Some(input),
                     output_tokens: Some(output),
+                    cache_read_tokens: Some(read),
+                    cache_write_tokens: Some(write),
                     cost_usd: Some(cost),
                 });
                 events
@@ -157,6 +159,8 @@ impl Mapper {
         let usage = &message["usage"];
         self.used[0] += tokens(usage, &["input", "cacheRead", "cacheWrite"]);
         self.used[1] += usage["output"].as_u64().unwrap_or(0);
+        self.used[2] += usage["cacheRead"].as_u64().unwrap_or(0);
+        self.used[3] += usage["cacheWrite"].as_u64().unwrap_or(0);
         self.cost += usage["cost"]["total"].as_f64().unwrap_or(0.0);
         if let (Some(provider), Some(model)) =
             (message["provider"].as_str(), message["model"].as_str())

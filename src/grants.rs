@@ -371,6 +371,22 @@ impl Secrets {
             .collect()
     }
 
+    /// Where `agent`'s own backend key comes from when OMAR delivers it from
+    /// the vault, as [`Secrets::environment`] decides: `vault:<entry>`. A
+    /// label, never the value.
+    pub fn credential_source(&self, agent: &AgentState, sandboxed: bool) -> Option<String> {
+        let backend = agent_backend(agent)?;
+        let values = self.values.lock().unwrap();
+        if let Some(granted) = agent.env.iter().find(|var| {
+            backend.credential_vars().contains(&var.name.as_str())
+                || backend_key_var(backend) == Some(var.name.as_str())
+        }) {
+            return granted.vault.as_ref().map(|entry| format!("vault:{entry}"));
+        }
+        let entry = backend_entry(agent)?;
+        (!sandboxed && values.contains_key(&entry)).then(|| format!("vault:{entry}"))
+    }
+
     /// What OMAR sets in `agent`'s environment beyond what every agent gets:
     /// its grants, in order, and on the host its backend's key if the vault
     /// holds one and no grant names that variable.
@@ -711,5 +727,24 @@ team Payments[coder : Claude, reviewer : Claude] {
             .environment("t.a", &state.agents["t.a"], true)
             .unwrap()
             .is_empty());
+        // Usage names where each key came from, never the key.
+        let source = |agent: &AgentState, sandboxed| secrets.credential_source(agent, sandboxed);
+        assert_eq!(
+            source(&state.agents["t.a"], false).as_deref(),
+            Some("vault:backends/claude")
+        );
+        assert_eq!(source(&state.agents["t.a"], true), None);
+        assert_eq!(source(&state.agents["t.c"], false), None);
+        let granted = agent("claude", vec![vault("ANTHROPIC_API_KEY")]);
+        assert_eq!(
+            source(&granted, true).as_deref(),
+            Some("vault:app/anthropic_api_key")
+        );
+        let literal = EnvVar {
+            name: "ANTHROPIC_API_KEY".into(),
+            vault: None,
+            value: Some("sk-ant-literal".into()),
+        };
+        assert_eq!(source(&agent("claude", vec![literal]), false), None);
     }
 }
