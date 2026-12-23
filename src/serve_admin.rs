@@ -167,6 +167,8 @@ pub(super) fn usage(workspaces: &Workspaces, query: &str) -> (u16, Value) {
         history
             .conversations
             .iter()
+            // A deleted chat's usage still counts, but not under its title.
+            .filter(|chat| !history.is_deleted(&chat.id))
             .filter_map(|chat| Some((chat.ea_id?, (chat.id.clone(), chat.title.clone()))))
             .collect()
     };
@@ -437,6 +439,17 @@ mod tests {
         assert_eq!((status, &ui["total"]["turns"]), (200, &json!(4)));
         let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
         assert_ne!(get(view, "/v1/usage", "").0, 200);
+        // A deleted chat's usage still counts, under no chat.
+        {
+            let mut history = server.workspaces.history.lock().unwrap();
+            let id = server.context.conversation_id.clone();
+            history.set_removed(&id, true).unwrap();
+            history.delete_archived(&id).unwrap();
+        }
+        let (_, deleted) = get(server.address(), "/v1/admin/usage", &token);
+        let chats = &deleted["groups"]["conversation"];
+        assert_eq!(chats[0]["conversation_id"], Value::Null, "{chats}");
+        assert_eq!(deleted["total"]["turns"], 4);
     }
 
     #[test]
