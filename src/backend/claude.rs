@@ -872,6 +872,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         context.topology = Some(topology.clone());
@@ -926,6 +927,7 @@ mod tests {
             agent: "a".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: None,
         });
         assert_eq!(with_coordination_hooks(custom, &topology), custom);

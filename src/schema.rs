@@ -127,6 +127,37 @@ pub fn validate(source: &str, value: &Value) -> Result<()> {
     })
 }
 
+/// Preserve local reference targets when a contract is nested in a tool schema.
+/// Only schema nodes are visited; defaults, enums and constants are user data.
+pub(crate) fn relocate(schema: &mut Value, prefix: &str) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    fields.remove("$schema");
+    if let Some(reference) = fields.get_mut("$ref") {
+        if let Some(fragment) = reference.as_str().and_then(|s| s.strip_prefix('#')) {
+            *reference = Value::String(format!("#{prefix}{fragment}"));
+        }
+    }
+    for key in ["properties", "$defs"] {
+        if let Some(children) = fields.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                relocate(child, prefix);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = fields.get_mut(key) {
+            relocate(child, prefix);
+        }
+    }
+    if let Some(choices) = fields.get_mut("anyOf").and_then(Value::as_array_mut) {
+        for child in choices {
+            relocate(child, prefix);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

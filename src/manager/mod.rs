@@ -37,6 +37,10 @@ pub struct TopologyMcpContext {
     pub agent: String,
     pub endpoint: String,
     pub token: String,
+    /// Generation hints for this agent's ports. Older context files stay generic;
+    /// these schemas never grant permission to write an invocation's effects.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub effect_schemas: std::collections::BTreeMap<String, serde_json::Value>,
     /// Set for a worker of an agent with a `per` lifetime, which exists for
     /// one window. Its calls carry the attempt, so a worker from an earlier
     /// attempt cannot answer for a later one.
@@ -716,6 +720,7 @@ pub(crate) mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
