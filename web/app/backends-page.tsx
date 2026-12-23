@@ -4,11 +4,14 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AgentTerminal } from "./agent-terminal";
 import {
   checkSignIn,
+  chooseCredential,
   connectTerminalUrl,
   fetchBackendListing,
   startConnect,
   startDisconnect,
   type BackendStatus,
+  type CredentialChoice,
+  type CredentialSource,
   type ProvidedKey,
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
@@ -66,22 +69,64 @@ function versionNote(status: BackendStatus, t: Translate): string {
   }
 }
 
-/**
- * Whether the backend is signed in with a key provided where this OMAR runs:
- * one is provided, and the CLI names no other sign-in (it says "API key", or
- * the variable).
- */
-function viaProvided(status: BackendStatus): boolean {
-  const provided = status.provided ?? [];
-  if (status.status !== "connected" || provided.length === 0) return false;
-  const via = status.via ?? "";
-  return via === "" || via.startsWith("API key") || provided.some((name) => via.includes(name));
-}
-
 /** Whose keys `vars` are, by the runtime's names for them. */
 function providers(vars: string[], provided: ProvidedKey[]): string {
   const names = vars.map((name) => provided.find((key) => key.var === name)?.provider ?? name);
   return [...new Set(names)].join(", ");
+}
+
+/**
+ * Whether the page offers a choice of credential for the backend: a key is
+ * provided by the admin, the user made a choice, or they have both a key of
+ * their own and a sign-in.
+ */
+function choosing(status: BackendStatus): boolean {
+  const credentials = status.credentials;
+  if (!credentials) return false;
+  const { available, choice } = credentials;
+  return available.provided || choice !== "automatic" || (available.own_key && available.subscription);
+}
+
+/** A credential, as the status line and the selector name it. */
+function sourceLabel(
+  source: CredentialSource,
+  status: BackendStatus,
+  provided: ProvidedKey[],
+  t: Translate,
+): string {
+  switch (source) {
+    case "provided":
+      return t("backends.source.provided", { providers: providers(status.provided ?? [], provided) });
+    case "own_key":
+      return t("backends.source.ownKey");
+    case "subscription":
+      return status.status === "connected" && status.via
+        ? t("backends.source.subscriptionVia", { via: status.via })
+        : t("backends.source.subscription");
+  }
+}
+
+/** Whether the credential its agents run on is there to run on. */
+function activeAvailable(status: BackendStatus): boolean {
+  const credentials = status.credentials;
+  return Boolean(credentials?.active && credentials.available[credentials.active]);
+}
+
+/** One entry of the credential selector, saying when it is not set up. */
+function optionLabel(
+  option: CredentialChoice,
+  status: BackendStatus,
+  provided: ProvidedKey[],
+  t: Translate,
+): string {
+  const credentials = status.credentials!;
+  if (option === "automatic") {
+    return credentials.choice === "automatic" && credentials.active
+      ? t("backends.choice.automaticNow", { source: sourceLabel(credentials.active, status, provided, t) })
+      : t("backends.choice.automatic");
+  }
+  const label = t(`backends.choice.${option}`);
+  return credentials.available[option] ? label : t("backends.choice.unavailable", { choice: label });
 }
 
 function describe(
@@ -91,8 +136,12 @@ function describe(
   rejected?: string,
 ): string {
   if (rejected) return t("backends.rejected");
-  if (viaProvided(status)) {
-    return t("backends.providedVia", { providers: providers(status.provided ?? [], provided) });
+  const active = status.credentials?.active;
+  if (active && choosing(status)) {
+    const source = sourceLabel(active, status, provided, t);
+    return activeAvailable(status)
+      ? t("backends.activeVia", { source })
+      : t("backends.activeMissing", { source });
   }
   switch (status.status) {
     case "connected":
@@ -149,6 +198,24 @@ export function BackendsPage({
   const [keyNote, setKeyNote] = useState("");
   // While a typed key's test prompt runs.
   const [testingKey, setTestingKey] = useState(false);
+  // The backend whose credential choice is being saved.
+  const [choosingFor, setChoosingFor] = useState<string | null>(null);
+
+  async function choose(backend: string, choice: CredentialChoice) {
+    setError("");
+    setChoosingFor(backend);
+    try {
+      const credentials = await chooseCredential(serveUrl, backend, choice);
+      setStatuses((all) =>
+        all?.map((status) => (status.name === backend ? { ...status, credentials } : status)) ?? all,
+      );
+      setKeyNote(t("backends.credentialChosen", { label: backendLabel(backend) }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setChoosingFor(null);
+    }
+  }
 
   const refreshVault = useCallback(async () => {
     try {
@@ -373,7 +440,8 @@ export function BackendsPage({
 
   const working = (status: BackendStatus) =>
     status.status === "connected" && !rejected[status.name];
-  const connected = statuses?.filter(working).length ?? 0;
+  const connected =
+    statuses?.filter((status) => working(status) || activeAvailable(status)).length ?? 0;
 
   return (
     <div
@@ -432,6 +500,25 @@ export function BackendsPage({
                       })}
                     </small>
                   ) : null}
+                  {choosing(status) && status.credentials ? (
+                    <label className="backend-credential">
+                      <span>{t("backends.agentsUse")}</span>
+                      <select
+                        aria-label={t("backends.credentialLabel", { label: backendLabel(status.name) })}
+                        value={status.credentials.choice}
+                        disabled={choosingFor === status.name}
+                        onChange={(event) =>
+                          void choose(status.name, event.target.value as CredentialChoice)
+                        }
+                      >
+                        {status.credentials.options.map((option) => (
+                          <option key={option} value={option}>
+                            {optionLabel(option, status, provided, t)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
                   {sandbox ? (
                     <small className="backend-sandbox">
                       {sandbox}
@@ -481,7 +568,7 @@ export function BackendsPage({
                     </>
                   ) : (
                     <>
-                      {viaProvided(status) ? null : status.status === "connected" ? (
+                      {status.status === "connected" ? (
                         <button
                           type="button"
                           className="secondary-button"
@@ -491,7 +578,7 @@ export function BackendsPage({
                           {t("backends.disconnect")}
                         </button>
                       ) : null}
-                      {viaProvided(status) ? null : working(status) ? (
+                      {working(status) ? (
                         <button
                           type="button"
                           className="secondary-button"

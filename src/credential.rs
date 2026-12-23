@@ -1,0 +1,468 @@
+//! Which credential a backend's agents run on, as the user chooses per
+//! backend: `automatic` (the default), the key `provided` by an administrator
+//! (`crate::provided`), the user's `own_key` from the vault
+//! (`backends/<name>`), or their own `subscription` sign-in (the CLI's login).
+//!
+//! Automatic: the user's own credential wins whenever they have one (their
+//! key in the vault, else their sign-in), else the provided key.
+//!
+//! The choice is kept per backend in the user's config (`[credentials]` in
+//! `config.toml` in the OMAR home); it is no secret. Every pane OMAR starts for a backend's
+//! agent is given what the choice asks for (`plan`): the provided key set; or
+//! the user's key set, with [`SOURCE_VAR`] naming its vault entry; or every
+//! credential variable of the backend unset, so its CLI falls back to its own
+//! login (Claude Code prefers `ANTHROPIC_API_KEY` over its login).
+//!
+//! The vault opens only in the process that serves Mission Control. An agent
+//! that starts other agents (the OMAR agent's spawned workers) passes on the
+//! user's key it was itself given: a process whose [`SOURCE_VAR`] names the
+//! backend's vault entry holds that key in the backend's variable.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::backend::Backend;
+
+/// Names, in an agent's environment, the vault entry its backend key came
+/// from (`vault:backends/<name>`); never a value. Usage records read it.
+pub const SOURCE_VAR: &str = "OMAR_CREDENTIAL_SOURCE";
+
+/// What the user chose for a backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    #[default]
+    Automatic,
+    Provided,
+    OwnKey,
+    Subscription,
+}
+
+/// The credential a backend's agents run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Provided,
+    OwnKey,
+    Subscription,
+}
+
+/// Which credentials a backend has to run on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Available {
+    pub provided: bool,
+    pub own_key: bool,
+    pub subscription: bool,
+}
+
+impl Choice {
+    /// The credential this choice runs on: an explicit one as chosen, even
+    /// unavailable (OMAR never puts another in its place); automatic, the
+    /// user's own first, else the provided key, else none.
+    pub fn resolve(self, available: Available) -> Option<Source> {
+        match self {
+            Choice::Automatic if available.own_key => Some(Source::OwnKey),
+            Choice::Automatic if available.subscription => Some(Source::Subscription),
+            Choice::Automatic if available.provided => Some(Source::Provided),
+            Choice::Automatic => None,
+            Choice::Provided => Some(Source::Provided),
+            Choice::OwnKey => Some(Source::OwnKey),
+            Choice::Subscription => Some(Source::Subscription),
+        }
+    }
+}
+
+/// The user's config, where the choices are kept: the OMAR home's, which
+/// every session of theirs shares (a session's own config is apart).
+fn config_path() -> std::path::PathBuf {
+    crate::sessions::home_root().join("config.toml")
+}
+
+/// Every backend's choice, by canonical name; none set is automatic.
+pub fn choices() -> BTreeMap<String, Choice> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        credentials: BTreeMap<String, Choice>,
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|text| toml::from_str::<Partial>(&text).ok())
+        .map(|partial| partial.credentials)
+        .unwrap_or_default()
+}
+
+/// `backend`'s choice.
+pub fn choice(backend: &dyn Backend) -> Choice {
+    choices()
+        .get(backend.kind().name())
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Keep `backend`'s choice in the user's config, leaving the rest of it as
+/// it is; automatic is kept as no entry.
+pub fn set_choice(backend: &dyn Backend, choice: Choice) -> Result<()> {
+    let path = config_path();
+    let mut config: toml::Table = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            toml::from_str(&text).with_context(|| format!("cannot read {}", path.display()))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let credentials = config
+        .entry("credentials")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(credentials) = credentials else {
+        anyhow::bail!("[credentials] in {} is not a table", path.display());
+    };
+    let name = backend.kind().name().to_string();
+    match choice {
+        Choice::Automatic => {
+            credentials.remove(&name);
+        }
+        other => {
+            let value = serde_json::to_value(other)?;
+            credentials.insert(
+                name,
+                toml::Value::String(value.as_str().unwrap_or_default().into()),
+            );
+        }
+    }
+    if credentials.is_empty() {
+        config.remove("credentials");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, toml::to_string_pretty(&config)?)
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The vault Mission Control unlocks, where the user's own keys are read.
+static VAULT: Mutex<Option<Arc<crate::vault::Holder>>> = Mutex::new(None);
+
+/// Read the user's own keys from `vault` for the agents this process starts.
+pub fn use_vault(vault: Arc<crate::vault::Holder>) {
+    *VAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
+}
+
+/// The label [`SOURCE_VAR`] carries for `backend`'s key from the vault.
+fn vault_label(backend: &dyn Backend) -> String {
+    format!(
+        "vault:{}",
+        crate::grants::backend_vault_id(backend.kind().name())
+    )
+}
+
+/// The user's own key for `backend` and the variable its agents get it in:
+/// from the vault, unlocked here, or else the one this process was itself
+/// given. Registered for redaction.
+fn own_key(backend: &dyn Backend) -> Option<(&'static str, Zeroizing<String>)> {
+    let var = crate::grants::backend_key_var(backend)?;
+    let entry = crate::grants::backend_vault_id(backend.kind().name());
+    let vault = VAULT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let from_vault = vault
+        .filter(|vault| vault.is_unlocked())
+        .and_then(|vault| vault.read(&[entry.as_str()]).ok())
+        .and_then(|mut values| values.pop().flatten())
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok().map(Zeroizing::new));
+    let value = from_vault.or_else(|| {
+        (std::env::var(SOURCE_VAR).ok()? == vault_label(backend))
+            .then(|| std::env::var(var).ok().map(Zeroizing::new))
+            .flatten()
+    })?;
+    if value.is_empty() {
+        return None;
+    }
+    redact_own(var, &value);
+    Some((var, value))
+}
+
+/// Keep `value` redacted for the life of the process, once per value.
+fn redact_own(var: &str, value: &str) {
+    static REDACTED: Mutex<Vec<(Zeroizing<String>, crate::redact::Registration)>> =
+        Mutex::new(Vec::new());
+    let mut redacted = REDACTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !redacted.iter().any(|(known, _)| known.as_str() == value) {
+        let registration = crate::redact::register([(var, value)]);
+        redacted.push((Zeroizing::new(value.to_string()), registration));
+    }
+}
+
+/// Whether `backend`'s CLI is signed in on its own, without any provided
+/// key (`connection::connection` leaves those out); asked at most once a
+/// minute per backend, as it runs the CLI.
+fn signed_in(backend: &dyn Backend) -> bool {
+    const FRESH: Duration = Duration::from_secs(60);
+    static ASKED: Mutex<BTreeMap<&'static str, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+    let name = backend.kind().name();
+    if let Some((asked, signed_in)) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+        if asked.elapsed() < FRESH {
+            return *signed_in;
+        }
+    }
+    let signed_in = matches!(
+        crate::backend::connection::connection(backend),
+        crate::backend::connection::Connection::Connected { .. }
+    );
+    ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name, (Instant::now(), signed_in));
+    signed_in
+}
+
+/// `backend`'s provided keys, with their values.
+fn provided(backend: &dyn Backend) -> Vec<(String, Zeroizing<String>)> {
+    crate::provided::environment()
+        .into_iter()
+        .filter(|(name, _)| backend.credential_vars().contains(&name.as_str()))
+        .collect()
+}
+
+/// What a pane for one of `backend`'s agents is given for its credential.
+#[derive(Default)]
+pub struct Plan {
+    /// Set in the pane's environment, never on a command line.
+    pub set: Vec<(String, Zeroizing<String>)>,
+    /// Unset in the pane's process (`env -u`).
+    pub remove: Vec<&'static str>,
+}
+
+/// What `backend`'s next agent runs on, as the user chose.
+pub fn plan(backend: &dyn Backend) -> Plan {
+    let choice = choice(backend);
+    let provided = provided(backend);
+    let own = match choice {
+        Choice::Automatic | Choice::OwnKey => own_key(backend),
+        _ => None,
+    };
+    let source = match choice {
+        // Nothing to choose between: the pane gets what it always did.
+        Choice::Automatic if provided.is_empty() && own.is_none() => None,
+        Choice::Automatic => choice.resolve(Available {
+            provided: !provided.is_empty(),
+            own_key: own.is_some(),
+            // Asked only when it decides: no own key, a provided one.
+            subscription: own.is_none() && backend.login(false).is_some() && signed_in(backend),
+        }),
+        explicit => explicit.resolve(Available::default()),
+    };
+    plan_for(backend, source, provided, own)
+}
+
+/// [`plan`] once the source is known.
+fn plan_for(
+    backend: &dyn Backend,
+    source: Option<Source>,
+    provided: Vec<(String, Zeroizing<String>)>,
+    own: Option<(&'static str, Zeroizing<String>)>,
+) -> Plan {
+    let vars = backend.credential_vars();
+    match source {
+        None | Some(Source::Provided) => Plan {
+            set: provided,
+            remove: Vec::new(),
+        },
+        Some(Source::OwnKey) => {
+            let mut set = Vec::new();
+            let mut remove = Vec::new();
+            match own {
+                Some((var, value)) => {
+                    set.push((var.to_string(), value));
+                    set.push((SOURCE_VAR.to_string(), Zeroizing::new(vault_label(backend))));
+                    // Any other provided variable could sign it in instead.
+                    remove.extend(vars.iter().copied().filter(|other| *other != var));
+                }
+                // Chosen but not to hand (the vault locked, or no key
+                // saved): no credential of the admin's in its place.
+                None => remove.extend(vars.iter().copied()),
+            }
+            Plan { set, remove }
+        }
+        Some(Source::Subscription) => Plan {
+            set: Vec::new(),
+            remove: vars.to_vec(),
+        },
+    }
+}
+
+/// `backend`'s credentials as the Backends page shows them: what was
+/// chosen, what is available, and what its agents run on. `signed_in` is
+/// its own sign-in, as its status check found it. Never a value.
+pub fn describe(backend: &dyn Backend, signed_in: bool) -> serde_json::Value {
+    let choice = choice(backend);
+    let available = Available {
+        provided: !crate::provided::among(backend.credential_vars()).is_empty(),
+        // As a launch would find it: saved, and the vault open.
+        own_key: own_key(backend).is_some(),
+        subscription: backend.login(false).is_some() && signed_in,
+    };
+    let options: Vec<&str> = [
+        ("automatic", true),
+        ("provided", true),
+        ("own_key", crate::grants::backend_key_var(backend).is_some()),
+        ("subscription", backend.login(false).is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(option, offered)| offered.then_some(option))
+    .collect();
+    serde_json::json!({
+        "choice": choice,
+        "available": available,
+        "active": choice.resolve(available),
+        "options": options,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: Available = Available {
+        provided: true,
+        own_key: true,
+        subscription: true,
+    };
+
+    #[test]
+    fn automatic_prefers_the_users_own_key_then_sign_in_then_the_provided_key() {
+        let auto = Choice::Automatic;
+        assert_eq!(auto.resolve(ALL), Some(Source::OwnKey));
+        let no_key = Available {
+            own_key: false,
+            ..ALL
+        };
+        assert_eq!(auto.resolve(no_key), Some(Source::Subscription));
+        let provided_only = Available {
+            provided: true,
+            ..Available::default()
+        };
+        assert_eq!(auto.resolve(provided_only), Some(Source::Provided));
+        assert_eq!(auto.resolve(Available::default()), None);
+    }
+
+    #[test]
+    fn an_explicit_choice_holds_even_when_it_is_not_available() {
+        for (choice, source) in [
+            (Choice::Provided, Source::Provided),
+            (Choice::OwnKey, Source::OwnKey),
+            (Choice::Subscription, Source::Subscription),
+        ] {
+            assert_eq!(choice.resolve(ALL), Some(source));
+            assert_eq!(choice.resolve(Available::default()), Some(source));
+        }
+    }
+
+    fn claude() -> &'static dyn Backend {
+        crate::backend::by_name("claude").unwrap()
+    }
+
+    fn provided_key() -> Vec<(String, Zeroizing<String>)> {
+        vec![(
+            "ANTHROPIC_API_KEY".into(),
+            Zeroizing::new("admin-key".into()),
+        )]
+    }
+
+    fn names(set: &[(String, Zeroizing<String>)]) -> Vec<(&str, &str)> {
+        set.iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn each_source_sets_or_unsets_the_backends_variables() {
+        let provided = plan_for(claude(), Some(Source::Provided), provided_key(), None);
+        assert_eq!(names(&provided.set), [("ANTHROPIC_API_KEY", "admin-key")]);
+        assert!(provided.remove.is_empty());
+
+        let own = plan_for(
+            claude(),
+            Some(Source::OwnKey),
+            provided_key(),
+            Some(("ANTHROPIC_API_KEY", Zeroizing::new("own-key".into()))),
+        );
+        assert_eq!(
+            names(&own.set),
+            [
+                ("ANTHROPIC_API_KEY", "own-key"),
+                (SOURCE_VAR, "vault:backends/claude")
+            ]
+        );
+        assert!(!own.remove.contains(&"ANTHROPIC_API_KEY"));
+        assert!(own.remove.contains(&"ANTHROPIC_AUTH_TOKEN"));
+
+        let subscription = plan_for(claude(), Some(Source::Subscription), provided_key(), None);
+        assert!(subscription.set.is_empty());
+        assert_eq!(subscription.remove, claude().credential_vars());
+
+        // The user's key chosen, none to hand: never the admin's instead.
+        let missing = plan_for(claude(), Some(Source::OwnKey), provided_key(), None);
+        assert!(missing.set.is_empty());
+        assert!(missing.remove.contains(&"ANTHROPIC_API_KEY"));
+    }
+
+    /// Where no vault is open (an agent's MCP server starting a worker), the
+    /// user's key the agent was given is passed on, and only that one.
+    #[test]
+    fn an_agent_passes_on_the_users_key_it_was_given() {
+        let _env = crate::test_env_lock();
+        use_vault(Arc::new(crate::vault::Holder::new(
+            crate::vault::Vault::at(std::path::Path::new("/nonexistent")),
+        )));
+        std::env::set_var("ANTHROPIC_API_KEY", "own-inherited-value");
+        std::env::remove_var(SOURCE_VAR);
+        let unlabelled = own_key(claude()).is_some();
+        std::env::set_var(SOURCE_VAR, "vault:backends/codex");
+        let other = own_key(claude()).is_some();
+        std::env::set_var(SOURCE_VAR, "vault:backends/claude");
+        let inherited = own_key(claude()).map(|(var, value)| (var, value.to_string()));
+        std::env::remove_var(SOURCE_VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        // A key in the environment is not the user's unless OMAR said so.
+        assert!(!unlabelled);
+        assert!(!other);
+        assert_eq!(
+            inherited,
+            Some(("ANTHROPIC_API_KEY", "own-inherited-value".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_choice_is_kept_in_the_users_config_beside_the_rest() {
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", home.path());
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[dashboard]\nshow_quotes = true\n").unwrap();
+        let codex = crate::backend::by_name("codex").unwrap();
+        let before = choice(claude());
+        set_choice(claude(), Choice::Subscription).unwrap();
+        set_choice(codex, Choice::Provided).unwrap();
+        let chosen = (choice(claude()), choice(codex));
+        let text = std::fs::read_to_string(&path).unwrap();
+        set_choice(claude(), Choice::Automatic).unwrap();
+        set_choice(codex, Choice::Automatic).unwrap();
+        let reset = std::fs::read_to_string(&path).unwrap();
+        let config = crate::config::Config::load(Some(path.to_str().unwrap()));
+        match previous {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert_eq!(before, Choice::Automatic);
+        assert_eq!(chosen, (Choice::Subscription, Choice::Provided));
+        assert!(text.contains("claude = \"subscription\""), "{text}");
+        assert!(text.contains("show_quotes = true"), "{text}");
+        assert!(!reset.contains("credentials"), "{reset}");
+        assert!(config.unwrap().dashboard.show_quotes);
+    }
+}

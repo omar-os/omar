@@ -7,6 +7,7 @@ mod check;
 mod checkpoint;
 mod computer;
 mod config;
+mod credential;
 mod deploy;
 mod diagram;
 mod ea;

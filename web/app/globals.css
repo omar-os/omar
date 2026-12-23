@@ -3357,6 +3357,20 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 0.82rem;
 }
 
+.backend-credential {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  color: var(--text-2);
+  font-size: 0.82rem;
+}
+
+.backend-credential select {
+  min-height: 44px;
+  max-width: 100%;
+}
+
 .backends-error {
   margin-bottom: 12px;
   color: #e0777f;

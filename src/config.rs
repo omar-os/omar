@@ -21,6 +21,11 @@ pub struct Config {
 
     #[serde(default)]
     pub metrics: MetricsConfig,
+
+    /// Which credential each backend's agents run on (`crate::credential`),
+    /// kept here so saving other settings keeps it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub credentials: std::collections::BTreeMap<String, crate::credential::Choice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -67,11 +67,21 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<O
     run_until(program, args, Instant::now() + timeout)
 }
 
-/// Run a status command with no terminal, giving up at `deadline`.
+/// Run a status command with no terminal, giving up at `deadline`. It
+/// reports the CLI's own sign-in: without the keys provided where this OMAR
+/// runs, which the Backends page shows apart (`crate::credential`).
 pub(crate) fn run_until(program: &str, args: &[&str], deadline: Instant) -> Option<Output> {
     let mut command = Command::new(program);
     command.args(args);
+    without_provided(&mut command);
     run_command(command, deadline)
+}
+
+/// Leave the keys provided where this OMAR runs out of `command`.
+fn without_provided(command: &mut Command) {
+    for name in crate::provided::names() {
+        command.env_remove(name);
+    }
 }
 
 fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
@@ -156,6 +166,7 @@ pub fn check_sign_in(backend: &dyn Backend) -> Result<(), String> {
         .map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
     let mut run = Command::new(program);
     run.args(&args).current_dir(&dir);
+    without_provided(&mut run);
     let result = run_checked(run);
     let _ = std::fs::remove_dir_all(&dir);
     result

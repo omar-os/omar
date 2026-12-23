@@ -403,9 +403,15 @@ impl Secrets {
         if !sandboxed {
             if let (Some(backend), Some(entry)) = (agent_backend(agent), backend_entry(agent)) {
                 let var = backend_key_var(backend).expect("backend_entry has a key variable");
-                if let (Some(value), false) = (
+                // Not when its user chose another credential for the backend.
+                let chosen = matches!(
+                    crate::credential::choice(backend),
+                    crate::credential::Choice::Automatic | crate::credential::Choice::OwnKey
+                );
+                if let (Some(value), false, true) = (
                     values.get(&entry),
                     agent.env.iter().any(|granted| granted.name == var),
+                    chosen,
                 ) {
                     environment.push((var.to_string(), value.clone()));
                 }
@@ -711,5 +717,31 @@ team Payments[coder : Claude, reviewer : Claude] {
             .environment("t.a", &state.agents["t.a"], true)
             .unwrap()
             .is_empty());
+        // Not when the user chose another credential for Claude
+        // (`crate::credential`): their sign-in, or the admin's key.
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", home.path());
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut chosen = Vec::new();
+        for choice in [
+            crate::credential::Choice::Subscription,
+            crate::credential::Choice::Provided,
+            crate::credential::Choice::OwnKey,
+        ] {
+            crate::credential::set_choice(claude, choice).unwrap();
+            chosen.push(
+                secrets
+                    .environment("t.a", &state.agents["t.a"], false)
+                    .unwrap()
+                    .len(),
+            );
+        }
+        match previous {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert_eq!(chosen, [0, 0, 1]);
     }
 }

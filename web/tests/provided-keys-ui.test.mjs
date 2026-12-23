@@ -1,10 +1,13 @@
 /**
  * Keys provided where this OMAR runs (`OMAR_PROVIDED_KEYS`), against a real
- * `omar up` session and Chromium: the Backends page lists them at a glance,
- * says Claude is connected with the key provided by the admin and why it
- * can't be removed there, and offers no sign-out for it. The key's value
- * never comes back: not in any response the page receives, not in the page.
- * A fake `claude` reports the sign-in, as the real CLI does with that key.
+ * `omar up` session and Chromium: the Backends page lists them at a glance
+ * and says Claude's agents run on the admin's key. The user still signs in
+ * with their own subscription there (the sign-in runs without the admin's
+ * key), Automatic then picks it, and the credential selector switches
+ * between the admin's key and their sign-in, kept in their config. The key's
+ * value never comes back: not in any response the page receives, not in
+ * the page. A fake `claude` stands in for the CLI: `auth login` signs it in
+ * to a subscription, and `auth status` reports that login.
  *
  * Needs a runtime built with the bundle in it:
  *   (cd web && npm run build:spa)
@@ -16,7 +19,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
@@ -46,22 +49,44 @@ mkdirSync(env.TMUX_TMPDIR);
 env.ANTHROPIC_API_KEY = ANTHROPIC;
 env.OPENAI_API_KEY = OPENAI;
 env.OMAR_PROVIDED_KEYS = "ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY";
-// A fake `claude`, first on PATH: signed in with the key in its environment,
-// as `claude auth status` says.
+// A fake `claude`, first on PATH. Like the real CLI, a key in its
+// environment signs it in ahead of its login; `auth login` makes the login
+// (a subscription) and notes whether the admin's key was in its way.
 const bin = join(root, "bin");
 mkdirSync(bin);
+const login = join(root, "claude-login");
+const seenKey = join(root, "login-saw-key");
 writeFileSync(
   join(bin, "claude"),
   `#!/bin/sh
-case "$1" in
-  --version) echo "2.1.0 (Claude Code)" ;;
-  auth) [ -n "$ANTHROPIC_API_KEY" ] && echo '{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}' || { echo '{"loggedIn": false}'; exit 1; } ;;
+case "$1 $2" in
+  --version*) echo "2.1.300 (Claude Code)" ;;
+  "auth status")
+    if [ -n "$ANTHROPIC_API_KEY" ]; then echo '{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}'
+    elif [ -f ${login} ]; then echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}'
+    else echo '{"loggedIn": false}'; exit 1; fi ;;
+  "auth login") echo "\${ANTHROPIC_API_KEY:-none}" > ${seenKey}; sleep 2; echo "Signed in to your Claude subscription."; touch ${login} ;;
+  "auth logout") rm -f ${login} ;;
+  -p*) [ -n "$ANTHROPIC_API_KEY" ] || [ -f ${login} ] && echo OK ;;
   *) exit 1 ;;
 esac
 `,
 );
 chmodSync(join(bin, "claude"), 0o755);
 env.PATH = `${bin}:${env.PATH}`;
+
+/** Waits for `done()`, a few seconds at most. */
+async function settled(done) {
+  for (let tries = 0; tries < 50 && !done(); tries++) await new Promise((wake) => setTimeout(wake, 100));
+  assert.ok(done());
+}
+
+/** Claude's credential choice, as kept in the user's config. */
+function chosen() {
+  const config = join(env.OMAR_HOME, "config.toml");
+  if (!existsSync(config)) return undefined;
+  return /^claude = "(\w+)"/m.exec(readFileSync(config, "utf8"))?.[1];
+}
 
 function omar(args) {
   const result = spawnSync(OMAR_BIN, args, { encoding: "utf8", env, timeout: 60_000 });
@@ -128,13 +153,43 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
     await glance.waitFor({ timeout: 30_000 });
     assert.match(await glance.innerText(), /Your admin provided: Anthropic, OpenAI\./);
 
-    // Claude, signed in with it: said so, why it stays, and no sign-out.
+    // Claude runs on the admin's key: said so, and why it stays.
     const claude = backends.locator("li").filter({ hasText: "Claude Code" });
+    const line = claude.locator("small").first();
     await claude.getByText("Connected · Provided by your admin (Anthropic)").waitFor({ timeout: 30_000 });
     await claude.getByText("Provided by your admin as ANTHROPIC_API_KEY").waitFor();
-    assert.match(await claude.innerText(), /can't be removed here; an API key you save here takes its place/);
-    assert.equal(await claude.getByRole("button", { name: /Disconnect|Replace/ }).count(), 0);
-    if (VIDEO) await page.waitForTimeout(2500);
+    assert.match(await claude.innerText(), /can't be removed here; you can still sign in/);
+    const selector = claude.getByRole("combobox", { name: "Credential Claude Code's agents use" });
+    assert.equal(await selector.inputValue(), "automatic");
+    assert.match(await selector.locator("option:checked").innerText(), /Automatic · now Provided by your admin/);
+    assert.match(await selector.innerText(), /My subscription \/ sign-in \(not set up\)/);
+    if (VIDEO) await page.waitForTimeout(2000);
+
+    // The admin's key blocks nothing: the user signs in with their own
+    // subscription, in a sign-in that runs without that key.
+    await claude.getByRole("button", { name: "Connect Claude Code" }).click();
+    // Automatic: their own sign-in now wins.
+    await claude.getByText("Connected · My subscription (Claude Max)").waitFor({ timeout: 60_000 });
+    assert.equal(readFileSync(seenKey, "utf8").trim(), "none");
+    assert.match(await selector.locator("option:checked").innerText(), /Automatic · now My subscription/);
+    await claude.getByRole("button", { name: "Replace Claude Code's sign-in" }).waitFor();
+    if (VIDEO) await page.waitForTimeout(2000);
+
+    // Picked explicitly: the admin's key, then their subscription, then back.
+    await selector.selectOption("provided");
+    await claude.getByText("Connected · Provided by your admin (Anthropic)").waitFor();
+    assert.equal(chosen(), "provided");
+    if (VIDEO) await page.waitForTimeout(1500);
+    await selector.selectOption("subscription");
+    await claude.getByText("Connected · My subscription (Claude Max)").waitFor();
+    assert.equal(chosen(), "subscription");
+    if (VIDEO) await page.waitForTimeout(1500);
+    await selector.selectOption("automatic");
+    await settled(() => chosen() === undefined);
+    await line.getByText("Connected · My subscription (Claude Max)").waitFor();
+    await selector.selectOption("provided");
+    await line.getByText("Connected · Provided by your admin (Anthropic)").waitFor();
+    if (VIDEO) await page.waitForTimeout(2000);
 
     const shown = `${await page.locator("body").innerText()}\n${await page.content()}`;
     for (const value of VALUES) assert.ok(!shown.includes(value), `a provided value was shown: ${value}`);
@@ -146,11 +201,43 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
       { var: "ANTHROPIC_API_KEY", provider: "Anthropic" },
       { var: "OPENAI_API_KEY", provider: "OpenAI" },
     ]);
-    assert.deepEqual(listing.backends.find((backend) => backend.name === "claude").provided, ["ANTHROPIC_API_KEY"]);
+    const listed = listing.backends.find((backend) => backend.name === "claude");
+    assert.deepEqual(listed.provided, ["ANTHROPIC_API_KEY"]);
+    assert.deepEqual(listed.credentials, {
+      choice: "provided",
+      available: { provided: true, own_key: false, subscription: true },
+      active: "provided",
+      options: ["automatic", "provided", "own_key", "subscription"],
+    });
     bodies.push(JSON.stringify(listing));
     assert.ok(bodies.length > 5, `only ${bodies.length} responses seen`);
     for (const body of bodies) {
       for (const value of VALUES) assert.ok(!body.includes(value), `a provided value came back: ${value}`);
     }
+  });
+
+  test("on a phone the credential selector fits and is easy to tap", async () => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const page = await context.newPage();
+    await page.goto(url);
+    const backends = page.getByRole("dialog", { name: "Backends" });
+    const settings = page.getByRole("button", { name: "Settings" });
+    await backends.or(settings).first().waitFor({ timeout: 15_000 });
+    if (!(await backends.isVisible())) {
+      await settings.click();
+      await page.getByRole("menuitem", { name: "Connect backends…" }).click();
+    }
+    const selector = backends.getByRole("combobox", { name: "Credential Claude Code's agents use" });
+    await selector.waitFor({ timeout: 30_000 });
+    const box = await selector.boundingBox();
+    assert.ok(box.height >= 44, `selector is ${box.height}px tall`);
+    assert.ok(box.x >= 0 && box.x + box.width <= 390, `selector overflows: ${JSON.stringify(box)}`);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(overflow <= 0, `the page scrolls sideways by ${overflow}px`);
+    if (VIDEO) {
+      await selector.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: join(VIDEO, "phone.png") });
+    }
+    await context.close();
   });
 });

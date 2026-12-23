@@ -108,6 +108,24 @@ export async function checkSignIn(
   if (!response.ok) throw new Error(await readError(response));
 }
 
+/**
+ * Keeps which credential `backend`'s agents run on (in the user's config, as
+ * it is no secret) and answers with its credentials as they now stand.
+ */
+export async function chooseCredential(
+  serveUrl: string,
+  backend: string,
+  choice: CredentialChoice,
+): Promise<Credentials> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/backends/${encodeURIComponent(backend)}/credential`,
+    { method: "POST", body: JSON.stringify({ choice }) },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as Credentials;
+}
+
 /** Stands for the assistant wherever an agent name is expected. */
 export const ASSISTANT = "\u0000assistant";
 
@@ -155,6 +173,23 @@ export type BackendStatus = Connection & {
    * by name; never a value. Absent when none, or from older runtimes.
    */
   provided?: string[];
+  /** Which credential its agents run on; absent from older runtimes. */
+  credentials?: Credentials;
+};
+
+/** What a backend's agents can run on: never a key itself. */
+export type CredentialSource = "provided" | "own_key" | "subscription";
+export type CredentialChoice = "automatic" | CredentialSource;
+
+/** A backend's credentials, as the user chose and as they stand. */
+export type Credentials = {
+  choice: CredentialChoice;
+  /** Which it has: a key provided by the admin, the user's own key in the vault, their own sign-in. */
+  available: { provided: boolean; own_key: boolean; subscription: boolean };
+  /** What its next agents run on; null when it has none. */
+  active: CredentialSource | null;
+  /** The choices this backend offers, `automatic` first. */
+  options: CredentialChoice[];
 };
 
 /** A key provided where this OMAR runs: its variable and whose key it is. */
