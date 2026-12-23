@@ -6,9 +6,10 @@
 //! to a chat), the workflow run and team instance when it is a run's agent,
 //! and the credential it ran on, by a label that is never the key itself.
 //!
-//! Bounded by compaction: once a month is over, its turns are summed per day
-//! and attribution into `<YYYY-MM>.days.jsonl`, so the ledger grows by days
-//! and agents, not by turns, and every total below stays exact.
+//! Bounded by compaction: once a month is over, its file is rewritten (in one
+//! rename) with its turns summed per day and attribution, so the ledger grows
+//! by days and agents, not by turns. Totals stay exact, except that `since`
+//! counts whole days in a compacted month.
 //!
 //! Cost is the backend's own figure when it reports one; otherwise an
 //! estimate from [`PRICES`] (marked `estimated`), and none for a model the
@@ -176,6 +177,12 @@ impl Source {
             team: self.team.clone(),
             instance: self.instance.clone(),
         };
+        // A backend that cannot price a model says $0 (opencode, pi): a
+        // turn that used tokens is not free, so it is estimated instead.
+        let tokens = record.input_tokens + record.output_tokens;
+        if record.cost_usd == Some(0.0) && tokens > 0 {
+            record.cost_usd = None;
+        }
         if record.cost_usd.is_none() {
             record.estimated_usd = estimate(&record);
         }
@@ -204,21 +211,25 @@ pub fn credential_label(
         .copied()
         .filter(|var| env(var).is_some_and(|value| !value.is_empty()))
         .collect();
-    let provider = model
-        .and_then(|model| model.split_once('/'))
-        .map(|(provider, _)| provider.to_ascii_uppercase().replace('-', "_"));
-    let chosen = match (set.as_slice(), provider) {
-        ([only], _) => Some(*only),
-        ([], _) => None,
-        (several, Some(provider)) => several
+    // A multi-provider CLI's model names its provider: `anthropic/…`.
+    let provider =
+        model
+            .and_then(|model| model.split_once('/'))
+            .map(|(provider, _)| match provider {
+                "google" => "GEMINI".to_owned(),
+                "github-copilot" => "COPILOT".to_owned(),
+                other => other.to_ascii_uppercase().replace('-', "_"),
+            });
+    let chosen = match provider {
+        Some(provider) => set
             .iter()
             .find(|var| var.starts_with(&format!("{provider}_")))
             .copied(),
-        (several, None) => several.first().copied(),
+        None => set.first().copied(),
     };
     match chosen {
         Some(var) => var.to_owned(),
-        None if set.is_empty() && backend.logout().is_some() => LOGIN.into(),
+        None if backend.logout().is_some() => LOGIN.into(),
         None => UNKNOWN.into(),
     }
 }
@@ -362,7 +373,10 @@ fn add(sum: &mut Record, record: &Record) {
     sum.estimated_usd = plus(sum.estimated_usd, record.estimated_usd);
 }
 
-/// Fold every month before `now`'s into its per-day file.
+/// Fold every month before `now`'s into per-day sums, in place. A month
+/// already folded is left alone; a turn appended to it late is folded in
+/// next time. The new file replaces the old in one rename, so a reader or a
+/// crash sees one or the other, never both.
 pub fn compact(omar_dir: &Path, now: u64) -> Result<()> {
     let dir = ledger_dir(omar_dir);
     if !dir.exists() {
@@ -370,33 +384,30 @@ pub fn compact(omar_dir: &Path, now: u64) -> Result<()> {
     }
     let _held = lock(&dir)?;
     let current = format!("{}.jsonl", month(now));
-    for entry in std::fs::read_dir(&dir)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".jsonl") else {
-            continue;
-        };
-        if name == current || stem.ends_with(".days") {
+    for path in months(&dir) {
+        if path.file_name().is_some_and(|name| *name == *current) {
             continue;
         }
-        let days = dir.join(format!("{stem}.days.jsonl"));
-        let mut records = read(&days);
-        records.extend(read(&entry.path()));
+        let records = read(&path);
+        // Folded rows sit at their day's start; a turn rarely does.
+        if records.iter().all(|record| record.at % 86_400 == 0) {
+            continue;
+        }
         let mut text = String::new();
         for record in by_day(records) {
             text.push_str(&serde_json::to_string(&record)?);
             text.push('\n');
         }
-        let staged = dir.join(format!(".{stem}.days.tmp"));
+        let staged = dir.join(".compacting");
         std::fs::write(&staged, text)?;
-        std::fs::rename(&staged, &days)?;
-        std::fs::remove_file(entry.path())?;
+        std::fs::rename(&staged, &path)?;
     }
     Ok(())
 }
 
-/// Every record at or after `since` (unix seconds), compacted months first.
-pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(ledger_dir(omar_dir))
+/// The month files, oldest first.
+fn months(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -410,6 +421,12 @@ pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
         .collect();
     files.sort();
     files
+}
+
+/// Every record at or after `since` (unix seconds). In a compacted month a
+/// day's sum counts when its day starts at or after `since`.
+pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
+    months(&ledger_dir(omar_dir))
         .iter()
         .flat_map(|path| read(path))
         .filter(|record| record.at >= since)
@@ -683,6 +700,14 @@ mod tests {
             credential_label("pi", Some("anthropic/claude-opus-5-5"), &two),
             "ANTHROPIC_API_KEY"
         );
+        // Not a key for another provider's model, even the only one set.
+        let one = env(&[("ANTHROPIC_API_KEY", "b")]);
+        assert_eq!(credential_label("pi", Some("openai/gpt-x"), &one), LOGIN);
+        let gemini = env(&[("GEMINI_API_KEY", "g")]);
+        assert_eq!(
+            credential_label("opencode", Some("google/gemini-x"), &gemini),
+            "GEMINI_API_KEY"
+        );
         assert!(is_provided(
             "ANTHROPIC_API_KEY",
             Some("OPENAI_API_KEY, ANTHROPIC_API_KEY")
@@ -737,6 +762,12 @@ mod tests {
         // The longest prefix: Opus 5.5 is not priced as Opus 5.
         assert_eq!(price("claude-opus-5-5[1m]").unwrap().0, 4.0);
         assert_eq!(price("claude-opus-5").unwrap().0, 5.0);
+        // A backend that cannot price the model reports $0: estimated.
+        let zero = source
+            .record(&usage("anthropic/claude-opus-5-5", Some(0.0)), 0)
+            .unwrap();
+        assert_eq!(zero.cost_usd, None);
+        assert_eq!(zero.estimated_usd, estimated.estimated_usd);
         let unknown = source.record(&usage("gpt-unknown", None), 0).unwrap();
         assert_eq!((unknown.cost_usd, unknown.estimated_usd), (None, None));
         let summary = summary(&[reported, estimated, unknown], &[], &|_| None, None);
@@ -764,8 +795,7 @@ mod tests {
         compact(dir.path(), december).unwrap();
         compact(dir.path(), december).unwrap();
         let ledger = ledger_dir(dir.path());
-        assert!(!ledger.join("2025-11.jsonl").exists());
-        assert_eq!(read(&ledger.join("2025-11.days.jsonl")).len(), 2);
+        assert_eq!(read(&ledger.join("2025-11.jsonl")).len(), 2);
         assert_eq!(read(&ledger.join("2025-12.jsonl")).len(), 1);
         let after = summary(&load(dir.path(), 0), GROUPS, &|_| None, None);
         assert_eq!(before, after);

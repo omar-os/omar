@@ -376,14 +376,13 @@ impl Secrets {
     /// label, never the value.
     pub fn credential_source(&self, agent: &AgentState, sandboxed: bool) -> Option<String> {
         let backend = agent_backend(agent)?;
-        let values = self.values.lock().unwrap();
-        if let Some(granted) = agent.env.iter().find(|var| {
-            backend.credential_vars().contains(&var.name.as_str())
-                || backend_key_var(backend) == Some(var.name.as_str())
-        }) {
+        let var = backend_key_var(backend)?;
+        // A grant of the key's own variable replaces the vault's backend key.
+        if let Some(granted) = agent.env.iter().find(|granted| granted.name == var) {
             return granted.vault.as_ref().map(|entry| format!("vault:{entry}"));
         }
         let entry = backend_entry(agent)?;
+        let values = self.values.lock().unwrap();
         (!sandboxed && values.contains_key(&entry)).then(|| format!("vault:{entry}"))
     }
 
@@ -746,5 +745,16 @@ team Payments[coder : Claude, reviewer : Claude] {
             value: Some("sk-ant-literal".into()),
         };
         assert_eq!(source(&agent("claude", vec![literal]), false), None);
+        // A grant of another variable leaves the vault's backend key, and
+        // its label, in place, as `environment` does.
+        let other = EnvVar {
+            name: "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            vault: None,
+            value: Some("x".into()),
+        };
+        assert_eq!(
+            source(&agent("claude", vec![other]), false).as_deref(),
+            Some("vault:backends/claude")
+        );
     }
 }
