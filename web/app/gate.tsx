@@ -5,6 +5,7 @@ import { OmarLogo } from "./chat-history";
 import { Studio } from "./studio";
 import { fetchGate, fetchNotice, signIn, signOut, type Gate as GateState } from "./lib/login-client";
 import { reconnectNow } from "./lib/runtime-client";
+import { useT } from "./lib/i18n";
 
 /** How often an open page checks it is still signed in. */
 const RECHECK_MS = 5000;
@@ -18,6 +19,7 @@ const RECHECK_MS = 5000;
  * server's administrator stays above it all.
  */
 export function Gate({ origin }: { origin: string }) {
+  const t = useT();
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     fetchNotice(origin).then(setNotice, () => {});
@@ -26,13 +28,14 @@ export function Gate({ origin }: { origin: string }) {
   if (!notice) return page;
   return (
     <div className="noticed">
-      <p className="admin-notice" role="note" aria-label="Notice from this server's administrator">{notice}</p>
+      <p className="admin-notice" role="note" aria-label={t("gate.notice")}>{notice}</p>
       <div className="noticed-page">{page}</div>
     </div>
   );
 }
 
 function GatedPage({ origin }: { origin: string }) {
+  const t = useT();
   const [gate, setGate] = useState<GateState | null>(null);
   /** The last way in the studio was shown, which it keeps through a lost sign-in. */
   const [shown, setShown] = useState<GateState | null>(null);
@@ -52,8 +55,8 @@ function GatedPage({ origin }: { origin: string }) {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
-  if (error && gate === null) return <Card title="Can't reach OMAR"><p role="alert" className="gate-error">{error}</p></Card>;
-  if (gate === null) return <main className="studio-shell"><p className="workspace-loading" role="status">Opening OMAR…</p></main>;
+  if (error && gate === null) return <Card title={t("gate.unreachable")}><p role="alert" className="gate-error">{error}</p></Card>;
+  if (gate === null) return <main className="studio-shell"><p className="workspace-loading" role="status">{t("gate.opening")}</p></main>;
   const signedIn = () => {
     refresh();
     // Streams refused while signed out reopen now, not at their next retry.
@@ -95,6 +98,7 @@ function Card({ title, children, overlay = false }: { title: string; children: R
  * it was behind.
  */
 function SignIn({ origin, username, onSignedIn, overlay = false }: { origin: string; username?: string; onSignedIn: () => void; overlay?: boolean }) {
+  const t = useT();
   const [user, setUser] = useState(username ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -114,14 +118,14 @@ function SignIn({ origin, username, onSignedIn, overlay = false }: { origin: str
     }
   }
   return (
-    <Card title="Sign in" overlay={overlay}>
+    <Card title={t("gate.signIn")} overlay={overlay}>
       <form className="gate-form" onSubmit={(event) => void submit(event)}>
-        <label>Username<input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} autoFocus={!username} value={user} onChange={(event) => setUser(event.target.value)} /></label>
-        <label>Password<input name="password" type="password" autoComplete="current-password" autoFocus={Boolean(username)} value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+        <label>{t("gate.username")}<input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} autoFocus={!username} value={user} onChange={(event) => setUser(event.target.value)} /></label>
+        <label>{t("gate.password")}<input name="password" type="password" autoComplete="current-password" autoFocus={Boolean(username)} value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error ? <p role="alert" className="gate-error">{error}</p> : null}
-        <button type="submit" disabled={busy || !user || !password}>{busy ? "Signing in…" : "Sign in"}</button>
+        <button type="submit" disabled={busy || !user || !password}>{busy ? t("gate.signingIn") : t("gate.signIn")}</button>
       </form>
-      <p className="gate-note">{overlay ? "Signed out by a restart or a new password. This page and your draft are kept." : "Signing in also unlocks the vault."}</p>
+      <p className="gate-note">{overlay ? t("gate.signedOutNote") : t("gate.vaultNote")}</p>
     </Card>
   );
 }

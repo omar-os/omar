@@ -28,14 +28,6 @@ export function agentState(agent: Pick<ChatAgent, "health" | "status">): AgentSt
   return agent.health === "idle" ? "idle" : "running";
 }
 
-export const STATE_LABELS: Record<AgentState, string> = {
-  blocked_on_prompt: "Needs you",
-  finished: "Finished",
-  failed: "Failed",
-  running: "Running",
-  idle: "Idle",
-};
-
 /** A coarse duration, as a list row has room for: "40s", "12m", "3h 5m", "2d". */
 export function formatAge(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));

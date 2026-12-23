@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { formatAge, trackBlocked } from "./lib/agents";
+import { useT } from "./lib/i18n";
 import { ASSISTANT, type BlockedAgent } from "./lib/runtime-client";
 
 /** How often "waiting 3m" moves on. */
@@ -29,6 +30,7 @@ export function BlockedPrompts({
    * view-only port, where a dismissal is this page's alone. */
   onDismiss?: (agent: string) => void;
 }) {
+  const t = useT();
   const [now, setNow] = useState(() => Date.now());
   const [tracked, setTracked] = useState(() => ({
     since: new Map<string, number>(),
@@ -70,7 +72,7 @@ export function BlockedPrompts({
   };
 
   const row = ({ agent, prompt }: BlockedAgent) => {
-    const name = agent === ASSISTANT ? "The assistant" : agent;
+    const name = agent === ASSISTANT ? t("blocked.assistant") : agent;
     const since = tracked.since.get(agent);
     const screen = screens.has(agent);
     return (
@@ -78,16 +80,16 @@ export function BlockedPrompts({
         <div className="blocked-line">
           <i aria-hidden="true" />
           {/* The screen on hover too, for a glance without opening it. */}
-          <strong title={prompt}>{agent === ASSISTANT ? "The assistant is waiting on a prompt" : name}</strong>
+          <strong title={prompt}>{agent === ASSISTANT ? t("blocked.assistantWaiting") : name}</strong>
           {/* The runtime records no start, so this counts from when the page saw it. */}
-          {since !== undefined ? <span className="blocked-since" title="Waiting at least this long">{formatAge(now - since)}</span> : null}
-          <button type="button" aria-expanded={screen} aria-label={`${screen ? "Hide" : "Show"} ${name}'s screen`} onClick={() => toggleScreen(agent)}>
-            Screen
+          {since !== undefined ? <span className="blocked-since" title={t("blocked.since")}>{formatAge(now - since)}</span> : null}
+          <button type="button" aria-expanded={screen} aria-label={t(screen ? "blocked.hideScreen" : "blocked.showScreen", { name })} onClick={() => toggleScreen(agent)}>
+            {t("blocked.screen")}
           </button>
           {onAttach ? (
-            <button type="button" aria-label={`Attach to ${name}`} onClick={() => onAttach(agent)}>Attach</button>
+            <button type="button" aria-label={t("common.attachTo", { name })} onClick={() => onAttach(agent)}>{t("common.attach")}</button>
           ) : null}
-          <button type="button" className="blocked-dismiss" aria-label={`Dismiss ${name}`} title="Dismiss until it is blocked again" onClick={() => dismiss(agent)}>×</button>
+          <button type="button" className="blocked-dismiss" aria-label={t("blocked.dismissName", { name })} title={t("blocked.dismissHint")} onClick={() => dismiss(agent)}>×</button>
         </div>
         {screen ? <pre>{prompt}</pre> : null}
       </div>
@@ -97,22 +99,22 @@ export function BlockedPrompts({
   return (
     <div className="blocked-prompts">
       {assistant ? (
-        <section className="blocked-prompt" role="alert" aria-label="The assistant is waiting on a prompt">
+        <section className="blocked-prompt" role="alert" aria-label={t("blocked.assistantWaiting")}>
           {row(assistant)}
         </section>
       ) : null}
       {agents.length > 0 ? (
-        <section className="blocked-prompt" role="status" aria-label="Agents waiting on a prompt">
+        <section className="blocked-prompt" role="status" aria-label={t("blocked.agentsWaiting")}>
           <button type="button" className="blocked-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
             <strong>
-              ⚠ {agents.length} {agents.length === 1 ? "agent" : "agents"} may need you
+              {agents.length === 1 ? t("blocked.oneAgent") : t("blocked.manyAgents", { count: agents.length })}
             </strong>
             <span aria-hidden="true">{open ? "▾" : "▸"}</span>
           </button>
           {open ? (
             <ul className="blocked-list">
               {agents.map((item) => (
-                <li key={item.agent} aria-label={`${item.agent} is waiting on a prompt`}>
+                <li key={item.agent} aria-label={t("blocked.agentWaiting", { name: item.agent })}>
                   {row(item)}
                 </li>
               ))}

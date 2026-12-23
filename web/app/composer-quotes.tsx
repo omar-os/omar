@@ -3,6 +3,7 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { enterSends, TOUCH_TYPING, type QuoteItem } from "./lib/composer";
 import { useMediaQuery } from "./chat-history";
+import { useT } from "./lib/i18n";
 
 function QuoteIcon() {
   return (
@@ -21,6 +22,7 @@ export function ComposerQuotes({ quotes, onChange }: {
   quotes: QuoteItem[];
   onChange: (quotes: QuoteItem[]) => void;
 }) {
+  const t = useT();
   const [editing, setEditing] = useState<number | null>(null);
   const touch = useMediaQuery(TOUCH_TYPING);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -51,7 +53,7 @@ export function ComposerQuotes({ quotes, onChange }: {
   };
 
   return (
-    <ul className="composer-quotes" aria-label="Quotes">
+    <ul className="composer-quotes" aria-label={t("quotes.label")}>
       {quotes.map(({ quote, comment }, index) => (
         <li
           key={index}
@@ -64,7 +66,7 @@ export function ComposerQuotes({ quotes, onChange }: {
             type="button"
             id={`composer-quote-${index}`}
             className="quote-chip"
-            aria-label={`Quote ${index + 1}`}
+            aria-label={t("quotes.quote", { n: index + 1 })}
             aria-describedby={`composer-quote-${index}-full`}
             aria-expanded={editing === index}
             onClick={() => setEditing(editing === index ? null : index)}
@@ -72,7 +74,7 @@ export function ComposerQuotes({ quotes, onChange }: {
             <QuoteIcon />
             <span>{quote.replace(/\s+/g, " ")}</span>
           </button>
-          <button type="button" className="quote-remove" aria-label={`Remove quote ${index + 1}`} onClick={() => remove(index)}>×</button>
+          <button type="button" className="quote-remove" aria-label={t("quotes.remove", { n: index + 1 })} onClick={() => remove(index)}>×</button>
           <div className="quote-popover" role={editing === index ? "group" : "tooltip"} id={`composer-quote-${index}-full`}>
             <div>
               <blockquote>{quote}</blockquote>
@@ -81,14 +83,14 @@ export function ComposerQuotes({ quotes, onChange }: {
                   ref={editorRef}
                   autoFocus
                   rows={2}
-                  aria-label={`Comment on quote ${index + 1}`}
-                  placeholder="Comment on this quote"
+                  aria-label={t("quotes.commentOn", { n: index + 1 })}
+                  placeholder={t("quotes.placeholder")}
                   value={comment}
                   onChange={(event) => setComment(index, event.target.value)}
                   onKeyDown={(event) => closeOn(event, index)}
                   enterKeyHint={touch ? "enter" : "done"}
                 />
-              ) : comment ? <p>{comment}</p> : <p className="quote-no-comment">No comment. Click to add one.</p>}
+              ) : comment ? <p>{comment}</p> : <p className="quote-no-comment">{t("quotes.noComment")}</p>}
             </div>
           </div>
         </li>

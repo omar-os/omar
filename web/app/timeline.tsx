@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import type { CheckpointDetail, CheckpointSummary, TimelineStep } from "./lib/runtime-client";
 import { formatDuration } from "./lib/protocol";
+import { useT } from "./lib/i18n";
 
 /**
  * The logical timeline of a program: every tag it passes through, in order.
@@ -76,6 +77,7 @@ export function Timeline({
   onScrub: (index: number) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const step = steps[index];
   const last = steps.length - 1;
 
@@ -102,14 +104,14 @@ export function Timeline({
     return { checkpoint, at, fraction };
   });
   const tagLabel = (tag: [number, number] | null) =>
-    tag ? `${formatDuration(tag[0])}:${tag[1]}` : "start";
+    tag ? `${formatDuration(tag[0])}:${tag[1]}` : t("timeline.start");
 
   return (
-    <div className="timeline" aria-label="Logical timeline">
+    <div className="timeline" aria-label={t("timeline.label")}>
       <div className="timeline-controls">
         <button
           type="button"
-          aria-label="Previous tag"
+          aria-label={t("timeline.previous")}
           disabled={index <= 0}
           onClick={() => onScrub(Math.max(0, index - 1))}
         >
@@ -121,14 +123,14 @@ export function Timeline({
             min={0}
             max={Math.max(0, last)}
             value={index}
-            aria-label="Logical tag"
+            aria-label={t("timeline.tag")}
             disabled={steps.length === 0}
             onChange={(event) => onScrub(Number(event.target.value))}
           />
           {/* Checkpoint ticks, standing on the track at the tag each one
               completed. The slider thumb is 16px wide, so the track's usable
               span is the rail minus one thumb, offset by half of it. */}
-          <div className="timeline-ticks" aria-label="Checkpoints">
+          <div className="timeline-ticks" aria-label={t("timeline.checkpoints")}>
             {placed.map(({ checkpoint, at, fraction }) => {
               const isResume = checkpoint.id === resumePoint;
               const isSelected = checkpoint.id === selected;
@@ -143,9 +145,15 @@ export function Timeline({
                     (isSelected ? " selected" : "")
                   }
                   style={{ left: `calc(${fraction} * (100% - 16px) + 8px)` }}
-                  aria-label={`Checkpoint #${checkpoint.sequence}`}
+                  aria-label={t("timeline.checkpoint", { n: checkpoint.sequence })}
                   aria-pressed={isSelected}
-                  title={`Checkpoint #${checkpoint.sequence} · ${checkpoint.trigger} · after ${tagLabel(checkpoint.completed_tag)}${checkpoint.mutation ? ` · ${checkpoint.mutation.length} change${checkpoint.mutation.length === 1 ? "" : "s"}` : ""}${isResume ? " · resume point" : ""}`}
+                  title={[
+                    t("timeline.checkpoint", { n: checkpoint.sequence }),
+                    checkpoint.trigger,
+                    t("timeline.after", { tag: tagLabel(checkpoint.completed_tag) }),
+                    checkpoint.mutation ? (checkpoint.mutation.length === 1 ? t("timeline.oneChange") : t("timeline.changes", { count: checkpoint.mutation.length })) : null,
+                    isResume ? t("timeline.resumePoint") : null,
+                  ].filter(Boolean).join(" · ")}
                   onClick={() => {
                     if (at >= 0) onScrub(at);
                     onSelectCheckpoint?.(isSelected ? null : checkpoint.id);
@@ -157,14 +165,14 @@ export function Timeline({
         </div>
         <button
           type="button"
-          aria-label="Next tag"
+          aria-label={t("timeline.next")}
           disabled={index >= last}
           onClick={() => onScrub(Math.min(last, index + 1))}
         >
           ›
         </button>
         <button type="button" className="timeline-close" onClick={onClose}>
-          Hide
+          {t("timeline.hide")}
         </button>
       </div>
 
@@ -174,8 +182,7 @@ export function Timeline({
         {controls ? <span className="timeline-run-controls">{controls}</span> : null}
         {steps.length === 0 ? (
           <span className="timeline-idle">
-            Nothing to project: no input is set and no timer fires, so the
-            program does not move.
+            {t("timeline.idle")}
           </span>
         ) : (
           <>
@@ -185,48 +192,48 @@ export function Timeline({
               {step.timestamp}:{step.microstep}
             </span>
             <span className="timeline-count">
-              {index + 1} of {steps.length}
+              {t("timeline.count", { n: index + 1, total: steps.length })}
               {truncated ? "+" : ""}
             </span>
             <span className={live ? "timeline-mode live" : "timeline-mode"}>
-              {live ? "live" : "projected"}
+              {live ? t("timeline.live") : t("timeline.projected")}
             </span>
             <span className="timeline-detail">
               {step.reactions.length > 0
-                ? `${step.reactions.length} reaction${step.reactions.length > 1 ? "s" : ""} fire`
-                : "no reaction fires"}
+                ? step.reactions.length === 1 ? t("timeline.oneReaction") : t("timeline.reactions", { count: step.reactions.length })
+                : t("timeline.noReaction")}
               {step.events.length > 0 ? ` · ${step.events.join(", ")}` : ""}
             </span>
           </>
         )}
         {checkpoints.length > 0 ? (
           <span className="timeline-checkpoints">
-            {checkpoints.length} checkpoint{checkpoints.length > 1 ? "s" : ""} on the track
-            {resumePoint ? " · ringed: resume point" : ""}
+            {checkpoints.length === 1 ? t("timeline.oneCheckpoint") : t("timeline.manyCheckpoints", { count: checkpoints.length })}
+            {resumePoint ? t("timeline.ringed") : ""}
           </span>
         ) : null}
       </div>
 
       {selected ? (
-        <section className="timeline-preview" aria-label="Checkpoint preview">
+        <section className="timeline-preview" aria-label={t("timeline.preview")}>
           {detail && detail.id === selected ? (
             <>
               <div className="timeline-preview-head">
                 <strong>
-                  Checkpoint #{detail.sequence} · {detail.trigger}
+                  {t("timeline.checkpoint", { n: detail.sequence })} · {detail.trigger}
                 </strong>
                 <span>
-                  after tag {tagLabel(detail.completed_tag)} · next{" "}
+                  {t("timeline.afterTag", { tag: tagLabel(detail.completed_tag) })} ·{" "}
                   {detail.queued_tags.length > 0
-                    ? tagLabel(detail.queued_tags[0])
-                    : "nothing queued"}{" "}
-                  · {detail.queue_len} tag{detail.queue_len === 1 ? "" : "s"} queued ·{" "}
+                    ? t("timeline.nextTag", { tag: tagLabel(detail.queued_tags[0]) })
+                    : t("timeline.nothingQueued")}{" "}
+                  · {detail.queue_len === 1 ? t("timeline.oneQueued") : t("timeline.queued", { count: detail.queue_len })} ·{" "}
                   {new Date(detail.created_at * 1000).toLocaleString()}
-                  {detail.is_resume_point ? " · resume point" : ""}
+                  {detail.is_resume_point ? ` · ${t("timeline.resumePoint")}` : ""}
                 </span>
               </div>
               {detail.mutation ? (
-                <ul className="timeline-preview-mutation" aria-label="Mutation">
+                <ul className="timeline-preview-mutation" aria-label={t("timeline.mutation")}>
                   {detail.mutation.map((change, at) => (
                     <li key={at}>{change}</li>
                   ))}
@@ -235,7 +242,7 @@ export function Timeline({
               <div className="timeline-preview-actions">
                 {detail.is_resume_point ? (
                   <span className="timeline-preview-note">
-                    A resume continues from here.
+                    {t("timeline.resumeHere")}
                   </span>
                 ) : onRollBack ? (
                   <>
@@ -245,12 +252,12 @@ export function Timeline({
                       disabled={!canRollBack}
                       title={
                         canRollBack
-                          ? "Moves the resume point here; later checkpoints stay on disk and external effects are not undone"
+                          ? t("timeline.rollBackHint")
                           : rollBackHint
                       }
                       onClick={() => onRollBack(detail.id)}
                     >
-                      Roll back to this checkpoint
+                      {t("timeline.rollBack")}
                     </button>
                     {!canRollBack && rollBackHint ? (
                       <span className="timeline-preview-note">{rollBackHint}</span>
@@ -260,15 +267,14 @@ export function Timeline({
               </div>
             </>
           ) : (
-            <span className="timeline-preview-note">Loading checkpoint…</span>
+            <span className="timeline-preview-note">{t("timeline.loading")}</span>
           )}
         </section>
       ) : null}
 
       {truncated ? (
         <p className="timeline-truncated">
-          Stopped after {steps.length} tags. A periodic timer has no end, so a
-          preview has to.
+          {t("timeline.truncated", { count: steps.length })}
         </p>
       ) : null}
     </div>

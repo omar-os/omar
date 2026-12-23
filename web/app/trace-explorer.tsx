@@ -6,55 +6,58 @@ import { buildSpans, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents,
 import { WorkflowIcon } from "./workflow-icon";
 import { useEvidence, InvocationCalls, ReceiptDetails } from "./invocation-evidence";
 import "./trace-explorer.css";
+import { tr, useT } from "./lib/i18n";
 
 type DetailTab = "Overview" | "Attributes" | "Raw events";
 
 function Copy({ value, label }: { value: string; label: string }) {
+  const t = useT();
   const [feedback, setFeedback] = useState("");
-  return <button type="button" className="trace-copy" aria-label={`Copy ${label}`} onClick={async () => {
-    try { await navigator.clipboard.writeText(value); setFeedback("Copied"); }
-    catch { setFeedback("Copy unavailable"); }
-  }}>{feedback || "Copy"}</button>;
+  return <button type="button" className="trace-copy" aria-label={t("trace.copyLabel", { label })} onClick={async () => {
+    try { await navigator.clipboard.writeText(value); setFeedback(t("trace.copied")); }
+    catch { setFeedback(t("trace.copyUnavailable")); }
+  }}>{feedback || t("trace.copy")}</button>;
 }
 
-function Values({ title, values }: { title: string; values: unknown }) {
+function Values({ title, empty, values }: { title: string; empty: string; values: unknown }) {
   const entries = values && typeof values === "object" ? Object.entries(values) : [];
   return <section className="trace-values">
     <h4>{title}<span>{entries.length}</span></h4>
     {entries.length ? <dl>{entries.map(([port, value]) => <div key={port}>
       <dt>{port}</dt><dd><code>{JSON.stringify(value, null, 2)}</code></dd>
-    </div>)}</dl> : <p>No {title.toLowerCase()} recorded.</p>}
+    </div>)}</dl> : <p>{empty}</p>}
   </section>;
 }
 
 function Details({ span, active, onBack, onRespond, url }: { onRespond?: () => void; url: string; span: TraceSpan; active: boolean; onBack: () => void }) {
+  const t = useT();
   const [tab, setTab] = useState<DetailTab>("Overview");
   const raw = [span.start?.event, span.end?.event].filter((e): e is DiagramEvent => Boolean(e));
   const duration = elapsedLabel(span);
   const { data, error } = useEvidence(url, active);
   const failure = data?.receipt?.status === "failed" || data?.receipt?.status === "cancelled";
-  const status = failure ? (data.receipt?.status === "failed" ? "Failed" : "Cancelled") : span.end ? "Completed" : active ? "In progress" : "No completion recorded";
-  return <article className="trace-detail" aria-label="Reaction detail">
-    <button type="button" className="trace-back" onClick={onBack}><WorkflowIcon name="arrow" /> Events</button>
-    <header><div className="trace-kicker">{span.backend} reaction <span>·</span> {status}</div>
+  const status = failure ? (data.receipt?.status === "failed" ? t("trace.failed") : t("trace.cancelled")) : span.end ? t("trace.completed") : active ? t("trace.inProgress") : t("trace.noCompletion");
+  return <article className="trace-detail" aria-label={t("trace.reactionDetail")}>
+    <button type="button" className="trace-back" onClick={onBack}><WorkflowIcon name="arrow" /> {t("trace.events")}</button>
+    <header><div className="trace-kicker">{t("trace.reaction", { backend: span.backend })} <span>·</span> {status}</div>
       <h3>{span.title}</h3><code>{span.reaction}</code></header>
-    <div className="trace-subtabs" role="group" aria-label="Reaction details">
-      {(["Overview", "Attributes", "Raw events"] as const).map(t =>
-        <button type="button" key={t} aria-pressed={tab === t} onClick={() => setTab(t)}>{t}</button>)}
+    <div className="trace-subtabs" role="group" aria-label={t("trace.reactionDetails")}>
+      {(["Overview", "Attributes", "Raw events"] as const).map(name =>
+        <button type="button" key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>{t(`trace.tab.${name}`)}</button>)}
     </div>
-    {onRespond && <button type="button" className="primary-button trace-respond" onClick={onRespond}>Open response panel</button>}
+    {onRespond && <button type="button" className="primary-button trace-respond" onClick={onRespond}>{t("trace.openResponse")}</button>}
     {error && <p role="status">{error}</p>}
     {failure && data?.receipt?.error && <p role="alert" className="trace-failure">{data.receipt.error}</p>}
-    {tab === "Overview" ? <><Values title="Inputs" values={span.start?.event.payload.inputs} />
-      {span.end ? <Values title="Outputs" values={span.end.event.payload.writes} /> : <p>{active ? "Waiting for a recorded output." : "No completion event was recorded."}</p>}
+    {tab === "Overview" ? <><Values title={t("trace.inputs")} empty={t("trace.noInputs")} values={span.start?.event.payload.inputs} />
+      {span.end ? <Values title={t("trace.outputs")} empty={t("trace.noOutputs")} values={span.end.event.payload.writes} /> : <p>{active ? t("trace.waitingOutput") : t("trace.noCompletionEvent")}</p>}
       {data && <InvocationCalls data={data}/>}</>
     : tab === "Attributes" ? <><dl className="trace-attrs">
-      <div><dt>Invocation ID</dt><dd><code>{span.invocation}</code> <Copy value={span.invocation} label="invocation ID" /></dd></div>
-      <div><dt>Logical tag</dt><dd>{tagLabel(span.tag)}</dd></div>
-      <div><dt>Backend</dt><dd>{span.backend}</dd></div>
-      <div><dt>Status</dt><dd>{status}</dd></div>
-      {duration && <div><dt title="Elapsed monotonic time between the scheduler's dispatch and completion events. Includes waiting at the tag barrier.">Dispatch to completion</dt><dd>{duration}</dd></div>}
-      {span.start?.event.payload.contract ? <div><dt>Output contract</dt><dd>{String(span.start.event.payload.contract)}</dd></div> : null}
+      <div><dt>{t("trace.invocationId")}</dt><dd><code>{span.invocation}</code> <Copy value={span.invocation} label={t("trace.invocationIdLower")} /></dd></div>
+      <div><dt>{t("trace.logicalTag")}</dt><dd>{tagLabel(span.tag)}</dd></div>
+      <div><dt>{t("trace.backend")}</dt><dd>{span.backend}</dd></div>
+      <div><dt>{t("trace.status")}</dt><dd>{status}</dd></div>
+      {duration && <div><dt title={t("trace.dispatchHint")}>{t("trace.dispatch")}</dt><dd>{duration}</dd></div>}
+      {span.start?.event.payload.contract ? <div><dt>{t("trace.contract")}</dt><dd>{String(span.start.event.payload.contract)}</dd></div> : null}
     </dl><ReceiptDetails receipt={data?.receipt ?? null}/></> : <div className="trace-raw">{raw.map(e => <section key={e.sequence}><header><strong>{e.kind}</strong><Copy value={JSON.stringify(e, null, 2)} label={e.kind} /></header><pre>{JSON.stringify(e, null, 2)}</pre></section>)}</div>}
   </article>;
 }
@@ -67,7 +70,8 @@ const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord; panel?: ResponsePanel; onFocus?: OnFocus }) {
   const [rows, setRows] = useState<TraceRow[]>([]);
-  const [message, setMessage] = useState("Loading trace…");
+  const t = useT();
+  const [message, setMessage] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState("");
   const [compactDetail, setCompactDetail] = useState(false);
@@ -85,18 +89,18 @@ function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord;
       let retry = live;
       try {
         const response = await fetch(`${base}/v1/runs/${encodeURIComponent(run.run_id)}/trace/${cursor}`, { signal: abort.signal });
-        if (!response.ok) throw new Error(response.status === 404 ? "No trace recorded for this run." : "Could not load the trace.");
+        if (!response.ok) throw new Error(response.status === 404 ? tr("trace.none") : tr("trace.loadFailed"));
         const page = await response.json();
         if (abort.signal.aborted) return;
         const first = cursor === 0;
         cursor = page.cursor;
         if (first || page.rows.length) setRows(previous => first ? page.rows : [...previous, ...page.rows]);
-        setMessage(page.truncated ? "Recording reached its size limit. Earlier events are available." : "");
+        setMessage(page.truncated ? tr("trace.truncated") : "");
         if (page.more) { timer = setTimeout(read, 0); return; }
         if (page.truncated) retry = false;
       } catch (cause) {
         if (abort.signal.aborted) return;
-        setMessage(cause instanceof Error ? cause.message : "Could not load the trace.");
+        setMessage(cause instanceof Error ? cause.message : tr("trace.loadFailed"));
       }
       if (retry) timer = setTimeout(read, 1200);
     }
@@ -151,53 +155,54 @@ function RunTrace({ base, run, panel, onFocus }: { base: string; run: RunRecord;
   const failureEvent = rows.findLast(({ event }) => event.kind === "run_failed");
   const errorMessage = run.error || failureEvent?.event.payload.message;
   return <>
-    <div className="trace-tools"><div className="trace-subtabs" role="group" aria-label="Trace display">
-      <button type="button" aria-pressed={!eventLog} onClick={() => setEventLog(false)}>Events</button>
-      <button type="button" aria-pressed={eventLog} onClick={() => setEventLog(true)}>Logs</button>
-    </div><div className="trace-stats"><span>{spans.length} {spans.length === 1 ? "event" : "events"}</span><span>{rows.length} log entries</span><span className={run.status === "completed" ? "is-complete" : undefined}>{run.status}</span></div></div>
-    {message && <p className="trace-message" role="status">{message}</p>}
-    {run.status === "failed" && <div className="trace-run-error trace-failure" role="alert"><strong>Run failed</strong>
+    <div className="trace-tools"><div className="trace-subtabs" role="group" aria-label={t("trace.display")}>
+      <button type="button" aria-pressed={!eventLog} onClick={() => setEventLog(false)}>{t("trace.events")}</button>
+      <button type="button" aria-pressed={eventLog} onClick={() => setEventLog(true)}>{t("trace.logs")}</button>
+    </div><div className="trace-stats"><span>{spans.length === 1 ? t("trace.oneEvent") : t("trace.manyEvents", { count: spans.length })}</span><span>{t("trace.logEntries", { count: rows.length })}</span><span className={run.status === "completed" ? "is-complete" : undefined}>{run.status}</span></div></div>
+    {message !== "" && <p className="trace-message" role="status">{message ?? t("trace.loading")}</p>}
+    {run.status === "failed" && <div className="trace-run-error trace-failure" role="alert"><strong>{t("trace.runFailed")}</strong>
       {typeof errorMessage === "string" && <p>{errorMessage}</p>}</div>}
     {eventLog ? <div className="trace-event-log">
-      <label className="trace-search"><WorkflowIcon name="search" size={15}/><input aria-label="Filter logs" placeholder="Filter logs…" value={eventFilter} onChange={e => setEventFilter(e.target.value)}/></label>
+      <label className="trace-search"><WorkflowIcon name="search" size={15}/><input aria-label={t("trace.filterLogs")} placeholder={t("trace.filterLogsPlaceholder")} value={eventFilter} onChange={e => setEventFilter(e.target.value)}/></label>
       {visibleEvents.map(row =>
-        <details key={row.segment + "/" + row.event.sequence}><summary><code>#{row.event.sequence}</code><strong>{row.event.kind}</strong><span>{row.event.tag ? tagLabel(row.event.tag) : "Run"}</span></summary>
-          <Copy label={"event " + row.event.sequence} value={JSON.stringify(row.event,null,2)}/><pre>{JSON.stringify(row.event,null,2)}</pre></details>)}
-      {!visibleEvents.length && <p>{eventFilter ? "No matching log entries." : "No log entries."}</p>}
+        <details key={row.segment + "/" + row.event.sequence}><summary><code>#{row.event.sequence}</code><strong>{row.event.kind}</strong><span>{row.event.tag ? tagLabel(row.event.tag) : t("trace.run")}</span></summary>
+          <Copy label={t("trace.event", { n: row.event.sequence })} value={JSON.stringify(row.event,null,2)}/><pre>{JSON.stringify(row.event,null,2)}</pre></details>)}
+      {!visibleEvents.length && <p>{eventFilter ? t("trace.noMatchingLogs") : t("trace.noLogs")}</p>}
     </div> : <div className={'trace-split' + (compactDetail && current ? ' detail-open' : '')}>
-      <nav ref={listRef} className="trace-list" aria-label="Events" onScroll={e => {
+      <nav ref={listRef} className="trace-list" aria-label={t("trace.events")} onScroll={e => {
         // Scrolled to the very bottom: reveal the next page of scheduled events.
         const list = e.currentTarget;
         if (list.scrollTop + list.clientHeight >= list.scrollHeight - 4) loadMore();
       }}>
-        <label className="trace-search"><WorkflowIcon name="search" size={15} /><input aria-label="Filter events" placeholder="Filter events…" value={filter} onChange={e => setFilter(e.target.value)} /></label>
+        <label className="trace-search"><WorkflowIcon name="search" size={15} /><input aria-label={t("trace.filterEvents")} placeholder={t("trace.filterEventsPlaceholder")} value={filter} onChange={e => setFilter(e.target.value)} /></label>
         {[...groups].map(([key, group]) => <section key={key}>
           <button type="button" className="trace-tag" aria-expanded={!collapsed.has(key)} onClick={() => setCollapsed(old => {
             const next = new Set(old); if (next.has(key)) next.delete(key); else next.add(key); return next;
-          })}><WorkflowIcon name="chevron" size={12} /><span>Logical tag</span><b>{tagLabel(group[0].tag)}</b><small>{group.length}</small></button>
+          })}><WorkflowIcon name="chevron" size={12} /><span>{t("trace.logicalTag")}</span><b>{tagLabel(group[0].tag)}</b><small>{group.length}</small></button>
           {!collapsed.has(key) && <div className="trace-branches">{group.map(span => <button key={span.key} data-span={span.key} type="button" className="trace-row" aria-pressed={current?.key === span.key} onClick={() => { setSelected(span.key); setCompactDetail(true); }}>
-            <span className="trace-symbol"><WorkflowIcon name={span.backend.toLowerCase() === "code" ? "command" : "workflow"} size={16}/></span><span><strong>{span.title}</strong><code>{span.reaction}</code>{span.start?.failed && <small className="trace-failure">Failed</small>}</span>{span.start && span.end && <time title="Dispatch to completion">{elapsedLabel(span)}</time>}
+            <span className="trace-symbol"><WorkflowIcon name={span.backend.toLowerCase() === "code" ? "command" : "workflow"} size={16}/></span><span><strong>{span.title}</strong><code>{span.reaction}</code>{span.start?.failed && <small className="trace-failure">{t("trace.failed")}</small>}</span>{span.start && span.end && <time title={t("trace.dispatch")}>{elapsedLabel(span)}</time>}
           </button>)}</div>}
         </section>)}
-        {!visible.length && <p>{query ? "No matching events." : live ? "Waiting for the first event." : "No recorded events."}</p>}
-        {visibleFuture.length > 0 && <section className="trace-future" aria-label="Scheduled events">
-          <h4>Scheduled<small>{visibleFuture.length}</small></h4>
+        {!visible.length && <p>{query ? t("trace.noMatchingEvents") : live ? t("trace.waitingFirst") : t("trace.noEvents")}</p>}
+        {visibleFuture.length > 0 && <section className="trace-future" aria-label={t("trace.scheduledEvents")}>
+          <h4>{t("trace.scheduled")}<small>{visibleFuture.length}</small></h4>
           {[...futureGroups].map(([label, group]) => <div key={label}>
-            <div className="trace-tag"><WorkflowIcon name="clock" size={12} /><span>Logical tag</span><b>{label}</b><small>{group.length}</small></div>
-            <div className="trace-branches">{group.map(item => <div key={item.key} className="trace-row" title={item.projected ? "Projected from the timer's period" : "In the runtime's event queue"}>
-              <span className="trace-symbol"><WorkflowIcon name="clock" size={16}/></span><span><strong>{item.name}</strong><code>{item.reactions.map(r => r.replace(/^reaction::/, "")).join(", ") || "Triggers no reaction directly"}</code></span><small>{item.projected ? "Projected" : "Scheduled"}</small>
+            <div className="trace-tag"><WorkflowIcon name="clock" size={12} /><span>{t("trace.logicalTag")}</span><b>{label}</b><small>{group.length}</small></div>
+            <div className="trace-branches">{group.map(item => <div key={item.key} className="trace-row" title={item.projected ? t("trace.projectedHint") : t("trace.queuedHint")}>
+              <span className="trace-symbol"><WorkflowIcon name="clock" size={16}/></span><span><strong>{item.name}</strong><code>{item.reactions.map(r => r.replace(/^reaction::/, "")).join(", ") || t("trace.noReaction")}</code></span><small>{item.projected ? t("trace.projected") : t("trace.scheduled")}</small>
             </div>)}</div>
           </div>)}
-          {future.length >= futureLimit && <button type="button" className="trace-more" onClick={loadMore}>Show {FUTURE_PAGE} more</button>}
+          {future.length >= futureLimit && <button type="button" className="trace-more" onClick={loadMore}>{t("trace.showMore", { count: FUTURE_PAGE })}</button>}
         </section>}
       </nav>
       <div className="trace-content">{current ? <Details key={current.key} onRespond={waiting && live ? () => panel?.onOpen(waiting.agent) : undefined} url={`${evidenceUrl}/${encodeURIComponent(current.segment)}/${encodeURIComponent(current.invocation)}`} span={current} active={live} onBack={() => setCompactDetail(false)} /> :
-        <div className="trace-empty"><WorkflowIcon name="layers" size={24}/><p>{query ? "Clear the filter to see recorded events." : "Select a recorded event to inspect its data."}</p></div>}</div>
+        <div className="trace-empty"><WorkflowIcon name="layers" size={24}/><p>{query ? t("trace.clearFilter") : t("trace.selectEvent")}</p></div>}</div>
     </div>}
   </>;
 }
 
 export function TraceExplorer({ base, team, current, panel, onFocus }: { panel: ResponsePanel; base: string; team?: string; current: RunRecord | null; onFocus?: OnFocus }) {
+  const t = useT();
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [picked, setPicked] = useState(() => typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("run") ?? "");
   function selectRun(id: string) {
@@ -222,7 +227,7 @@ export function TraceExplorer({ base, team, current, panel, onFocus }: { panel: 
         setError("");
         if (visible.some(r => ["running","starting","pausing","stopping"].includes(r.status))) timer = setTimeout(refresh, 1500);
       } catch {
-        if (!abort.signal.aborted) setError("Could not load recorded runs.");
+        if (!abort.signal.aborted) setError(tr("trace.runsFailed"));
       }
     }
     void refresh();
@@ -231,14 +236,14 @@ export function TraceExplorer({ base, team, current, panel, onFocus }: { panel: 
   const options = current && (!team || current.team === team) ? [current,...runs.filter(r => r.run_id !== current.run_id)] : runs;
   const run = options.find(r => r.run_id === picked) ?? options[0];
   return <div className="trace-explorer">
-    <div className="trace-toolbar"><div><span className="trace-kicker">Execution</span><h3>Run trace</h3></div>
+    <div className="trace-toolbar"><div><span className="trace-kicker">{t("trace.execution")}</span><h3>{t("trace.title")}</h3></div>
       {run && <div className="trace-run"><span className="trace-run-picker">
-        <select aria-label="Recorded run" value={run.run_id} onChange={e => selectRun(e.target.value)}>
+        <select aria-label={t("trace.recordedRun")} value={run.run_id} onChange={e => selectRun(e.target.value)}>
           {options.map(r => <option key={r.run_id} value={r.run_id}>{r.run_id.slice(0,8)} · {r.status}</option>)}
         </select><WorkflowIcon name="chevron" size={14}/>
-      </span><Copy key={run.run_id} value={run.run_id} label="run ID" /></div>}
+      </span><Copy key={run.run_id} value={run.run_id} label={t("trace.runId")} /></div>}
     </div>
     {error && <p role="status">{error}</p>}
-    {run ? <RunTrace key={run.run_id} base={base} run={run} panel={run.run_id === current?.run_id ? panel : undefined} onFocus={onFocus}/> : <p className="trace-message">Run this workflow to record a trace.</p>}
+    {run ? <RunTrace key={run.run_id} base={base} run={run} panel={run.run_id === current?.run_id ? panel : undefined} onFocus={onFocus}/> : <p className="trace-message">{t("trace.runToRecord")}</p>}
   </div>;
 }

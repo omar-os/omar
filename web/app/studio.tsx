@@ -97,6 +97,7 @@ import {
   isUnreachable,
   reconnectNow,
 } from "./lib/runtime-client";
+import { tr, useT } from "./lib/i18n";
 
 /**
  * The operator's position in the flow. A design is never executed without
@@ -195,6 +196,7 @@ type Attachment = { key: string; name: string; preview: string; isImage: boolean
 type StudioProps = { serveUrl?: string; designAgent?: DesignAgent; account?: Account };
 
 export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
+  const t = useT();
   const [selected, setSelected] = useState<string | null>(null);
   const [restoredUrl, setRestoredUrl] = useState<string | null>(null);
   // Known before the workspace renders, so a view port never flashes controls.
@@ -245,7 +247,7 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
   }, [serveUrl]);
   // Resolve the tab's saved selection before subscribing to the daemon's
   // default chat. Otherwise its initial replay can overwrite this tab's choice.
-  if (serveUrl && restoredUrl !== serveUrl) return <main className="studio-shell"><p className="workspace-loading" role="status">Opening your workflows…</p></main>;
+  if (serveUrl && restoredUrl !== serveUrl) return <main className="studio-shell"><p className="workspace-loading" role="status">{t("studio.openingWorkflows")}</p></main>;
   const scopedUrl = selected ? `${serveUrl.replace(/\/$/, "")}/chats/${encodeURIComponent(selected)}` : serveUrl;
   return <StudioWorkspace serveUrl={scopedUrl} historyUrl={serveUrl}
     designAgent={designAgent} selectedId={selected} onSelect={select}
@@ -274,6 +276,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   readOnly: boolean;
   onReadOnly: (readOnly: boolean) => void;
 }) {
+  const t = useT();
   const isDemo = serveUrl.trim().length === 0;
   const draftStore = useMemo(() => new WorkflowDraftStore(serveUrl, readOnly), [serveUrl, readOnly]);
   const saveStatus = useSyncExternalStore(draftStore.subscribe, draftStore.snapshot, () => "Saved");
@@ -1062,8 +1065,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     invocation: PendingInvocation,
     values: Record<string, unknown>,
   ) {
-    if (readOnly) throw new Error("This view cannot submit responses.");
-    if (!run) throw new Error("This run is no longer waiting for a response.");
+    if (readOnly) throw new Error(tr("studio.cannotSubmit"));
+    if (!run) throw new Error(tr("studio.notWaiting"));
     setAnswering(true);
     const scope = scopeRef.current;
     setError("");
@@ -1171,7 +1174,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           setPending([]);
           setPanelAgent(null);
           const message = (event.payload as { message?: unknown }).message;
-          setError(typeof message === "string" ? message : "The run failed.");
+          setError(typeof message === "string" ? message : tr("studio.runFailed"));
           void settle();
         }
       };
@@ -1513,7 +1516,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // Keep a failed record visible beside the restored proposal.
             // The proposal owns the source; the record explains the last run.
             setRun(conversation.run?.status === "failed" ? conversation.run : null);
-            if (conversation.run?.status === "failed") setError(conversation.run.error ?? "The run failed.");
+            if (conversation.run?.status === "failed") setError(conversation.run.error ?? tr("studio.runFailed"));
             setTab("source");
             setPhase("review");
           } else if (conversation.busy && !activeRun && !parkedRun) {
@@ -1620,7 +1623,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (!run) return;
     if (
       !window.confirm(
-        "Hard stop this run now? The current tag is abandoned: running agents are killed and that tag's writes are dropped. Outputs and state stay as of the last completed tag.",
+        tr("studio.hardStopConfirm"),
       )
     ) {
       return;
@@ -1649,16 +1652,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   }
 
   async function applyStepConfiguration(nextSource: string) {
-    if (applyingConfiguration) throw new Error("Another configuration update is being validated.");
+    if (applyingConfiguration) throw new Error(tr("studio.configBusy"));
     const scope = scopeRef.current;
     const original = source;
-    if (daemon.state !== "live" || (run && !isRunFinished(run.status))) throw new Error("Wait until the workflow is idle before editing its configuration.");
+    if (daemon.state !== "live" || (run && !isRunFinished(run.status))) throw new Error(tr("studio.configWait"));
     setApplyingConfiguration(true);
     try {
       const checked = await checkProgram(serveUrl, nextSource, filename, { files: design?.files });
-      if (scope !== scopeRef.current || sourceRef.current !== original) throw new Error("The workflow changed during validation. Reopen this step and try again.");
-      if (runRef.current && !isRunFinished(runRef.current.status)) throw new Error("The workflow started during validation. Apply these changes after it finishes.");
-      if (!checked.ok) throw new Error((checked.errors ?? ["The configuration did not compile."]).join("\n"));
+      if (scope !== scopeRef.current || sourceRef.current !== original) throw new Error(tr("studio.configChanged"));
+      if (runRef.current && !isRunFinished(runRef.current.status)) throw new Error(tr("studio.configStarted"));
+      if (!checked.ok) throw new Error((checked.errors ?? [tr("studio.configNoCompile")]).join("\n"));
       setSource(nextSource);
       setSourceErrors([]);
       if (checked.preview && !runRef.current) setSnapshot(checked.preview);
@@ -1704,8 +1707,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (changes.length === 0) {
         if (fromAssistant) restoreDeclined();
         setError(fromAssistant
-          ? "OMAR's proposal matches what the run is executing; there is nothing to apply."
-          : "The source matches what the run is executing; there is nothing to apply.");
+          ? tr("studio.proposalMatches")
+          : tr("studio.sourceMatches"));
         return;
       }
       setMutationPlan({ fromAssistant });
@@ -1716,7 +1719,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (scope !== scopeRef.current) return;
       if (fromAssistant) restoreDeclined();
       const message = cause instanceof Error ? cause.message : String(cause);
-      setError(fromAssistant ? `OMAR's proposal cannot be applied to this run: ${message}` : message);
+      setError(fromAssistant ? tr("studio.proposalRefused", { message }) : message);
     }
   }
 
@@ -1787,7 +1790,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       setRun(record);
       setCheckpointEpoch((n) => n + 1);
       if (record.mutation?.status === "failed") {
-        setError(`The change was not applied: ${record.mutation.error ?? "unknown error"}`);
+        setError(tr("studio.changeNotApplied", { reason: record.mutation.error ?? tr("studio.unknownError") }));
       }
       if (record.status === "running" && record.diagram_address) {
         setPhase("observing");
@@ -1897,8 +1900,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const retrying = run !== null && isRunFinished(run.status);
   const canConfirm = !readOnly && design !== null && ["review", "finished", "failed"].includes(phase);
   const failedRun = run?.status === "failed";
-  const failureDetails = failedRun ? (run.error || error || "The run failed.") : "";
-  const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? []) : null;
+  const failureDetails = failedRun ? (run.error || error || t("studio.runFailed")) : "";
+  const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? [], t) : null;
   const waiting = phase === "observing" ? pending : [];
   // The compiler answers on every pause in typing. Debounced because a check
   // compiles a real program on disk, and aborted on the next keystroke so a
@@ -2038,16 +2041,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const offline = daemon.state === "offline";
   const runControls =
     !readOnly && ((phase === "observing" && run) || (isPaused && run)) ? (
-      <span className="run-controls" role="group" aria-label="Run controls">
+      <span className="run-controls" role="group" aria-label={t("run.controls")}>
         {isPaused && run ? (
           <button
             className="primary-button"
             onClick={() => void requestResume()}
             type="button"
             disabled={offline}
-            title={offline ? "Runtime offline" : "Restores the resume point's files and agents, then continues the queue"}
+            title={offline ? t("run.offline") : t("run.resumeHint")}
           >
-            Resume
+            {t("run.resume")}
           </button>
         ) : null}
         {phase === "observing" && run ? (
@@ -2058,13 +2061,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             disabled={offline || isStopping || isPausing}
             title={
               offline
-                ? "Runtime offline"
+                ? t("run.offline")
                 : isPausing
-                ? "The current tag has to close first"
-                : "Checkpoints at the next tag boundary, then parks the run"
+                ? t("run.tagFirst")
+                : t("run.pauseHint")
             }
           >
-            {isPausing ? "Pausing…" : "Pause"}
+            {isPausing ? t("run.pausing") : t("run.pause")}
           </button>
         ) : null}
         {((phase === "observing" && run?.status === "running") || isPaused) && run ? (
@@ -2073,9 +2076,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             onClick={() => void previewMutation()}
             type="button"
             disabled={offline || mutating || sourceErrors.length > 0 || run.mutation?.status === "pending"}
-            title={offline ? "Runtime offline" : "Shows what changing the run to the edited source would do, then applies it"}
+            title={offline ? t("run.offline") : t("run.applyHint")}
           >
-            {mutating || run.mutation?.status === "pending" ? "Applying…" : "Apply edits"}
+            {mutating || run.mutation?.status === "pending" ? t("run.applying") : t("run.applyEdits")}
           </button>
         ) : null}
         {(phase === "observing" || isPaused) && run ? (
@@ -2086,17 +2089,17 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             disabled={offline || isStopping}
             title={
               offline
-                ? "Runtime offline"
+                ? t("run.offline")
                 : isStopping
-                ? "The current tag has to close first"
+                ? t("run.tagFirst")
                 : isPaused
-                  ? "Gives the paused run up, which frees its team; its checkpoints stay on disk"
+                  ? t("run.stopPausedHint")
                   : isPausing
-                    ? "Outranks the pause: the run stops at the next tag boundary instead"
-                    : "Closes the current tag, then persists and tears down"
+                    ? t("run.stopPausingHint")
+                    : t("run.stopHint")
             }
           >
-            {isStopping ? "Stopping…" : "Stop"}
+            {isStopping ? t("run.stopping") : t("run.stop")}
           </button>
         ) : null}
         {phase === "observing" && run ? (
@@ -2107,11 +2110,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             disabled={offline}
             title={
               offline
-                ? "Runtime offline"
-                : "Ends the run now without waiting for the current tag: agents are killed and that tag's writes dropped"
+                ? t("run.offline")
+                : t("run.hardStopHint")
             }
           >
-            Hard stop
+            {t("run.hardStop")}
           </button>
         ) : null}
       </span>
@@ -2173,8 +2176,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       onClick={() => setTerminalAgent(ASSISTANT)}
       disabled={daemon.state !== "live" || switchingChat || !conversationId}
       aria-haspopup="dialog"
-      aria-label="Inspect terminal"
-      title="Inspect terminal"
+      aria-label={t("studio.inspectTerminal")}
+      title={t("studio.inspectTerminal")}
     >
       <WorkflowIcon name="terminal" size={18} />
     </button>
@@ -2197,19 +2200,22 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     requestAnimationFrame(() => composerRef.current?.focus());
   }
 
+  // The untitled sentinel is kept in English, and shown in this browser's language.
+  const shownTitle = conversationTitle === "What should the team do?" ? t("studio.defaultTitle") : conversationTitle;
+
   const traceExplorer = <TraceExplorer key={serveUrl} base={serveUrl} team={snapshot?.team ?? run?.team} current={run} panel={{pending: readOnly ? [] : pending, onOpen: setPanelAgent}} onFocus={splitMode ? setTraceReaction : undefined}/>;
 
   return (
     <main className="studio-shell">
       <div className="visually-hidden" aria-live="polite">
-        <span className={`daemon ${daemon.state}`} aria-label="Runtime mode">
-          {isDemo ? "demo topology" : historyUrl}{daemon.state === "offline" ? " · unreachable" : ""}
+        <span className={`daemon ${daemon.state}`} aria-label={t("studio.runtimeMode")}>
+          {isDemo ? t("studio.demoTopology") : historyUrl}{daemon.state === "offline" ? t("studio.unreachable") : ""}
         </span>
         <span className="connection" data-phase={phase}>{phase}</span>
       </div>
 
       <div className="studio-content">
-        {isDemo ? <aside className="chat-history demo-history" aria-label="Workflow navigation"><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>Workflows</h2></div><div className="history-label">DEMO WORKFLOW</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">Review workflow <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">Plan, review, and refine a release</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />Demo</small></span></button></li></ul></aside> : null}
+        {isDemo ? <aside className="chat-history demo-history" aria-label={t("studio.workflowNav")}><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>{t("history.title")}</h2></div><div className="history-label">{t("studio.demoHeading")}</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">{t("studio.demoName")} <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">{t("studio.demoDescription")}</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />{t("studio.demo")}</small></span></button></li></ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
@@ -2229,7 +2235,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         ) : null}
         {!isDemo && !historyDrawer ? (
           <Resizer
-            label="the workflow list"
+            label={t("studio.workflowList")}
             collapsed={!historyOpen}
             toward="right"
             fixed
@@ -2281,11 +2287,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             attach(event.dataTransfer.files);
           }}
         >
-          <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? conversationTitle}</h1>
+          <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? shownTitle}</h1>
           <header className="conversation-header" inert={switchingChat}>
-            {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label="Open chat history"><WorkflowIcon name="menu" size={21} /></button> : null}
-            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? conversationTitle : "New workflow")}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label="Hide conversation"><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label={t("studio.openHistory")}><WorkflowIcon name="menu" size={21} /></button> : null}
+            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? shownTitle : t("history.new"))}</strong></div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2293,28 +2299,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // answers the next health probe.
             <div className="runtime-offline" role="status" title={`${historyUrl}: ${daemon.reason}`}>
               <i aria-hidden="true" />
-              <span><strong>Runtime offline</strong> · reconnecting…</span>
-              <span className="runtime-offline-hint">Start it with <code>omar up -s &lt;session&gt;</code></span>
-              <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>Retry now</button>
+              <span><strong>{t("studio.offline")}</strong>{t("studio.reconnectingSuffix")}</span>
+              <span className="runtime-offline-hint">{t("studio.startWith")} <code>omar up -s &lt;session&gt;</code></span>
+              <button type="button" className="link-button" onClick={() => setHealthProbe((n) => n + 1)}>{t("studio.retryNow")}</button>
             </div>
           ) : streamDown && !isDemo ? (
             // The runtime answers but the chat's stream is reopening: the
             // page stays as it is, draft and all, and catches up once it is back.
-            <p className="stream-reconnecting" role="status"><i aria-hidden="true" />Reconnecting…</p>
+            <p className="stream-reconnecting" role="status"><i aria-hidden="true" />{t("studio.reconnecting")}</p>
           ) : null}
           <div className="messages" ref={threadRef} inert={switchingChat} onScroll={followThread}>
             {older !== "done" ? (
-              <div className="history-older" role="status">{older === "loading" ? "Loading earlier messages…" : null}</div>
-            ) : messages.length > 0 ? <div className="date-divider">Conversation</div> : null}
+              <div className="history-older" role="status">{older === "loading" ? t("studio.loadingOlder") : null}</div>
+            ) : messages.length > 0 ? <div className="date-divider">{t("studio.conversation")}</div> : null}
             {messages.length === 0 && snapshot ? (
               <p className="builder-status">
-                Describe a workflow you want to automate — from development to
-                marketing and beyond. The assistant will draft an implementation
-                for you to review and run.
+                {t("studio.describeIntro")}
               </p>
             ) : null}
             {threadItems.map((entry) => entry.kind === "actions" ? (
-              <div key={`actions:${entry.items[0].seq}`} className="agent-actions" aria-label="Assistant actions">
+              <div key={`actions:${entry.items[0].seq}`} className="agent-actions" aria-label={t("studio.assistantActions")}>
                 <AgentItems items={entry.items} settled={assistantEvents.status?.state === "idle"} onAnswer={readOnly ? undefined : answerAssistant} />
               </div>
             ) : (
@@ -2326,11 +2330,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
-            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? "Investigating workflow" : run?.status === "completed" ? "Reviewing results" : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
-            {phase === "spawning" ? <Waiting label="Starting the run" /> : null}
+            {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? t("studio.investigating") : run?.status === "completed" ? t("studio.reviewing") : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
+            {phase === "spawning" ? <Waiting label={t("studio.startingRun")} /> : null}
             {awayFromLatest ? (
               <button type="button" className="jump-latest" onClick={() => { const thread = threadRef.current; if (!thread) return; stopGlideRef.current(); stopGlideRef.current = glideToEnd(thread); }}>
-                Jump to latest ↓
+                {t("studio.jumpLatest")}
               </button>
             ) : null}
           </div>
@@ -2344,21 +2348,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           {error ? (
             <div className="connection-error" role="alert">
               <span>{error}</span>
-              <button type="button" className="error-dismiss" aria-label="Dismiss error" onClick={() => setError("")}>×</button>
+              <button type="button" className="error-dismiss" aria-label={t("studio.dismissError")} onClick={() => setError("")}>×</button>
             </div>
           ) : null}
 
           {selection.length > 0 && !readOnly ? (
             <div className="selection-bar" inert={switchingChat}>
               <span className="selection-label">
-                [{selection.join(", ")}] selected
+                {t("studio.selected", { names: selection.join(", ") })}
               </span>
               <button
                 type="button"
                 className="selection-clear"
                 onClick={() => { setSelection([]); setInspected(null); }}
               >
-                Clear
+                {t("studio.clear")}
               </button>
             </div>
           ) : null}
@@ -2367,7 +2371,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // Nothing here writes, so the composer gives way to saying so.
             <div className="prompt-box view-only">
               <div className="composer-tools">
-                <span className="composer-status view-only-badge" role="status">View only</span>
+                <span className="composer-status view-only-badge" role="status">{t("studio.viewOnly")}</span>
                 {assistantTerminal}
                 {agentsPanel}
               </div>
@@ -2379,13 +2383,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           >
             <ComposerQuotes quotes={quotes} onChange={setQuotes} />
             {attachments.length > 0 ? (
-              <ul className="composer-attachments" aria-label="Attached files">
+              <ul className="composer-attachments" aria-label={t("studio.attachedFiles")}>
                 {attachments.map((attachment) => (
-                  <li key={attachment.key} className={attachment.path ? undefined : "uploading"} title={attachment.path ?? `Uploading ${attachment.name}…`}>
+                  <li key={attachment.key} className={attachment.path ? undefined : "uploading"} title={attachment.path ?? t("studio.uploading", { name: attachment.name })}>
                     {/* A local object URL: the image never leaves this browser except to the runtime. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     {attachment.isImage ? <img src={attachment.preview} alt={attachment.name} /> : <span>{attachment.name}</span>}
-                    <button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => removeAttachment(attachment.key)}>×</button>
+                    <button type="button" aria-label={t("studio.removeAttachment", { name: attachment.name })} onClick={() => removeAttachment(attachment.key)}>×</button>
                   </li>
                 ))}
               </ul>
@@ -2409,9 +2413,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 event.currentTarget.form?.requestSubmit();
               }}
               enterKeyHint={touch ? "enter" : "send"}
-              placeholder={snapshot ? "Ask OMAR to update this workflow…" : "Describe a workflow you want to automate…"}
-              title="Enter to send, Shift+Enter for a new line"
-              aria-label="Describe a workflow"
+              placeholder={snapshot ? t("studio.updatePlaceholder") : t("studio.describePlaceholder")}
+              title={t("studio.enterHint")}
+              aria-label={t("studio.describeLabel")}
             />
             <div>
               <div className="composer-tools" inert={switchingChat}>
@@ -2423,8 +2427,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   // to disagree.
                   <span className="composer-status">
                     {daemon.state === "demo"
-                      ? "Demo topology — relaunch with OMAR_SERVE_URL to deploy"
-                      : "Runtime offline"}
+                      ? t("studio.demoNoDeploy")
+                      : t("run.offline")}
                   </span>
                 ) : (
                   <BackendMenu
@@ -2443,8 +2447,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     onClick={() => setFilesOpen(true)}
                     disabled={switchingChat || daemon.state !== "live"}
                     aria-haspopup="dialog"
-                    aria-label="Files & versions"
-                    title="Files & versions"
+                    aria-label={t("studio.files")}
+                    title={t("studio.files")}
                   >
                     <WorkflowIcon name="folder" size={18} />
                   </button>
@@ -2455,11 +2459,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   being written. */}
               <div className="composer-actions">
                 {!isDemo ? (
-                  <label className="attach-button" title="Attach files" aria-disabled={switchingChat || daemon.state !== "live"}>
+                  <label className="attach-button" title={t("studio.attach")} aria-disabled={switchingChat || daemon.state !== "live"}>
                     <input
                       type="file"
                       multiple
-                      aria-label="Attach files"
+                      aria-label={t("studio.attach")}
                       disabled={switchingChat || daemon.state !== "live"}
                       onChange={(event) => {
                         attach([...(event.target.files ?? [])]);
@@ -2477,11 +2481,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   // the pane tabs, moving the buttons under the finger first.
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={() => composerRef.current?.blur()}
-                  aria-label="Draft workflow"
+                  aria-label={t("studio.send")}
                   // The draft stays in the box; only sending waits for the
                   // runtime. Sent while the assistant is replying, it queues.
                   disabled={!composerReady || phase === "spawning" || daemon.state === "offline" || attachments.some((attachment) => !attachment.path)}
-                  title={daemon.state === "offline" ? "Runtime offline" : assistantBusy ? "Queue after the current reply (Enter)" : "Enter to send, Shift+Enter for a new line"}
+                  title={daemon.state === "offline" ? t("run.offline") : assistantBusy ? t("studio.queueHint") : t("studio.enterHint")}
                 >
                   <WorkflowIcon name="send" size={19} />
                 </button>
@@ -2489,12 +2493,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             </div>
           </form>
           )}
-          {readOnly ? null : <p className="composer-footnote">OMAR can make mistakes. Review changes before running.</p>}
+          {readOnly ? null : <p className="composer-footnote">{t("studio.footnote")}</p>}
         </aside>
 
         {showWorkflow ? (
           <Resizer
-            label="the conversation"
+            label={t("studio.theConversation")}
             collapsed={builderWidth === 0}
             toward="right"
             onExpand={() => setBuilder(DEFAULT_BUILDER)}
@@ -2509,10 +2513,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
         {showWorkflow ? (
         <section className="diagram-panel" inert={switchingChat}>
-          <div className="trace-switch" role="group" aria-label="Workflow view">
-            <button type="button" aria-pressed={!traceMode && !splitMode} onClick={() => changeView("topology")}><WorkflowIcon name="workflow" size={15}/> Topology</button>
-            <button type="button" aria-pressed={traceMode} onClick={() => changeView("traces")}><WorkflowIcon name="layers" size={15}/> Trace</button>
-            <button type="button" aria-pressed={splitMode} onClick={() => changeView("split")}><WorkflowIcon name="columns" size={15}/> Side by side</button>
+          <div className="trace-switch" role="group" aria-label={t("studio.workflowView")}>
+            <button type="button" aria-pressed={!traceMode && !splitMode} onClick={() => changeView("topology")}><WorkflowIcon name="workflow" size={15}/> {t("studio.topology")}</button>
+            <button type="button" aria-pressed={traceMode} onClick={() => changeView("traces")}><WorkflowIcon name="layers" size={15}/> {t("studio.trace")}</button>
+            <button type="button" aria-pressed={splitMode} onClick={() => changeView("split")}><WorkflowIcon name="columns" size={15}/> {t("studio.sideBySide")}</button>
           </div>
           {traceMode ? traceExplorer : <div className={splitMode ? "workspace-split" : "workspace-single"}><div className="workspace-topology">{snapshot ? <>
           <div className="diagram-heading">
@@ -2520,21 +2524,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               {/* The panel draws a proposal before a run and the run after it,
                   so it has to say which one is on screen. */}
               <span className="eyebrow">
-                {snapshot.status === "ready" ? "PROPOSED TOPOLOGY" : "WORKFLOW TOPOLOGY"}
+                {snapshot.status === "ready" ? t("studio.proposedTopology") : t("studio.workflowTopology")}
               </span>
               <h2>{snapshot?.team}</h2>
             </div>
             <div className="run-stats">
-              <span><small>{phase === "review" && failedRun ? "LAST RUN" : "STATUS"}</small>{waiting.length ? "Needs your response" : run?.status ?? snapshot?.status}</span>
-              <span><small>TAG</small>{tag}</span>
-              <span><small>LAG</small>{lag}</span>
+              <span><small>{phase === "review" && failedRun ? t("studio.lastRun") : t("studio.status")}</small>{waiting.length ? t("studio.needsResponse") : run?.status ?? snapshot?.status}</span>
+              <span><small>{t("studio.tag")}</small>{tag}</span>
+              <span><small>{t("studio.lag")}</small>{lag}</span>
             </div>
             {canConfirm ? (
             <div className="workflow-actions">
               {canConfirm ? (
-                <span role="group" aria-label="Deploy design">
+                <span role="group" aria-label={t("studio.deployDesign")}>
                   <button className="secondary-button" onClick={discardDesign} type="button">
-                    Discard
+                    {t("studio.discard")}
                   </button>
                   <button
                     className="primary-button"
@@ -2546,10 +2550,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     // on its way. The confirmation's own button still waits.
                     disabled={!canRun || applyingConfiguration || switchingChat || sourceErrors.length > 0}
                     aria-haspopup="dialog"
-                    aria-label={retrying ? "Run again" : "Deploy"}
-                    title={daemon.state === "offline" ? "Runtime offline" : undefined}
+                    aria-label={retrying ? t("studio.runAgain") : t("studio.deploy")}
+                    title={daemon.state === "offline" ? t("run.offline") : undefined}
                   >
-                    <WorkflowIcon name="arrow" size={14} /> {retrying ? "Run again" : "Run workflow"}
+                    <WorkflowIcon name="arrow" size={14} /> {retrying ? t("studio.runAgain") : t("studio.runWorkflow")}
                   </button>
                 </span>
               ) : null}
@@ -2558,14 +2562,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           </div>
           {failure ? (
             <div className="run-feedback run-failure" role="alert">
-              <strong>Last run failed</strong>
+              <strong>{t("studio.lastRunFailed")}</strong>
               <p>{failure.summary}</p>
               <p>{failure.guidance}</p>
-              <details><summary>Error details</summary><pre>{failureDetails}</pre></details>
+              <details><summary>{t("studio.errorDetails")}</summary><pre>{failureDetails}</pre></details>
             </div>
           ) : null}
-          {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus}
-            {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>Retry save</button><button onClick={() => void restoreSavedDraft()}>Use saved version</button></> : null}
+          {!isDemo && design ? <div className="workflow-save" role="status">{saveStatus === "Saved" ? t("save.saved") : saveStatus === "Saving…" ? t("save.saving") : saveStatus === "Saving… Keep this tab open until saved." ? t("save.keepOpen") : saveStatus}
+            {saveStatus !== "Saved" && !saveStatus.startsWith("Saving") ? <><button onClick={() => void draftStore.flush().catch(() => {})}>{t("studio.retrySave")}</button><button onClick={() => void restoreSavedDraft()}>{t("studio.useSaved")}</button></> : null}
           </div> : null}
           <div className="topology-body">
           <DiagramCanvas
@@ -2600,7 +2604,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               canRollBack={isPaused}
               rollBackHint={
                 run && !isPaused
-                  ? "Pause the run first; a rollback picks the tag a paused run continues from."
+                  ? t("studio.pauseFirst")
                   : undefined
               }
               onSelectCheckpoint={(id) =>
@@ -2622,19 +2626,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 className="timeline-handle"
                 onClick={() => setTimelineOpen(true)}
               >
-                <span><WorkflowIcon name="chevron" size={13} /> Run timeline</span><small>{events.length ? `${events.length} events` : `${steps.length} projected steps`}</small>
+                <span><WorkflowIcon name="chevron" size={13} /> {t("studio.runTimeline")}</span><small>{events.length ? t("studio.events", { count: events.length }) : t("studio.projectedSteps", { count: steps.length })}</small>
               </button>
               {runControls}
             </div>
           )}
-          </> : <p className="trace-message">Propose a workflow to see its topology.</p>}</div>
+          </> : <p className="trace-message">{t("studio.proposeFirst")}</p>}</div>
           {splitMode ? traceExplorer : null}</div>}
         </section>
         ) : null}
 
         {snapshot ? (
           <Resizer
-            label="the source pane"
+            label={t("studio.sourcePane")}
             collapsed={inspectorWidth === 0}
             toward="left"
             onExpand={() => setInspector(DEFAULT_INSPECTOR)}
@@ -2656,7 +2660,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               className={shownTab === "source" ? "active" : ""}
               onClick={() => setTab("source")}
             >
-              Source
+              {t("studio.source")}
             </button>
             {properties.length ? (
               <button
@@ -2665,7 +2669,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 className={shownTab === "properties" ? "active" : ""}
                 onClick={() => setTab("properties")}
               >
-                Properties <small className="tab-count">{properties.filter((verdict) => verdict.proved).length}/{properties.length}</small>
+                {t("studio.properties")} <small className="tab-count">{properties.filter((verdict) => verdict.proved).length}/{properties.length}</small>
               </button>
             ) : null}
             {/* Events only exist once something has been deployed. */}
@@ -2676,29 +2680,29 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 className={tab === "events" ? "active" : ""}
                 onClick={() => setTab("events")}
               >
-                Events
+                {t("studio.eventsTab")}
               </button>
             ) : null}
           </div>
 
           {shownTab === "source" ? (
             <>
-            {!readOnly && Object.keys(design?.files ?? {}).length > 0 ? <button className="secondary-button" onClick={() => setFilesOpen(true)}>View companion files ({Object.keys(design?.files ?? {}).length})</button> : null}
+            {!readOnly && Object.keys(design?.files ?? {}).length > 0 ? <button className="secondary-button" onClick={() => setFilesOpen(true)}>{t("studio.companionFiles", { count: Object.keys(design?.files ?? {}).length })}</button> : null}
             {mutationPlan && !readOnly ? (
-              <section className="mutation-plan" aria-label="Mutation plan">
-                <strong>{mutationPlan.fromAssistant ? "OMAR proposes changes to the run" : "Apply your changes to the run?"}</strong>
+              <section className="mutation-plan" aria-label={t("studio.mutationPlan")}>
+                <strong>{mutationPlan.fromAssistant ? t("studio.omarProposes") : t("studio.applyYours")}</strong>
                 <span>
-                  Review them in the source below: green lines are added, red lines removed.{" "}
+                  {t("studio.reviewDiff")}{" "}
                   {run?.status === "paused"
-                    ? "The paused run takes them and stays paused."
-                    : "It pauses at the next tag boundary, changes, and resumes."}
+                    ? t("studio.pausedTakes")
+                    : t("studio.pausesChanges")}
                 </span>
                 <div className="mutation-plan-actions">
                   <button className="primary-button" type="button" disabled={mutating} onClick={() => void applyMutation()}>
-                    {mutating ? "Applying…" : "Apply"}
+                    {mutating ? t("run.applying") : t("studio.apply")}
                   </button>
                   <button className="secondary-button" type="button" disabled={mutating} onClick={cancelMutation}>
-                    {mutationPlan.fromAssistant ? "Decline" : "Cancel"}
+                    {mutationPlan.fromAssistant ? t("studio.decline") : t("common.cancel")}
                   </button>
                 </div>
               </section>
@@ -2707,7 +2711,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               source={source}
               base={diffBase}
               filename={filename}
-              status={run ? run.status : "draft"}
+              status={run ? run.status : t("source.draft")}
               errors={sourceErrors}
               checking={checking}
               readOnly={readOnly}
@@ -2744,21 +2748,21 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                   </div>
                 ))
               ) : (
-                <p>Waiting for the first runtime event…</p>
+                <p>{t("studio.waitingEvent")}</p>
               )}
             </div>
           )}
         </aside>
         ) : null}
         {paned ? (
-          <nav className="pane-tabs" aria-label="Panes">
-            {phone ? <button type="button" aria-pressed={shownPane === "chat"} onClick={() => setPane("chat")}><WorkflowIcon name="message" size={20} />Chat</button> : null}
+          <nav className="pane-tabs" aria-label={t("studio.panes")}>
+            {phone ? <button type="button" aria-pressed={shownPane === "chat"} onClick={() => setPane("chat")}><WorkflowIcon name="message" size={20} />{t("studio.chat")}</button> : null}
             <button type="button" aria-pressed={shownPane === "workflow"} onClick={() => setPane("workflow")}>
-              <WorkflowIcon name="workflow" size={20} />Workflow
+              <WorkflowIcon name="workflow" size={20} />{t("studio.workflow")}
               {/* Deploy lives in this pane, so a waiting proposal is flagged from the others. */}
-              {canConfirm && snapshot?.status === "ready" && shownPane !== "workflow" ? <span className="pane-dot"><span className="visually-hidden">, ready to run</span></span> : null}
+              {canConfirm && snapshot?.status === "ready" && shownPane !== "workflow" ? <span className="pane-dot"><span className="visually-hidden">{t("studio.readyToRun")}</span></span> : null}
             </button>
-            {snapshot ? <button type="button" aria-pressed={shownPane === "source"} onClick={() => setPane("source")}><WorkflowIcon name="code" size={20} />Source</button> : null}
+            {snapshot ? <button type="button" aria-pressed={shownPane === "source"} onClick={() => setPane("source")}><WorkflowIcon name="code" size={20} />{t("studio.source")}</button> : null}
           </nav>
         ) : null}
       </section>
@@ -2767,7 +2771,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       {confirming && canConfirm ? (
         <DeployConfirmation
           serveUrl={serveUrl}
-          team={snapshot?.team ?? "this topology"}
+          team={snapshot?.team ?? t("studio.thisTopology")}
           // The background check does not gate this either: the daemon
           // compiles what it is sent and refuses a bad program itself.
           disabled={!canRun || applyingConfiguration || switchingChat || sourceErrors.length > 0}
@@ -2780,13 +2784,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
       {/* Stays on top until every waiting step is answered; each row leaves once handled. */}
       {waiting.length ? (
-        <aside className="response-notice" role="status" aria-label="Responses needed">
-          <strong>{waiting.length === 1 ? "A step needs your response" : `${waiting.length} steps need your response`}</strong>
+        <aside className="response-notice" role="status" aria-label={t("studio.responsesNeeded")}>
+          <strong>{waiting.length === 1 ? t("studio.oneStepNeeds") : t("studio.stepsNeed", { count: waiting.length })}</strong>
           <ul>
             {waiting.map((item) => (
               <li key={item.task_id}>
-                <span>{responseGuide(item).title} · {item.agent}</span>
-                <button type="button" className="primary-button" onClick={() => setPanelAgent(item.agent)}>Review</button>
+                <span>{responseGuide(item, t).title} · {item.agent}</span>
+                <button type="button" className="primary-button" onClick={() => setPanelAgent(item.agent)}>{t("studio.review")}</button>
               </li>
             ))}
           </ul>

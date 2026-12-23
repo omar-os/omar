@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { enterSends, TOUCH_TYPING, type QuoteItem } from "./lib/composer";
 import { useMediaQuery } from "./chat-history";
+import { useT } from "./lib/i18n";
 
 /** Text the operator highlighted in a message, and the range it spans. */
 type Highlight = { text: string; range: Range; top: number; left: number };
@@ -41,6 +42,7 @@ export function QuoteSelection({ threadRef, onQuote }: {
   threadRef: RefObject<HTMLDivElement | null>;
   onQuote: (item: QuoteItem) => void;
 }) {
+  const t = useT();
   const [highlight, setHighlight] = useState<Highlight | null>(null);
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState("");
@@ -142,11 +144,11 @@ export function QuoteSelection({ threadRef, onQuote }: {
             }
           }}
           enterKeyHint={touch ? "enter" : "done"}
-          placeholder="Comment on this…"
-          aria-label="Comment on the quote"
-          title="Enter to add to your message, Shift+Enter for a new line, Escape to cancel"
+          placeholder={t("quote.placeholder")}
+          aria-label={t("quote.commentLabel")}
+          title={t("quote.commentHint")}
         />
-        {touch ? <button type="button" className="quote-comment-add" onClick={add}>Add</button> : null}
+        {touch ? <button type="button" className="quote-comment-add" onClick={add}>{t("quote.add")}</button> : null}
       </div>
     );
   }
@@ -163,7 +165,7 @@ export function QuoteSelection({ threadRef, onQuote }: {
         setCommenting(true);
       }}
     >
-      Chat about this
+      {t("quote.chatAbout")}
     </button>
   );
 }

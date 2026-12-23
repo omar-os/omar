@@ -8,6 +8,7 @@ import {
   type BackendStatus,
 } from "./lib/runtime-client";
 import { WorkflowIcon } from "./workflow-icon";
+import { useT, type Translate } from "./lib/i18n";
 
 /** How each backend is written for a human. */
 const LABELS: Record<string, string> = {
@@ -24,17 +25,17 @@ export function backendLabel(backend: string): string {
 }
 
 /** One line on how a backend is signed in, or what it still needs. */
-function note(status: BackendStatus | undefined): ReactNode {
+function note(status: BackendStatus | undefined, t: Translate): ReactNode {
   switch (status?.status) {
     case "connected":
-      return status.via ?? "signed in";
+      return status.via ?? t("backend.signedIn");
     case "signed_out":
     case "not_installed": {
       const state =
-        status.status === "signed_out" ? "not signed in" : "not installed";
+        status.status === "signed_out" ? t("backend.notSignedIn") : t("backend.notInstalled");
       return status.login ? (
         <>
-          {state} · run <code>{status.login}</code>
+          {state} · {t("backend.run")} <code>{status.login}</code>
         </>
       ) : (
         state
@@ -67,6 +68,7 @@ export function BackendMenu({
   /** Opens the Backends page, offered while some backend is not connected. */
   onConnectMore?: () => void;
 }) {
+  const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
   const [available, setAvailable] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
@@ -167,8 +169,8 @@ export function BackendMenu({
         className="backend-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Assistant: ${current ? backendLabel(current) : "unknown"}`}
-        title={current ? backendLabel(current) : "Assistant"}
+        aria-label={t("backend.assistantLabel", { name: current ? backendLabel(current) : t("backend.unknown") })}
+        title={current ? backendLabel(current) : t("backend.assistant")}
         onClick={() => setOpen(!open)}
       >
         <WorkflowIcon name="robot" size={18} />
@@ -181,8 +183,7 @@ export function BackendMenu({
             <div className="backend-confirm">
               {/* Worth saying plainly: the running assistant is discarded. */}
               <p>
-                Restart the assistant on {backendLabel(pending)}? Its current
-                session is lost.
+                {t("backend.restartQuestion", { name: backendLabel(pending) })}
               </p>
               <span>
                 <button
@@ -190,10 +191,10 @@ export function BackendMenu({
                   disabled={blocked(pending)}
                   onClick={() => void choose(pending)}
                 >
-                  Restart
+                  {t("backend.restart")}
                 </button>
                 <button type="button" onClick={() => setPending(null)}>
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </span>
             </div>
@@ -201,7 +202,7 @@ export function BackendMenu({
             <>
               {statusState === "failed" ? (
                 <div className="backend-status-failed" role="alert">
-                  Couldn&apos;t check backends.
+                  {t("backend.checkFailed")}
                   <button
                     type="button"
                     onClick={() => {
@@ -209,7 +210,7 @@ export function BackendMenu({
                       setAsked((count) => count + 1);
                     }}
                   >
-                    Retry
+                    {t("common.retry")}
                   </button>
                 </div>
               ) : null}
@@ -242,8 +243,8 @@ export function BackendMenu({
                     >
                       <span className="backend-name">
                         {backendLabel(backend)}
-                        {status && note(status) ? (
-                          <small className="backend-note">{note(status)}</small>
+                        {status && note(status, t) ? (
+                          <small className="backend-note">{note(status, t)}</small>
                         ) : null}
                       </span>
                       {backend === current ? (
@@ -266,7 +267,7 @@ export function BackendMenu({
                     onConnectMore();
                   }}
                 >
-                  Connect more backends…
+                  {t("backend.connectMore")}
                 </button>
               ) : null}
             </>
