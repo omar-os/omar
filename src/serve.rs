@@ -5040,13 +5040,7 @@ fn agent_chats(
                 .filter(|chat| chat["main"] != true)
                 .map(|chat| {
                     let id = chat["id"].as_str().unwrap_or_default();
-                    let blocked = contexts
-                        .get(id)
-                        .map(|context| blocked_agents(context))
-                        .map_or(0, |blocked| {
-                            blocked["agents"].as_array().map_or(0, Vec::len)
-                                + usize::from(!blocked["assistant"].is_null())
-                        });
+                    let blocked = contexts.get(id).map_or(0, |context| blocked_count(context));
                     agent_chat_summary(chat, blocked)
                 })
                 .collect();
@@ -5093,7 +5087,14 @@ fn agent_chats(
             {
                 context.live_summary(&mut summary);
             }
-            let mut answer = agent_chat_summary(&json!(summary), 0);
+            let blocked = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+                .cloned()
+                .map_or(0, |context| blocked_count(&context));
+            let mut answer = agent_chat_summary(&json!(summary), blocked);
             answer["messages"] = json!(messages);
             answer["older_messages"] = json!(more);
             (200, answer)
@@ -5110,45 +5111,42 @@ fn agent_chats(
                 .as_str()
                 .map(str::trim)
                 .filter(|n| !n.is_empty());
+            if name.is_some_and(|name| name.chars().count() > 120) {
+                return (400, json!({"error": "Enter a name of 1–120 characters."}));
+            }
+            if context.shutdown.load(Ordering::SeqCst) {
+                return (503, json!({"error": "runtime is shutting down"}));
+            }
             let id = {
                 let _selection = workspaces.selection.lock().expect("selection poisoned");
                 let mut history = workspaces.history.lock().expect("history poisoned");
-                let id = match history.create() {
+                match history.create(name) {
                     Ok(id) => id,
                     Err(error) => return (500, json!({"error": format!("{error:#}")})),
-                };
-                if let Some(name) = name {
-                    let update = crate::chat_history::WorkflowUpdate {
-                        revision: 0,
-                        name: Some(name.to_string()),
-                        draft: None,
-                        clear_draft: false,
-                        discard_proposal: None,
-                    };
-                    if let Err(error) = history.save_workspace(&id, update) {
-                        return (400, json!({"error": format!("{error:#}")}));
-                    }
                 }
-                id
             };
+            let link = chat_link(&id);
             let chat = match workspaces.get(&id) {
                 Ok(chat) => chat,
                 Err(error) => return (500, json!({"error": format!("{error:#}")})),
             };
             // The request is the new chat's first message, as if the operator
-            // had sent it there. Its assistant starts in the background: the
-            // main chat's tool call returns at once.
+            // had sent it there, and starts that chat's own assistant.
             let message = json!({"text": request}).to_string();
-            thread::spawn(move || {
-                let (status, answer) = send_to_ea(&chat, message.as_bytes());
-                if status >= 400 {
-                    eprintln!("Could not start chat {}: {}", chat.conversation_id, answer);
-                }
-            });
-            (
-                200,
-                json!({"id": id, "name": name.unwrap_or(request), "link": chat_link(&id)}),
-            )
+            match send_to_ea(&chat, message.as_bytes()) {
+                (status, _) if status < 400 => (
+                    200,
+                    json!({"id": id, "name": name.unwrap_or(request), "link": link}),
+                ),
+                (status, answer) => (
+                    status,
+                    json!({"error": format!(
+                        "Created chat {link}, but its assistant did not get the request: {}. \
+                         The operator can open it and send the request again.",
+                        answer["error"].as_str().unwrap_or("unknown error")
+                    ), "id": id, "link": link}),
+                ),
+            }
         }
         _ => (404, json!({"error": "not found"})),
     }
@@ -5169,6 +5167,12 @@ fn is_agent_route(route: &str) -> bool {
             | AGENT_CHAT_READ_ROUTE
             | AGENT_CHAT_START_ROUTE
     )
+}
+
+/// How many of a chat's agents, its assistant included, wait on a prompt.
+fn blocked_count(context: &Context_) -> usize {
+    let blocked = blocked_agents(context);
+    blocked["agents"].as_array().map_or(0, Vec::len) + usize::from(!blocked["assistant"].is_null())
 }
 
 /// Where Mission Control opens a chat: a link relative to the page.
@@ -9611,6 +9615,30 @@ while True:
             );
             assert!(refused.contains(" 403 "), "{route}: {refused}");
         }
+        // A refused start leaves no chat behind.
+        let count = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .len();
+        let refused = call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "x", "name": "n".repeat(121)}),
+        );
+        assert!(refused.contains(" 400 "), "{refused}");
+        assert_eq!(
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            count
+        );
         let listed = answer(call(&main_token, AGENT_CHATS_ROUTE, json!({})));
         let chats = listed["chats"].as_array().unwrap();
         assert_eq!(chats.len(), 1, "{listed}");

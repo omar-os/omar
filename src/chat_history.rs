@@ -416,10 +416,17 @@ impl History {
             .any(|chat| chat.id == id && chat.main)
     }
 
-    /// A new chat, leaving every client's selection as it is.
-    pub fn create(&mut self) -> Result<String> {
+    /// A new chat, named or not, leaving every client's selection as it is.
+    pub fn create(&mut self, name: Option<&str>) -> Result<String> {
         let mut next = self.clone();
-        let chat = Conversation::new();
+        let mut chat = Conversation::new();
+        if let Some(name) = name {
+            anyhow::ensure!(
+                !name.trim().is_empty() && name.chars().count() <= 120,
+                "Enter a name of 1–120 characters."
+            );
+            chat.workspace.name = Some(name.trim().to_string());
+        }
         let id = chat.id.clone();
         next.conversations.push(chat);
         next.save()?;
@@ -837,7 +844,14 @@ mod tests {
         };
         assert!(history.save_workspace(&main, rename).is_err());
         // An ordinary chat it starts leaves the selection alone.
-        let started = history.create().unwrap();
+        assert!(history.create(Some(&"x".repeat(121))).is_err());
+        let count = history.conversations.len();
+        let started = history.create(Some("Digest")).unwrap();
+        assert_eq!(history.conversations.len(), count + 1);
+        assert_eq!(
+            history.conversation(&started).workspace.name.as_deref(),
+            Some("Digest")
+        );
         assert_eq!(history.active_id, workflow);
         assert!(!history.conversation(&started).main);
     }
