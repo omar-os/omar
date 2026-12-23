@@ -4715,3 +4715,44 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   /* Where Show terminal is switched, with the rest of the menu. */
   .settings-options > button { min-height: 44px; }
 }
+
+/* Tokens and cost, on the Backends page's frame. */
+.usage-panel {
+  width: min(640px, 100%);
+}
+
+.usage-panel li {
+  flex-wrap: wrap;
+}
+
+.usage-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.usage-badge {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text-3);
+  font-size: 0.75rem;
+}
+
+.usage-value {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-total .usage-label,
+.usage-total .usage-value {
+  font-weight: 600;
+}
+
+.usage-note {
+  margin: 8px 0 4px;
+  color: var(--text-3);
+  font-size: 0.82rem;
+}
