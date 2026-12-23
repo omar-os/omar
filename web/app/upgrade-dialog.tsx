@@ -12,7 +12,7 @@ import {
   type UpgradeChoice,
   type UpgradeInfo,
 } from "./lib/upgrade-client";
-import { tr, useT } from "./lib/i18n";
+import { isMessageKey, tr, useT } from "./lib/i18n";
 
 /**
  * The upgrade this page follows, by id. It outlives the reload onto the new
@@ -155,6 +155,9 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
 
   const followed = running ?? (watching && info?.status?.id === watching ? info.status : null);
   const progress = followed ? upgradeProgress(followed, offline) : null;
+  // A stage this build has no word for keeps the runtime's English label.
+  const stageKey = progress ? `upgrade.stage.${progress.stage}` : "";
+  const stageLabel = progress ? (isMessageKey(stageKey) ? t(stageKey) : progress.label) : "";
   const target = upgradeTarget(choice, version);
 
   return (
@@ -179,7 +182,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
         <div className="upgrade-progress" role="status">
           <progress max={1} value={progress.fraction} aria-label={t("upgrade.progress")} />
           <span>
-            {t(`upgrade.stage.${progress.stage}`)}…{followed.to ? ` ${followed.to}` : ""}
+            {stageLabel}…{followed.to ? ` ${followed.to}` : ""}
           </span>
           <small>
             {t("upgrade.pauseNote")}
