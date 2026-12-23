@@ -242,8 +242,14 @@ Inside a team, reach what it instantiated as `instance.port` — the same
 spelling `main` uses. A reaction may read a contained instance's *output*
 (`reporter(refine.out)`), which is how a team observes what it contains; to
 send data the other way, connect to the contained input (`brief -> draft.inp`)
-or write it in a task's effects (`task lead(brief) -> draft.inp`); never relay
-through an action (`relay -> draft.inp` does not compile).
+or write it in a task's effects (`task lead(brief) -> draft.inp`). A
+connection links ports and never has an `action` at either end; only a
+reaction schedules an action. So `relay -> draft.inp`, `out -> next` and
+`retry -> rework after 0` do not compile: write the port or action in the
+effects of the reaction that would set `relay` or `retry`
+(`reaction(fix) -> (rework | escalated)`). An action written with no fixed
+delay already lands one microstep later; for longer, give it a `delay` or
+connect ports with `after`.
 Reach a nested port from outside with the full path: `run.draft.out`.
 
 Nest when it makes a program clearer — a team that is used twice is worth
@@ -295,8 +301,11 @@ runs once, after all three, with all three values. That holds only while the
 branches stay in the same tag: a branch behind `after`, a delayed action or an
 optional effect can leave `merger` running without it, its value `<absent>`.
 A code `reaction` cannot merge them directly, since its triggers would share the
-name `findings`: connect each to its own `action` in the parent, such as
-`security.findings -> sec`, and trigger on those.
+name `findings`: relay each into its own `action` in the parent with a
+reaction triggered on it, such as
+`reaction(security.findings) -> sec {= sec = findings; =}`, and trigger on
+those. `security.findings -> sec` does not compile: a connection never
+targets an action.
 
 A team can keep values between its tasks. `state` is one any task of the team
 reads as `$(name)` and may change with `omar_set_state`. `context` is state the

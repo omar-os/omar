@@ -33,7 +33,7 @@ Coverage:
   times and wiring the instances into a feedback ring.
 - `SameAgentSerial.omar`: same-agent serialization and same-tag fan-in.
 - `SuperdenseTime.omar`: `(timestamp, microstep)` tags, fixed action delay,
-  additive connection delay, and chronological delivery.
+  a delayed port connection, and chronological delivery.
 - `HR.omar`: the heterogeneous hiring example using Claude and Codex.
 - `HRCodex.omar`: the original hiring example using Codex for every role.
 - `Cadence.omar`: one-shot timers opening three rounds and a deadline, with a

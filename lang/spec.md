@@ -79,6 +79,9 @@ natural     = digit, { digit } ;
 Identifiers are case-sensitive. `//` starts a line comment and `/* ... */`
 delimits a block comment.
 
+Neither end of a `connection` or `wiring` is an action (§2.2): connections
+link ports, and only reactions schedule actions.
+
 A string is `"…"`, where `\"` and `\\` are the only escapes, or `"""…"""`,
 which has none and ends at the next `"""`. A `"""` string is written indented
 with the code around it, and means the text without that indentation: a line
@@ -350,11 +353,23 @@ not accepted in `main`.
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
-- A connection from an action goes to another action, never to an input or
-  output: the reaction that sets the action writes the port itself
-  (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
-  `relay -> inner.brief`). The compiler refuses `relay -> inner.brief` and
-  says so.
+- A connection never has an action at either end: connections link ports,
+  and only a reaction schedules an action, as in Lingua Franca. The compiler
+  refuses each case and says how to fix it:
+  - from an action to a port: the reaction that sets the action writes the
+    port itself (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
+    `relay -> inner.brief`);
+  - from an output to an action: an output is a value at its tag for whoever
+    reads it. To react to a contained instance's output, trigger on it
+    (`reaction(gateway.ready) -> spec {= ... =}`,
+    `task reporter(gui.ready) -> report`); for the team's own output, set the
+    action where the output is written (`task a(x) -> out, next`);
+  - from an action or input to an action: the reaction writes the action
+    itself (`reaction(fix) -> (rework | escalated)`, not
+    `-> (retry | escalated)` and `retry -> rework after 0`). An action written
+    with no fixed delay already lands one microstep later (§4); for a longer
+    delay, give the action one (`action rework(delay=3s)`) or connect ports
+    with `after`.
 - `a -> b after 0` copies it one microstep later. No time passes, but the tag
   moves, which is what lets a cycle close.
 - `a -> b after 3s` copies it three seconds later.
@@ -540,9 +555,9 @@ team contains directly. The latter lands on that input at the tag the reaction
 fired, as a plain connection would, and the operator supplies no value for it;
 it is how Lingua Franca's `reaction(t) -> inner.in` writes a contained
 reactor's input. A contained instance's outputs, and the ports of instances
-nested deeper, are not effects. A connection target must be an output or action,
-or an input of a contained instance or, in `main`, of an instance; a connection
-from an action must target an action; its source and target types must match. A port takes at most one incoming connection: it holds
+nested deeper, are not effects. A connection target must be an output, or an
+input of a contained instance or, in `main`, of an instance; neither end of a
+connection is an action; its source and target types must match. A port takes at most one incoming connection: it holds
 one value per tag, so two would drop one. Give each source its own input and
 merge them in a reaction. Values must match their port types.
 
@@ -676,9 +691,8 @@ begin at `(0, 0)`. Every hop costs one of three things:
   by the rest of that tag.
 - **A microstep.** An effect written to `action a` with no fixed delay, and a
   connection written `after 0`, land at `(t, m + 1)`. No time passes.
-- **Time.** `action a(delay=D)` with `D > 0`, and `a -> b after X` with
-  `X > 0`, land at `(t + D + X, 0)`. Connection and action delays are additive,
-  and a microstep anywhere in the pair costs one microstep.
+- **Time.** An effect written to `action a(delay=D)` with `D > 0` lands at
+  `(t + D, 0)`, and a connection `a -> b after X` with `X > 0` at `(t + X, 0)`.
 
 This is Lingua Franca's rule: ports do not introduce delays. What a tag decides,
 it decides completely.

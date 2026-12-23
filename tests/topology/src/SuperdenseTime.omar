@@ -7,17 +7,13 @@ team SuperdenseTime[producer : Codex,
     output fixed_result : int
     output connected_result : int
 
-    action immediate : int
     action fixed(delay=2ns) : int
-    action connected(delay=1ns) : int
+    // No fixed delay: `connected` arrives a microstep later, at (0, 1).
+    action connected : int
 
-    // `immediate` arrives at (0, 1). The connection delay of 3 and connected's
-    // fixed delay of 1 are additive, so `connected` arrives at (4, 0).
-    immediate -> connected after 3ns
-
-    task producer(start) -> immediate, fixed
+    task producer(start) -> connected, fixed
     "
-        Set both `immediate` and `fixed` to the integer $(start).
+        Set both `connected` and `fixed` to the integer $(start).
     "
 
     // `fixed` is scheduled directly by the producer and arrives at (2, 0).
@@ -59,5 +55,6 @@ main {
 
     smoke = Smoke()
     time.fixed_result -> smoke.fixed_result
-    time.connected_result -> smoke.connected_result
+    // A delayed port connection: written at (0, 1), it reaches smoke at (3, 0).
+    time.connected_result -> smoke.connected_result after 3ns
 }

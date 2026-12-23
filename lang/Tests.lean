@@ -64,8 +64,8 @@ def topologyCases : Array TopologyCase := #[
     connections := 1, reactions := 2, states := 1, instructions := 11 },
   { file := "SameAgentSerial.omar", team := "SameAgentSerial", agents := 2, ports := 5,
     connections := 1, reactions := 6, states := 1, instructions := 21 },
-  { file := "SuperdenseTime.omar", team := "SuperdenseTime", agents := 3, ports := 8,
-    connections := 3, reactions := 6, states := 2, instructions := 28 },
+  { file := "SuperdenseTime.omar", team := "SuperdenseTime", agents := 3, ports := 7,
+    connections := 2, reactions := 6, states := 2, instructions := 26 },
   -- `main WorldNewsEveryTwoMinutes` names the program; a 2min periodic timer.
   { file := "WorldNews.omar", team := "WorldNewsEveryTwoMinutes", agents := 2, ports := 4,
     connections := 2, reactions := 5, states := 1, instructions := 22 }
@@ -220,12 +220,12 @@ def testTopology (test : TopologyCase) : IO Unit := do
     -- Names are instance-qualified now that every program instantiates.
     assertEqual "fixed action delay"
       (program.ports.any fun port => port.name == "time.fixed" && port.delay == some 2) true
-    assertEqual "connected action delay"
-      (program.ports.any fun port => port.name == "time.connected" && port.delay == some 1) true
+    assertEqual "connected action has no fixed delay"
+      (program.ports.any fun port => port.name == "time.connected" && port.delay == none) true
     assertEqual "connection delay"
       (program.connections.any fun connection =>
-        connection.source == "time.immediate" &&
-        connection.target == "time.connected" &&
+        connection.source == "time.connected_result" &&
+        connection.target == "smoke.connected_result" &&
         connection.delay == some 3) true
   IO.println s!"{test.file} compiler test passed"
 
@@ -556,7 +556,33 @@ def rejectionCases : Array (String × String × String) := #[
     "team Leaf { input brief : string }
      team Mid { input brief : string leaf = Leaf() }
      team Top[a : Codex] { input go : string mid = Mid() task a(go) -> mid.leaf.brief \"go\" }
-     main { t = Top() }", "unknown output/action production 't.mid.leaf'")
+     main { t = Top() }", "unknown output/action production 't.mid.leaf'"),
+  -- An output is a value for its readers; only a reaction schedules an
+  -- action, as in Lingua Franca.
+  ("a contained output scheduling an action",
+    containedTeam "action review : string ci.done -> review task lead(review) -> ci.brief \"go\"",
+    "connection 'o.ci.done -> o.review' schedules action 'o.review' from output 'o.ci.done'; \
+      an output port cannot schedule an action. Trigger a reaction or task on the output instead \
+      (`reaction(ci.done) -> ...` or `task agent(ci.done) -> ...`) and drop the connection"),
+  ("a team's own output scheduling an action",
+    wireTeam "action mid : int dst -> mid",
+    "an output port cannot schedule an action. Set the action in the effects of the task or \
+      reaction that writes the output (`-> dst, mid`)"),
+  -- No connection has an action at either end: only a reaction schedules one.
+  ("an action connected to an action",
+    "team Fix[a : Codex] { input go : string output done : string
+       action retry : string action rework : string
+       retry -> rework after 0
+       task a(go) -> retry \"start\"
+       task a(rework) -> done \"redo\" }
+     main { f = Fix() }",
+    "connection 'f.retry -> f.rework' targets action 'f.rework'; actions are scheduled only \
+      by reactions, so a connection never has an action at either end. Have the reaction write \
+      the action itself (`-> rework`; an action written with no fixed delay already lands one \
+      microstep later), or connect ports with `after` if a delay is needed, and drop the connection"),
+  ("an input connected to an action",
+    wireTeam "action mid : int src -> mid",
+    "connection 'w.src -> w.mid' targets action 'w.mid'; actions are scheduled only by reactions")
 ]
 
 /-- A task reads its team's state as `$(notes)`, which the runtime looks up
