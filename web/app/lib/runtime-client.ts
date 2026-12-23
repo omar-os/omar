@@ -150,7 +150,15 @@ export type BackendStatus = Connection & {
   tested?: { min: string; max: string };
   /** Set when `version` is older than supported (error) or newer than tested. */
   version_warning?: { level: "error" | "warning"; message: string };
+  /**
+   * Its key variables provided where this OMAR runs (`OMAR_PROVIDED_KEYS`),
+   * by name; never a value. Absent when none, or from older runtimes.
+   */
+  provided?: string[];
 };
+
+/** A key provided where this OMAR runs: its variable and whose key it is. */
+export type ProvidedKey = { var: string; provider: string };
 
 type Connection = {
   status: "connected" | "signed_out" | "not_installed" | "unknown";
@@ -168,14 +176,28 @@ export async function fetchBackendStatus(
   /** Ask each CLI now rather than take the runtime's cached answer. */
   fresh = false,
 ): Promise<BackendStatus[] | null> {
+  return (await fetchBackendListing(serveUrl, fresh))?.backends ?? null;
+}
+
+/**
+ * [`fetchBackendStatus`], with the keys provided where this OMAR runs;
+ * `null` from a runtime that predates the endpoint.
+ */
+export async function fetchBackendListing(
+  serveUrl: string,
+  fresh = false,
+): Promise<{ backends: BackendStatus[]; provided: ProvidedKey[] } | null> {
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/agent/backends${fresh ? "?fresh=1" : ""}`,
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
-  const body = (await response.json()) as { backends?: unknown };
-  return Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [];
+  const body = (await response.json()) as { backends?: unknown; provided?: unknown };
+  return {
+    backends: Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [],
+    provided: Array.isArray(body.provided) ? (body.provided as ProvidedKey[]) : [],
+  };
 }
 
 /**

@@ -3524,7 +3524,9 @@ fn ask_backend_status() -> Value {
             connection::describe_with_sandbox(*backend, status, sandbox)
         })
         .collect();
-    let listing = json!({ "backends": backends });
+    // Keys provided where this OMAR runs, by name, for Mission Control to
+    // list at a glance.
+    let listing = json!({ "backends": backends, "provided": crate::provided::describe() });
     *BACKEND_STATUS.lock().expect("backend status poisoned") = Some(BackendStatus {
         asked: Instant::now(),
         listing: listing.clone(),
@@ -10083,6 +10085,54 @@ while True:
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn a_provided_key_is_reported_by_name_and_its_value_is_never_served() {
+        use crate::backend::connection::{self, Connection};
+        let _env = crate::test_env_lock();
+        let value = "sk-ant-provided-never-served-0123456789";
+        std::env::set_var("ANTHROPIC_API_KEY", value);
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        // As the listing describes Claude signed in with that key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let described = connection::describe(
+            claude,
+            &Connection::connected("API key (ANTHROPIC_API_KEY)"),
+        );
+        let codex = connection::describe(
+            crate::backend::by_name("codex").unwrap(),
+            &Connection::SignedOut,
+        );
+        let provided = crate::provided::describe();
+        let server = test_server();
+        let responses: Vec<String> = [
+            "/",
+            "/health",
+            "/v1/agent",
+            "/v1/agent/backends",
+            "/v1/agents",
+            "/v1/chats",
+            "/v1/secrets",
+            "/v1/workflows",
+        ]
+        .iter()
+        .map(|path| request(server.address(), "GET", path, None))
+        .collect();
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        assert_eq!(described["provided"], json!(["ANTHROPIC_API_KEY"]));
+        assert!(codex.get("provided").is_none(), "{codex}");
+        assert_eq!(
+            provided,
+            json!([{"var": "ANTHROPIC_API_KEY", "provider": "Anthropic"}])
+        );
+        for text in [described.to_string(), provided.to_string()]
+            .iter()
+            .chain(&responses)
+        {
+            assert!(!text.contains(value), "{text}");
+        }
     }
 
     #[test]

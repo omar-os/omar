@@ -34,6 +34,7 @@ mod editor;
 mod properties;
 #[cfg(test)]
 mod protocol;
+mod provided;
 mod reaction;
 mod redact;
 mod sandbox;

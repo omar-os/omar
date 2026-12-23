@@ -960,8 +960,8 @@ impl TmuxClient {
         self.new_session_with_backend_env(name, command, workdir, backend, &[], &Granted::default())
     }
 
-    /// `environment` goes on tmux's command line; `granted` never does: when
-    /// there is any, the whole `new-session` is sent to tmux on stdin
+    /// `environment` goes on tmux's command line; `granted` and the keys
+    /// provided where OMAR runs (`crate::provided`) never do: when there is any, the whole `new-session` is sent to tmux on stdin
     /// (`source-file -`), so a value is never in any process's argv, where
     /// `ps` would show it. `granted.remove` names variables the pane's process
     /// starts without (`env -u`).
@@ -1061,9 +1061,24 @@ impl TmuxClient {
         for value in &env {
             args.extend(["-e", value]);
         }
-        let granted_env: Vec<Zeroizing<String>> = granted
-            .set
+        // Keys provided where this OMAR runs, set here rather than left to
+        // the tmux server's environment, which a server from an earlier start
+        // holds without them. Anything else this pane is given for the same
+        // variable wins (`crate::provided`).
+        let provided: Vec<(String, Zeroizing<String>)> = crate::provided::environment()
+            .into_iter()
+            .filter(|(key, _)| {
+                !setup
+                    .env
+                    .iter()
+                    .chain(environment)
+                    .any(|(set, _)| set == key)
+                    && !granted.set.iter().any(|(set, _)| set == key)
+            })
+            .collect();
+        let granted_env: Vec<Zeroizing<String>> = provided
             .iter()
+            .chain(&granted.set)
             .map(|(key, value)| Zeroizing::new(format!("{key}={}", value.as_str())))
             .collect();
         for value in &granted_env {
@@ -1104,7 +1119,7 @@ impl TmuxClient {
             // handles the exit of even an instant failure.
             args.extend([";", "set-option", "-w", "-t", hold, "remain-on-exit", "on"]);
         }
-        if granted.set.is_empty() {
+        if granted_env.is_empty() {
             self.run(&args)?;
         } else {
             self.run_on_stdin(&args)?;
@@ -1484,6 +1499,70 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
             format!("{value}|unset")
+        );
+    }
+
+    /// A provided key reaches the pane from a tmux server started before it
+    /// was set, and anything else given for the same variable wins.
+    #[test]
+    fn provided_keys_reach_a_pane_on_an_older_server_unless_given_otherwise() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let _env = crate::test_env_lock();
+        let dir = crate::manager::tests::short_tempdir();
+        let client = TmuxClient::on_socket(dir.path().join("s").display().to_string());
+        struct Server(TmuxClient);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.run(&["kill-server"]);
+            }
+        }
+        let _server = Server(client.clone());
+        // The server starts before the keys exist, as a stale one would.
+        client.new_session("keeper", "sleep 30", None).unwrap();
+        std::env::set_var("OMAR_TEST_PROVIDED_A", "provided-a-value");
+        std::env::set_var("OMAR_TEST_PROVIDED_B", "provided-b-value");
+        std::env::set_var(
+            crate::provided::VAR,
+            "OMAR_TEST_PROVIDED_A,OMAR_TEST_PROVIDED_B",
+        );
+        let out = dir.path().join("out");
+        let granted = Granted {
+            set: vec![(
+                "OMAR_TEST_PROVIDED_B".into(),
+                Zeroizing::new("own-b-value".into()),
+            )],
+            remove: Vec::new(),
+        };
+        let started = client.new_session_with_backend_env(
+            "provided",
+            &format!(
+                "printf '%s|%s' \"$OMAR_TEST_PROVIDED_A\" \"$OMAR_TEST_PROVIDED_B\" > {}; sleep 30",
+                out.display()
+            ),
+            None,
+            None,
+            &[],
+            &granted,
+        );
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("OMAR_TEST_PROVIDED_A");
+        std::env::remove_var("OMAR_TEST_PROVIDED_B");
+        started.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "provided-a-value|own-b-value"
         );
     }
 

@@ -374,12 +374,18 @@ pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Opti
 }
 
 /// One backend as the CLI, MCP and Mission Control report it: its sign-in,
-/// and its release against the range OMAR is tested with.
+/// its release against the range OMAR is tested with, and which of its key
+/// variables were provided where this OMAR runs (`provided`; never values).
 pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::Value {
     let mut value = serde_json::to_value(connection).expect("a connection serializes");
     let name = backend.kind().name();
     value["name"] = name.into();
     value["login"] = format!("omar connect {name}").into();
+    // Its keys provided where this OMAR runs, by name only.
+    let provided = crate::provided::among(backend.credential_vars());
+    if !provided.is_empty() {
+        value["provided"] = provided.into();
+    }
     let version = installed_version(backend, connection);
     super::version::annotate(&mut value, backend, version.as_deref());
     value

@@ -5,10 +5,11 @@ import { AgentTerminal } from "./agent-terminal";
 import {
   checkSignIn,
   connectTerminalUrl,
-  fetchBackendStatus,
+  fetchBackendListing,
   startConnect,
   startDisconnect,
   type BackendStatus,
+  type ProvidedKey,
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
 import {
@@ -65,8 +66,34 @@ function versionNote(status: BackendStatus, t: Translate): string {
   }
 }
 
-function describe(status: BackendStatus, t: Translate, rejected?: string): string {
+/**
+ * Whether the backend is signed in with a key provided where this OMAR runs:
+ * one is provided, and the CLI names no other sign-in (it says "API key", or
+ * the variable).
+ */
+function viaProvided(status: BackendStatus): boolean {
+  const provided = status.provided ?? [];
+  if (status.status !== "connected" || provided.length === 0) return false;
+  const via = status.via ?? "";
+  return via === "" || via.startsWith("API key") || provided.some((name) => via.includes(name));
+}
+
+/** Whose keys `vars` are, by the runtime's names for them. */
+function providers(vars: string[], provided: ProvidedKey[]): string {
+  const names = vars.map((name) => provided.find((key) => key.var === name)?.provider ?? name);
+  return [...new Set(names)].join(", ");
+}
+
+function describe(
+  status: BackendStatus,
+  provided: ProvidedKey[],
+  t: Translate,
+  rejected?: string,
+): string {
   if (rejected) return t("backends.rejected");
+  if (viaProvided(status)) {
+    return t("backends.providedVia", { providers: providers(status.provided ?? [], provided) });
+  }
   switch (status.status) {
     case "connected":
       return status.via ? t("backends.connectedVia", { via: status.via }) : t("backends.connected");
@@ -100,6 +127,8 @@ export function BackendsPage({
 }) {
   const t = useT();
   const [statuses, setStatuses] = useState<BackendStatus[] | null>(null);
+  // Keys provided where this OMAR runs, by name.
+  const [provided, setProvided] = useState<ProvidedKey[]>([]);
   const [error, setError] = useState("");
   const [connecting, setConnecting] = useState<string | null>(null);
   const [action, setAction] = useState<Action>("connect");
@@ -241,10 +270,11 @@ export function BackendsPage({
   // Fresh: it watches a sign-in land, which a cached answer would miss.
   const refresh = useCallback(async () => {
     try {
-      const list = await fetchBackendStatus(serveUrl, true);
-      setStatuses(list ?? []);
-      setError(list ? "" : tr("backends.predates"));
-      return list ?? [];
+      const listing = await fetchBackendListing(serveUrl, true);
+      setStatuses(listing?.backends ?? []);
+      setProvided(listing?.provided ?? []);
+      setError(listing ? "" : tr("backends.predates"));
+      return listing?.backends ?? [];
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       return null;
@@ -253,11 +283,12 @@ export function BackendsPage({
 
   useEffect(() => {
     let cancelled = false;
-    fetchBackendStatus(serveUrl)
-      .then((list) => {
+    fetchBackendListing(serveUrl)
+      .then((listing) => {
         if (cancelled) return;
-        setStatuses(list ?? []);
-        if (!list) setError(tr("backends.predates"));
+        setStatuses(listing?.backends ?? []);
+        setProvided(listing?.provided ?? []);
+        if (!listing) setError(tr("backends.predates"));
       })
       .catch((cause) => {
         if (!cancelled) setError(String(cause?.message ?? cause));
@@ -367,6 +398,13 @@ export function BackendsPage({
               ? t("backends.noneConnected")
               : t("backends.count", { connected, total: statuses.length })}
         </p>
+        {provided.length > 0 ? (
+          <p className="backends-provided" role="note">
+            {t("backends.providedSummary", {
+              providers: providers(provided.map((key) => key.var), provided),
+            })}
+          </p>
+        ) : null}
         {error ? (
           <p className="backends-error" role="alert">
             {error}
@@ -385,8 +423,15 @@ export function BackendsPage({
                 <span className="backend-name">
                   {backendLabel(status.name)}
                   <small title={rejected[status.name]}>
-                    {describe(status, t, rejected[status.name])}
+                    {describe(status, provided, t, rejected[status.name])}
                   </small>
+                  {status.provided?.length ? (
+                    <small className="backend-provided">
+                      {t(NO_VAULT_KEY[status.name] ? "backends.providedKeyNoVault" : "backends.providedKey", {
+                        vars: status.provided.join(", "),
+                      })}
+                    </small>
+                  ) : null}
                   {sandbox ? (
                     <small className="backend-sandbox">
                       {sandbox}
@@ -436,7 +481,7 @@ export function BackendsPage({
                     </>
                   ) : (
                     <>
-                      {status.status === "connected" ? (
+                      {viaProvided(status) ? null : status.status === "connected" ? (
                         <button
                           type="button"
                           className="secondary-button"
@@ -446,7 +491,7 @@ export function BackendsPage({
                           {t("backends.disconnect")}
                         </button>
                       ) : null}
-                      {working(status) ? (
+                      {viaProvided(status) ? null : working(status) ? (
                         <button
                           type="button"
                           className="secondary-button"
