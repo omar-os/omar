@@ -61,11 +61,19 @@ pub(crate) fn request(
 ) -> Result<serde_json::Value> {
     use anyhow::Context;
     use std::io::BufRead;
+    // The runner drops a longer line unread, which surfaces here as a broken pipe.
+    let line = format!("{request}\n");
+    let limit = crate::backend::runner::MAX_MESSAGE_BYTES;
+    anyhow::ensure!(
+        line.len() <= limit,
+        "message too large for the assistant's inbox ({} bytes > {limit})",
+        line.len()
+    );
     let mut stream =
         UnixStream::connect(socket).context("the agent's protocol runner is not running")?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_read_timeout(Some(WRITE_TIMEOUT))?;
-    writeln!(stream, "{request}")?;
+    stream.write_all(line.as_bytes())?;
     let mut reply = String::new();
     std::io::BufReader::new(stream).read_line(&mut reply)?;
     Ok(serde_json::from_str(&reply)?)
