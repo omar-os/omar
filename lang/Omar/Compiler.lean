@@ -1417,6 +1417,19 @@ private def validate (program : Program) : Except String Program := do
       throw s!"connection '{connection.source} -> {connection.target}' schedules action \
         '{connection.target}' from output '{connection.source}'; an output port cannot \
         schedule an action. {fix} and drop the connection"
+    -- What the checks above leave with an action at an end targets it
+    -- (`retry -> rework after 0`, `input -> action`); refuse those too, so no
+    -- connection touches an action: only a reaction schedules one, and
+    -- connections link ports, as in Lingua Franca.
+    if target.kind == .action then
+      let local_ := if connection.target.startsWith s!"{target.instance_}." then
+          (connection.target.drop (target.instance_.length + 1)).toString
+        else connection.target
+      throw s!"connection '{connection.source} -> {connection.target}' targets action \
+        '{connection.target}'; actions are scheduled only by reactions, so a connection \
+        never has an action at either end. Have the reaction write the action itself (`-> {local_}`; an \
+        action written with no fixed delay already lands one microstep later), or connect \
+        ports with `after` if a delay is needed, and drop the connection"
     -- A port holds one value per tag. Two connections into it would leave
     -- only the last value carried, and drop the other without a word.
     let sources := program.connections.filter (·.target == connection.target) |>.map (·.source)
