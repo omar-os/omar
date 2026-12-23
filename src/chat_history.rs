@@ -1080,11 +1080,15 @@ mod tests {
             })
             .collect();
         let full = serde_json::to_string(&chat.messages).unwrap().len();
-        assert!(full > 1_048_576, "{full}");
+        assert!(full > 1_048_576, "saved messages are {full} bytes");
         let context = chat.resume_context().unwrap();
         // The latest design (message 80) alone is over budget: it and the
         // newer messages stay, nothing older.
-        assert!(context.len() < 400_000, "{}", context.len());
+        assert!(
+            context.len() < 400_000,
+            "resume context is {} bytes",
+            context.len()
+        );
         assert!(context.contains("design 80 "));
         assert!(!context.contains("design 70 "));
         assert!(context.contains("turn 88 "));
