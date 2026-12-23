@@ -94,6 +94,17 @@ for (const device of [
       await expectMainOnTop(page);
     });
 
+    test("a runtime whose selected chat has work in it opens that chat, not the main chat", async ({ page }) => {
+      await fake.close();
+      fake = (await startFakeServe({ port: FAKE_SERVE_PORT, mainChat: true, chatMessages: [{ role: "operator", text: "Summarise the release notes" }] })) as FakeServe;
+      await page.goto("/");
+      await expect(page.locator(".message.operator")).toContainText("Summarise the release notes");
+      await expect(page.locator(".conversation-crumb")).not.toHaveText("OMAR");
+      await openList(page);
+      await expect(mainRow(page)).not.toHaveAttribute("aria-current", "true");
+      await expectMainOnTop(page);
+    });
+
     test("a workflow the main chat starts opens from its link and joins the list", async ({ page }) => {
       await page.goto("/");
       await expect(page.locator(".conversation-crumb")).toHaveText("OMAR");

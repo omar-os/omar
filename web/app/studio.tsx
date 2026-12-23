@@ -234,10 +234,13 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     void fetchConversations(serveUrl, abort.signal).then(async (history) => {
       const view = await health;
       if (abort.signal.aborted) return;
-      // With nothing saved, the page opens on the main chat, and makes it the
-      // runtime's selection too, as choosing it from the list would.
+      // With nothing saved, the runtime's selection opens, unless it is a
+      // blank chat: then the main chat does, and becomes the runtime's
+      // selection too, as choosing it from the list would.
       const main = history.conversations.find((chat) => chat.main)?.id;
-      const id = saved && history.conversations.some((chat) => chat.id === saved) ? saved : main ?? history.active_id;
+      const active = history.conversations.find((chat) => chat.id === history.active_id);
+      const blank = !active || (!active.message_count && !active.workflow_name && !active.run);
+      const id = saved && history.conversations.some((chat) => chat.id === saved) ? saved : (blank && main) || history.active_id;
       if (id === main && id !== history.active_id && !view) await selectConversation(serveUrl, id).catch(() => {});
       if (abort.signal.aborted) return;
       if (cached) {
