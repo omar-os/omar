@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
 
@@ -93,7 +93,7 @@ describe("a managed server", { skip: AVAILABLE ? false : "no bundled runtime" },
   }
 
   async function signIn(page) {
-    await page.getByLabel("Username").fill("root");
+    await page.getByLabel("Username").fill(userInfo().username);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.getByRole("button", { name: "Settings" }).waitFor({ timeout: 15_000 });

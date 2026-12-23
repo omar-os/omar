@@ -11817,8 +11817,10 @@ while True:
         let own = format!("Origin: http://{address}\r\n");
         assert_eq!(status(&login(&own, "wrong")), 401);
         assert_eq!(status(&login_as("admin", &own, "pw")), 401);
-        // `root`, the name before, still signs in.
-        assert_eq!(status(&login_as("root", &own, "pw")), 200);
+        // `root` is not a name for another account.
+        if user != "root" {
+            assert_eq!(status(&login_as("root", &own, "pw")), 401);
+        }
         let signed_in = login(&own, "pw");
         assert_eq!(status(&signed_in), 200, "{signed_in}");
         let name = format!("omar_login_{}", address.port());
@@ -12182,7 +12184,7 @@ while True:
         crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
             .create("pw")
             .unwrap();
-        let body = json!({"user": "root", "password": "pw"}).to_string();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
         assert_eq!(
             send(
                 "POST",
@@ -12251,7 +12253,7 @@ while True:
         crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
             .create("pw")
             .unwrap();
-        let body = json!({"user": "root", "password": "pw"}).to_string();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
         // The proxy serves https://<Host>: a page anywhere else, or the
         // same host over plain HTTP, is another origin.
         let evil = "Origin: https://evil.example\r\n";
