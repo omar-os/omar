@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSpans, extendFutureLimit, firingComponents, futureEvents, stepSelection, tagLabel } from "../app/lib/run-trace.ts";
+import { buildSpans, compareStarts, extendFutureLimit, firingComponents, futureEvents, stepSelection, tagLabel } from "../app/lib/run-trace.ts";
 
 test("interleaved invocations at one tag and resumed IDs retain their own values", () => {
   const row = (segment, id, kind, payload = {}) => ({
@@ -22,6 +22,26 @@ test("interleaved invocations at one tag and resumed IDs retain their own values
 
 const at = (timestamp, microstep = 0) => ({ timestamp, microstep });
 const ev = (kind, tag, payload = {}) => ({ segment: "a", elapsed_us: 1, event: { sequence: 1, kind, tag, payload } });
+test("compare exact tags and reaction IDs regardless of order, counting each start once", () => {
+  const trace = buildSpans(["b", "a"].map(reaction => ev("reaction_started", at(10, 1), { reaction, invocation_id: reaction })));
+  const compare = (reactions, tag = at(10, 1)) => compareStarts(trace, { steps: [{ ...tag, reactions }], truncated: false });
+  assert.match(compare(["reaction::a", "b"]), /All starts match/);
+  assert.match(compare(["a", "b", "b", "c"]), /4 projected · 2 recorded · 2 matched. First missing start: b at 10ns:1/);
+  assert.match(compare(["a", "b"], at(10, 2)), /0 matched.*2 outside the projection/);
+  assert.match(compare(["other.a", "b"]), /1 matched.*other.a/);
+  assert.match(compare(["a"], at(2 ** 54)), /needs a complete projection/);
+});
+
+test("incomplete projections, missing starts and resumed traces cannot claim a match", () => {
+  const steps = [{ ...at(10), reactions: ["a"] }];
+  const payload = { reaction: "a", invocation_id: "1" };
+  const row = ev("reaction_started", at(10), payload);
+  const incomplete = ev("reaction_completed", at(10), payload);
+  assert.match(compareStarts(buildSpans([row]), { steps, truncated: true }), /needs a complete projection/);
+  assert.match(compareStarts(buildSpans([incomplete]), { steps }), /needs a complete projection/);
+  assert.match(compareStarts(buildSpans([row, { ...row, segment: "b" }]), { steps }), /needs a complete projection/);
+});
+
 const queue = (...queued) => ev("queue_changed", null, { queued });
 const tick = timestamp => ({ tag: at(timestamp), events: [{ name: "tick", period: 10, reactions: ["reaction::poll"] }] });
 
