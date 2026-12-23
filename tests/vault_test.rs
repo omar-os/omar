@@ -415,6 +415,26 @@ fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
         "upgrades on this server are managed by its administrator",
     );
 
+    // In a directory no other user can write, nor any above it, as the
+    // socket needs: under target/, not the shared temp directory.
+    let run_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::set_permissions(run_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run_dir.path().join("mc.sock");
+    // No password yet: the socket is refused, even with no policy asking.
+    fails(
+        run(
+            omar(home.path())
+                .args(["up", "--no-ea", "--json", "--http-socket"])
+                .arg(&socket),
+            "",
+        ),
+        "with no password",
+    );
+    assert!(
+        std::fs::symlink_metadata(&socket).is_err(),
+        "no socket made"
+    );
+
     ok(run(omar(home.path()).arg("passwd"), "pw\n"));
     // Everything signs in, so there is no read-only view to serve.
     let mut view = omar(home.path());
@@ -426,11 +446,6 @@ fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
         ),
         "drop --view-address",
     );
-    // In a directory no other user can write, nor any above it, as the
-    // socket needs: under target/, not the shared temp directory.
-    let run_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    std::fs::set_permissions(run_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = run_dir.path().join("mc.sock");
     let session = Session {
         record: {
             let mut up = omar(home.path());

@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn omar_up_http_socket_with_no_password_is_refused() {
+    fn check_password_refuses_when_no_password_is_set() {
         let home = scratch();
         let path = home.join("mc.sock");
         let error = check_password(&home, &path).err().unwrap().to_string();
