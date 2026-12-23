@@ -2,7 +2,7 @@
  * The login screen, against a real `omar up` session. With no password set,
  * Mission Control opens as before. Once root has one (`omar passwd`) every
  * browser, this machine's too, signs in as the Linux account running the
- * daemon, which the login screen fills in (`root` still works); signing in unlocks the
+ * daemon, which the login screen fills in (and only that name); signing in unlocks the
  * session's vault; `omar passwd` again signs every browser out and locks it.
  *
  * Needs a runtime built with the bundle in it:
@@ -141,8 +141,11 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
 
     await signIn("not the password");
     await page.getByRole("alert").filter({ hasText: "wrong username or password" }).waitFor();
-    // The right password under another name is refused too.
-    await signIn(PASSWORD, "admin");
+    // The right password under another name is refused too: `root` as well,
+    // unless the daemon runs as root.
+    const refused = page.waitForResponse((response) => response.url().endsWith("/auth/login"));
+    await signIn(PASSWORD, ACCOUNT === "root" ? "admin" : "root");
+    assert.equal((await refused).status(), 401);
     await page.getByRole("alert").filter({ hasText: "wrong username or password" }).waitFor();
     assert.equal(unlocked(), false);
     await signIn(PASSWORD);
@@ -181,7 +184,7 @@ describe("the login screen", { skip: AVAILABLE ? false : "no bundled runtime" },
     const attempt = (password) => fetch(`${url}/auth/login`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ user: "root", password }),
+      body: JSON.stringify({ user: ACCOUNT, password }),
     });
     for (let tries = 0; tries < 5; tries += 1) assert.equal((await attempt("wrong")).status, 401);
     const locked = await attempt(NEW_PASSWORD);
