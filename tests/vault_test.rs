@@ -426,11 +426,11 @@ fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
         ),
         "drop --view-address",
     );
-    // In a directory no other user can write, as the socket needs.
-    let run_dir = home.path().join("run");
-    std::fs::create_dir(&run_dir).unwrap();
-    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = run_dir.join("mc.sock");
+    // In a directory no other user can write, nor any above it, as the
+    // socket needs: under target/, not the shared temp directory.
+    let run_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::set_permissions(run_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run_dir.path().join("mc.sock");
     let session = Session {
         record: {
             let mut up = omar(home.path());
