@@ -12199,7 +12199,8 @@ while True:
     fn on_a_unix_socket_sign_in_is_always_required_and_the_page_is_its_https_origin() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let server = test_server();
-        let dir = tempfile::tempdir().unwrap();
+        // Not in the shared temp directory: no ancestor may be sticky.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("mc.sock");
         let socket = server.serve_unix(&path, None).unwrap();

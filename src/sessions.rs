@@ -301,16 +301,8 @@ struct HttpSocket {
     group: Option<String>,
 }
 
-/// Mission Control on a Unix socket needs root's password, as beyond
-/// loopback: it is there for a proxy that puts it online.
 fn check_http_socket(socket: &HttpSocket) -> Result<()> {
-    anyhow::ensure!(
-        crate::vault::Vault::at(&home_root()).exists(),
-        "refusing to serve {} with no password: no browser could sign in. \
-         Set root's password first: omar passwd",
-        socket.path.display()
-    );
-    Ok(())
+    crate::http_socket::check_password(&home_root(), &socket.path)
 }
 
 /// The administrator's policy (`crate::managed`), if a daemon may start
