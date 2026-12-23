@@ -1020,7 +1020,10 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         .map(|(name, defined)| (name.clone(), defined.ty.clone()))
                         .collect();
                     if rename_type(declared, &definitions) != *ty {
-                        bail!("port '{name}' is declared as '{declared}', which is not {ty}");
+                        bail!(
+                            "port '{name}' is declared as '{declared}', which is not {}",
+                            shown_type(ty)
+                        );
                     }
                 }
                 if delay.is_some() && *kind != PortKind::Action {
@@ -1466,7 +1469,8 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
             if !crate::reaction::supports_type(ty) {
                 bail!(
                     "reaction '{id}' {what} and reaches '{name}', which is \
-                     {ty}; a body carries int, float, bool, string, path or bytes"
+                     {}; a body carries int, float, bool, string, path or bytes",
+                    shown_type(ty)
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
@@ -2598,17 +2602,53 @@ pub(crate) fn rename_type(ty: &str, names: &BTreeMap<String, String>) -> String 
 }
 
 fn validate_value(ty: &str, value: &Value) -> Result<()> {
+    validate_as(ty, &shown_type(ty), value)
+}
+
+/// `ty` as an error may show it: a JSON Schema leaf is the whole schema, which
+/// buries the message, so it is named by its kind. `list` and `option` stay.
+fn shown_type(ty: &str) -> String {
+    for outer in ["list", "option"] {
+        if let Some(inner) = generic_inner(ty, outer) {
+            return format!("{outer}<{}>", shown_type(inner));
+        }
+    }
+    match ty.strip_prefix("json schema ") {
+        Some(schema) => match serde_json::from_str::<Value>(schema)
+            .ok()
+            .and_then(|schema| schema["type"].as_str().map(str::to_owned))
+        {
+            Some(kind) => format!("JSON Schema {kind}"),
+            None => "JSON Schema value".into(),
+        },
+        None => ty.to_string(),
+    }
+}
+
+/// `validate_value`, with errors naming the type `shown`: the program's
+/// spelling (`list<Report>`) where the port has one.
+fn validate_declared(ty: &str, declared: Option<&str>, value: &Value) -> Result<()> {
+    match declared {
+        Some(declared) => validate_as(ty, declared, value),
+        None => validate_value(ty, value),
+    }
+}
+
+fn validate_as(ty: &str, shown: &str, value: &Value) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::validate(schema, value);
+    }
     if let Some(allowed) = string_enum(ty) {
         // The agent acts on this message, so it names every legal answer
         // rather than only reporting that this one was wrong.
         let text = value
             .as_str()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
         // `omarc` rejects an empty refinement, so this is reachable only from
         // hand-written bytecode. Say what is wrong with the port rather than
         // offering the agent a choice of nothing.
         if allowed.is_empty() {
-            bail!("port type {ty} admits no value");
+            bail!("port type {shown} admits no value");
         }
         if !allowed.iter().any(|option| option == text) {
             // Quoted by serde rather than by hand: an admitted value may itself
@@ -2621,10 +2661,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
     if let Some(inner) = generic_inner(ty, "list") {
         let values = value
             .as_array()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
+        let element = generic_inner(shown, "list").map_or_else(|| shown_type(inner), str::to_owned);
         for (index, item) in values.iter().enumerate() {
-            validate_value(inner, item)
-                .with_context(|| format!("invalid element {index} of {ty}"))?;
+            validate_as(inner, &element, item)
+                .with_context(|| format!("invalid element {index} of {shown}"))?;
         }
         return Ok(());
     }
@@ -2632,7 +2673,9 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         return if value.is_null() {
             Ok(())
         } else {
-            validate_value(inner, value).with_context(|| format!("invalid value for {ty}"))
+            let some =
+                generic_inner(shown, "option").map_or_else(|| shown_type(inner), str::to_owned);
+            validate_as(inner, &some, value).with_context(|| format!("invalid value for {shown}"))
         };
     }
 
@@ -2645,7 +2688,7 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         _ => false,
     };
     if !valid {
-        bail!("expected {ty}, got {value}");
+        bail!("expected {shown}, got {value}");
     }
     Ok(())
 }
@@ -2660,6 +2703,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
 /// the wrappers come off to has to be a type the VM knows: `list<string>>` is
 /// a list of nothing it can check.
 fn check_type(what: &str, name: &str, ty: &str) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::compile(schema)
+            .map(|_| ())
+            .with_context(|| format!("{what} {name:?}"));
+    }
     for outer in ["list", "option"] {
         if ty.starts_with(&format!("{outer}<")) {
             let Some(inner) = generic_inner(ty, outer) else {
@@ -4086,7 +4134,8 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
         // A handler may write an enum port, which its Rust `String` does not
         // enforce, so each value is checked here.
         for (port, value) in &effects {
-            validate_value(&self.state.ports[port].ty, value)
+            let port_type = &self.state.ports[port];
+            validate_declared(&port_type.ty, port_type.declared.as_deref(), value)
                 .with_context(|| format!("deadline handler wrote '{port}'"))?;
         }
         validate_contract(&invocation.contract, &effects).with_context(|| {
@@ -4129,7 +4178,7 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
                     .ports
                     .get(port)
                     .context("backend wrote an unknown port")?;
-                validate_value(&port_type.ty, value)?;
+                validate_declared(&port_type.ty, port_type.declared.as_deref(), value)?;
             }
             return Ok(writes);
         }
@@ -6138,7 +6187,7 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         } else {
             parse_input_value(&port.ty, raw_value)?
         };
-        validate_value(&port.ty, &value)?;
+        validate_declared(&port.ty, port.declared.as_deref(), &value)?;
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
@@ -7388,7 +7437,10 @@ fn describe_type(name: &str, declared: &TypeState) -> String {
             let options: Vec<String> = allowed.iter().map(|o| json!(o).to_string()).collect();
             format!("Type {name} is one of {}.", options.join(", "))
         }
-        None => format!("Type {name} is {}.", declared.ty),
+        None => match declared.ty.strip_prefix("json schema ") {
+            Some(schema) => format!("Type {name} must satisfy JSON Schema {schema}. Write a JSON value, not a JSON-encoded string."),
+            None => format!("Type {name} is {}.", declared.ty),
+        },
     };
     if let Some(title) = declared
         .title
@@ -11380,8 +11432,13 @@ mod tests {
         server.registry.remove(&5);
     }
 
-    #[test]
-    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+    fn assert_port_write_recovery(
+        port: &str,
+        ty: &str,
+        invalid: &[Value],
+        valid: Value,
+        error_fragments: &[&str],
+    ) {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
             team: "Recovery".into(),
@@ -11396,70 +11453,130 @@ mod tests {
                 id: 4,
                 team: "Recovery".into(),
                 agent: "worker".into(),
-                reaction: "reaction.0".into(),
-                contract: "decision".into(),
-                allowed_effects: BTreeMap::from([(
-                    "decision".into(),
-                    r#"string in ["continue","stop"]"#.into(),
-                )]),
-                trigger_values: BTreeMap::new(),
-                prompt: "Choose a permitted decision.".into(),
-                writes: BTreeMap::new(),
-                completed: false,
+                contract: port.into(),
+                allowed_effects: BTreeMap::from([(port.into(), ty.into())]),
                 ..Default::default()
             })
             .unwrap();
 
-        // Exercise the real socket path, not just validate_value.
-        let error = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision",
-                "value": "this is a terminal record, not a forward"
-            }),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("decision"), "{error}");
-        assert!(error.contains("expected one of"), "{error}");
-        assert!(error.contains("\"continue\""), "{error}");
-        assert!(error.contains("\"stop\""), "{error}");
-
-        // Rejection must not satisfy the required output or release a result.
-        let error = mcp_complete(&context, json!({"task_id": 4}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("effect contract 'decision' is not satisfied"),
-            "{error}"
-        );
+        // Use the real socket. Every refusal must leave the task pending.
+        for value in invalid {
+            let error = mcp_set_port(&context, json!({"task_id":4,"port":port,"value":value}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(port), "{error}");
+            for &fragment in error_fragments {
+                assert!(error.contains(fragment), "{error}");
+            }
+            let error = mcp_complete(&context, json!({"task_id":4}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("effect contract '{port}' is not satisfied")),
+                "{error}"
+            );
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(!server.registry.answered(&4));
+        }
+        let response =
+            mcp_set_port(&context, json!({"task_id":4,"port":port,"value":valid})).unwrap();
+        assert_eq!(response["status"], "buffered");
         assert!(matches!(
             completion.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
-        assert!(!server.registry.answered(&4));
-
-        let response = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision", "value": "continue"
-            }),
-        )
-        .unwrap();
-        assert_eq!(response["status"], json!("buffered"));
-        assert!(matches!(
-            completion.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        let response = mcp_complete(&context, json!({"task_id": 4})).unwrap();
-        assert_eq!(response["status"], json!("complete"));
+        let response = mcp_complete(&context, json!({"task_id":4})).unwrap();
+        assert_eq!(response["status"], "complete");
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
-            BTreeMap::from([("decision".into(), json!("continue"))])
+            BTreeMap::from([(port.into(), valid)])
         );
         assert!(server.registry.answered(&4));
         server.registry.remove(&4);
+    }
+
+    #[test]
+    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+        assert_port_write_recovery(
+            "decision",
+            r#"string in ["continue","stop"]"#,
+            &[json!("this is a terminal record, not a forward")],
+            json!("continue"),
+            &["expected one of", "\"continue\"", "\"stop\""],
+        );
+    }
+
+    #[test]
+    fn rich_schema_wrappers_and_agent_contracts() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        check_type("port", "report", ty).unwrap();
+        let wrapped = format!("list<option<{ty}>>");
+        check_type("port", "reports", &wrapped).unwrap();
+        validate_value(&wrapped, &json!([null, {"title":"雪"}])).unwrap();
+        assert!(validate_value(&wrapped, &json!([{"title":42}])).is_err());
+        assert!(validate_value(ty, &json!("{\"title\":\"x\"}")).is_err());
+        assert_eq!(
+            parse_input_value(ty, r#"{"title":"x"}"#).unwrap(),
+            json!({"title":"x"})
+        );
+        let declared = TypeState {
+            ty: ty.into(),
+            title: Some("Report".into()),
+            description: None,
+        };
+        let prompt = describe_type("Report", &declared);
+        assert!(prompt.contains("must satisfy JSON Schema"));
+        assert!(prompt.contains("not a JSON-encoded string"));
+        assert!(check_type(
+            "port",
+            "bad",
+            r#"json schema {"type":"object","$ref":"file:///etc/passwd"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_schema_port_error_names_the_declared_type_not_the_schema() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        let list = format!("list<{ty}>");
+        let bytecode: Bytecode = serde_json::from_value(json!({
+            "version": 1,
+            "team": "Desk",
+            "instructions": [
+                {"op":"begin_plan","team":"Desk"},
+                {"op":"define_type","name":"Report","type":ty},
+                {"op":"define_port","kind":"input","name":"reports","type":list,
+                 "declared":"list<Report>"},
+                // Hand-written bytecode may leave the spelling out.
+                {"op":"define_port","kind":"input","name":"raw","type":list},
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap();
+        let state = verify(&bytecode).unwrap();
+        for (input, shown) in [
+            ("reports=5", "expected list<Report>"),
+            ("reports=[5]", "invalid element 0 of list<Report>"),
+            ("raw=5", "expected list<JSON Schema object>"),
+        ] {
+            let error = format!("{:#}", parse_inputs(&state, &[input.into()]).unwrap_err());
+            assert!(error.contains(shown), "{input} gave {error}");
+            assert!(!error.contains("json schema {"), "{input} gave {error}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_json_object_can_be_corrected_over_the_invocation_protocol() {
+        assert_port_write_recovery(
+            "report",
+            r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string"}},"additionalProperties":false}"#,
+            &[json!({"title":42})],
+            json!({"title":"News"}),
+            &["JSON Schema validation"],
+        );
     }
 
     #[test]

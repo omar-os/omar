@@ -1,0 +1,430 @@
+{
+  "generator": "Pydantic 2.10.6 model_json_schema()",
+  "fixtures": [
+    {
+      "name": "nested_model_array_refs",
+      "schema": {
+        "$defs": {
+          "Source": {
+            "properties": {
+              "title": {
+                "title": "Title",
+                "type": "string"
+              },
+              "url": {
+                "title": "Url",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "url"
+            ],
+            "title": "Source",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/$defs/Source"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "title": "Nested",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "sources": [
+              {
+                "title": "Paper",
+                "url": "https://example.com"
+              }
+            ]
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "sources": [
+              {
+                "title": "Paper"
+              }
+            ]
+          },
+          "valid": false
+        },
+        {
+          "value": {
+            "sources": [
+              3
+            ]
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "named_python_enum_refs",
+      "schema": {
+        "$defs": {
+          "Decision": {
+            "enum": [
+              "continue",
+              "stop"
+            ],
+            "title": "Decision",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "decision": {
+            "$ref": "#/$defs/Decision"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "NamedEnum",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "decision": "continue"
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "decision": "maybe"
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "required_nullable_anyof",
+      "schema": {
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "title": "NullableRequired",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "note": null
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "note": "hello"
+          },
+          "valid": true
+        },
+        {
+          "value": {},
+          "valid": false
+        },
+        {
+          "value": {
+            "note": 2
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "nullable_default_anyof",
+      "schema": {
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          }
+        },
+        "title": "NullableDefault",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {},
+          "valid": true
+        },
+        {
+          "value": {
+            "note": null
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "note": 2
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "default_annotation",
+      "schema": {
+        "properties": {
+          "retries": {
+            "default": 3,
+            "title": "Retries",
+            "type": "integer"
+          }
+        },
+        "title": "DefaultValue",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {},
+          "valid": true
+        },
+        {
+          "value": {
+            "retries": 3
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "retries": "bad"
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "typed_dictionary_additional_properties",
+      "schema": {
+        "properties": {
+          "scores": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Scores",
+            "type": "object"
+          }
+        },
+        "required": [
+          "scores"
+        ],
+        "title": "Mapping",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "scores": {
+              "a": 1
+            }
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "scores": {
+              "a": "bad"
+            }
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "single_literal_const",
+      "schema": {
+        "properties": {
+          "kind": {
+            "const": "paper",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "SingleLiteral",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "kind": "paper"
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "kind": "release"
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "union_anyof",
+      "schema": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "UnionValue",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "value": "x"
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "value": 2
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "value": []
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "recursive_model_refs",
+      "schema": {
+        "$defs": {
+          "RecursiveNode": {
+            "properties": {
+              "label": {
+                "title": "Label",
+                "type": "string"
+              },
+              "children": {
+                "items": {
+                  "$ref": "#/$defs/RecursiveNode"
+                },
+                "title": "Children",
+                "type": "array"
+              }
+            },
+            "required": [
+              "label"
+            ],
+            "title": "RecursiveNode",
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/RecursiveNode"
+      },
+      "samples": [
+        {
+          "value": {
+            "label": "root",
+            "children": [
+              {
+                "label": "child"
+              }
+            ]
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "label": "root",
+            "children": [
+              {}
+            ]
+          },
+          "valid": false
+        }
+      ]
+    },
+    {
+      "name": "unconstrained_any",
+      "schema": {
+        "properties": {
+          "value": {
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "AnyValue",
+        "type": "object"
+      },
+      "samples": [
+        {
+          "value": {
+            "value": null
+          },
+          "valid": true
+        },
+        {
+          "value": {
+            "value": {
+              "x": [
+                1
+              ]
+            }
+          },
+          "valid": true
+        },
+        {
+          "value": {},
+          "valid": false
+        }
+      ]
+    }
+  ]
+}
