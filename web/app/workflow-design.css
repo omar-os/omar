@@ -596,3 +596,13 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   .prompt-box:has(> textarea:focus) > div { padding: 0; }
   .prompt-box:has(> textarea:focus) .composer-tools { display: none; }
 }
+
+/* The OMAR main chat: pinned above every workflow, with no archive or rename. */
+.main-chat { margin: 14px 0 0; }
+.chat-history .main-chat-select { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 56px; padding: 8px 12px 8px 6px; border-radius: 10px; text-align: left; background: var(--panel-2); }
+.chat-history .main-chat-select[aria-current="true"] { box-shadow: inset 3px 0 var(--purple); }
+.main-chat-mark { flex-shrink: 0; width: 36px; height: 36px; object-fit: contain; }
+.main-chat-text { display: grid; gap: 2px; min-width: 0; }
+.main-chat-text strong { font-size: 0.9375rem; font-weight: 650; }
+.chat-history .main-chat-text small { overflow: hidden; font-size: 0.78125rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.message-body a.chat-link { font-weight: 600; }

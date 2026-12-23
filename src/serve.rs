@@ -496,6 +496,9 @@ struct Settings {
 struct Context_ {
     history: Arc<Mutex<History>>,
     conversation_id: String,
+    /// The main chat's: its assistant gets the tools that read other chats
+    /// and start new ones, and only it may call their endpoints.
+    main: bool,
     omar_dir: PathBuf,
     ea_id: EaId,
     session_prefix: String,
@@ -716,6 +719,8 @@ pub struct Serve {
     ea_id: EaId,
     address: SocketAddr,
     agent_token: String,
+    /// Whether the chat this started with is the main chat.
+    main: bool,
     running: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     /// The state the request handlers share. Kept only so a test can seed a
@@ -1111,8 +1116,10 @@ impl Serve {
         }
         legacy.sort();
         history.import_histories(&legacy)?;
+        history.ensure_main()?;
         let has_history = history.active().has_saved_context();
         let conversation_id = history.active_id.clone();
+        let main = history.active().main;
         let workspace_ea = match history.active().ea_id {
             Some(id) => id,
             None if !history
@@ -1145,6 +1152,7 @@ impl Serve {
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
+            main,
             omar_dir: omar_dir.to_path_buf(),
             ea_id: workspace_ea,
             session_prefix: config.dashboard.session_prefix.clone(),
@@ -1232,6 +1240,7 @@ impl Serve {
             ea_id: workspace_ea,
             address,
             agent_token,
+            main,
             running,
             thread: Some(thread),
             #[cfg(test)]
@@ -1378,6 +1387,7 @@ impl Serve {
             serve: Some(crate::manager::ServeMcpContext {
                 endpoint: self.address.to_string(),
                 token: self.agent_token.clone(),
+                main: self.main,
             }),
         };
         crate::manager::materialize_mcp_context_file(&context);
@@ -1453,6 +1463,7 @@ impl Serve {
                 serve: Some(crate::manager::ServeMcpContext {
                     endpoint: self.address.to_string(),
                     token: self.agent_token.clone(),
+                    main: context.main,
                 }),
             },
         )?;
@@ -1936,10 +1947,7 @@ fn handle_client(
                 && !route.starts_with("/v1/")
                 && !route.starts_with("/chats/")
                 && crate::web_assets::lookup(route).is_some())
-            || matches!(
-                route,
-                "/v1/agent/reply" | "/v1/agent/proposals" | "/v1/agent/properties"
-            );
+            || is_agent_route(route);
         if !open
             && login.required()
             && !bearer.as_deref().is_some_and(|token| login.is_local(token))
@@ -1999,10 +2007,7 @@ fn handle_client(
             return write_json(&mut stream, 403, &json!({"error": reason}), None);
         }
     }
-    let context = if path == "/v1/agent/reply"
-        || path == "/v1/agent/proposals"
-        || path == "/v1/agent/properties"
-    {
+    let context = if is_agent_route(&path) {
         let body: Value = match serde_json::from_slice(&raw_body) {
             Ok(body) => body,
             Err(error) => {
@@ -2444,9 +2449,7 @@ fn handle_client(
 
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
-    if content_length > MAX_BODY_BYTES
-        && (path.starts_with("/v1/chats") || path == "/v1/agent/reply")
-    {
+    if content_length > MAX_BODY_BYTES && (path.starts_with("/v1/chats") || is_agent_route(&path)) {
         return write_json(
             &mut stream,
             413,
@@ -2692,6 +2695,9 @@ fn handle_client(
         }
         // OMAR-agent-only, authenticated with the token handed to its MCP sidecar.
         ("POST", "/v1/agent/reply") => agent_reply(&context, &read_body(content_length)?),
+        ("POST", AGENT_CHATS_ROUTE | AGENT_CHAT_READ_ROUTE | AGENT_CHAT_START_ROUTE) => {
+            agent_chats(&workspaces, &context, &path, &read_body(content_length)?)
+        }
         ("POST", "/v1/agent/proposals") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -3831,6 +3837,7 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
                     .lock()
                     .expect("agent token poisoned")
                     .clone(),
+                main: context.main,
             }),
         },
     )?;
@@ -3917,6 +3924,7 @@ impl Workspaces {
             .find(|chat| chat.id == id)
             .context("unknown chat")?;
         let has_history = saved.has_saved_context();
+        let main = saved.main;
         let ea_id = match saved.ea_id {
             Some(ea_id) => ea_id,
             None => {
@@ -3944,6 +3952,7 @@ impl Workspaces {
         let context = Arc::new(Context_ {
             history: self.history.clone(),
             conversation_id: id.to_string(),
+            main,
             omar_dir: self.settings.omar_dir.clone(),
             ea_id,
             session_prefix: self.settings.session_prefix.clone(),
@@ -4005,7 +4014,11 @@ impl Workspaces {
     fn list(&self) -> Value {
         let contexts = self.contexts.lock().expect("workspaces poisoned").clone();
         let (active_id, mut conversations, removed_ids) = {
-            let history = self.history.lock().expect("history poisoned");
+            let mut history = self.history.lock().expect("history poisoned");
+            // Added here too, so a main chat lost with its OMAR agent returns.
+            if let Err(error) = history.ensure_main() {
+                eprintln!("Could not add the main chat: {error:#}");
+            }
             (
                 history.active_id.clone(),
                 history.list(),
@@ -4024,11 +4037,7 @@ impl Workspaces {
             }
             update_recency(conversation);
         }
-        conversations.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        crate::chat_history::sort_chats(&mut conversations);
         json!({"active_id": active_id, "conversations": conversations, "removed_ids": removed_ids})
     }
 }
@@ -4072,6 +4081,17 @@ fn update_recency(summary: &mut ConversationSummary) {
 /// operation lock. A stale tab cannot admit a run after its workflow is hidden.
 fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool) -> (u16, Value) {
     let _selection = workspaces.selection.lock().expect("selection poisoned");
+    if workspaces
+        .history
+        .lock()
+        .expect("history poisoned")
+        .is_main(id)
+    {
+        return (
+            409,
+            json!({"error": "The main chat cannot be archived or deleted."}),
+        );
+    }
     if !workspaces
         .history
         .lock()
@@ -4149,6 +4169,12 @@ fn delete_archived_chat(workspaces: &Arc<Workspaces>, id: &str) -> (u16, Value) 
         let history = workspaces.history.lock().expect("history poisoned");
         if !history.conversations.iter().any(|chat| chat.id == id) {
             return (404, json!({"error": "unknown chat"}));
+        }
+        if history.is_main(id) {
+            return (
+                409,
+                json!({"error": "The main chat cannot be archived or deleted."}),
+            );
         }
         if !history.is_removed(id) {
             return (
@@ -4980,6 +5006,205 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
     }
     client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
+}
+
+/// The main chat's assistant's view of the other chats, and how it starts
+/// new ones (`omar_list_chats`, `omar_read_chat`, `omar_start_chat`). Only
+/// the main chat's token reaches these; nothing here sends to, runs or
+/// stops an existing chat.
+fn agent_chats(
+    workspaces: &Arc<Workspaces>,
+    context: &Arc<Context_>,
+    route: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    if !context.main {
+        return (
+            403,
+            json!({"error": "Only the main chat can read or start other chats."}),
+        );
+    }
+    let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match route {
+        AGENT_CHATS_ROUTE => {
+            let listing = workspaces.list();
+            let contexts = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .clone();
+            let chats: Vec<Value> = listing["conversations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|chat| chat["main"] != true)
+                .map(|chat| {
+                    let id = chat["id"].as_str().unwrap_or_default();
+                    let blocked = contexts
+                        .get(id)
+                        .map(|context| blocked_agents(context))
+                        .map_or(0, |blocked| {
+                            blocked["agents"].as_array().map_or(0, Vec::len)
+                                + usize::from(!blocked["assistant"].is_null())
+                        });
+                    agent_chat_summary(chat, blocked)
+                })
+                .collect();
+            (200, json!({"chats": chats}))
+        }
+        AGENT_CHAT_READ_ROUTE => {
+            let Some(id) = body["id"].as_str() else {
+                return (400, json!({"error": "id is required"}));
+            };
+            let limit = body["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+            let history = workspaces.history.lock().expect("history poisoned");
+            let Some(chat) = history
+                .conversations
+                .iter()
+                .find(|chat| chat.id == id && !chat.main)
+                .filter(|chat| !history.is_removed(&chat.id) && !history.is_deleted(&chat.id))
+            else {
+                return (
+                    404,
+                    json!({"error": "unknown chat; list chats for their ids"}),
+                );
+            };
+            let (page, more) = chat.page(None, limit);
+            let messages: Vec<Value> = page
+                .iter()
+                .map(|message| {
+                    let text: String = message.text.chars().take(4000).collect();
+                    json!({
+                        "role": message.role,
+                        "text": text,
+                        "progress": message.progress,
+                        "question": message.question,
+                        "proposed_design": message.design.is_some(),
+                    })
+                })
+                .collect();
+            let mut summary = chat.summary();
+            drop(history);
+            if let Some(context) = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+            {
+                context.live_summary(&mut summary);
+            }
+            let mut answer = agent_chat_summary(&json!(summary), 0);
+            answer["messages"] = json!(messages);
+            answer["older_messages"] = json!(more);
+            (200, answer)
+        }
+        AGENT_CHAT_START_ROUTE => {
+            let Some(request) = body["request"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
+                return (400, json!({"error": "request is required"}));
+            };
+            let name = body["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            let id = {
+                let _selection = workspaces.selection.lock().expect("selection poisoned");
+                let mut history = workspaces.history.lock().expect("history poisoned");
+                let id = match history.create() {
+                    Ok(id) => id,
+                    Err(error) => return (500, json!({"error": format!("{error:#}")})),
+                };
+                if let Some(name) = name {
+                    let update = crate::chat_history::WorkflowUpdate {
+                        revision: 0,
+                        name: Some(name.to_string()),
+                        draft: None,
+                        clear_draft: false,
+                        discard_proposal: None,
+                    };
+                    if let Err(error) = history.save_workspace(&id, update) {
+                        return (400, json!({"error": format!("{error:#}")}));
+                    }
+                }
+                id
+            };
+            let chat = match workspaces.get(&id) {
+                Ok(chat) => chat,
+                Err(error) => return (500, json!({"error": format!("{error:#}")})),
+            };
+            // The request is the new chat's first message, as if the operator
+            // had sent it there. Its assistant starts in the background: the
+            // main chat's tool call returns at once.
+            let message = json!({"text": request}).to_string();
+            thread::spawn(move || {
+                let (status, answer) = send_to_ea(&chat, message.as_bytes());
+                if status >= 400 {
+                    eprintln!("Could not start chat {}: {}", chat.conversation_id, answer);
+                }
+            });
+            (
+                200,
+                json!({"id": id, "name": name.unwrap_or(request), "link": chat_link(&id)}),
+            )
+        }
+        _ => (404, json!({"error": "not found"})),
+    }
+}
+
+const AGENT_CHATS_ROUTE: &str = "/v1/agent/chats";
+const AGENT_CHAT_READ_ROUTE: &str = "/v1/agent/chats/read";
+const AGENT_CHAT_START_ROUTE: &str = "/v1/agent/chats/start";
+
+/// Routes only an OMAR agent calls, authenticated by the token in the body.
+fn is_agent_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/v1/agent/reply"
+            | "/v1/agent/proposals"
+            | "/v1/agent/properties"
+            | AGENT_CHATS_ROUTE
+            | AGENT_CHAT_READ_ROUTE
+            | AGENT_CHAT_START_ROUTE
+    )
+}
+
+/// Where Mission Control opens a chat: a link relative to the page.
+fn chat_link(id: &str) -> String {
+    format!("?chat={id}")
+}
+
+/// One chat as the main chat's assistant sees it: what it is, how it stands,
+/// and whether it waits on the operator.
+fn agent_chat_summary(chat: &Value, blocked: usize) -> Value {
+    let id = chat["id"].as_str().unwrap_or_default();
+    let run = &chat["run"];
+    let status = if !run.is_null() {
+        run["status"].as_str().unwrap_or("unknown").to_string()
+    } else if chat["busy"] == true {
+        "thinking".into()
+    } else if chat["awaiting_input"] == true {
+        "input_needed".into()
+    } else {
+        "draft".into()
+    };
+    let needs_operator = chat["awaiting_input"] == true || status == "failed" || blocked > 0;
+    json!({
+        "id": id,
+        "name": chat["workflow_name"].as_str().or(chat["title"].as_str()),
+        "status": status,
+        "needs_operator": needs_operator,
+        "awaiting_answer": chat["awaiting_input"],
+        "blocked_prompts": blocked,
+        "run": if run.is_null() { Value::Null } else {
+            json!({"team": run["team"], "status": run["status"], "error": run["error"]})
+        },
+        "last_activity_ms": chat["updated_at"],
+        "message_count": chat["message_count"],
+        "link": chat_link(id),
+    })
 }
 
 fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
@@ -7698,7 +7923,8 @@ mod tests {
         assert!(ids.iter().all(|id| id == &ids[0]));
         let history = server.workspaces.history.lock().unwrap();
         assert_eq!(history.active_id, active);
-        assert_eq!(history.conversations.len(), 2);
+        // The active chat, the main chat and Slack's.
+        assert_eq!(history.conversations.len(), 3);
         assert_eq!(history.conversation(&ids[0]).title, "Slack");
         drop(history);
         for body in [
@@ -9213,6 +9439,221 @@ mod tests {
             .active()
             .messages
             .is_empty());
+    }
+
+    #[test]
+    fn the_main_chat_is_added_once_listed_first_and_cannot_be_archived_or_deleted() {
+        let server = test_server();
+        let address = server.address();
+        // As after its OMAR agent was deleted: concurrent lists add it back once.
+        server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .retain(|chat| !chat.main);
+        let lists: Vec<_> = (0..8)
+            .map(|_| thread::spawn(move || request(address, "GET", "/v1/chats", None)))
+            .collect();
+        for list in lists {
+            assert!(list.join().unwrap().contains(" 200 "));
+        }
+        let main = {
+            let history = server.workspaces.history.lock().unwrap();
+            let mains: Vec<_> = history.conversations.iter().filter(|c| c.main).collect();
+            assert_eq!(mains.len(), 1);
+            mains[0].id.clone()
+        };
+        let listing = request(address, "GET", "/v1/chats", None);
+        let listing: Value =
+            serde_json::from_str(listing.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(listing["conversations"][0]["id"], main.as_str());
+        assert_eq!(listing["conversations"][0]["main"], true);
+        assert_eq!(listing["conversations"][1]["main"], false);
+        let archive = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/archive"),
+            Some("{}"),
+        );
+        assert!(
+            archive.contains(" 409 ") && archive.contains("main chat"),
+            "{archive}"
+        );
+        let delete = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/delete"),
+            Some(r#"{"confirm":true}"#),
+        );
+        assert!(delete.contains(" 409 "), "{delete}");
+        assert!(!server.workspaces.history.lock().unwrap().is_removed(&main));
+    }
+
+    #[test]
+    fn only_the_main_chats_assistant_reads_other_chats_and_starts_new_ones() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.txt");
+        let mut config = Config::default();
+        let prefix = format!("omar-main-chat-test-{}-", Uuid::new_v4());
+        config.dashboard.session_prefix = prefix.clone();
+        config.agent.default_workdir = dir.path().display().to_string();
+        // A recorder stands in for Claude Code's terminal UI: no real model.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
+        let recorder = dir.path().join("claude");
+        fs::write(
+            &recorder,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+output = pathlib.Path(__file__).with_name('captured.txt')
+spool = output.with_suffix('.queue.' + os.environ['TMUX_PANE'].lstrip('%'))
+subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
+                'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
+print('Claude Code\n❯ ', flush=True)
+while True:
+    claimed = spool.with_suffix('.draining')
+    try:
+        spool.rename(claimed)
+    except FileNotFoundError:
+        time.sleep(0.025)
+        continue
+    with output.open('a') as sink:
+        for line in claimed.read_text().splitlines():
+            sink.write(json.loads(line)['text'] + '\n')
+    claimed.unlink()
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+        config.agent.default_command = format!("'{}' '{}'", recorder.display(), captured.display());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let listed = crate::tmux::tmux_command()
+                    .args(["list-sessions", "-F", "#{session_name}"])
+                    .output();
+                for name in listed
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|name| name.starts_with(&self.0))
+                {
+                    let _ = crate::tmux::tmux_command()
+                        .args(["kill-session", "-t", &format!("={name}")])
+                        .output();
+                }
+            }
+        }
+        let _cleanup = Cleanup(prefix);
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let address = server.address();
+        let workflow = server.context.conversation_id.clone();
+        server
+            .context
+            .publish(
+                ChatRole::Operator,
+                "Summarise the sales pipeline".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        server
+            .context
+            .publish(
+                ChatRole::Assistant,
+                "Which region first?".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let main_id = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .main_chat()
+            .unwrap()
+            .id
+            .clone();
+        let main = server.workspaces.get(&main_id).unwrap();
+        assert!(main.main && !server.context.main);
+        let main_token = main.agent_token.lock().unwrap().clone();
+        let call = |token: &str, route: &str, extra: Value| {
+            let mut body = json!({"token": token});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request(address, "POST", route, Some(&body.to_string()))
+        };
+        let answer = |response: String| -> Value {
+            assert!(response.contains(" 200 "), "{response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        // Another chat's assistant reaches none of them.
+        for route in [
+            AGENT_CHATS_ROUTE,
+            AGENT_CHAT_READ_ROUTE,
+            AGENT_CHAT_START_ROUTE,
+        ] {
+            let refused = call(
+                &server.agent_token,
+                route,
+                json!({"id": main_id, "request": "x"}),
+            );
+            assert!(refused.contains(" 403 "), "{route}: {refused}");
+        }
+        let listed = answer(call(&main_token, AGENT_CHATS_ROUTE, json!({})));
+        let chats = listed["chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1, "{listed}");
+        assert_eq!(chats[0]["id"], workflow.as_str());
+        assert_eq!(chats[0]["name"], "Summarise the sales pipeline");
+        assert_eq!(chats[0]["needs_operator"], false);
+        assert_eq!(chats[0]["link"], format!("?chat={workflow}"));
+        let read = answer(call(
+            &main_token,
+            AGENT_CHAT_READ_ROUTE,
+            json!({"id": workflow}),
+        ));
+        assert_eq!(read["messages"][1]["text"], "Which region first?");
+        assert!(call(&main_token, AGENT_CHAT_READ_ROUTE, json!({"id": main_id})).contains(" 404 "));
+
+        let started = answer(call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "Draft a weekly digest of new issues", "name": "Weekly digest"}),
+        ));
+        let id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["link"], format!("?chat={id}"));
+        let listing = request(address, "GET", "/v1/chats", None);
+        assert!(
+            listing.contains(&id) && listing.contains("Weekly digest"),
+            "{listing}"
+        );
+        // The request is the new chat's first message, delivered to its own assistant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !fs::read_to_string(&captured)
+            .unwrap_or_default()
+            .contains("Draft a weekly digest of new issues")
+        {
+            assert!(std::time::Instant::now() < deadline, "never delivered");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let history = server.workspaces.history.lock().unwrap();
+        let chat = history.conversation(&id);
+        assert_eq!(chat.messages[0].role, ChatRole::Operator);
+        assert_eq!(chat.messages[0].text, "Draft a weekly digest of new issues");
+        assert_ne!(chat.ea_id, Some(main.ea_id));
+        // The main chat's selection and transcript are untouched.
+        assert!(history.conversation(&main_id).messages.is_empty());
     }
 
     #[test]
@@ -11188,10 +11629,11 @@ while True:
                 "{method} {path}: {response}"
             );
         }
-        // Refused before anything ran: the full port still has one chat.
+        // Refused before anything ran: the full port still has one chat
+        // beside the main chat.
         let listing = request(server.address(), "GET", "/v1/chats", None);
         let body: Value = serde_json::from_str(listing.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(body["conversations"].as_array().unwrap().len(), 2);
         // A viewer can't conjure a chat (or the OMAR agent one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));

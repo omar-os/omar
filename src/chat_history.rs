@@ -36,12 +36,18 @@ pub struct Conversation {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub workspace: WorkflowState,
+    /// The OMAR main chat: one per history, always listed first, never
+    /// archived, deleted or renamed. Its assistant reads the other chats and
+    /// starts new ones (`serve::agent_chats`).
+    #[serde(default)]
+    pub main: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
 pub struct ConversationSummary {
     pub id: String,
     pub title: String,
+    pub main: bool,
     pub created_at: u64,
     pub updated_at: u64,
     pub message_count: usize,
@@ -120,6 +126,15 @@ impl Conversation {
             updated_at: now(),
             messages: Vec::new(),
             workspace: WorkflowState::default(),
+            main: false,
+        }
+    }
+
+    fn new_main() -> Self {
+        Self {
+            title: MAIN_TITLE.into(),
+            main: true,
+            ..Self::new()
         }
     }
 
@@ -147,6 +162,7 @@ impl Conversation {
         ConversationSummary {
             id: self.id.clone(),
             title: self.title.clone(),
+            main: self.main,
             created_at: self.created_at,
             updated_at: self.updated_at,
             message_count: self.messages.len(),
@@ -219,6 +235,9 @@ impl Conversation {
 /// JSON is roughly 60k tokens: recent turns plus the latest design, well
 /// inside a model's context window and the runner's 1 MiB inbox line.
 const RESUME_CONTEXT_BUDGET: usize = 200_000;
+
+/// The main chat's fixed title.
+pub const MAIN_TITLE: &str = "OMAR";
 
 impl History {
     /// Shared archive belongs to the session, including conversations of OMAR agent 0.
@@ -370,10 +389,52 @@ impl History {
         Ok(())
     }
 
+    /// The main chat's ID, adding it if this history has none. Callers hold
+    /// the history's lock, so concurrent callers add it once.
+    pub fn ensure_main(&mut self) -> Result<String> {
+        if let Some(chat) = self.main_chat() {
+            return Ok(chat.id.clone());
+        }
+        let mut next = self.clone();
+        let chat = Conversation::new_main();
+        let id = chat.id.clone();
+        next.conversations.push(chat);
+        next.save()?;
+        *self = next;
+        Ok(id)
+    }
+
+    pub fn main_chat(&self) -> Option<&Conversation> {
+        self.conversations
+            .iter()
+            .find(|chat| chat.main && !self.is_deleted(&chat.id))
+    }
+
+    pub fn is_main(&self, id: &str) -> bool {
+        self.conversations
+            .iter()
+            .any(|chat| chat.id == id && chat.main)
+    }
+
+    /// A new chat, leaving every client's selection as it is.
+    pub fn create(&mut self) -> Result<String> {
+        let mut next = self.clone();
+        let chat = Conversation::new();
+        let id = chat.id.clone();
+        next.conversations.push(chat);
+        next.save()?;
+        *self = next;
+        Ok(id)
+    }
+
     pub fn save_workspace(&mut self, id: &str, update: WorkflowUpdate) -> Result<WorkflowState> {
         anyhow::ensure!(
             !self.is_removed(id),
             "Restore this workflow before editing it."
+        );
+        anyhow::ensure!(
+            update.name.is_none() || !self.is_main(id),
+            "The main chat cannot be renamed."
         );
         let mut next = self.clone();
         let chat = next
@@ -470,6 +531,7 @@ impl History {
     /// tombstone. Cached contexts can still safely resolve the ID, but cannot write
     /// to it or resurrect it through legacy imports. Run files/backups are separate.
     pub fn delete_archived(&mut self, id: &str) -> Result<()> {
+        anyhow::ensure!(!self.is_main(id), "The main chat cannot be deleted.");
         anyhow::ensure!(
             self.is_removed(id),
             "Archive this workflow before deleting it."
@@ -502,6 +564,10 @@ impl History {
         anyhow::ensure!(
             self.conversations.iter().any(|chat| chat.id == id),
             "unknown chat"
+        );
+        anyhow::ensure!(
+            !removed || !self.is_main(id),
+            "The main chat cannot be archived."
         );
         let mut next = self.clone();
         next.removed_ids.retain(|value| value != id);
@@ -541,11 +607,7 @@ impl History {
             .filter(|chat| !self.is_deleted(&chat.id) && self.is_removed(&chat.id) == removed)
             .map(Conversation::summary)
             .collect();
-        chats.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_chats(&mut chats);
         chats
     }
 
@@ -691,6 +753,7 @@ impl History {
             .expect("active chat exists");
         message.sequence = chat.messages.last().map_or(1, |last| last.sequence + 1);
         if message.role == ChatRole::Operator
+            && !chat.main
             && !chat.messages.iter().any(|m| m.role == ChatRole::Operator)
         {
             chat.title = message
@@ -729,9 +792,55 @@ impl History {
     }
 }
 
+/// The main chat first, then newest first.
+pub fn sort_chats(chats: &mut [ConversationSummary]) {
+    chats.sort_by(|a, b| {
+        b.main
+            .cmp(&a.main)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_chat_is_added_once_and_cannot_be_archived_renamed_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.json");
+        let mut history = History::load(path.clone()).unwrap();
+        let workflow = history.active_id.clone();
+        let main = history.ensure_main().unwrap();
+        assert_eq!(
+            History::load(path.clone()).unwrap().ensure_main().unwrap(),
+            main
+        );
+        assert_eq!(history.conversations.iter().filter(|c| c.main).count(), 1);
+        // Adding it changes no selection.
+        assert_eq!(history.active_id, workflow);
+        assert_eq!(history.list()[0].id, main);
+        assert!(history.list()[0].main);
+        // Its first message does not retitle it.
+        history.append_to(&main, message("What needs me?")).unwrap();
+        assert_eq!(history.conversation(&main).title, MAIN_TITLE);
+        assert!(history.set_removed(&main, true).is_err());
+        assert!(!history.is_removed(&main));
+        assert!(history.delete_archived(&main).is_err());
+        let rename = WorkflowUpdate {
+            revision: 0,
+            name: Some("Something else".into()),
+            draft: None,
+            clear_draft: false,
+            discard_proposal: None,
+        };
+        assert!(history.save_workspace(&main, rename).is_err());
+        // An ordinary chat it starts leaves the selection alone.
+        let started = history.create().unwrap();
+        assert_eq!(history.active_id, workflow);
+        assert!(!history.conversation(&started).main);
+    }
 
     #[test]
     fn messaging_identity_survives_rename_restart_and_failed_save() {

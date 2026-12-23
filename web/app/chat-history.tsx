@@ -210,7 +210,9 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     } finally { mutation.current++; setSwitching(false); }
   }
 
-  const visible = (showArchive ? archivedChats : chats).filter((chat) => `${displayName(chat)} ${chat.run?.team ?? ""}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => {
+  // Pinned above the list: never searched, sorted, archived or renamed.
+  const mainChat = chats.find((chat) => chat.main);
+  const visible = (showArchive ? archivedChats : chats.filter((chat) => !chat.main)).filter((chat) => `${displayName(chat)} ${chat.run?.team ?? ""}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => {
     const byName = () => displayName(a).localeCompare(displayName(b), undefined, { sensitivity: "base", numeric: true });
     if (sort === "name") return byName() || updatedAt(b) - updatedAt(a);
     if (sort === "status") {
@@ -226,6 +228,13 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     <header>
       <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
     </header>
+    {mainChat ? <nav className="main-chat" aria-label={t("history.main")}>
+      <button className="main-chat-select" type="button" disabled={switching} aria-current={mainChat.id === activeId ? "true" : undefined} onClick={() => void select(mainChat.id)}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img className="main-chat-mark" src="/omar-logo.png" alt="" width={36} height={36} />
+        <span className="main-chat-text"><strong>{t("history.main")}</strong><small>{mainChat.busy ? t("history.thinking") : mainChat.awaiting_input ? t("history.inputNeeded") : t("history.mainDescription")}</small></span>
+      </button>
+    </nav> : null}
     <div className="sidebar-heading">
       <h2 id="chat-history-title">{t("history.title")}</h2>
     </div>
