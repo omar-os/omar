@@ -24,6 +24,9 @@ pub struct Managed {
     pub self_upgrade: bool,
     /// Shown to every browser as a banner, before and after sign-in.
     pub notice: Option<String>,
+    /// Read from a file, rather than the no-file default.
+    #[serde(skip)]
+    pub from_file: bool,
 }
 
 impl Default for Managed {
@@ -32,6 +35,7 @@ impl Default for Managed {
             require_password: false,
             self_upgrade: true,
             notice: None,
+            from_file: false,
         }
     }
 }
@@ -60,6 +64,7 @@ impl Managed {
             .notice
             .map(|notice| notice.trim().to_string())
             .filter(|notice| !notice.is_empty());
+        managed.from_file = true;
         Ok(managed)
     }
 
@@ -92,6 +97,7 @@ mod tests {
     fn no_file_is_no_policy() {
         let managed = Managed::load_from(&scratch().join("managed.toml")).unwrap();
         assert!(!managed.require_password && managed.self_upgrade && managed.notice.is_none());
+        assert!(!managed.from_file);
         managed.check_start(&scratch()).unwrap();
         managed.check_upgrade().unwrap();
     }
@@ -106,6 +112,7 @@ mod tests {
         )
         .unwrap();
         let managed = Managed::load_from(&path).unwrap();
+        assert!(managed.from_file);
         assert_eq!(managed.notice.as_deref(), Some("Admins can read chats."));
         let error = managed.check_upgrade().unwrap_err().to_string();
         assert_eq!(error, UPGRADE_REFUSAL);

@@ -29,6 +29,8 @@ use crate::ea::EaId;
 use crate::tmux::{DeliveryOptions, TmuxClient};
 use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
+#[path = "serve_admin.rs"]
+mod admin;
 #[path = "serve_recovery.rs"]
 mod recovery;
 use recovery::WorkflowFollowup;
@@ -62,6 +64,17 @@ const DIAGRAM_RELAY: &str = "/diagram";
 enum Access {
     Full,
     View,
+}
+
+/// What a full-access request came in through. Socket and Https requests are
+/// relayed to a loopback listener of their own and taken as HTTPS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    Loopback,
+    /// `--http-socket`: a local proxy's.
+    Socket,
+    /// `--url https://...`: may be any address.
+    Https,
 }
 const TERMINAL_PREFIX: &str = "/v1/agents/";
 const TERMINAL_SUFFIX: &str = "/terminal";
@@ -465,6 +478,8 @@ struct Workspaces {
     key_check: Mutex<crate::grants::KeyChecker>,
     /// The administrator's policy (`crate::managed`); unset is none.
     managed: std::sync::OnceLock<crate::managed::Managed>,
+    /// When this daemon started, for its uptime.
+    started: Instant,
 }
 
 /// Session configuration is independent of any OMAR agent's live context.
@@ -1182,6 +1197,7 @@ impl Serve {
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
             managed: std::sync::OnceLock::new(),
+            started: Instant::now(),
         });
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
@@ -1196,7 +1212,8 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::Full, false);
+                            let _ =
+                                handle_client(stream, workspaces, Access::Full, Listener::Loopback);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1246,7 +1263,7 @@ impl Serve {
         let listener = TcpListener::bind(address)
             .map_err(|e| crate::tls::bind_error(address, e).context("the view port"))?;
         let address = listener.local_addr()?;
-        self.accept(listener, Access::View, false)?;
+        self.accept(listener, Access::View, Listener::Loopback)?;
         Ok(address)
     }
 
@@ -1260,7 +1277,7 @@ impl Serve {
         self.workspaces.login.set_public();
         let inner = TcpListener::bind("127.0.0.1:0")?;
         let inner_address = inner.local_addr()?;
-        self.accept(inner, Access::Full, true)?;
+        self.accept(inner, Access::Full, Listener::Https)?;
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
     }
 
@@ -1282,7 +1299,7 @@ impl Serve {
         let (listener, socket) = crate::http_socket::HttpSocket::bind(path, group)?;
         let inner = TcpListener::bind("127.0.0.1:0")?;
         let inner_address = inner.local_addr()?;
-        self.accept(inner, Access::Full, true)?;
+        self.accept(inner, Access::Full, Listener::Socket)?;
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         thread::spawn(move || {
@@ -1315,7 +1332,7 @@ impl Serve {
     }
 
     /// Answer `listener`'s connections, each on a thread, until this stops.
-    fn accept(&self, listener: TcpListener, access: Access, https: bool) -> Result<()> {
+    fn accept(&self, listener: TcpListener, access: Access, kind: Listener) -> Result<()> {
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         let workspaces = self.workspaces.clone();
@@ -1325,7 +1342,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, access, https);
+                            let _ = handle_client(stream, workspaces, access, kind);
                         });
                     }
                     Err(error)
@@ -1776,8 +1793,9 @@ fn handle_client(
     mut stream: TcpStream,
     workspaces: Arc<Workspaces>,
     access: Access,
-    https: bool,
+    listener: Listener,
 ) -> Result<()> {
+    let https = listener != Listener::Loopback;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1876,6 +1894,21 @@ fn handle_client(
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    let admin_route = path.split('?').next().unwrap_or("");
+    if admin::is_admin(admin_route) {
+        let login = &workspaces.login;
+        let credentialed = bearer.as_deref().is_some_and(|token| login.is_local(token))
+            || cookie.as_deref().is_some_and(|token| login.resolve(token));
+        return admin::handle(
+            &mut stream,
+            &workspaces,
+            access,
+            listener,
+            &method,
+            admin_route,
+            credentialed,
+        );
+    }
     if access == Access::Full {
         if let Some(route) = path.strip_prefix("/auth/") {
             // May hold the password: wiped on drop.
@@ -7255,6 +7288,7 @@ fn write_json_with(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
