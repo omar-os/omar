@@ -1,3 +1,4 @@
+mod agent_chat;
 mod agent_stream;
 mod app;
 mod backend;
@@ -2172,6 +2173,15 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                 AppEvent::Key(key) => {
                     let mut app = shared_app.lock().await;
 
+                    // The agent chat takes every key while open.
+                    if let Some(chat) = app.agent_chat.as_mut() {
+                        if chat_key(chat, key) {
+                            app.agent_chat = None;
+                            let _ = app.refresh();
+                        }
+                        continue;
+                    }
+
                     // Handle project input mode
                     if app.project_input_mode {
                         match key.code {
@@ -2449,6 +2459,12 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                                 continue;
                             }
 
+                            // An agent under the protocol runner has no
+                            // terminal UI to attach to: chat with it here.
+                            if app.open_selected_chat() {
+                                continue;
+                            }
+
                             let popup_info = app
                                 .selected_agent()
                                 .map(|a| (a.session.name.clone(), app.client().clone()));
@@ -2616,6 +2632,9 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
                 AppEvent::TickerScroll => {
                     let mut app = shared_app.lock().await;
                     app.ticker_offset = app.ticker_offset.wrapping_add(1);
+                    if let Some(chat) = app.agent_chat.as_mut() {
+                        chat.poll();
+                    }
                 }
                 AppEvent::Resize => {
                     // Terminal will handle resize automatically
@@ -2641,6 +2660,37 @@ async fn run_dashboard(config: Config, session: sessions::Session) -> Result<()>
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
     Ok(())
+}
+
+/// Apply a key to the open agent chat. True when it closes the chat.
+fn chat_key(chat: &mut agent_chat::AgentChat, key: crossterm::event::KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Char('y') if ctrl => chat.answer(true),
+        KeyCode::Char('n') if ctrl => chat.answer(false),
+        KeyCode::Esc if chat.busy() => chat.interrupt(),
+        KeyCode::Esc => return true,
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+        {
+            chat.input.push('\n')
+        }
+        KeyCode::Enter => chat.send(),
+        KeyCode::Backspace => {
+            chat.input.pop();
+        }
+        KeyCode::PageUp => chat.scroll += 10,
+        KeyCode::PageDown => chat.scroll = chat.scroll.saturating_sub(10),
+        KeyCode::Up if ctrl => chat.scroll += 1,
+        KeyCode::Down if ctrl => chat.scroll = chat.scroll.saturating_sub(1),
+        KeyCode::End => chat.scroll = 0,
+        KeyCode::Char(c) if !ctrl => chat.input.push(c),
+        _ => {}
+    }
+    false
 }
 
 /// Why a Claude Code `Workflow` call must not run: one of its `agent()` calls

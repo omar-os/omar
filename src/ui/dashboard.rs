@@ -427,6 +427,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(panel) = app.sidebar_popup {
         render_sidebar_popup(frame, app, panel);
     }
+
+    if let Some(chat) = &app.agent_chat {
+        super::chat::render(frame, chat, centered_rect(90, 90, frame.area()));
+    }
 }
 
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -1268,7 +1272,7 @@ fn render_help_popup(frame: &mut Frame) {
         Line::from("  Tab         Drill into selected agent"),
         Line::from("  Shift+Tab   Back (drill up)"),
         Line::from("  Esc         Back (drill up)"),
-        Line::from("  Enter       Attach to selected agent"),
+        Line::from("  Enter       Chat with selected agent (attach if on a TUI)"),
         Line::from("  n           Spawn new agent"),
         Line::from("  d           Kill selected agent"),
         Line::from("  N           Spawn new OMAR agent (prompts for name)"),

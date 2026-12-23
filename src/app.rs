@@ -89,6 +89,8 @@ pub struct App {
     pub show_events: bool,
     /// Enlarged sidebar popup (None = hidden)
     pub sidebar_popup: Option<SidebarPanel>,
+    /// The chat with an agent under the protocol runner, while open.
+    pub agent_chat: Option<crate::agent_chat::AgentChat>,
     pub scheduled_events: Vec<ScheduledEvent>,
     pub ticker: TickerBuffer,
     pub ticker_offset: usize,
@@ -176,6 +178,7 @@ impl App {
             ea_input: String::new(),
             show_events: false,
             sidebar_popup: None,
+            agent_chat: None,
             scheduled_events: Vec::new(),
             ticker,
             ticker_offset: 0,
@@ -248,6 +251,7 @@ impl App {
             || self.show_debug_console
             || self.show_settings
             || self.sidebar_popup.is_some()
+            || self.agent_chat.is_some()
     }
 
     pub fn client(&self) -> &TmuxClient {
@@ -875,6 +879,26 @@ impl App {
                 .unwrap_or(&a.session.name)
                 .to_string()
         })
+    }
+
+    /// Open the chat of the selected agent when it runs under the protocol
+    /// runner. False for an agent on its terminal UI, which attaches instead.
+    pub fn open_selected_chat(&mut self) -> bool {
+        let Some(agent) = self.selected_agent() else {
+            return false;
+        };
+        let session = agent.session.name.clone();
+        let Some(socket) = crate::agent_chat::runner_socket(&self.client, &session) else {
+            return false;
+        };
+        let title = if session == self.manager_session_name() {
+            "OMAR agent".to_string()
+        } else {
+            self.short_session_name(&session).to_string()
+        };
+        let log = crate::backend::events::log_path(&self.omar_dir, &session);
+        self.agent_chat = Some(crate::agent_chat::AgentChat::open(title, &log, socket));
+        true
     }
 
     /// Attach to the selected agent via popup

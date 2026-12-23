@@ -37,7 +37,7 @@ pub(crate) mod pi;
 pub(crate) mod runner;
 pub(crate) mod spool;
 pub(crate) mod stub;
-mod tool_line;
+pub(crate) mod tool_line;
 pub(crate) mod version;
 
 /// How long to wait on a socket that has accepted the connection but is not

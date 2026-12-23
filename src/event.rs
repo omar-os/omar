@@ -86,6 +86,9 @@ impl EventHandler {
             let mut tick_interval = tokio::time::interval(tick_rate);
             let mut ticker_interval = tokio::time::interval(Duration::from_millis(150));
             let mut pending_event = None;
+            // Keys already waiting (typing, a paste) are read back to back,
+            // not one per poll interval.
+            let mut more_input = false;
 
             loop {
                 if let Some(event) = pending_event.take() {
@@ -102,9 +105,10 @@ impl EventHandler {
                     _ = ticker_interval.tick() => {
                         AppEvent::TickerScroll
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    _ = tokio::time::sleep(Duration::from_millis(if more_input { 0 } else { 50 })) => {
                         // Poll for crossterm events
-                        if event::poll(Duration::from_millis(0)).unwrap_or(false) {
+                        more_input = event::poll(Duration::from_millis(0)).unwrap_or(false);
+                        if more_input {
                             match event::read() {
                                 Ok(Event::Key(key)) if key.code == KeyCode::Esc && key.modifiers.is_empty() => {
                                     let next = if event::poll(Duration::from_millis(30)).unwrap_or(false) {
