@@ -125,7 +125,13 @@ def main():
             status, scoped = http("GET", f"{view}/chats/{chat}/v1/runs/{run_id}/diagram/v1/diagram")
             assert status == 200 and scoped.get("team") == "Idle", (status, scoped)
 
-            assert terminal_upgrade(view, "w.agent", "https://display.example") == 101
+            # The run shows `running` before its agent's terminal is registered
+            # (404 until then); any other refusal is a failure at once.
+            end = time.monotonic() + 30
+            while (status := terminal_upgrade(view, "w.agent", "https://display.example")) == 404 \
+                    and time.monotonic() < end:
+                time.sleep(0.2)
+            assert status == 101, status
             # The full port still refuses a page from anywhere else.
             assert terminal_upgrade(full, "w.agent", "https://display.example") == 403
 
