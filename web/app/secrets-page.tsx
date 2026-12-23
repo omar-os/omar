@@ -14,21 +14,18 @@ import {
   type Secret,
   type Secrets,
 } from "./lib/secrets-client";
+import { tr, useT } from "./lib/i18n";
 
 /** Why the page cannot show the vault, from a refusal's status. */
 function explain(cause: unknown): string {
   if (cause instanceof SecretsError && cause.status === 401) {
-    return "You were signed out: the password changed (omar passwd) or OMAR restarted. Sign in again to unlock the vault.";
+    return tr("secrets.signedOut");
   }
   if (cause instanceof SecretsError && cause.status === 423) {
-    return "The vault is locked: its password changed. Sign out and sign in again, or run omar unlock.";
+    return tr("secrets.locked");
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-
-/** The host caveat (spec §2.2), said wherever secrets are handed out. */
-export const HOST_NOTICE =
-  "Outside the sbx sandbox, a grant controls what OMAR hands an agent, not what an agent running as your Unix user can read on its own: other processes' environments, or the CLIs' login files. Isolation holds only in the sandbox.";
 
 /**
  * Root's first password. The vault needs one, and from then on every
@@ -41,6 +38,7 @@ export function SetPasswordForm({
   serveUrl: string;
   onSet: (message: string) => void;
 }) {
+  const t = useT();
   const [password, setPasswordValue] = useState("");
   const [again, setAgain] = useState("");
   const [error, setError] = useState("");
@@ -48,7 +46,7 @@ export function SetPasswordForm({
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (password !== again) {
-      setError("The two passwords differ.");
+      setError(t("secrets.differ"));
       return;
     }
     setBusy(true);
@@ -65,22 +63,21 @@ export function SetPasswordForm({
     }
   }
   return (
-    <form className="secrets-form" aria-label="Set a password" onSubmit={(event) => void submit(event)}>
+    <form className="secrets-form" aria-label={t("secrets.setPassword")} onSubmit={(event) => void submit(event)}>
       <p>
-        No password is set yet. Set one first: it encrypts the vault, and from then on every browser
-        signs in to Mission Control with it.
+        {t("secrets.noPassword")}
       </p>
       <label>
-        New password
+        {t("secrets.newPassword")}
         <input type="password" autoComplete="new-password" value={password} onChange={(event) => setPasswordValue(event.target.value)} />
       </label>
       <label>
-        Again
+        {t("secrets.again")}
         <input type="password" autoComplete="new-password" value={again} onChange={(event) => setAgain(event.target.value)} />
       </label>
       {error ? <p className="backends-error" role="alert">{error}</p> : null}
       <button type="submit" disabled={busy || !password || !again}>
-        {busy ? "Setting…" : "Set a password"}
+        {busy ? t("secrets.setting") : t("secrets.setPassword")}
       </button>
     </form>
   );
@@ -94,6 +91,7 @@ export function SetPasswordForm({
  * where they are changed, so the operator sees everything the vault holds.
  */
 export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: () => void }) {
+  const t = useT();
   const [secrets, setSecrets] = useState<Secrets | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -150,7 +148,7 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
       await saveSecret(serveUrl, entry, value, false);
       setName("");
       setValue("");
-    }, `Saved ${entry}.`);
+    }, t("secrets.saved", { name: entry }));
   }
 
   async function rotate(event: FormEvent, secret: string) {
@@ -159,54 +157,54 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
       await saveSecret(serveUrl, secret, rotated, true);
       setRotated("");
       setRotating(null);
-    }, `Rotated ${secret}.`);
+    }, t("secrets.rotated", { name: secret }));
   }
 
   async function remove(secret: string) {
     await act(async () => {
       await removeSecret(serveUrl, secret);
       setDeleting(null);
-    }, `Deleted ${secret}.`);
+    }, t("secrets.deleted", { name: secret }));
   }
 
   const own = secrets?.secrets.filter((secret) => secret.managedBy === null) ?? [];
   const managed = secrets?.secrets.filter((secret) => secret.managedBy !== null) ?? [];
 
   function row(secret: Secret) {
-    const warning = deleteWarning(secret);
-    const note = managedNote(secret.managedBy);
+    const warning = deleteWarning(secret, t);
+    const note = managedNote(secret.managedBy, t);
     return (
       <li key={secret.name} data-name={secret.name}>
         <span className="secret-main">
           <span className="secret-name">{secret.name}</span>
           <small>
-            <span className="secret-hint">{hint(secret)}</span>
+            <span className="secret-hint">{hint(secret, t)}</span>
             {" · "}
-            {secret.changed === null ? "changed —" : `changed ${describeChanged(secret.changed)}`}
+            {secret.changed === null ? t("secrets.changedNever") : t("secrets.changed", { when: describeChanged(secret.changed, undefined, t) })}
           </small>
           <small className="secret-uses">
             {secret.workflows.length === 0
-              ? note ?? "No saved workflow reads it."
-              : `Read by ${[...new Set(secret.workflows.map((use) => use.name))].join(", ")}`}
+              ? note ?? t("secrets.unused")
+              : t("secrets.readBy", { names: [...new Set(secret.workflows.map((use) => use.name))].join(", ") })}
           </small>
           {rotating === secret.name ? (
-            <form className="secret-inline" aria-label={`Rotate ${secret.name}`} onSubmit={(event) => void rotate(event, secret.name)}>
+            <form className="secret-inline" aria-label={t("secrets.rotateLabel", { name: secret.name })} onSubmit={(event) => void rotate(event, secret.name)}>
               <input
                 type="password"
-                aria-label={`New value for ${secret.name}`}
-                placeholder="New value"
+                aria-label={t("secrets.newValueFor", { name: secret.name })}
+                placeholder={t("secrets.newValue")}
                 autoComplete="off"
                 autoFocus
                 value={rotated}
                 onChange={(event) => setRotated(event.target.value)}
               />
-              <button type="submit" disabled={busy || !rotated}>Save</button>
-              <button type="button" className="secondary-button" onClick={() => { setRotating(null); setRotated(""); }}>Cancel</button>
+              <button type="submit" disabled={busy || !rotated}>{t("common.save")}</button>
+              <button type="button" className="secondary-button" onClick={() => { setRotating(null); setRotated(""); }}>{t("common.cancel")}</button>
             </form>
           ) : null}
           {deleting === secret.name ? (
             <span className="secret-confirm" role="alert">
-              {warning ?? `Delete ${secret.name}? Its value cannot be shown or recovered.`}
+              {warning ?? t("secrets.deleteConfirm", { name: secret.name })}
             </span>
           ) : null}
         </span>
@@ -214,18 +212,18 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
           <span className="backend-actions">
             {deleting === secret.name ? (
               <>
-                <button type="button" className="secondary-button" onClick={() => setDeleting(null)}>Cancel</button>
-                <button type="button" className="danger-button" disabled={busy} aria-label={`Delete ${secret.name} for good`} onClick={() => void remove(secret.name)}>
-                  Delete
+                <button type="button" className="secondary-button" onClick={() => setDeleting(null)}>{t("common.cancel")}</button>
+                <button type="button" className="danger-button" disabled={busy} aria-label={t("secrets.deleteForGood", { name: secret.name })} onClick={() => void remove(secret.name)}>
+                  {t("secrets.delete")}
                 </button>
               </>
             ) : (
               <>
-                <button type="button" className="secondary-button" aria-label={`Rotate ${secret.name}`} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
-                  Rotate
+                <button type="button" className="secondary-button" aria-label={t("secrets.rotateLabel", { name: secret.name })} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
+                  {t("secrets.rotate")}
                 </button>
-                <button type="button" className="secondary-button" aria-label={`Delete ${secret.name}`} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
-                  Delete
+                <button type="button" className="secondary-button" aria-label={t("secrets.deleteLabel", { name: secret.name })} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
+                  {t("secrets.delete")}
                 </button>
               </>
             )}
@@ -239,25 +237,24 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
     <div
       className="backends-page"
       role="dialog"
-      aria-label="Secrets"
+      aria-label={t("secrets.title")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <section className="backends-panel secrets-panel">
         <header>
-          <h2>Secrets</h2>
-          <button type="button" onClick={onClose}>Close</button>
+          <h2>{t("secrets.title")}</h2>
+          <button type="button" onClick={onClose}>{t("common.close")}</button>
         </header>
         <p className="backends-intro">
-          Values are write-only: once saved, only their last 4 characters are shown. A workflow hands one to an
-          agent with <code>env NAME(agent) = vault(&quot;name&quot;)</code>.
+          {t("secrets.introBefore")} <code>env NAME(agent) = vault(&quot;name&quot;)</code>.
         </p>
-        <p className="secrets-host-notice" role="note">{HOST_NOTICE}</p>
+        <p className="secrets-host-notice" role="note">{t("secrets.hostNotice")}</p>
         {notice ? <p className="secrets-notice" role="status">{notice}</p> : null}
         {error ? <p className="backends-error" role="alert">{error}</p> : null}
         {secrets === null ? (
-          error ? null : <p role="status">Opening the vault…</p>
+          error ? null : <p role="status">{t("secrets.opening")}</p>
         ) : !secrets.password ? (
           <SetPasswordForm
             serveUrl={serveUrl}
@@ -268,14 +265,14 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
           />
         ) : !secrets.unlocked ? (
           <p className="backends-error" role="alert">
-            The vault is locked: its password changed. Sign out and sign in again, or run omar unlock.
+            {t("secrets.locked")}
           </p>
         ) : (
           <>
-            <form className="secrets-form secrets-add" aria-label="Add a secret" onSubmit={(event) => void add(event)}>
+            <form className="secrets-form secrets-add" aria-label={t("secrets.add")} onSubmit={(event) => void add(event)}>
               <input
-                aria-label="Name"
-                placeholder="Name, e.g. stripe/api_key"
+                aria-label={t("secrets.name")}
+                placeholder={t("secrets.namePlaceholder")}
                 autoComplete="off"
                 spellCheck={false}
                 value={name}
@@ -283,20 +280,20 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
               />
               <input
                 type="password"
-                aria-label="Value"
-                placeholder="Value"
+                aria-label={t("secrets.value")}
+                placeholder={t("secrets.value")}
                 autoComplete="off"
                 value={value}
                 onChange={(event) => setValue(event.target.value)}
               />
-              <button type="submit" disabled={busy || !name.trim() || !value}>Add</button>
+              <button type="submit" disabled={busy || !name.trim() || !value}>{t("quote.add")}</button>
             </form>
-            {own.length === 0 ? <p className="backends-intro">No secrets yet.</p> : null}
-            <ul aria-label="Your secrets">{own.map(row)}</ul>
+            {own.length === 0 ? <p className="backends-intro">{t("secrets.none")}</p> : null}
+            <ul aria-label={t("secrets.yours")}>{own.map(row)}</ul>
             {managed.length > 0 ? (
               <>
-                <h3 className="secrets-heading">Kept by OMAR</h3>
-                <ul aria-label="Kept by OMAR">{managed.map(row)}</ul>
+                <h3 className="secrets-heading">{t("secrets.kept")}</h3>
+                <ul aria-label={t("secrets.kept")}>{managed.map(row)}</ul>
               </>
             ) : null}
           </>

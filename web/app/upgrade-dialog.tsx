@@ -12,6 +12,7 @@ import {
   type UpgradeChoice,
   type UpgradeInfo,
 } from "./lib/upgrade-client";
+import { tr, useT } from "./lib/i18n";
 
 /**
  * The upgrade this page follows, by id. It outlives the reload onto the new
@@ -44,6 +45,7 @@ function remember(id: string | null) {
  * the new build.
  */
 export function UpgradeDialog({ url, open, onClose }: { url: string; open: boolean; onClose: () => void }) {
+  const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
   const [info, setInfo] = useState<UpgradeInfo>();
   const [choice, setChoice] = useState<UpgradeChoice>("latest");
@@ -75,9 +77,9 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
         } else {
           remember(null);
           if (current.status?.stage === "done") {
-            setNote(`${current.status.message ?? "Upgraded"}. Now running ${describeBuild(current)}.`);
+            setNote(tr("upgrade.nowRunning", { message: current.status.message ?? tr("upgrade.upgraded"), build: describeBuild(current) }));
           } else {
-            setError(current.status?.error ?? "The upgrade failed.");
+            setError(current.status?.error ?? tr("upgrade.failed"));
           }
         }
         show();
@@ -97,7 +99,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
   useEffect(() => {
     if (!open) return;
     show();
-    void fetchUpgrade(url).then(setInfo, (e) => setError(e instanceof Error ? e.message : "Cannot reach the runtime"));
+    void fetchUpgrade(url).then(setInfo, (e) => setError(e instanceof Error ? e.message : tr("upgrade.unreachable")));
   }, [open, url]);
 
   const running = info?.status && !upgradeFinished(info.status) ? info.status : null;
@@ -119,7 +121,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
           }
           remember(null);
           setWatching(null);
-          setError(current.status?.error ?? "The upgrade failed.");
+          setError(current.status?.error ?? tr("upgrade.failed"));
           show();
         },
         (e) => {
@@ -145,7 +147,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
       setWatching(status.id);
       setInfo((was) => (was ? { ...was, status } : was));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not start the upgrade");
+      setError(e instanceof Error ? e.message : t("upgrade.startFailed"));
     } finally {
       setStarting(false);
     }
@@ -159,7 +161,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     <dialog
       className="memory-manager upgrade-dialog"
       ref={dialog}
-      aria-label="Upgrade OMAR"
+      aria-label={t("upgrade.title")}
       onClose={() => {
         setNote("");
         if (!watching) setError("");
@@ -167,20 +169,20 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
       }}
     >
       <header>
-        <h2>Upgrade OMAR</h2>
+        <h2>{t("upgrade.title")}</h2>
         <button type="button" onClick={() => dialog.current?.close()}>
-          Close
+          {t("common.close")}
         </button>
       </header>
-      <p>Running {info ? describeBuild(info) : "…"}</p>
+      <p>{t("upgrade.running", { build: info ? describeBuild(info) : "…" })}</p>
       {followed && progress ? (
         <div className="upgrade-progress" role="status">
-          <progress max={1} value={progress.fraction} aria-label="Upgrade progress" />
+          <progress max={1} value={progress.fraction} aria-label={t("upgrade.progress")} />
           <span>
-            {progress.label}…{followed.to ? ` ${followed.to}` : ""}
+            {t(`upgrade.stage.${progress.stage}`)}…{followed.to ? ` ${followed.to}` : ""}
           </span>
           <small>
-            Running workflows pause and resume on the new build. This page reconnects and reloads by itself.
+            {t("upgrade.pauseNote")}
           </small>
         </div>
       ) : (
@@ -188,13 +190,13 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
           <fieldset disabled={starting || !info || Boolean(info.refusal)}>
             <label>
               <input type="radio" name="upgrade-target" checked={choice === "latest"} onChange={() => setChoice("latest")} />{" "}
-              Latest release
+              {t("upgrade.latest")}
             </label>
             <label>
               <input type="radio" name="upgrade-target" checked={choice === "version"} onChange={() => setChoice("version")} />{" "}
-              A release:{" "}
+              {t("upgrade.release")}{" "}
               <input
-                aria-label="Release version"
+                aria-label={t("upgrade.releaseVersion")}
                 placeholder="0.4.6"
                 value={version}
                 onFocus={() => setChoice("version")}
@@ -203,9 +205,9 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
             </label>
             <label>
               <input type="radio" name="upgrade-target" checked={choice === "dev"} onChange={() => setChoice("dev")} />{" "}
-              <span title="Builds main with make install: needs git, cargo, Node and elan">Development build (main, from source)</span>
+              <span title={t("upgrade.devHint")}>{t("upgrade.dev")}</span>
             </label>
-            <button disabled={!target}>{starting ? "Starting…" : "Upgrade"}</button>
+            <button disabled={!target}>{starting ? t("upgrade.starting") : t("upgrade.upgrade")}</button>
           </fieldset>
           {info?.refusal ? <p>{info.refusal}</p> : null}
         </form>

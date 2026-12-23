@@ -29,6 +29,7 @@ import {
 import { whileVisible } from "./lib/while-visible";
 import { enterSends, TOUCH_TYPING } from "./lib/composer";
 import { useMediaQuery } from "./chat-history";
+import { tr, useT, type MessageKey } from "./lib/i18n";
 
 /** Records the first page of history holds, and each older page. */
 const PAGE = 100;
@@ -136,15 +137,16 @@ export function useAgentEvents(serveUrl: string, agent: string, enabled: boolean
   return { ...folded, records, more, available, loadingOlder, loadOlder };
 }
 
-const STATE_LABELS: Record<string, string> = {
-  busy: "Working",
-  idle: "Idle",
-  blocked: "Needs you",
-  error: "Error",
+const STATE_LABELS: Record<string, MessageKey> = {
+  busy: "agentChat.state.busy",
+  idle: "agentChat.state.idle",
+  blocked: "agentChat.state.blocked",
+  error: "agentChat.state.error",
 };
 
 /** What the agent is doing, and what it has used. */
 export function AgentStatusLine({ status, usage }: { status: AgentStatus | null; usage: AgentUsage | null }) {
+  const t = useT();
   const usageText = usageLine(usage);
   if (!status && !usageText) return null;
   return (
@@ -152,7 +154,7 @@ export function AgentStatusLine({ status, usage }: { status: AgentStatus | null;
       {status ? (
         <>
           <i aria-hidden="true" />
-          <strong>{STATE_LABELS[status.state] ?? status.state}</strong>
+          <strong>{STATE_LABELS[status.state] ? t(STATE_LABELS[status.state]) : status.state}</strong>
           {status.detail ? <span className="agent-status-detail">{status.detail}</span> : null}
         </>
       ) : null}
@@ -169,17 +171,18 @@ function inputText(name: string, input: unknown): string {
 }
 
 function ToolCard({ item, settled }: { item: Extract<AgentItem, { type: "tool" }>; settled: boolean }) {
+  const t = useT();
   const summary = toolSummary(item.name, item.input);
   const result = item.result;
   // A call the turn ended without answering (interrupted, say) is not still running.
   const state = !result ? (settled ? "unanswered" : "running") : result.error || (result.exit_code ?? 0) !== 0 ? "failed" : "done";
   const badge = !result
-    ? settled ? "no result" : "running"
+    ? settled ? t("agentChat.noResult") : t("agentChat.running")
     : result.exit_code !== undefined
-      ? `exit ${result.exit_code}`
+      ? t("agentChat.exit", { code: result.exit_code })
       : result.error
-        ? "error"
-        : "done";
+        ? t("agentChat.error")
+        : t("agentChat.done");
   const output = result ? result.output : item.output;
   return (
     <details className="agent-card agent-tool" data-state={state}>
@@ -189,15 +192,15 @@ function ToolCard({ item, settled }: { item: Extract<AgentItem, { type: "tool" }
         <span className={`agent-badge ${state}`}>{badge}</span>
       </summary>
       <div className="agent-card-body">
-        <span className="agent-card-label">Input</span>
+        <span className="agent-card-label">{t("agentChat.input")}</span>
         <pre className="agent-pre">{inputText(item.name, item.input)}</pre>
         {output || result ? (
           <>
-            <span className="agent-card-label">Output</span>
-            <pre className="agent-pre">{output || "(no output)"}</pre>
+            <span className="agent-card-label">{t("agentChat.output")}</span>
+            <pre className="agent-pre">{output || t("agentChat.noOutput")}</pre>
           </>
         ) : null}
-        {result?.truncated ? <p className="agent-note">Output truncated: its middle was cut.</p> : null}
+        {result?.truncated ? <p className="agent-note">{t("agentChat.outputTruncated")}</p> : null}
       </div>
     </details>
   );
@@ -212,11 +215,12 @@ function lineClass(line: string): string | undefined {
 }
 
 function DiffCard({ item }: { item: Extract<AgentItem, { type: "file_change" }> }) {
+  const t = useT();
   const { added, removed } = diffStats(item.diff);
   return (
     <details className="agent-card agent-diff">
       <summary>
-        <span className="agent-tool-name">Edited</span>
+        <span className="agent-tool-name">{t("agentChat.edited")}</span>
         <code className="agent-tool-summary" title={item.path}>{item.path}</code>
         <span className="diff-stat">
           <span className="diff-add">+{added}</span> <span className="diff-del">−{removed}</span>
@@ -231,7 +235,7 @@ function DiffCard({ item }: { item: Extract<AgentItem, { type: "file_change" }> 
             </span>
           ))}
         </pre>
-        {item.truncated ? <p className="agent-note">Diff truncated: its middle was cut.</p> : null}
+        {item.truncated ? <p className="agent-note">{t("agentChat.diffTruncated")}</p> : null}
       </div>
     </details>
   );
@@ -244,6 +248,7 @@ function ApprovalCard({
   item: Extract<AgentItem, { type: "approval" }>;
   onAnswer?: (id: string, decision: "allow" | "deny") => Promise<void>;
 }) {
+  const t = useT();
   const [sending, setSending] = useState<"allow" | "deny" | null>(null);
   const [error, setError] = useState("");
   const summary = toolSummary(item.tool, item.input);
@@ -264,26 +269,26 @@ function ApprovalCard({
       className="agent-card agent-approval"
       data-state={resolved ? resolved.decision : "pending"}
       role="group"
-      aria-label={`Approval for ${item.tool}`}
+      aria-label={t("agentChat.approvalFor", { tool: item.tool })}
     >
       <div className="agent-approval-head">
-        <strong>{resolved ? (resolved.decision === "allow" ? "Allowed" : "Denied") : "Approval needed"}</strong>
+        <strong>{resolved ? (resolved.decision === "allow" ? t("agentChat.allowed") : t("agentChat.denied")) : t("agentChat.approvalNeeded")}</strong>
         <span className="agent-tool-name">{item.tool}</span>
-        {resolved ? <span className="agent-note">by {resolved.by}</span> : null}
+        {resolved ? <span className="agent-note">{t("agentChat.by", { who: resolved.by })}</span> : null}
       </div>
       {summary ? <code className="agent-tool-summary block">{summary}</code> : null}
       {item.reason ? <p className="agent-approval-reason">{item.reason}</p> : null}
       <details className="agent-approval-input">
-        <summary>Full input</summary>
+        <summary>{t("agentChat.fullInput")}</summary>
         <pre className="agent-pre">{inputText(item.tool, item.input)}</pre>
       </details>
       {!resolved && onAnswer ? (
         <div className="agent-approval-actions">
           <button type="button" className="approve" disabled={sending !== null} onClick={() => void answer("allow")}>
-            {sending === "allow" ? "Approving…" : "Approve"}
+            {sending === "allow" ? t("agentChat.approving") : t("agentChat.approve")}
           </button>
           <button type="button" className="deny" disabled={sending !== null} onClick={() => void answer("deny")}>
-            {sending === "deny" ? "Denying…" : "Deny"}
+            {sending === "deny" ? t("agentChat.denying") : t("agentChat.deny")}
           </button>
         </div>
       ) : null}
@@ -307,6 +312,7 @@ export function AgentItems({
   settled?: boolean;
   onAnswer?: (id: string, decision: "allow" | "deny") => Promise<void>;
 }) {
+  const t = useT();
   return (
     <>
       {items.map((item) => {
@@ -316,8 +322,8 @@ export function AgentItems({
             return (
               <div key={key} className="agent-user" data-origin={item.origin}>
                 <span className="agent-user-from">
-                  {item.origin === "omar" ? "OMAR" : "You"}
-                  {item.origin === "steer" ? <span className="agent-badge">steered</span> : null}
+                  {item.origin === "omar" ? "OMAR" : t("message.you")}
+                  {item.origin === "steer" ? <span className="agent-badge">{t("agentChat.steered")}</span> : null}
                 </span>
                 <p>{item.text}</p>
               </div>
@@ -332,7 +338,7 @@ export function AgentItems({
             return (
               <details key={key} className="agent-card agent-thinking" open>
                 <summary>
-                  <span className="agent-tool-name">{item.streaming ? "Thinking…" : "Thought"}</span>
+                  <span className="agent-tool-name">{item.streaming ? t("agentChat.thinking") : t("agentChat.thought")}</span>
                 </summary>
                 <div className="agent-card-body">
                   <p className="agent-thinking-text">{item.text}</p>
@@ -381,6 +387,7 @@ export function AgentChat({
   const { items, status, usage, more, available, loadingOlder, loadOlder } = events;
   const busy = status?.state === "busy" || status?.state === "blocked";
   const touch = useMediaQuery(TOUCH_TYPING);
+  const t = useT();
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -413,10 +420,10 @@ export function AgentChat({
 
   const interrupt = useCallback(async () => {
     setError("");
-    setNote("Interrupting…");
+    setNote(tr("agentChat.interrupting"));
     try {
       await interruptAgent(serveUrl, agent);
-      setNote("Interrupted.");
+      setNote(tr("agentChat.interrupted"));
     } catch (cause) {
       setNote("");
       setError(describeError(cause));
@@ -454,12 +461,12 @@ export function AgentChat({
       followRef.current = true;
       setNote(
         reply.steered
-          ? "Steered into the running turn."
+          ? t("agentChat.steeredNote")
           : reply.unsupported
-            ? `Queued for the next turn: this backend cannot steer (${reply.unsupported}).`
+            ? t("agentChat.queuedUnsupported", { reason: reply.unsupported })
             : reply.queued
-              ? "Queued for the next turn."
-              : "Sent.",
+              ? t("agentChat.queuedNote")
+              : t("agentChat.sent"),
       );
     } catch (cause) {
       setError(describeError(cause));
@@ -480,27 +487,27 @@ export function AgentChat({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <section className="agent-chat" role="dialog" aria-label={`Chat with ${agent}`}>
+      <section className="agent-chat" role="dialog" aria-label={t("agentChat.chatWith", { agent })}>
         <header className="agent-chat-head">
           <h2 title={agent}>{agent}</h2>
           {busy && !readOnly ? (
-            <button type="button" className="agent-stop" onClick={() => void interrupt()} aria-keyshortcuts="Escape" title="Stop the running turn (Esc)">
-              Stop
+            <button type="button" className="agent-stop" onClick={() => void interrupt()} aria-keyshortcuts="Escape" title={t("agentChat.stopHint")}>
+              {t("agentChat.stop")}
             </button>
           ) : null}
-          <button type="button" className="agent-close" onClick={onClose} aria-label="Close chat" title="Close">
+          <button type="button" className="agent-close" onClick={onClose} aria-label={t("agentChat.close")} title={t("common.close")}>
             ×
           </button>
         </header>
         <AgentStatusLine status={status} usage={usage} />
         <div className="agent-chat-thread" ref={threadRef} onScroll={onScroll}>
-          {more ? <p className="agent-note history-note">{loadingOlder ? "Loading earlier activity…" : "Scroll up for earlier activity"}</p> : null}
+          {more ? <p className="agent-note history-note">{loadingOlder ? t("agentChat.loadingOlder") : t("agentChat.scrollUp")}</p> : null}
           {available === false ? (
             <p className="agent-note">
-              No activity to show: this agent does not run under OMAR&apos;s protocol runner.
+              {t("agentChat.unavailable")}
             </p>
           ) : available && items.length === 0 ? (
-            <p className="agent-note">Nothing yet. What the agent says and does appears here.</p>
+            <p className="agent-note">{t("agentChat.nothingYet")}</p>
           ) : null}
           <AgentItems items={items} settled={status !== null && !busy} onAnswer={readOnly ? undefined : answer} />
         </div>
@@ -516,12 +523,12 @@ export function AgentChat({
                 event.currentTarget.form?.requestSubmit();
               }}
               enterKeyHint={touch ? "enter" : "send"}
-              placeholder={busy ? "Steer the running turn…" : `Message ${agent}…`}
-              aria-label={`Message ${agent}`}
+              placeholder={busy ? t("agentChat.steerPlaceholder") : t("agentChat.messagePlaceholder", { agent })}
+              aria-label={t("agentChat.message", { agent })}
               rows={2}
             />
             <button type="submit" className="agent-send" disabled={sending || !text.trim()}>
-              Send
+              {t("agentChat.send")}
             </button>
           </form>
         ) : null}

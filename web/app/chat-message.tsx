@@ -7,6 +7,7 @@ import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { isImageAttachment, splitAttachments, splitQuotes } from "./lib/composer";
 import { FILE_TAG, placeFiles } from "./lib/files";
 import { FileWidget } from "./file-widget";
+import { useT } from "./lib/i18n";
 
 /**
  * A quote in a sent message, cut to a few lines so a message quoting several
@@ -14,6 +15,7 @@ import { FileWidget } from "./file-widget";
  */
 function MessageQuote({ text }: { text: string }) {
   const ref = useRef<HTMLQuoteElement>(null);
+  const t = useT();
   const [long, setLong] = useState(false);
   const [open, setOpen] = useState(false);
   // Whether the clamp hides anything, measured again whenever the thread's
@@ -32,7 +34,7 @@ function MessageQuote({ text }: { text: string }) {
       <blockquote ref={ref} className={`message-quote${open ? " open" : ""}`}>{text}</blockquote>
       {long ? (
         <button type="button" className="message-quote-more" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {open ? "Show less" : "Show more"}
+          {open ? t("message.showLess") : t("message.showMore")}
         </button>
       ) : null}
     </>
@@ -64,13 +66,14 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
   imageUrl?: (path: string) => string | null;
   fileUrl?: (id: string, download: boolean) => string;
 }) {
+  const t = useT();
   if (message.interrupted) {
     // A status line under the turn, as Claude Code marks one it interrupted.
     const detail = message.text.replace(/^Interrupted/, "");
     return (
       <p className="turn-interrupted">
         <span aria-hidden="true">⎿</span>
-        <strong>Interrupted</strong>
+        <strong>{t("message.interrupted")}</strong>
         {detail ? <span>{detail}</span> : null}
       </p>
     );
@@ -85,14 +88,14 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
     <article
       className={`message ${message.role === "operator" ? "operator" : "assistant"}${message.progress ? " progress" : ""}`}
     >
-      <span aria-hidden="true">{message.role === "operator" ? "YOU" : "O"}</span>
+      <span aria-hidden="true">{message.role === "operator" ? t("message.youBadge") : "O"}</span>
       {/* One column for the label and one for everything else. Adding a third
           child put the text in the label's 28px column, which broke it onto a
           line per word. */}
       <div className="message-content">
         <div className="message-author">
-          {message.role === "operator" ? "You" : "OMAR"}
-          {queued ? <span className="message-queued" title="Delivered after the assistant's current reply">Queued</span> : null}
+          {message.role === "operator" ? t("message.you") : "OMAR"}
+          {queued ? <span className="message-queued" title={t("message.queuedHint")}>{t("message.queued")}</span> : null}
         </div>
         {message.selection.length > 0 ? (
           // Kept on the message so the thread still shows what "this one" meant.
@@ -118,7 +121,7 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
               // Images open full size. Other files download.
               <a key={path} href={url} download={isImageAttachment(path) ? undefined : true} target="_blank" rel="noreferrer" title={path}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                {isImageAttachment(path) ? <img src={url} alt="Attached image" loading="lazy" /> : <span>{path.split(/[\\/]/).pop()}</span>}
+                {isImageAttachment(path) ? <img src={url} alt={t("message.attachedImage")} loading="lazy" /> : <span>{path.split(/[\\/]/).pop()}</span>}
               </a>
             ) : null)}
           </div>

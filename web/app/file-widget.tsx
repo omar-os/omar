@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { fileKind, fileTypeLabel, type FileKind } from "./lib/files";
 import { formatFileSize } from "./lib/runtime-client";
+import { useT } from "./lib/i18n";
 
 /** One generic icon per kind of file, drawn inline: no image assets. */
 const ICONS: Record<FileKind, ReactNode> = {
@@ -27,23 +28,24 @@ export function FileWidget({ name, size, href, downloadHref }: {
   href?: string;
   downloadHref?: string;
 }) {
+  const t = useT();
   const kind = fileKind(name);
   const base = name.split("/").pop() || name;
   return (
-    <span className="file-widget" role="group" aria-label={`File ${base}`} data-kind={kind}>
+    <span className="file-widget" role="group" aria-label={t("file.label", { name: base })} data-kind={kind}>
       <span className="file-widget-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">{ICONS[kind]}</svg>
       </span>
       <span className="file-widget-text">
         {href
-          ? <a className="file-widget-name" href={href} target="_blank" rel="noreferrer" title={`Open ${name} in a new tab`}>{name}</a>
+          ? <a className="file-widget-name" href={href} target="_blank" rel="noreferrer" title={t("file.openInTab", { name })}>{name}</a>
           : <span className="file-widget-name" title={name}>{name}</span>}
         <span className="file-widget-meta">{fileTypeLabel(name)}{size == null ? "" : ` · ${formatFileSize(size)}`}</span>
       </span>
       {downloadHref ? (
-        <a className="file-widget-download" href={downloadHref} download={base} aria-label={`Download ${base}`}>
+        <a className="file-widget-download" href={downloadHref} download={base} aria-label={t("file.downloadName", { name: base })}>
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14" /></svg>
-          Download
+          {t("file.download")}
         </a>
       ) : null}
     </span>

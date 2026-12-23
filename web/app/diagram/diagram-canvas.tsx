@@ -26,6 +26,7 @@ import {
  */
 
 import { charUnits, taskCopy, taskTitleLines } from "../lib/task-copy";
+import { useT } from "../lib/i18n";
 
 type Point = { x: number; y: number };
 
@@ -1522,6 +1523,7 @@ export function DiagramCanvas({
    */
   focus?: ReadonlySet<string>;
 }) {
+  const t = useT();
   const hostRef = useRef<HTMLDivElement | null>(null);
   // Read from the snapshot, not the layout: a sandbox starting repaints the
   // box without laying it out again.
@@ -1608,7 +1610,7 @@ export function DiagramCanvas({
       className: `${base}${lit}${selected.has(component) ? " selected" : ""}`,
       role: "button",
       tabIndex: 0,
-      "aria-label": `Inspect ${component}`,
+      "aria-label": t("diagram.inspect", { name: component }),
       "aria-pressed": selected.has(component),
       onClick: () => handleNodeClick(component),
       onKeyDown: (event: { key: string; preventDefault: () => void }) => {
@@ -1863,7 +1865,7 @@ export function DiagramCanvas({
       <svg
         className="diagram-canvas"
         role="group"
-        aria-label={`Live topology diagram for ${snapshot.team}`}
+        aria-label={t("diagram.label", { team: snapshot.team })}
         onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1916,7 +1918,7 @@ export function DiagramCanvas({
                     rx={12}
                     ry={12}
                   >
-                    <title>{`Runs in Docker Sandbox ${sandbox}`}</title>
+                    <title>{t("diagram.sandbox", { name: sandbox })}</title>
                   </rect>
                 ) : null}
                 {/* `SPLITTER split` over the run's status: the team it came
@@ -2071,7 +2073,7 @@ export function DiagramCanvas({
                     reaction.id,
                     `omar-reaction ${reaction.status}${reaction.web ? " web" : ""}${reaction.lifetime ? " resets" : ""}${prompt === undefined ? "" : " blocked-on-prompt"}`,
                   )}
-                  aria-label={`Inspect ${reaction.name}`}
+                  aria-label={t("diagram.inspect", { name: reaction.name })}
                   data-component={componentName(reaction.id)}
                   onDoubleClick={(event) => {
                     // The canvas resets the view on double click; a reaction
@@ -2085,7 +2087,7 @@ export function DiagramCanvas({
                   }}
                   transform={`translate(${reaction.box.x},${reaction.box.y})`}
                 >
-                  <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\nConversation: new ${reaction.lifetime}` : ""}${prompt === undefined ? "" : `\nWaiting on a prompt (double-click to answer):\n${prompt}`}`}</title>
+                  <title>{`${reaction.name}: ${reaction.summary}${reaction.lifetime ? `\n${t("diagram.conversation", { lifetime: reaction.lifetime })}` : ""}${prompt === undefined ? "" : `\n${t("diagram.waitingPrompt")}\n${prompt}`}`}</title>
                   <path className="omar-reaction-body" d={chevronPath(reaction.box.width, reaction.box.height)} />
                   <path className="omar-reaction-accent" d={`M9 1.5 H${reaction.box.width - CHEVRON_DEPTH - 2}`} />
                   <rect
@@ -2142,7 +2144,7 @@ export function DiagramCanvas({
                         reaction.box.width - CHEVRON_DEPTH - CARD_END_PADDING - WITHIN_ROOM / 2
                       },${reaction.box.height / 2})`}
                     >
-                      <title>{`must answer within ${formatDuration(reaction.within)}`}</title>
+                      <title>{t("diagram.within", { duration: formatDuration(reaction.within) })}</title>
                       {/* The crown, which is what tells it from a clock face. */}
                       <line
                         className="omar-within-crown"
@@ -2169,7 +2171,7 @@ export function DiagramCanvas({
                   {prompt === undefined ? null : (
                     <g className="omar-prompt-badge" transform={`translate(${reaction.box.width - 104},-10)`}>
                       <rect width={96} height={20} rx={10} />
-                      <text x={48} y={14} textAnchor="middle">Needs answer</text>
+                      <text x={48} y={14} textAnchor="middle">{t("diagram.needsAnswer")}</text>
                     </g>
                   )}
                 </g>
@@ -2204,23 +2206,23 @@ export function DiagramCanvas({
       {error ? <div className="diagram-error">{error}</div> : null}
 
       <div className="diagram-zoom">
-        <button type="button" onClick={() => zoomBy(1 / 1.2)} aria-label="Zoom out">
+        <button type="button" onClick={() => zoomBy(1 / 1.2)} aria-label={t("diagram.zoomOut")}>
           −
         </button>
         <button type="button" onClick={fit}>
-          Fit
+          {t("diagram.fit")}
         </button>
-        <button type="button" onClick={() => zoomBy(1.2)} aria-label="Zoom in">
+        <button type="button" onClick={() => zoomBy(1.2)} aria-label={t("diagram.zoomIn")}>
           +
         </button>
       </div>
 
-      <div className="diagram-legend" aria-label="Diagram legend">
+      <div className="diagram-legend" aria-label={t("diagram.legend")}>
         <span>
           <svg viewBox="0 0 12 12" aria-hidden="true">
             <polygon className="omar-port" points="2,1 10,6 2,11" />
           </svg>
-          port
+          {t("diagram.port")}
         </span>
         <span>
           <svg viewBox="0 0 12 12" aria-hidden="true">
@@ -2229,39 +2231,39 @@ export function DiagramCanvas({
               L
             </text>
           </svg>
-          action
+          {t("diagram.action")}
         </span>
         <span>
           <svg viewBox="0 0 12 12" aria-hidden="true">
             <circle className="omar-timer-face" cx="6" cy="6" r="5" />
             <line className="omar-timer-hand" x1="6" y1="6" x2="6" y2="2.5" />
           </svg>
-          timer
+          {t("diagram.timer")}
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
             <path className="omar-reaction-body" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
-          reaction
+          {t("diagram.reaction")}
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
             <path className="omar-reaction-body running" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
-          running
+          {t("diagram.running")}
         </span>
         <span>
           <svg viewBox="0 0 18 12" aria-hidden="true">
             <path className="omar-reaction-body resets" d="M1 1 H14 L17 6 L14 11 H1 L4 6 Z" />
           </svg>
-          resets conversation
+          {t("diagram.resets")}
         </span>
         {sandboxOf.size ? (
           <span>
             <svg viewBox="0 0 18 12" aria-hidden="true">
               <rect className="omar-team-sandbox" x="1" y="1" width="16" height="10" rx="3" />
             </svg>
-            sandbox
+            {t("diagram.sandboxLegend")}
           </span>
         ) : null}
       </div>

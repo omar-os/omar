@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { HTML_LANG, LANGUAGE_NAMES, LANGUAGES, storeLanguage, useLanguage, useT, type Language } from "./lib/i18n";
 
 export type Theme = "dark" | "light";
 
@@ -67,13 +68,14 @@ export type Account = {
 };
 
 /**
- * Settings: this browser's theme, and the daemon's backends, secrets, the
+ * Settings: this browser's theme and language, and the daemon's backends, secrets, the
  * assistant's memory and upgrading OMAR where it has them.
  *
  * Dark is the default and the server render, so the attribute is only ever
  * added for light. The choice outlives the page through local storage and is
  * applied before paint by a script in the layout, so a light page does not
- * flash dark while React loads.
+ * flash dark while React loads. The language is kept and applied the same way,
+ * but only to `<html lang>` before paint; the words follow once React runs.
  */
 export function SettingsMenu({
   onOpenBackends,
@@ -95,6 +97,8 @@ export function SettingsMenu({
   /** Offer the Advanced section's Show terminal toggle. */
   advanced?: boolean;
 } = {}) {
+  const t = useT();
+  const language = useLanguage();
   const showTerminal = useShowTerminal();
   // Read off the document rather than storage: the layout script has already
   // applied the stored choice by the time this runs. Nothing visible depends
@@ -123,6 +127,11 @@ export function SettingsMenu({
     setOpen(false);
   }
 
+  function chooseLanguage(next: Language) {
+    storeLanguage(next);
+    setOpen(false);
+  }
+
   return (
     <div className="settings-menu" ref={rootRef}>
       <button
@@ -130,8 +139,8 @@ export function SettingsMenu({
         className="settings-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="Settings"
-        title="Settings"
+        aria-label={t("settings.title")}
+        title={t("settings.title")}
         onClick={() => setOpen((was) => !was)}
       >
         {/* A gear: the menu holds more than the theme. */}
@@ -152,8 +161,8 @@ export function SettingsMenu({
         </svg>
       </button>
       {open ? (
-        <div className="settings-options" role="menu" aria-label="Settings">
-          <span className="settings-heading">Theme</span>
+        <div className="settings-options" role="menu" aria-label={t("settings.title")}>
+          <span className="settings-heading">{t("settings.theme")}</span>
           {(["light", "dark"] as const).map((option) => (
             <button
               key={option}
@@ -163,13 +172,28 @@ export function SettingsMenu({
               className={theme === option ? "current" : undefined}
               onClick={() => choose(option)}
             >
-              {option === "light" ? "Light" : "Dark"}
+              {option === "light" ? t("settings.themeLight") : t("settings.themeDark")}
               {theme === option ? <span aria-hidden="true">✓</span> : null}
+            </button>
+          ))}
+          <span className="settings-heading">{t("settings.language")}</span>
+          {LANGUAGES.map((option) => (
+            <button
+              key={option}
+              type="button"
+              role="menuitemradio"
+              aria-checked={language === option}
+              className={language === option ? "current" : undefined}
+              lang={HTML_LANG[option]}
+              onClick={() => chooseLanguage(option)}
+            >
+              {LANGUAGE_NAMES[option]}
+              {language === option ? <span aria-hidden="true">✓</span> : null}
             </button>
           ))}
           {onOpenBackends ? (
             <>
-              <span className="settings-heading">Backends</span>
+              <span className="settings-heading">{t("settings.backends")}</span>
               <button
                 type="button"
                 role="menuitem"
@@ -178,13 +202,13 @@ export function SettingsMenu({
                   onOpenBackends();
                 }}
               >
-                Connect backends…
+                {t("settings.connectBackends")}
               </button>
             </>
           ) : null}
           {onOpenSecrets ? (
             <>
-              <span className="settings-heading">Vault</span>
+              <span className="settings-heading">{t("settings.vault")}</span>
               <button
                 type="button"
                 role="menuitem"
@@ -193,13 +217,13 @@ export function SettingsMenu({
                   onOpenSecrets();
                 }}
               >
-                Secrets…
+                {t("settings.secrets")}
               </button>
             </>
           ) : null}
           {onOpenMemory ? (
             <>
-              <span className="settings-heading">Assistant</span>
+              <span className="settings-heading">{t("settings.assistant")}</span>
               <button
                 type="button"
                 role="menuitem"
@@ -208,7 +232,7 @@ export function SettingsMenu({
                   onOpenMemory();
                 }}
               >
-                Memory…
+                {t("settings.memory")}
               </button>
             </>
           ) : null}
@@ -223,31 +247,31 @@ export function SettingsMenu({
                   onOpenUpgrade();
                 }}
               >
-                Upgrade OMAR…
+                {t("settings.upgrade")}
               </button>
             </>
           ) : null}
           {advanced ? (
             <>
-              <span className="settings-heading">Advanced</span>
+              <span className="settings-heading">{t("settings.advanced")}</span>
               <button
                 type="button"
                 role="menuitemcheckbox"
                 aria-checked={showTerminal === true}
                 className={showTerminal ? "current" : undefined}
-                title="Attach to agents' terminals instead of opening their chats"
+                title={t("settings.showTerminalHint")}
                 onClick={() => {
                   storeShowTerminal(!showTerminal);
                 }}
               >
-                Show terminal
+                {t("settings.showTerminal")}
                 {showTerminal ? <span aria-hidden="true">✓</span> : null}
               </button>
             </>
           ) : null}
           {account ? (
             <>
-              <span className="settings-heading">Signed in as {account.user}</span>
+              <span className="settings-heading">{t("settings.signedInAs", { user: account.user })}</span>
               <button
                 type="button"
                 role="menuitem"
@@ -256,7 +280,7 @@ export function SettingsMenu({
                   account.onSignOut();
                 }}
               >
-                Sign out
+                {t("settings.signOut")}
               </button>
             </>
           ) : null}

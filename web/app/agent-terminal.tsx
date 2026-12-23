@@ -6,6 +6,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
 import { copyText, isCopyChord, isMac, osc52Text } from "./lib/terminal-clipboard";
+import { tr, useT } from "./lib/i18n";
 
 /**
  * How long a width change waits for the drag to stop.
@@ -48,6 +49,7 @@ export function AgentTerminal({
   useEffect(() => {
     endedRef.current = onEnded;
   });
+  const t = useT();
   const [error, setError] = useState("");
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
   // What the agent last copied, and whether the browser let it through.
@@ -168,11 +170,11 @@ export function AgentTerminal({
     const onDensityChange = () => claim(true);
     density.addEventListener("change", onDensityChange);
     socket.onerror = () =>
-      setError(`Could not attach to ${agent}. Is the run still going?`);
+      setError(tr("terminal.attachFailed", { agent }));
     socket.onclose = (event) => {
       // 1000 and 1005 are an ordinary close, including the one we ask for.
       if (event.code !== 1000 && event.code !== 1005) {
-        setError(`The terminal closed (${event.code}).`);
+        setError(tr("terminal.closed", { code: event.code }));
       } else if (event.reason === "ended") {
         endedRef.current?.();
       }
@@ -219,7 +221,7 @@ export function AgentTerminal({
     <div
       className="terminal-overlay"
       role="dialog"
-      aria-label={`Terminal for ${title ?? (agent === ASSISTANT ? "the assistant" : agent)}`}
+      aria-label={t("terminal.label", { name: title ?? (agent === ASSISTANT ? t("terminal.theAssistant") : agent) })}
       // Clicking the backdrop closes, but a click inside must not.
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
@@ -227,13 +229,13 @@ export function AgentTerminal({
     >
       <div className="terminal-panel">
         <header className="terminal-heading">
-          <h2>{title ?? (agent === ASSISTANT ? "assistant" : agent)}</h2>
+          <h2>{title ?? (agent === ASSISTANT ? t("terminal.assistant") : agent)}</h2>
           <span>
             {error
               ? error
               : size
-                ? `${size.cols}×${size.rows} · attached`
-                : "attaching…"}
+                ? t("terminal.attached", { size: `${size.cols}×${size.rows}` })
+                : t("terminal.attaching")}
           </span>
           {selection && (
             <button
@@ -244,17 +246,17 @@ export function AgentTerminal({
                 void copyText(selection).then((ok) => setCopied({ text: selection, ok }))
               }
             >
-              Copy selection
+              {t("terminal.copySelection")}
             </button>
           )}
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close terminal"
-            title="Close terminal (Ctrl+Shift+Escape)"
+            aria-label={t("terminal.close")}
+            title={t("terminal.closeHint")}
             aria-keyshortcuts="Control+Shift+Escape"
           >
-            Close
+            {t("common.close")}
           </button>
         </header>
         <div className="terminal-frame" ref={frameRef}>
@@ -263,39 +265,39 @@ export function AgentTerminal({
         {copied && (
           <p className="terminal-note" role="status">
             {copied.ok ? (
-              "Copied to your clipboard."
+              t("terminal.copied")
             ) : (
               <>
-                The browser blocked the copy.{" "}
+                {t("terminal.blocked")}{" "}
                 <button
                   type="button"
                   onClick={() =>
                     void copyText(copied.text).then((ok) => setCopied({ ...copied, ok }))
                   }
                 >
-                  Copy
+                  {t("trace.copy")}
                 </button>{" "}
-                <input readOnly value={copied.text} aria-label="Copied text" onFocus={(event) => event.target.select()} />
+                <input readOnly value={copied.text} aria-label={t("terminal.copiedText")} onFocus={(event) => event.target.select()} />
               </>
             )}
           </p>
         )}
         <p className="terminal-note">
-          {note ? <>{note} </> : readOnly ? "" : "Escape goes to the agent. "}
+          {note ? <>{note} </> : readOnly ? "" : t("terminal.escape")}
           {
             // A plain drag is tmux's, which copies on release; a read-only
             // client's mouse does nothing. The modifier selects in xterm.js.
-            `${readOnly ? "" : "A drag copies when released. "}${
-              isMac() ? "Option-drag, then ⌘C," : "Shift-drag, then Ctrl+Shift+C,"
-            } copies a selection in place. `
-          }Close with Ctrl+Shift+Escape or the Close button.{" "}
+            `${readOnly ? "" : t("terminal.dragCopies")}${
+              isMac() ? t("terminal.selectMac") : t("terminal.selectOther")
+            }`
+          }{t("terminal.closeWith")}{" "}
           {note ? null : readOnly
-            ? "View only: typing here is not sent. Closing detaches."
+            ? t("terminal.viewOnly")
             : agent === ASSISTANT
             ? // Worth saying: the chat and this terminal drive one pane, so a
               // half-typed line here collides with the next reply delivered.
-              "This is the same session the chat talks to. Typing here shares the pane with it. Closing detaches; the assistant keeps running."
-            : "Typing here goes straight to the agent. Closing detaches; the agent keeps running."}
+              t("terminal.sameSession")
+            : t("terminal.straight")}
         </p>
       </div>
     </div>

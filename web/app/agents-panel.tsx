@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { backendLabel } from "./backend-menu";
-import { agentState, formatAge, STATE_LABELS, type ChatAgent } from "./lib/agents";
+import { agentState, formatAge, type ChatAgent } from "./lib/agents";
+import { useT } from "./lib/i18n";
 import { fetchChatAgents } from "./lib/runtime-client";
 import { WorkflowIcon } from "./workflow-icon";
 
@@ -26,6 +27,7 @@ export function AgentsPanel({
   disabled?: boolean;
   onAttach: (agent: string) => void;
 }) {
+  const t = useT();
   const [agents, setAgents] = useState<ChatAgent[] | null>(null);
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -79,7 +81,7 @@ export function AgentsPanel({
 
   const count = agents?.length ?? 0;
   const waiting = agents?.some((agent) => agentState(agent) === "blocked_on_prompt") ?? false;
-  const label = `Agents${count ? ` (${count}${waiting ? ", some need you" : ""})` : ""}`;
+  const label = count ? t(waiting ? "agents.labelWaiting" : "agents.label", { count }) : t("agents.title");
 
   return (
     <div className="agents-menu" ref={rootRef}>
@@ -107,18 +109,18 @@ export function AgentsPanel({
         ) : null}
       </button>
       {open ? (
-        <div className="agents-popover" role="dialog" aria-label="Agents" style={room ? ({ "--room": `${room}px` } as CSSProperties) : undefined}>
+        <div className="agents-popover" role="dialog" aria-label={t("agents.title")} style={room ? ({ "--room": `${room}px` } as CSSProperties) : undefined}>
           <header>
-            <strong>Agents</strong>
-            <span>spawned by this chat&apos;s OMAR agent</span>
-            <button type="button" className="agents-close" aria-label="Close agents" title="Close" onClick={() => setOpen(false)}>
+            <strong>{t("agents.title")}</strong>
+            <span>{t("agents.subtitle")}</span>
+            <button type="button" className="agents-close" aria-label={t("agents.close")} title={t("common.close")} onClick={() => setOpen(false)}>
               ×
             </button>
           </header>
           {agents === null ? (
-            <p className="agents-empty">This runtime does not list its agents.</p>
+            <p className="agents-empty">{t("agents.unlisted")}</p>
           ) : count === 0 ? (
-            <p className="agents-empty">None running. Agents the assistant spawns appear here.</p>
+            <p className="agents-empty">{t("agents.none")}</p>
           ) : (
             <ul>
               {agents.map((agent) => {
@@ -128,7 +130,7 @@ export function AgentsPanel({
                     <div className="agent-row-head">
                       <i aria-hidden="true" />
                       <strong title={agent.name}>{agent.name}</strong>
-                      <span className="agent-state">{STATE_LABELS[state]}</span>
+                      <span className="agent-state">{t(`agents.state.${state}` as const)}</span>
                       {agent.started ? (
                         <span className="agent-age" title={new Date(agent.started * 1000).toLocaleString()}>
                           {formatAge(now - agent.started * 1000)}
@@ -136,20 +138,20 @@ export function AgentsPanel({
                       ) : null}
                       <button
                         type="button"
-                        aria-label={`Attach to ${agent.name}`}
+                        aria-label={t("common.attachTo", { name: agent.name })}
                         onClick={() => {
                           setOpen(false);
                           onAttach(agent.name);
                         }}
                       >
-                        Attach
+                        {t("common.attach")}
                       </button>
                     </div>
                     <div className="agent-meta">
                       {[
                         agent.backend ? backendLabel(agent.backend) : null,
-                        agent.project ? agent.project.name ?? `Project ${agent.project.id}` : null,
-                        agent.parent ? `via ${agent.parent}` : null,
+                        agent.project ? agent.project.name ?? t("agents.project", { id: agent.project.id }) : null,
+                        agent.parent ? t("agents.via", { parent: agent.parent }) : null,
                       ]
                         .filter(Boolean)
                         .join(" · ")}

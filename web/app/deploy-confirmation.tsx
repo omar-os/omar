@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { fetchBackends } from "./lib/runtime-client";
+import { useT } from "./lib/i18n";
 
 /** What the operator chose for the run, beyond the program itself. */
 export type DeployOptions = {
@@ -46,6 +47,7 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const t = useT();
   const [retrySeconds, setRetrySeconds] = useState(300);
   const [keepWorkspaces, setKeepWorkspaces] = useState(false);
   // Off unless asked for: a checkpoint is a snapshot of every instance's
@@ -109,98 +111,98 @@ export function DeployConfirmation({ serveUrl, team, disabled, retry = false, ma
     >
       {/* Only the body scrolls, so Cancel and Confirm stay on screen. */}
       <div className="deploy-confirmation-body">
-      <span className="eyebrow">DEPLOY TOPOLOGY</span>
-      <h2 id="deploy-title">{retry ? `Run ${team} again?` : `Deploy ${team}?`}</h2>
+      <span className="eyebrow">{t("deploy.eyebrow")}</span>
+      <h2 id="deploy-title">{retry ? t("deploy.runAgain", { team }) : t("deploy.title", { team })}</h2>
       <div id="deploy-details">
-        {retry ? <p>This starts a new run from the beginning using the current source and inputs. Previously completed steps may run again.</p> : null}
-        <p>This starts real agents. Then closing Mission Control keeps the topology, assistant, and runtime running. Reopen Mission Control to reconnect and pick up your saved chat.</p>
+        {retry ? <p>{t("deploy.retryNote")}</p> : null}
+        <p>{t("deploy.realAgents")}</p>
       </div>
       <label
         className="deploy-timeout"
-        title="An agent that leaves a step unanswered this long is reminded; each time after that, it is restarted, until the step is answered or its deadline in the workflow passes."
+        title={t("deploy.retryHint")}
       >
-        Retry unanswered steps after
+        {t("deploy.retryAfter")}
         <select value={retrySeconds} onChange={(event) => setRetrySeconds(Number(event.target.value))}>
-          <option value={60}>1 minute</option>
-          <option value={300}>5 minutes</option>
-          <option value={900}>15 minutes</option>
-          <option value={1800}>30 minutes</option>
+          <option value={60}>{t("deploy.minute1")}</option>
+          <option value={300}>{t("deploy.minutes5")}</option>
+          <option value={900}>{t("deploy.minutes15")}</option>
+          <option value={1800}>{t("deploy.minutes30")}</option>
         </select>
       </label>
-      <p className="deploy-hint">The agent is reminded, then restarted, until the step is answered.</p>
-      {manual ? <p>This workflow includes manual Web steps. They wait for you to submit a result in the response panel; OMAR does not contact ChatGPT automatically.</p> : null}
+      <p className="deploy-hint">{t("deploy.retryExplain")}</p>
+      {manual ? <p>{t("deploy.manual")}</p> : null}
       <fieldset className="deploy-options">
-        <legend>Workspaces</legend>
+        <legend>{t("deploy.workspaces")}</legend>
         <label className="deploy-check">
           <input type="checkbox" checked={keepWorkspaces} onChange={(event) => setKeepWorkspaces(event.target.checked)} />
-          Keep workspace files after the run ends
+          {t("deploy.keepWorkspaces")}
         </label>
-        <p className="deploy-hint">Otherwise they go with the run; a paused run keeps them.</p>
+        <p className="deploy-hint">{t("deploy.workspacesHint")}</p>
       </fieldset>
       <fieldset className="deploy-options">
-        <legend>Checkpoints</legend>
+        <legend>{t("deploy.checkpoints")}</legend>
         <label className="deploy-check">
           <input type="checkbox" checked={checkpointing} onChange={(event) => setCheckpointing(event.target.checked)} />
-          Enable checkpoints
+          {t("deploy.enableCheckpoints")}
         </label>
         {checkpointing ? (
           <label className="deploy-field">
-            Cadence
-            <select aria-label="Checkpoint cadence" value={cadence} onChange={(event) => setCadence(event.target.value as Cadence)}>
-              <option value="tag">Every logical tick</option>
-              <option value="hour">Every 1 physical hour</option>
-              <option value="custom">Custom</option>
+            {t("deploy.cadence")}
+            <select aria-label={t("deploy.cadenceLabel")} value={cadence} onChange={(event) => setCadence(event.target.value as Cadence)}>
+              <option value="tag">{t("deploy.everyTick")}</option>
+              <option value="hour">{t("deploy.everyHour")}</option>
+              <option value="custom">{t("deploy.custom")}</option>
             </select>
           </label>
         ) : null}
         {checkpointing && cadence === "custom" ? (
-          <div className="deploy-custom" role="group" aria-label="Custom checkpoint period">
+          <div className="deploy-custom" role="group" aria-label={t("deploy.customPeriod")}>
             <label className="deploy-field">
-              Clock
-              <select aria-label="Checkpoint clock" value={clock} onChange={(event) => setClock(event.target.value as Clock)}>
-                <option value="physical">Physical time</option>
-                <option value="logical">Logical time</option>
+              {t("deploy.clock")}
+              <select aria-label={t("deploy.clockLabel")} value={clock} onChange={(event) => setClock(event.target.value as Clock)}>
+                <option value="physical">{t("deploy.physical")}</option>
+                <option value="logical">{t("deploy.logical")}</option>
               </select>
             </label>
             <div className="deploy-period">
               {(["days", "hours", "minutes", "seconds"] as const).map((unit) => (
                 <label key={unit} className="deploy-field">
-                  {unit[0].toUpperCase() + unit.slice(1)}
-                  <input type="number" min={0} step={1} inputMode="numeric" aria-label={`Period ${unit}`} value={parts[unit]} onChange={setPart(unit)} />
+                  {t(`deploy.unit.${unit}`)}
+                  <input type="number" min={0} step={1} inputMode="numeric" aria-label={t("deploy.period", { unit: t(`deploy.unit.${unit}`) })} value={parts[unit]} onChange={setPart(unit)} />
                 </label>
               ))}
             </div>
             {invalidCustom ? (
-              <p className="deploy-hint deploy-invalid" role="alert">A custom period needs at least one of days, hours, minutes or seconds above zero.</p>
+              <p className="deploy-hint deploy-invalid" role="alert">{t("deploy.invalidCustom")}</p>
             ) : (
-              <p className="deploy-hint">Checkpoints every {custom?.replace("logical:", "")} of {clock} time.</p>
+              <p className="deploy-hint">{t(clock === "logical" ? "deploy.customSummaryLogical" : "deploy.customSummaryPhysical", { period: custom?.replace("logical:", "") ?? "" })}</p>
             )}
           </div>
         ) : null}
-        {!checkpointing ? <p className="deploy-hint">Otherwise only Pause and manual checkpoints capture the run.</p> : null}
+        {!checkpointing ? <p className="deploy-hint">{t("deploy.noCheckpoints")}</p> : null}
       </fieldset>
       {sandboxOffered ? <fieldset className="deploy-options">
-        <legend>Isolation</legend>
+        <legend>{t("deploy.isolation")}</legend>
         <label className="deploy-check">
           <input type="checkbox" checked={sandboxed} onChange={(event) => setSandbox(event.target.checked)} />
-          Run each team in a Docker Sandbox
+          {t("deploy.sandbox")}
         </label>
         <p className="deploy-hint">
           {sandboxed
-            ? "Each instance gets a microVM that sees only its workspace. Its backends must be connected for sandboxes (Settings → Connect backends…)."
-            : "Agents run on this machine, with your files and sign-ins."}
+            ? t("deploy.sandboxOn")
+            : t("deploy.sandboxOff")}
         </p>
       </fieldset> : null}
       </div>
       <div className="deploy-confirmation-actions">
-        <button ref={cancel} type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
+        <button ref={cancel} type="button" className="secondary-button" onClick={onCancel}>{t("common.cancel")}</button>
         <button
           type="button"
           className="primary-button"
           disabled={disabled || invalidCustom}
           onClick={() => { if (checkpointPeriod) onConfirm({ retrySeconds, keepWorkspaces, checkpointPeriod, sandbox: sandboxed }); }}
         >
-          Confirm deploy
+          {t("deploy.confirm")}
         </button>
       </div>
     </dialog>

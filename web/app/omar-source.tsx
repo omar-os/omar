@@ -6,6 +6,7 @@ import { Decoration, EditorView, ViewPlugin, keymap, type DecorationSet, type Vi
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { getChunks, unifiedMergeView } from "@codemirror/merge";
 import { tokenizeOmar, type TokenKind } from "./lib/omar-syntax";
+import { useT } from "./lib/i18n";
 
 /** Highlighted OMAR source. Tokenizing is pure, so it is memoised per program. */
 export function OmarSource({ source }: { source: string }) {
@@ -110,6 +111,7 @@ export function OmarEditor({
   onSourceChange: (source: string) => void;
   onFilenameChange: (filename: string) => void;
 }) {
+  const t = useT();
   const host = useRef<HTMLDivElement | null>(null);
   const view = useRef<EditorView | null>(null);
   const diff = useRef(new Compartment());
@@ -182,7 +184,7 @@ export function OmarEditor({
           value={name}
           spellCheck={false}
           readOnly={readOnly}
-          aria-label="Program file name"
+          aria-label={t("source.fileName")}
           onChange={(event) => { setEdited(event.target.value); onFilenameChange(event.target.value); }}
           onBlur={commit}
           onKeyDown={(event) => {
@@ -193,7 +195,7 @@ export function OmarEditor({
             }
           }}
         />
-        <span>{checking ? "checking…" : status}</span>
+        <span>{checking ? t("source.checking") : status}</span>
       </div>
 
       <div className="source-editor" ref={host} />
