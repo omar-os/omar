@@ -1035,6 +1035,12 @@ mod protocol_tests {
             })
         };
         deliver(MAX_MESSAGE_BYTES - 29).await.unwrap().unwrap();
+        // Far over: the runner stops reading while the sender still writes.
+        let error = deliver(2_000_000).await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message too large for the assistant's inbox (2000029 bytes > 1048576)"
+        );
         let error = deliver(MAX_MESSAGE_BYTES - 28).await.unwrap().unwrap_err();
         assert_eq!(
             error.to_string(),
