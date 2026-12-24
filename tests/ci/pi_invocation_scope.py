@@ -89,6 +89,16 @@ def turn(request):
     done = last.get('call_id', '') if last.get('type') == 'function_call_output' else ''
     if done.startswith('call_complete'):
         return []
+    if 'Structured briefing' in text:
+        task = int(re.findall(r'task_id: (\d+)', text)[-1])
+        ports = next(t for t in request['tools'] if t['name'] == 'omar_complete')
+        ports = json.dumps(ports['parameters']['properties']['effects'])
+        # As strict generation does, every advertised name is filled in.
+        effects = {'a.briefing': [{'title': 'News', 'score': 0.5}], 'briefing': None}
+        if '"a.note"' in ports:
+            effects = {'a.briefing': effects['a.briefing'], 'a.note': 'kept'}
+        return [('call_complete', 'omar_complete',
+                 {'task_id': task, 'keep': None, 'effects': effects})]
     task = int(re.findall(r'task_id: (\d+)', text)[-1])
     if done.startswith('call_set'):
         return [('call_complete', 'omar_complete', {'task_id': task})]
@@ -166,7 +176,7 @@ def pi_command(root):
     return [subprocess.check_output(['sh', '-c', 'command -v node'], text=True).strip(), str(cli)]
 
 
-def execute(program_text):
+def execute(program_text, strict=True, schema=None, start='p.start'):
     requests.clear()
     modes.clear()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Responses)
@@ -180,7 +190,7 @@ def execute(program_text):
         # Nothing of the operator's pi: no packages, models or credentials.
         (agent_dir / 'settings.json').write_text(json.dumps({
             'defaultProvider': 'omar-pi-e2e',
-            'defaultModel': 'tree',
+            'defaultModel': 'tree' if strict else 'tree-no-strict',
             'extensions': [str(REPO / 'src/backend/pi/test/fixtures/deterministic-provider.mjs')],
         }))
         shim = shims / 'pi'
@@ -194,6 +204,8 @@ def execute(program_text):
             f'export PI_CODING_AGENT_DIR="{agent_dir}"\n'
             'export PI_OFFLINE=1\n'
             f'export PI_E2E_BASE_URL="http://127.0.0.1:{server.server_port}/v1"\n')
+        if schema is not None:
+            (root / 'briefing.json').write_text(schema)
         program = root / 'Scoped.omar'
         program.write_text(program_text)
         tmux = 'omar-pi-scope-' + root.name.rsplit('-', 1)[-1]
@@ -207,7 +219,7 @@ def execute(program_text):
                                 capture_output=True, text=True, timeout=120)
             assert up.returncode == 0, up.stdout + up.stderr
             result = subprocess.run(
-                [str(BIN), 'run', *session, str(program), '--input', 'p.start=alpha',
+                [str(BIN), 'run', *session, str(program), '--input', f'{start}=alpha',
                  '--replace', '--fg'],
                 env=environment, capture_output=True, text=True, timeout=400)
             attempts = [json.loads(line) for path in home.rglob('attempts.jsonl')
@@ -234,6 +246,8 @@ def per_task():
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert_protocol_runner(launches, 1)
+    assert all(next(t for t in r['tools'] if t.get('name') == 'omar_complete')['strict']
+               for r in requests), 'Pi did not request strict completion arguments'
     # What the model was shown, per invocation.
     shown = [json.dumps(r.get('input', [])) for r in requests]
     first = [s for s in shown if 'Step one' in s]
@@ -256,10 +270,12 @@ def per_task():
 
 
 def per_tag():
-    result, attempts, launches = execute(PER_TAG)
+    result, attempts, launches = execute(PER_TAG, strict=False)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert_protocol_runner(launches, 0)
+    assert all('strict' not in next(t for t in r['tools'] if t.get('name') == 'omar_complete')
+               for r in requests), 'unsupported provider did not fall back'
     # The second invocation was handed to the same worker, in the same
     # conversation, so it was shown the first's secret.
     assert 'Output p.result = "leaked"' in output, output
@@ -280,8 +296,49 @@ def per_tag():
           f"conversation ({window['native_session_id']}); the second was shown the first")
 
 
+def structured_completion(case):
+    """`plain` is generated strictly; the others are not, and must still work."""
+    schema = json.loads((REPO / 'tests/topology/src/schemas/briefing.json').read_text())
+    if case != 'bounds':
+        schema = {'type': 'array', 'items': {'type': 'object', 'required': ['title', 'score'],
+                  'additionalProperties': False, 'properties': {
+                      'title': {'type': 'string'}, 'score': {'type': 'number'}}}}
+    if case == '$ref':
+        schema = {**schema, '$defs': {'Item': schema['items']}, 'items': {'$ref': '#/$defs/Item'}}
+    option = case == 'option'
+    program = f"""type Briefing from "briefing.json"
+team Radar[writer : Pi] {{
+    input start : string
+    output briefing : Briefing
+    {'output note : option<string>' if option else ''}
+    task writer(start) -> briefing{', note' if option else ''} "Structured briefing"
+}}
+main StructuredBriefing {{ a = Radar() }}
+"""
+    result, _, _ = execute(program, schema=json.dumps(schema), start='a.start')
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert 'Output a.briefing = [{"score":0.5,"title":"News"}]' in output, output
+    assert not option or 'Output a.note = "kept"' in output, output
+    assert requests
+    for request in requests:
+        complete = next(t for t in request['tools'] if t.get('name') == 'omar_complete')
+        assert bool(complete.get('strict')) is (case == 'plain'), complete
+        if case == 'plain':
+            assert 'minimum' not in json.dumps(complete['parameters']), complete
+        if case == 'bounds':
+            port = complete['parameters']['properties']['effects']['properties']['a.briefing']
+            assert port['maxItems'] == 5 and port['items']['properties']['score']['maximum'] == 1, port
+        if case == '$ref':
+            port = complete['parameters']['properties']['effects']['properties']['a.briefing']
+            assert port['items'] == {'$ref': '#/properties/effects/properties/a.briefing/$defs/Item'}, port
+    print(f'PASS: typed completion, {case}: {"strict" if case == "plain" else "ordinary tool calling"}')
+
+
 if __name__ == '__main__':
     per_task()
     per_tag()
+    for case in ['plain', 'bounds', 'option', '$ref']:
+        structured_completion(case)
     assert_none_left('omar-pi-scope-')
     print('PASS: no session, daemon or worker of the run is still running')

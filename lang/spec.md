@@ -1231,6 +1231,12 @@ authoritative even when a client ignores or transforms tool schemas.
 Rich-schema ports are not supported by native Rust reaction bodies or deadline
 handlers in this version. Use tasks and typed connections to carry these values.
 
+Pi's bridge requests native JSON-schema constrained sampling with
+`strict: prefer` when every effect port of the agent uses only schema features
+strict providers share and none accepts null. Ports with bounds, patterns,
+references, signals or options use ordinary tool calling, as do providers
+without strict support. Other harnesses retain their existing MCP behavior.
+
 A Rust code reaction may read an enum port: the value it receives was checked
 against the enum when it was written, and the body sees it as a `String`. It
 cannot write one, because the generated Rust `String` does not enforce enum
