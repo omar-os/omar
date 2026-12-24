@@ -7,6 +7,7 @@ mod check;
 mod checkpoint;
 mod computer;
 mod config;
+mod credential;
 mod deploy;
 mod diagram;
 mod ea;
@@ -34,6 +35,7 @@ mod editor;
 mod properties;
 #[cfg(test)]
 mod protocol;
+mod provided;
 mod reaction;
 mod redact;
 mod sandbox;

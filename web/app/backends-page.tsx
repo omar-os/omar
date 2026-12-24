@@ -4,11 +4,14 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AgentTerminal } from "./agent-terminal";
 import {
   checkSignIn,
+  chooseCredential,
   connectTerminalUrl,
-  fetchBackendStatus,
+  fetchBackendListing,
   startConnect,
   startDisconnect,
   type BackendStatus,
+  type CredentialChoice,
+  type CredentialSource,
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
 import {
@@ -65,8 +68,57 @@ function versionNote(status: BackendStatus, t: Translate): string {
   }
 }
 
+/**
+ * Whether the page offers a choice of credential for the backend: a key is
+ * provided by the admin, the user made a choice, or they have both a key of
+ * their own and a sign-in.
+ */
+function choosing(status: BackendStatus): boolean {
+  const credentials = status.credentials;
+  if (!credentials) return false;
+  const { available, choice } = credentials;
+  return available.provided || choice !== "automatic" || (available.own_key && available.subscription);
+}
+
+/** A credential, as the status line names it. */
+function sourceLabel(source: CredentialSource, t: Translate): string {
+  switch (source) {
+    case "provided":
+      return t("backends.source.provided");
+    case "own_key":
+      return t("backends.source.ownKey");
+    case "subscription":
+      return t("backends.source.subscription");
+  }
+}
+
+/** Whether the credential its agents run on is there to run on. */
+function activeAvailable(status: BackendStatus): boolean {
+  const credentials = status.credentials;
+  return Boolean(credentials?.active && credentials.available[credentials.active]);
+}
+
+/** One entry of the credential selector, saying when it is not set up. */
+function optionLabel(option: CredentialChoice, status: BackendStatus, t: Translate): string {
+  const credentials = status.credentials!;
+  if (option === "automatic") {
+    return credentials.choice === "automatic" && credentials.active
+      ? t("backends.choice.automaticNow", { source: t(`backends.choice.${credentials.active}`) })
+      : t("backends.choice.automatic");
+  }
+  const label = t(`backends.choice.${option}`);
+  return credentials.available[option] ? label : t("backends.choice.unavailable", { choice: label });
+}
+
 function describe(status: BackendStatus, t: Translate, rejected?: string): string {
   if (rejected) return t("backends.rejected");
+  const active = status.credentials?.active;
+  if (active && choosing(status)) {
+    const source = sourceLabel(active, t);
+    return activeAvailable(status)
+      ? t("backends.activeVia", { source })
+      : t("backends.activeMissing", { source });
+  }
   switch (status.status) {
     case "connected":
       return status.via ? t("backends.connectedVia", { via: status.via }) : t("backends.connected");
@@ -120,6 +172,23 @@ export function BackendsPage({
   const [keyNote, setKeyNote] = useState("");
   // While a typed key's test prompt runs.
   const [testingKey, setTestingKey] = useState(false);
+  // The backend whose credential choice is being saved.
+  const [choosingFor, setChoosingFor] = useState<string | null>(null);
+
+  async function choose(backend: string, choice: CredentialChoice) {
+    setError("");
+    setChoosingFor(backend);
+    try {
+      const credentials = await chooseCredential(serveUrl, backend, choice);
+      setStatuses((all) =>
+        all?.map((status) => (status.name === backend ? { ...status, credentials } : status)) ?? all,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setChoosingFor(null);
+    }
+  }
 
   const refreshVault = useCallback(async () => {
     try {
@@ -141,6 +210,17 @@ export function BackendsPage({
     };
   }, [serveUrl]);
 
+  // What a saved or removed key changes: which credentials each backend
+  // has. The cached listing is enough; its credentials are read anew.
+  async function refreshCredentials() {
+    try {
+      const listing = await fetchBackendListing(serveUrl);
+      if (listing) setStatuses(listing.backends);
+    } catch {
+      // The next refresh shows it.
+    }
+  }
+
   async function storeKey(event: FormEvent, backend: string) {
     event.preventDefault();
     setError("");
@@ -160,6 +240,7 @@ export function BackendsPage({
       setTestingKey(false);
     }
     await refreshVault();
+    await refreshCredentials();
   }
 
   async function dropKey(backend: string) {
@@ -171,6 +252,13 @@ export function BackendsPage({
       setError(cause instanceof Error ? cause.message : String(cause));
     }
     await refreshVault();
+    await refreshCredentials();
+  }
+
+  /** Whether the backend's row shows the credential selector. */
+  function credentialChoice(backend: string): boolean {
+    const status = statuses?.find((entry) => entry.name === backend);
+    return Boolean(status && choosing(status));
   }
 
   /** The API key line under a backend: stored, a form, or the reason there is none. */
@@ -220,7 +308,9 @@ export function BackendsPage({
       <small className="backend-key">
         {stored ? (
           <>
-            {t("backends.keyStored", { hint: hint(stored, t), var: slot.var })}{" · "}
+            {credentialChoice(backend)
+              ? t("backends.keyStoredShort", { hint: hint(stored, t) })
+              : t("backends.keyStored", { hint: hint(stored, t), var: slot.var })}{" · "}
             <button type="button" className="link-button" aria-label={t("backends.replaceKey", { label })} onClick={() => setKeyFor(backend)}>
               {t("backends.replace")}
             </button>
@@ -241,10 +331,10 @@ export function BackendsPage({
   // Fresh: it watches a sign-in land, which a cached answer would miss.
   const refresh = useCallback(async () => {
     try {
-      const list = await fetchBackendStatus(serveUrl, true);
-      setStatuses(list ?? []);
-      setError(list ? "" : tr("backends.predates"));
-      return list ?? [];
+      const listing = await fetchBackendListing(serveUrl, true);
+      setStatuses(listing?.backends ?? []);
+      setError(listing ? "" : tr("backends.predates"));
+      return listing?.backends ?? [];
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       return null;
@@ -253,11 +343,11 @@ export function BackendsPage({
 
   useEffect(() => {
     let cancelled = false;
-    fetchBackendStatus(serveUrl)
-      .then((list) => {
+    fetchBackendListing(serveUrl)
+      .then((listing) => {
         if (cancelled) return;
-        setStatuses(list ?? []);
-        if (!list) setError(tr("backends.predates"));
+        setStatuses(listing?.backends ?? []);
+        if (!listing) setError(tr("backends.predates"));
       })
       .catch((cause) => {
         if (!cancelled) setError(String(cause?.message ?? cause));
@@ -342,7 +432,8 @@ export function BackendsPage({
 
   const working = (status: BackendStatus) =>
     status.status === "connected" && !rejected[status.name];
-  const connected = statuses?.filter(working).length ?? 0;
+  const connected =
+    statuses?.filter((status) => working(status) || activeAvailable(status)).length ?? 0;
 
   return (
     <div
@@ -387,6 +478,26 @@ export function BackendsPage({
                   <small title={rejected[status.name]}>
                     {describe(status, t, rejected[status.name])}
                   </small>
+                  {choosing(status) && status.credentials ? (
+                    <label className="backend-credential">
+                      <span>{t("backends.use")}</span>
+                      <select
+                        aria-label={t("backends.credentialLabel", { label: backendLabel(status.name) })}
+                        title={t("backends.credentialHelp", { label: backendLabel(status.name) })}
+                        value={status.credentials.choice}
+                        disabled={choosingFor === status.name}
+                        onChange={(event) =>
+                          void choose(status.name, event.target.value as CredentialChoice)
+                        }
+                      >
+                        {status.credentials.options.map((option) => (
+                          <option key={option} value={option}>
+                            {optionLabel(option, status, t)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
                   {sandbox ? (
                     <small className="backend-sandbox">
                       {sandbox}

@@ -1982,6 +1982,7 @@ mod tests {
                 default_workdir: ".".to_string(),
             },
             metrics: MetricsConfig::default(),
+            credentials: Default::default(),
         }
     }
 

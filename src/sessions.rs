@@ -42,7 +42,9 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         && key != "OMAR_RELEASES_URL"
         && key != "OMAR_SOURCE_URL"
         // The administrator's policy (`crate::managed`) holds in sessions too.
-        && key != "OMAR_MANAGED_CONFIG")
+        && key != "OMAR_MANAGED_CONFIG"
+        // Which of its keys the administrator provided (`crate::provided`).
+        && key != crate::provided::VAR)
         || key == "TMUX"
         || key == "TMUX_PANE"
         || key == "OMARC_BIN"
@@ -1668,6 +1670,7 @@ impl Drop for RuntimeCleanup {
 async fn daemon(directory: &Path) -> Result<()> {
     // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
     crate::vault::harden_process();
+    crate::provided::init();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let https_url = launch.https_url()?;
     let managed = managed_start(launch.view_address)?;
@@ -2642,6 +2645,7 @@ mod tests {
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
             "OMAR_MANAGED_CONFIG",
+            "OMAR_PROVIDED_KEYS",
             "PATH",
         ] {
             assert!(

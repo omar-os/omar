@@ -1142,6 +1142,8 @@ impl Serve {
         let vault = Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
             &vault_home(omar_dir),
         )));
+        // Where the agents this process starts get the user's own keys.
+        crate::credential::use_vault(vault.clone());
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
@@ -2683,6 +2685,13 @@ fn handle_client(
                 if request.sandbox { "--sandbox" } else { "" },
             )
         }
+        ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/credential") => {
+            let body = read_body(content_length)?;
+            let name = rest
+                .trim_start_matches(CONNECT_PREFIX)
+                .trim_end_matches("/credential");
+            choose_credential(name, &body)
+        }
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/check") => {
             let _ = read_body(content_length)?;
             let name = rest
@@ -3502,15 +3511,59 @@ const BACKEND_STATUS_FRESH: Duration = Duration::from_secs(30);
 /// the background for its next open. The Backends page asks `fresh`, to see
 /// a sign-in land.
 fn backend_connections(fresh: bool) -> Value {
-    if !fresh {
-        if let Some(cached) = &*BACKEND_STATUS.lock().expect("backend status poisoned") {
+    let cached = (!fresh)
+        .then(|| {
+            let cached = BACKEND_STATUS.lock().expect("backend status poisoned");
+            let cached = cached.as_ref()?;
             if cached.asked.elapsed() >= BACKEND_STATUS_FRESH {
                 refresh_backend_status_in_background();
             }
-            return cached.listing.clone();
+            Some(cached.listing.clone())
+        })
+        .flatten();
+    with_credentials(cached.unwrap_or_else(ask_backend_status))
+}
+
+/// Each backend in `listing` with its credentials (`crate::credential`),
+/// read now: a choice just made shows at once, without asking every CLI.
+fn with_credentials(mut listing: Value) -> Value {
+    if let Some(backends) = listing["backends"].as_array_mut() {
+        for item in backends {
+            let Some(backend) = item["name"].as_str().and_then(crate::backend::by_name) else {
+                continue;
+            };
+            let signed_in = item["status"] == "connected";
+            item["credentials"] = crate::credential::describe(backend, signed_in);
         }
     }
-    ask_backend_status()
+    listing
+}
+
+/// Keep which credential `name`'s agents run on, and answer with its
+/// credentials as the Backends page shows them.
+fn choose_credential(name: &str, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Request {
+        choice: crate::credential::Choice,
+    }
+    let Some(backend) = connectable(name) else {
+        return (
+            404,
+            json!({"error": format!("'{name}' is not an assistant backend")}),
+        );
+    };
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    if let Err(error) = crate::credential::set_choice(backend, request.choice) {
+        return (500, json!({"error": format!("{error:#}")}));
+    }
+    let signed_in = matches!(
+        cached_connection(backend),
+        Some(crate::backend::connection::Connection::Connected { .. })
+    );
+    (200, crate::credential::describe(backend, signed_in))
 }
 
 /// Ask every backend now, and keep the answer.
@@ -3524,7 +3577,9 @@ fn ask_backend_status() -> Value {
             connection::describe_with_sandbox(*backend, status, sandbox)
         })
         .collect();
-    let listing = json!({ "backends": backends });
+    // Keys provided where this OMAR runs, by name, for Mission Control to
+    // list at a glance.
+    let listing = json!({ "backends": backends, "provided": crate::provided::describe() });
     *BACKEND_STATUS.lock().expect("backend status poisoned") = Some(BackendStatus {
         asked: Instant::now(),
         listing: listing.clone(),
@@ -3674,6 +3729,7 @@ fn start_connect(context: &Context_, name: &str, verb: &str, flags: &str) -> (u1
     match sign_in_session(
         &client,
         &session,
+        backend,
         format!("{verb} {flags}").trim(),
         &command,
     ) {
@@ -3691,8 +3747,16 @@ const SIGN_IN_ACTION_VAR: &str = "OMAR_SIGN_IN_ACTION";
 /// Start `command` in `session`, or leave the one there running: reopening
 /// the page reattaches to a sign-in under way. One started for another
 /// action, say a replace closed midway before a disconnect, is ended first;
-/// its terminal would otherwise stand in for the new one.
-fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &str) -> Result<()> {
+/// its terminal would otherwise stand in for the new one. It runs without
+/// `backend`'s credential variables, so the sign-in it makes, checks or
+/// ends is the CLI's own, never a key provided where this OMAR runs.
+fn sign_in_session(
+    client: &TmuxClient,
+    session: &str,
+    backend: &dyn crate::backend::Backend,
+    action: &str,
+    command: &str,
+) -> Result<()> {
     if client.has_session(session).unwrap_or(false) {
         if client.session_env(session, SIGN_IN_ACTION_VAR).as_deref() == Some(action) {
             return Ok(());
@@ -3705,7 +3769,10 @@ fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &s
         None,
         None,
         &[(SIGN_IN_ACTION_VAR.to_string(), action.to_string())],
-        &Default::default(),
+        &crate::tmux::Granted {
+            set: Vec::new(),
+            remove: backend.credential_vars().to_vec(),
+        },
     )
 }
 
@@ -3739,6 +3806,9 @@ fn unusable(
     let name = backend.kind().name();
     let state = match status {
         Connection::NotInstalled => "not installed",
+        // Its agents can still run on a key provided where OMAR runs, or the
+        // user's own from the vault (`crate::credential`).
+        Connection::SignedOut if crate::credential::usable(backend, false) => return None,
         Connection::SignedOut => "not signed in",
         Connection::Connected { .. } | Connection::Unknown { .. } => return None,
     };
@@ -10086,6 +10156,98 @@ while True:
     }
 
     #[test]
+    fn a_provided_key_is_reported_by_name_and_its_value_is_never_served() {
+        use crate::backend::connection::{self, Connection};
+        let _env = crate::test_env_lock();
+        let value = "sk-ant-provided-never-served-0123456789";
+        std::env::set_var("ANTHROPIC_API_KEY", value);
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        // As the listing describes Claude signed in with that key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let described = connection::describe(
+            claude,
+            &Connection::connected("API key (ANTHROPIC_API_KEY)"),
+        );
+        let codex = connection::describe(
+            crate::backend::by_name("codex").unwrap(),
+            &Connection::SignedOut,
+        );
+        let provided = crate::provided::describe();
+        let state = tempfile::tempdir().unwrap();
+        let previous_state = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", state.path());
+        let server = test_server();
+        // Signed out, on the admin's key alone: the assistant may move there.
+        let switchable = unusable(claude, &Connection::SignedOut);
+        // The user picks their own sign-in for Claude, then a backend that
+        // is no assistant.
+        let chose = request(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            Some(r#"{"choice": "subscription"}"#),
+        );
+        let refused = request(
+            server.address(),
+            "POST",
+            "/v1/backends/stub/credential",
+            Some(r#"{"choice": "provided"}"#),
+        );
+        let mut responses: Vec<String> = [
+            "/",
+            "/health",
+            "/v1/agent",
+            "/v1/agent/backends",
+            "/v1/agents",
+            "/v1/chats",
+            "/v1/secrets",
+            "/v1/workflows",
+        ]
+        .iter()
+        .map(|path| request(server.address(), "GET", path, None))
+        .collect();
+        let kept = crate::credential::choice(claude);
+        // Their own sign-in, which it lacks: no longer.
+        let unswitchable = unusable(claude, &Connection::SignedOut);
+        // The listing says so too, read at once rather than cached.
+        let listing = with_credentials(json!({
+            "backends": [{"name": "claude", "status": "signed_out"}]
+        }))
+        .to_string();
+        responses.push(chose.clone());
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match previous_state {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert!(chose.starts_with("HTTP/1.1 200"), "{chose}");
+        assert!(chose.contains(r#""choice":"subscription""#), "{chose}");
+        assert!(chose.contains(r#""active":"subscription""#), "{chose}");
+        assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
+        assert_eq!(kept, crate::credential::Choice::Subscription);
+        assert_eq!(switchable, None);
+        assert!(unswitchable.is_some());
+        assert!(
+            listing.contains(r#""choice":"subscription""#)
+                && listing.contains(r#""provided":true"#),
+            "{listing}"
+        );
+        assert_eq!(described["provided"], json!(["ANTHROPIC_API_KEY"]));
+        assert!(codex.get("provided").is_none(), "{codex}");
+        assert_eq!(
+            provided,
+            json!([{"var": "ANTHROPIC_API_KEY", "provider": "Anthropic"}])
+        );
+        for text in [described.to_string(), provided.to_string()]
+            .iter()
+            .chain(&responses)
+        {
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+
+    #[test]
     fn a_backend_switch_answers_and_leaves_the_chat_free() {
         // It took `chat_operation` twice, which is not reentrant: Restart
         // hung for good, and every chat send after it.
@@ -11501,14 +11663,15 @@ while True:
         let session = format!("{prefix}signinaction");
         let _ = client.kill_session(&session);
         let pid = || client.get_pane_pid(&session).unwrap();
+        let claude = crate::backend::by_name("claude").unwrap();
 
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         let replacing = pid();
         // The page reopened: the same sign-in, still under way.
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         assert_eq!(pid(), replacing);
         // Closed midway, then a disconnect: that one runs instead.
-        sign_in_session(&client, &session, "disconnect", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "disconnect", "sleep 30").unwrap();
         let disconnecting = pid();
         assert_ne!(disconnecting, replacing);
         assert_eq!(
