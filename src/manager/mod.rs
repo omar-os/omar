@@ -42,6 +42,9 @@ pub struct TopologyMcpContext {
     /// attempt cannot answer for a later one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<TopologyAttempt>,
+    /// The `omar serve` run the agent works for, so its usage is the run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 /// One `per`-lifetime worker: the attempt OMAR started it for, and the
@@ -715,6 +718,7 @@ pub(crate) mod tests {
         // A topology agent's identity, and its attempt's, stay in its own file.
         let mut scoped = a.clone();
         scoped.topology = Some(TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

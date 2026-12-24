@@ -98,6 +98,8 @@ pub(crate) struct TurnIo {
     pub(crate) session: Option<String>,
     /// Approvals asked and not yet answered.
     pub(crate) asked: std::collections::BTreeMap<String, String>,
+    /// Where each turn's usage goes in the home's ledger (`crate::usage`).
+    pub(crate) usage: Option<crate::usage::Source>,
 }
 
 impl TurnIo {
@@ -114,6 +116,16 @@ impl TurnIo {
             Event::ApprovalResolution { id, .. } => {
                 self.asked.remove(id);
                 self.mark_blocked();
+            }
+            Event::Usage { .. } => {
+                if let Some(source) = &self.usage {
+                    let recorded = source
+                        .record(&event, crate::backend::spool::now_secs())
+                        .map(|record| crate::usage::append(&source.omar_dir, &record));
+                    if let Some(Err(error)) = recorded {
+                        eprintln!("omar: could not record usage: {error:#}");
+                    }
+                }
             }
             _ => {}
         }
@@ -186,6 +198,7 @@ impl TurnIo {
                 control,
                 session: None,
                 asked: Default::default(),
+                usage: None,
             },
             sender,
             dir,
@@ -854,6 +867,7 @@ async fn serve(
         control: receiver,
         session,
         asked: Default::default(),
+        usage: Some(crate::usage::Source::new(&config.backend, context)),
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),
@@ -1009,6 +1023,48 @@ pub(crate) fn sh(script: &Path) -> String {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    /// Every usage event a turn emits lands in the home's usage ledger,
+    /// attributed to the agent's OMAR agent, as well as in its event log.
+    #[test]
+    fn a_turns_usage_lands_in_the_ledger() {
+        use crate::backend::events::Event;
+        let (mut io, _control, dir) = TurnIo::test();
+        let context = crate::manager::McpLaunchContext {
+            omar_dir: dir.path().to_path_buf(),
+            ea_id: 3,
+            session_prefix: "omar-agent-".into(),
+            default_command: "claude".into(),
+            default_workdir: "/".into(),
+            health_idle_warning: 15,
+            agent_name: Some("helper".into()),
+            tmux_server: None,
+            topology: None,
+            serve: None,
+        };
+        io.usage = Some(crate::usage::Source::new("claude", &context));
+        let usage = Event::Usage {
+            model: Some("claude-haiku-5-5".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: Some(0.01),
+        };
+        io.emit(Event::status("busy", None));
+        io.emit(usage.clone());
+        assert!(io.recorded().contains(&usage));
+        let ledger = crate::usage::load(dir.path(), 0);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            (
+                ledger[0].agent.as_str(),
+                ledger[0].ea_id,
+                ledger[0].cost_usd
+            ),
+            ("helper", 3, Some(0.01))
+        );
+    }
 
     #[tokio::test]
     async fn an_oversized_message_is_reported_as_too_large_not_a_broken_pipe() {

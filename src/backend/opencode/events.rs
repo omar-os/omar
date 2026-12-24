@@ -14,6 +14,16 @@ use serde_json::{json, Value};
 
 use crate::backend::events::{added_diff, hunks_diff, streamed, Event};
 
+/// One model call's tokens (input counting cache reads and writes) and cost.
+#[derive(Default)]
+struct Used {
+    input: u64,
+    output: u64,
+    read: u64,
+    write: u64,
+    cost: f64,
+}
+
 /// Maps one session's events. Another session's (a subagent's) are not this
 /// agent's turn.
 pub(crate) struct Mapper {
@@ -25,7 +35,7 @@ pub(crate) struct Mapper {
     /// Tool calls shown, and how much output each streamed.
     tools: HashMap<String, usize>,
     /// The turn's model calls' tokens and cost, by message id.
-    usage: HashMap<String, (u64, u64, f64)>,
+    usage: HashMap<String, Used>,
     model: Option<String>,
 }
 
@@ -68,7 +78,13 @@ impl Mapper {
                         + tokens["reasoning"].as_u64().unwrap_or(0);
                     self.usage.insert(
                         id.clone(),
-                        (input, output, info["cost"].as_f64().unwrap_or(0.0)),
+                        Used {
+                            input,
+                            output,
+                            read: tokens["cache"]["read"].as_u64().unwrap_or(0),
+                            write: tokens["cache"]["write"].as_u64().unwrap_or(0),
+                            cost: info["cost"].as_f64().unwrap_or(0.0),
+                        },
                     );
                     if let (Some(provider), Some(model)) =
                         (info["providerID"].as_str(), info["modelID"].as_str())
@@ -103,13 +119,17 @@ impl Mapper {
                 )]
             }
             "session.idle" => {
-                let (input, output, cost) = self
-                    .usage
-                    .drain()
-                    .map(|(_, used)| used)
-                    .fold((0, 0, 0.0), |(i, o, c), (input, output, cost)| {
-                        (i + input, o + output, c + cost)
-                    });
+                let used =
+                    self.usage
+                        .drain()
+                        .map(|(_, used)| used)
+                        .fold(Used::default(), |sum, used| Used {
+                            input: sum.input + used.input,
+                            output: sum.output + used.output,
+                            read: sum.read + used.read,
+                            write: sum.write + used.write,
+                            cost: sum.cost + used.cost,
+                        });
                 let mut events: Vec<Event> = self
                     .tools
                     .drain()
@@ -117,9 +137,11 @@ impl Mapper {
                     .collect();
                 events.push(Event::Usage {
                     model: self.model.clone(),
-                    input_tokens: Some(input),
-                    output_tokens: Some(output),
-                    cost_usd: Some(cost),
+                    input_tokens: Some(used.input),
+                    output_tokens: Some(used.output),
+                    cache_read_tokens: Some(used.read),
+                    cache_write_tokens: Some(used.write),
+                    cost_usd: Some(used.cost),
                 });
                 events
             }

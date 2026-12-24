@@ -19,6 +19,8 @@ import { Timeline } from "./timeline";
 import { BackendMenu, MissingBackend } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
 import { SecretsPage } from "./secrets-page";
+import { UsagePage, useUsage } from "./usage-page";
+import { chatUsage, runUsage, usageDetail, usageLine } from "./lib/usage";
 import { MemoryManager } from "./memory-manager";
 import { UpgradeDialog } from "./upgrade-dialog";
 import { SettingsMenu, useShowTerminal, type Account } from "./settings-menu";
@@ -417,6 +419,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // whether its CLI is installed.
   const [backendAsked, setBackendAsked] = useState(0);
   const [secretsOpen, setSecretsOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   // The assistant's Memory manager, opened from the Settings menu.
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
@@ -1885,6 +1888,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // How far behind its own schedule the run is. A sequence number counted
   // messages, which told an operator nothing they wanted to know.
   const lag = typeof snapshot?.lag === "number" ? formatDuration(snapshot.lag) : "—";
+  // Fetched again for another chat, a new message and a run's status change.
+  const usageReport = useUsage(serveUrl, ["conversation", "run"], daemon.state === "live" && !readOnly && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}`);
+  const shownChatUsage = chatUsage(usageReport, conversationId);
+  const shownRunUsage = runUsage(usageReport, run?.run_id);
   const canRun = daemon.state === "live";
   // With no backend signed in there is nothing for the assistant to run on,
   // so the Backends page comes first. Asked once per runtime.
@@ -2293,8 +2300,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? shownTitle}</h1>
           <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label={t("studio.openHistory")}><WorkflowIcon name="menu" size={21} /></button> : null}
-            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? shownTitle : t("history.new"))}</strong></div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? shownTitle : t("history.new"))}</strong>{shownChatUsage && usageReport ? <span className="usage-line" aria-label={t("usage.chatLabel")} title={usageDetail(shownChatUsage, usageReport.prices.as_of, t)}>{usageLine(shownChatUsage, t)}</span> : null}</div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenUsage={daemon.state === "live" && !readOnly ? () => setUsageOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2542,6 +2549,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
               <span><small>{phase === "review" && failedRun ? t("studio.lastRun") : t("studio.status")}</small>{waiting.length ? t("studio.needsResponse") : run?.status ?? snapshot?.status}</span>
               <span><small>{t("studio.tag")}</small>{tag}</span>
               <span><small>{t("studio.lag")}</small>{lag}</span>
+              {shownRunUsage && usageReport ? <span className="usage-stat" title={usageDetail(shownRunUsage, usageReport.prices.as_of, t)}><small>{t("studio.usage")}</small>{usageLine(shownRunUsage, t, true)}</span> : null}
             </div>
             {canConfirm ? (
             <div className="workflow-actions">
@@ -2823,6 +2831,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} chatFiles={[...new Map([...sharedFiles, ...messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : [])].map((file) => [file.id, file])).values()]} chatFileUrl={(id, download) => chatFileUrl(serveUrl, id, download)} /> : null}
       {backendsOpen && !readOnly ? (
         <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => { setBackendsOpen(false); setBackendAsked((n) => n + 1); }} />
+      ) : null}
+      {usageOpen && !readOnly ? (
+        <UsagePage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setUsageOpen(false)} />
       ) : null}
       {secretsOpen && !readOnly ? (
         <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />

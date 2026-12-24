@@ -68,7 +68,7 @@ export type Account = {
 };
 
 /**
- * Settings: this browser's theme and language, and the daemon's backends, secrets, the
+ * Settings: this browser's theme and language, and the daemon's backends, secrets, usage, the
  * assistant's memory and upgrading OMAR where it has them.
  *
  * Dark is the default and the server render, so the attribute is only ever
@@ -80,6 +80,7 @@ export type Account = {
 export function SettingsMenu({
   onOpenBackends,
   onOpenSecrets,
+  onOpenUsage,
   onOpenMemory,
   onOpenUpgrade,
   account,
@@ -89,6 +90,8 @@ export function SettingsMenu({
   onOpenBackends?: () => void;
   /** Opens the Secrets page; absent on a read-only view. */
   onOpenSecrets?: () => void;
+  /** Opens the Usage page; absent on a read-only view. */
+  onOpenUsage?: () => void;
   /** Opens the assistant's Memory manager; absent on a read-only view. */
   onOpenMemory?: () => void;
   /** Opens Upgrade OMAR; absent on a read-only view. */
@@ -218,6 +221,21 @@ export function SettingsMenu({
                 }}
               >
                 {t("settings.secrets")}
+              </button>
+            </>
+          ) : null}
+          {onOpenUsage ? (
+            <>
+              <span className="settings-heading">{t("settings.usageHeading")}</span>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenUsage();
+                }}
+              >
+                {t("settings.usage")}
               </button>
             </>
           ) : null}

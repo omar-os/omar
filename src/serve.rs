@@ -1917,7 +1917,7 @@ fn handle_client(
             access,
             listener,
             &method,
-            admin_route,
+            &path,
             credentialed,
         );
     }
@@ -2593,6 +2593,9 @@ fn handle_client(
             }
         }
         ("GET", "/v1/chats") => (200, workspaces.list()),
+        ("GET", route) if route.split('?').next() == Some("/v1/usage") => {
+            admin::usage(&workspaces, query)
+        }
         ("GET", "/v1/workflows") => (200, approved_workflows(&workspaces)),
         ("POST", "/v1/chats/messaging") => messaging_chat(&workspaces, &read_body(content_length)?),
         ("GET", "/v1/chats/removed" | "/v1/chats/archived") => (
@@ -3230,6 +3233,7 @@ fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
         || workspaces
         || route == "/v1/workflows"
         || route == "/v1/memory"
+        || route == "/v1/usage"
         || route.starts_with("/v1/secrets"))
     .then_some("read-only view")
 }
@@ -6082,6 +6086,7 @@ fn spawn_run_thread(
                 keep_workspaces,
                 program_path: Some(&program_path),
                 secrets,
+                run_id: Some(run_id.clone()),
             },
         );
         finish_run(&context, &run_id, outcome);
@@ -7277,6 +7282,7 @@ fn spawn_resume_thread(
                 keep_workspaces: false,
                 program_path: Some(&program_path),
                 secrets,
+                run_id: Some(run_id.clone()),
             },
             &team,
         );
