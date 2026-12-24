@@ -65,6 +65,10 @@ pub struct TopologyAttempt {
 pub struct ServeMcpContext {
     pub endpoint: String,
     pub token: String,
+    /// Launched for the main chat: lists the tools that read other chats and
+    /// start new ones. The server checks the token's chat as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -692,6 +696,7 @@ pub(crate) mod tests {
         ea.serve = Some(ServeMcpContext {
             endpoint: "127.0.0.1:1".into(),
             token: "test".into(),
+            main: false,
         });
         let ea_path = materialize_mcp_context_file(&ea).unwrap();
         let mut a = ea.clone();
@@ -907,6 +912,7 @@ pub(crate) mod tests {
             serve: Some(ServeMcpContext {
                 endpoint: "127.0.0.1:7340".to_string(),
                 token: "secret-token".to_string(),
+                main: false,
             }),
             ..test_mcp_context(&omar_dir)
         };

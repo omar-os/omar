@@ -38,3 +38,13 @@ test("a malformed or missing copy is ignored", () => {
   assert.equal(cachedChats("http://other.example.com"), null);
   assert.equal(cachedChats("http://none.example.com"), null);
 });
+
+test("keeps the main chat first, however old", () => {
+  const main = { ...chat(0), id: "main", title: "OMAR", main: true, run: null };
+  cacheChats("http://main.example.com", [...Array.from({ length: 150 }, (_, n) => chat(n + 1)), main]);
+  const list = cachedChats("http://main.example.com");
+  assert.equal(list.length, 100);
+  assert.equal(list[0].id, "main");
+  assert.equal(list[0].main, true);
+  assert.equal(list[1].main, false);
+});

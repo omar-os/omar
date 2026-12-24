@@ -594,7 +594,7 @@ test("two chats run the same topology independently and retain their live panels
     assert.notEqual(pa.task_id, pb.task_id);
     await request(`/v1/chats/${first.id}/activate`, post({}));
     const listing = await request("/v1/chats");
-    for (const chat of listing.conversations) assert.equal(chat.run.status, "running");
+    for (const chat of listing.conversations.filter((chat) => !chat.main)) assert.equal(chat.run.status, "running");
     assert.equal((await fetch(`${real.url}${secondBase}/v1/runs/${a.run_id}`)).status, 404);
     const answer = (base, run, panel, value) => request(`${base}/v1/runs/${run.run_id}/panel`, post({ task_id: panel.task_id, agent: panel.agent, values: { "flow.answer": value } }));
     await answer(firstBase, a, pa, "First result");

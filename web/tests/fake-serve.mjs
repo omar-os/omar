@@ -87,6 +87,9 @@ export async function startFakeServe({
   diagramDelayMs = 0,
   /** Messages the active chat starts with, as `{role, text}`. */
   chatMessages = /** @type {Array<{role: string, text: string}>} */ ([]),
+  /** List an OMAR main chat, as `omar serve` does. Its fake assistant lists
+      the other chats, or starts one when asked to "start" a workflow. */
+  mainChat = false,
 } = {}) {
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
@@ -693,6 +696,7 @@ export async function startFakeServe({
       const body = JSON.parse(await readBody(request));
       const target = chats.get(url.pathname.split("/")[3]);
       if (!target || target.deleted) return json(response, 404, {error:"unknown chat"});
+      if (target.main) return json(response, 409, {error:"The main chat cannot be archived or deleted."});
       if (url.pathname.endsWith("/delete")) {
         if (body.confirm !== true) return json(response, 400, {error:"Confirm permanent deletion."});
         if (!target.removed) return json(response, 409, {error:"Archive this workflow before deleting it."});
@@ -963,9 +967,13 @@ export async function startFakeServe({
   }
   let activeChat = newChat();
   const chats = new Map([[activeChat.id, activeChat]]);
+  if (mainChat) {
+    const main = { ...newChat(), title: "OMAR", main: true, updated_at: 0 };
+    chats.set(main.id, main);
+  }
   for (const { role, text } of chatMessages) publishChat(role, text, null);
   function chatSummary(value = activeChat) {
-    return { id: value.id, title: value.title, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
+    return { id: value.id, title: value.title, main: !!value.main, created_at: value.created_at, updated_at: Math.max(value.updated_at, (value.run?.started_at ?? 0) * 1000, value.run?.activity_at ?? 0), workflow_name: value.workspace.name, message_count: value.messages.length, ea_id: [...chats.keys()].indexOf(value.id), busy: value.busy, awaiting_input: awaitingInput(value), run: value.run ?? null };
   }
   function historyListing() { return { active_id: activeChat.id, conversations: [...chats.values()].filter(chat => !chat.removed).map(chatSummary).sort((a, b) => b.updated_at - a.updated_at), removed_ids: [...chats.values()].filter(chat => chat.removed).map(chat => chat.id) }; }
   const agentToken = randomUUID();
@@ -993,7 +1001,7 @@ export async function startFakeServe({
       // The assistant's last event when this was appended, where it keeps a log.
       ...(agentLogs.has("") ? { agent_seq: agentLogs.get("").records.at(-1)?.seq ?? 0 } : {}),
     };
-    if (role === "operator" && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
+    if (role === "operator" && !chat.main && !chat.messages.some((m) => m.role === "operator")) chat.title = text.slice(0, 80);
     chat.messages.push(message);
     chat.updated_at = Date.now();
     if (role === "operator") chat.busy = true;
@@ -1057,6 +1065,21 @@ export async function startFakeServe({
       return json(response, 502, { error: "the assistant is not running" });
     }
     json(response, 202, operator);
+    if (chat.main) {
+      setTimeout(() => {
+        if (/\bstart\b/i.test(request.text)) {
+          const started = newChat();
+          chats.set(started.id, started);
+          publishChat("operator", request.text, null, false, [], started);
+          started.busy = false;
+          publish("assistant", `Started [${started.title}](?chat=${started.id}). Its OMAR agent takes it from there.`, null);
+        } else {
+          const others = [...chats.values()].filter(other => !other.main && !other.removed);
+          publish("assistant", `You have ${others.length} workflows:\n\n${others.map(other => `- [${other.workspace.name ?? other.title}](?chat=${other.id})${awaitingInput(other) ? " — needs you" : ""}`).join("\n")}`, null);
+        }
+      }, stepMs);
+      return;
+    }
     if (request.text.includes(STALLED_MARKER)) return;
     if (request.text.includes(SIGNED_OUT_MARKER)) {
       // As the daemon's sign-in watch reports a lost login.

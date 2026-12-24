@@ -596,6 +596,16 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   .prompt-box:has(> textarea:focus) > div { padding: 0; }
   .prompt-box:has(> textarea:focus) .composer-tools { display: none; }
 }
+
+/* The OMAR main chat: pinned above every workflow, with no archive or rename. */
+.main-chat { margin: 0; }
+.chat-history .main-chat-select { display: flex; align-items: center; width: 100%; min-height: 56px; padding: 8px 12px; border-radius: 10px; text-align: left; background: var(--panel-2); }
+.chat-history .main-chat-select[aria-current="true"] { box-shadow: inset 3px 0 var(--purple); }
+.main-chat-text { display: grid; gap: 2px; min-width: 0; }
+.main-chat-text strong { font-size: 0.9375rem; font-weight: 650; }
+.chat-history .main-chat-text small { overflow: hidden; font-size: 0.78125rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.message-body a.chat-link { font-weight: 600; }
+
 /* A chat's tokens and cost beside its name; the name gives way first. */
 .conversation-crumb .usage-line { flex-shrink: 0; margin-left: 10px; color: var(--text-3); font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .run-stats .usage-stat { white-space: nowrap; }

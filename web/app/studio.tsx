@@ -92,6 +92,7 @@ import {
   hardStopRun,
   subscribeToDiagram,
   fetchConversations,
+  selectConversation,
   fetchBackendStatus,
   checkProperties,
   openProofEditor,
@@ -221,6 +222,7 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     const abort = new AbortController();
     const health = checkServeHealth(serveUrl, abort.signal).then((health) => {
       if (!abort.signal.aborted && health.ok) setReadOnly(health.access === "view");
+      return health.ok && health.access === "view";
     });
     // A workflow the cached list still has opens without waiting for the
     // server's list; that list only corrects it if the workflow is gone.
@@ -232,9 +234,17 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
       setRestoredUrl(serveUrl);
     });
     void fetchConversations(serveUrl, abort.signal).then(async (history) => {
-      await health;
+      const view = await health;
       if (abort.signal.aborted) return;
-      const id = saved && history.conversations.some((chat) => chat.id === saved) ? saved : history.active_id;
+      // With nothing saved, the runtime's selection opens, unless it is a
+      // blank chat: then the main chat does, and becomes the runtime's
+      // selection too, as choosing it from the list would.
+      const main = history.conversations.find((chat) => chat.main)?.id;
+      const active = history.conversations.find((chat) => chat.id === history.active_id);
+      const blank = !active || (!active.message_count && !active.workflow_name && !active.run);
+      const id = saved && history.conversations.some((chat) => chat.id === saved) ? saved : (blank && main) || history.active_id;
+      if (id === main && id !== history.active_id && !view) await selectConversation(serveUrl, id).catch(() => {});
+      if (abort.signal.aborted) return;
       if (cached) {
         if (id !== cached) setSelected((current) => current === cached ? id : current);
         return;
@@ -422,10 +432,14 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [usageOpen, setUsageOpen] = useState(false);
   // The assistant's Memory manager, opened from the Settings menu.
   const [memoryOpen, setMemoryOpen] = useState(false);
+  /** The demo sidebar's search, over its one workflow. */
+  const [demoQuery, setDemoQuery] = useState("");
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
+  /** The open chat is the OMAR main chat. */
+  const [mainChat, setMainChat] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [inspected, setInspected] = useState<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -757,9 +771,16 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     [designAgent, isDemo, serveUrl],
   );
 
+  // A chat a reply links to opens here, as if picked from the list.
+  const openChat = useCallback((id: string) => {
+    if (readOnly) return onSelect({ id } as ConversationSummary);
+    void selectConversation(historyUrl, id).then(onSelect, () => {});
+  }, [historyUrl, onSelect, readOnly]);
+
   const restoreConversation = useCallback((conversation: ConversationSummary) => {
     setHistoryRevision((current) => current + 1);
-    setConversationTitle(conversation.workflow_name || (conversation.message_count ? conversation.title : "What should the team do?"));
+    setMainChat(!!conversation.main);
+    setConversationTitle(conversation.workflow_name || (conversation.message_count || conversation.main ? conversation.title : "What should the team do?"));
     if (conversationIdRef.current === conversation.id) return;
     conversationIdRef.current = conversation.id;
     proposalSequenceRef.current = 0;
@@ -2225,7 +2246,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       </div>
 
       <div className="studio-content">
-        {isDemo ? <aside className="chat-history demo-history" aria-label={t("studio.workflowNav")}><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>{t("history.title")}</h2></div><div className="history-label">{t("studio.demoHeading")}</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">{t("studio.demoName")} <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">{t("studio.demoDescription")}</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />{t("studio.demo")}</small></span></button></li></ul></aside> : null}
+        {isDemo ? <aside className="chat-history demo-history" aria-label={t("studio.workflowNav")}><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>{t("history.title")}</h2></div><div className="history-actions"><button className="new-workflow" type="button" onClick={() => composerRef.current?.focus()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>{t("history.new")}</button><nav className="main-chat" aria-label={t("history.main")}><button className="main-chat-select" type="button" onClick={() => composerRef.current?.focus()}><span className="main-chat-text"><strong>{t("history.main")}</strong><small>{t("history.mainDescription")}</small></span></button></nav><label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label={t("history.search")} placeholder={t("history.searchPlaceholder")} value={demoQuery} onChange={(event) => setDemoQuery(event.target.value)} /></label></div><div className="history-label">{t("studio.demoHeading")}</div><ul>{t("studio.demoName").toLowerCase().includes(demoQuery.toLowerCase()) ? <li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">{t("studio.demoName")} <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">{t("studio.demoDescription")}</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />{t("studio.demo")}</small></span></button></li> : null}</ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}
@@ -2300,7 +2321,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? shownTitle}</h1>
           <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label={t("studio.openHistory")}><WorkflowIcon name="menu" size={21} /></button> : null}
-            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length ? shownTitle : t("history.new"))}</strong>{shownChatUsage && usageReport ? <span className="usage-line" aria-label={t("usage.chatLabel")} title={usageDetail(shownChatUsage, usageReport.prices.as_of, t)}>{usageLine(shownChatUsage, t)}</span> : null}</div>
+            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length || mainChat ? shownTitle : t("history.new"))}</strong>{shownChatUsage && usageReport ? <span className="usage-line" aria-label={t("usage.chatLabel")} title={usageDetail(shownChatUsage, usageReport.prices.as_of, t)}>{usageLine(shownChatUsage, t)}</span> : null}</div>
             <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenUsage={daemon.state === "live" && !readOnly ? () => setUsageOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
@@ -2322,9 +2343,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             {older !== "done" ? (
               <div className="history-older" role="status">{older === "loading" ? t("studio.loadingOlder") : null}</div>
             ) : messages.length > 0 ? <div className="date-divider">{t("studio.conversation")}</div> : null}
-            {messages.length === 0 && snapshot ? (
+            {messages.length === 0 && (snapshot || mainChat) ? (
               <p className="builder-status">
-                {t("studio.describeIntro")}
+                {mainChat ? t("studio.mainIntro") : t("studio.describeIntro")}
               </p>
             ) : null}
             {threadItems.map((entry) => entry.kind === "actions" ? (
@@ -2338,6 +2359,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 queued={queued.includes(entry.message.sequence)}
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
+                onOpenChat={isDemo ? undefined : openChat}
               />
             ))}
             <MissingBackend
@@ -2429,7 +2451,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 event.currentTarget.form?.requestSubmit();
               }}
               enterKeyHint={touch ? "enter" : "send"}
-              placeholder={snapshot ? t("studio.updatePlaceholder") : t("studio.describePlaceholder")}
+              placeholder={mainChat ? t("studio.mainPlaceholder") : snapshot ? t("studio.updatePlaceholder") : t("studio.describePlaceholder")}
               title={t("studio.enterHint")}
               aria-label={t("studio.describeLabel")}
             />

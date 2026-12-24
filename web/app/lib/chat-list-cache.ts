@@ -18,10 +18,11 @@ export function cachedChats(base: string): ConversationSummary[] | null {
   } catch { return null; }
 }
 
-/** Keeps only what a list row renders: no messages, run outputs or state. */
+/** Keeps only what a list row renders: no messages, run outputs or state.
+    The main chat is kept first, however old. */
 export function cacheChats(base: string, chats: ConversationSummary[]) {
-  const kept = [...chats].sort((a, b) => b.updated_at - a.updated_at).slice(0, LIMIT).map((chat): ConversationSummary => ({
-    id: chat.id, title: chat.title, created_at: chat.created_at, updated_at: chat.updated_at,
+  const kept = [...chats].sort((a, b) => Number(!!b.main) - Number(!!a.main) || b.updated_at - a.updated_at).slice(0, LIMIT).map((chat): ConversationSummary => ({
+    id: chat.id, title: chat.title, main: !!chat.main, created_at: chat.created_at, updated_at: chat.updated_at,
     message_count: chat.message_count, ea_id: chat.ea_id, workflow_name: chat.workflow_name,
     busy: chat.busy, awaiting_input: chat.awaiting_input,
     run: chat.run && {
