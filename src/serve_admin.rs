@@ -12,7 +12,7 @@ use std::net::TcpStream;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::{stored_runs, write_json, Access, Listener, RunStatus, Workspaces};
+use super::{stored_runs, write_json, Access, Listener, RunRecord, RunStatus, Workspaces};
 use crate::chat_history::Conversation;
 use crate::tmux::TmuxClient;
 
@@ -75,6 +75,11 @@ fn answer(
     let rest = &route[PREFIX.len()..];
     if rest == "/status" {
         return (200, status(workspaces));
+    }
+    if rest == "/activity" {
+        let (status, mut body) = activity(workspaces, query);
+        body["api"] = ADMIN_API.into();
+        return (status, body);
     }
     if rest == "/usage" {
         let (status, mut body) = usage(workspaces, query);
@@ -181,6 +186,91 @@ pub(super) fn usage(workspaces: &Workspaces, query: &str) -> (u16, Value) {
     );
     body["since"] = since.into();
     (200, body)
+}
+
+/// How the user uses OMAR (`crate::activity`, where each metric is
+/// defined), per `group_by` period (`day`, the default, or `week`), from
+/// `since` (unix seconds or `YYYY-MM-DD`) on. Aggregates only.
+fn activity(workspaces: &Workspaces, query: &str) -> (u16, Value) {
+    let since = match super::query_value(query, "since") {
+        None => 0,
+        Some(raw) => match crate::usage::parse_since(&raw) {
+            Some(since) => since,
+            None => {
+                return (
+                    400,
+                    json!({"error": "since is unix seconds or a YYYY-MM-DD day"}),
+                )
+            }
+        },
+    };
+    let requested = super::query_value(query, "group_by").unwrap_or_else(|| "day".into());
+    let Some(period) = crate::activity::Period::parse(&requested) else {
+        return (
+            400,
+            json!({"error": format!(
+                "unknown group_by '{requested}'; one of {}",
+                crate::activity::Period::NAMES.join(", ")
+            )}),
+        );
+    };
+    let omar_dir = &workspaces.settings.omar_dir;
+    let ea_dirs: Vec<std::path::PathBuf> = std::fs::read_dir(omar_dir.join("ea"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    let subdirs = |dir: std::path::PathBuf| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    // Every run on disk, then the live ones, whose records are newer.
+    let mut runs: BTreeMap<String, RunRecord> = BTreeMap::new();
+    for run_dir in ea_dirs.iter().flat_map(|ea| subdirs(ea.join("serve"))) {
+        if let Some(run) = std::fs::read(run_dir.join("run.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+        {
+            runs.insert(run.run_id.clone(), run);
+        }
+    }
+    for context in workspaces
+        .contexts
+        .lock()
+        .expect("workspaces poisoned")
+        .values()
+    {
+        for run in context.runs.lock().expect("runs poisoned").values() {
+            runs.insert(run.run_id.clone(), run.clone());
+        }
+    }
+    let workflows = ea_dirs
+        .iter()
+        .flat_map(|ea| subdirs(ea.join("topologies")))
+        .filter_map(|dir| crate::deploy::DeploymentRecord::load(&dir).ok().flatten())
+        .map(|deployment| deployment.sandbox_template.is_some())
+        .collect();
+    let own_keys = workspaces
+        .login
+        .vault()
+        .names()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| name.strip_prefix("backends/").map(str::to_owned))
+        .collect();
+    let sources = crate::activity::Sources {
+        chats: workspaces
+            .history
+            .lock()
+            .expect("history poisoned")
+            .conversations
+            .clone(),
+        runs: runs.into_values().collect(),
+        usage: crate::usage::load(omar_dir, since),
+        workflows,
+        credentials: crate::credential::choices(),
+        own_keys,
+    };
+    (200, crate::activity::summary(&sources, since, period))
 }
 
 /// A chat without its messages.
@@ -322,8 +412,9 @@ mod tests {
         }
     }
 
-    const ROUTES: [&str; 4] = [
+    const ROUTES: [&str; 5] = [
         "/v1/admin/status",
+        "/v1/admin/activity",
         "/v1/admin/chats",
         "/v1/admin/chats/any",
         "/v1/admin/usage",
@@ -450,6 +541,94 @@ mod tests {
         let chats = &deleted["groups"]["conversation"];
         assert_eq!(chats[0]["conversation_id"], Value::Null, "{chats}");
         assert_eq!(deleted["total"]["turns"], 4);
+    }
+
+    #[test]
+    fn activity_is_derived_from_stored_chats_runs_and_files_without_content() {
+        let home = scratch();
+        let server = server(home.path());
+        let omar_dir = server.workspaces.settings.omar_dir.clone();
+        let ea_dir = crate::ea::ea_state_dir(server.context.ea_id, &omar_dir);
+        let content = "admin-activity-chat-content-77a1";
+        server
+            .context
+            .publish(
+                ChatRole::Operator,
+                format!("{content}\n\n[Attached image: /home/a.png]"),
+                false,
+                None,
+            )
+            .unwrap();
+        server.vault().create("activity-password").unwrap();
+        server.vault().set("backends/claude", b"sk-test").unwrap();
+        let now = crate::backend::spool::now_secs();
+        // An ended run on disk, and a live one whose stale record on disk
+        // the daemon's newer one replaces.
+        let mut ended = run("Old", RunStatus::Completed);
+        (ended.started_at, ended.finished_at) = (now - 120, Some(now - 60));
+        let mut live = run("Live", RunStatus::Running);
+        live.started_at = now;
+        let mut stale = live.clone();
+        (stale.status, stale.finished_at) = (RunStatus::Failed, Some(now));
+        for record in [&ended, &stale] {
+            let dir = ea_dir.join("serve").join(&record.run_id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("run.json"), serde_json::to_vec(record).unwrap()).unwrap();
+        }
+        server
+            .context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(live.run_id.clone(), live);
+
+        let token = bearer(&server);
+        let (status, body) = get(server.address(), "/v1/admin/activity?group_by=week", &token);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["api"], ADMIN_API);
+        assert_eq!(body["group_by"], "week");
+        let total = &body["total"];
+        assert_eq!(total["messages_sent"], 1, "{body}");
+        assert!(total["chats_created"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            (
+                &total["runs_started"],
+                &total["runs_completed"],
+                &total["runs_failed"],
+                &total["median_run_seconds"],
+                &total["files_attached"],
+            ),
+            (&json!(2), &json!(1), &json!(0), &json!(60), &json!(1))
+        );
+        assert_eq!(total["sessions"], 1);
+        assert_eq!(body["current"]["backends_with_own_key"], json!(["claude"]));
+        assert!(!body.to_string().contains(content), "{body}");
+        assert!(!body.to_string().contains("sk-test"), "{body}");
+        // The message carries the time it was sent, which places it.
+        let history = server.workspaces.history.lock().unwrap();
+        let sent = history
+            .conversation(&server.context.conversation_id)
+            .messages
+            .last()
+            .unwrap()
+            .at
+            .unwrap();
+        drop(history);
+        assert!(sent / 1000 >= now - 5 && sent / 1000 <= now + 5, "{sent}");
+        let (_, later) = get(
+            server.address(),
+            &format!("/v1/admin/activity?since={}", now + 3600),
+            &token,
+        );
+        assert_eq!(later["total"]["messages_sent"], 0, "{later}");
+        for refused in ["group_by=month", "since=yesterday"] {
+            let (status, body) = get(
+                server.address(),
+                &format!("/v1/admin/activity?{refused}"),
+                &token,
+            );
+            assert_eq!((status, &body["api"]), (400, &json!(ADMIN_API)), "{body}");
+        }
     }
 
     #[test]

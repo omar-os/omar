@@ -1,3 +1,4 @@
+mod activity;
 mod agent_stream;
 mod app;
 mod backend;

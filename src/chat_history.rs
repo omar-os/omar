@@ -773,6 +773,7 @@ impl History {
                 .collect();
         }
         chat.updated_at = now();
+        message.at = Some(chat.updated_at);
         chat.messages.push(message.clone());
         // Commit to disk before acknowledging or broadcasting. On failure the
         // in-memory history is unchanged, so the operator can safely retry.
@@ -974,6 +975,7 @@ mod tests {
             selection: vec!["flow.planner".into()],
             files: Vec::new(),
             agent_seq: None,
+            at: None,
         }
     }
 
