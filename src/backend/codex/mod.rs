@@ -1400,6 +1400,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "http://127.0.0.1:1".into(),
             token: "token".into(),
+            effect_schemas: Default::default(),
             attempt: None,
             run: None,
         });
@@ -1794,6 +1795,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
@@ -1886,6 +1888,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),

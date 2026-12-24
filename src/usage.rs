@@ -628,6 +628,7 @@ mod tests {
             token: "t".into(),
             attempt: None,
             run: Some("run-1".into()),
+            effect_schemas: Default::default(),
         });
         let run = Source::new("claude", &run_context);
         let at = 1_766_000_000;
