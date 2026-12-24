@@ -88,6 +88,10 @@ class BackendStatus(unittest.TestCase):
         warning = status["cursor"].pop("version_warning")
         self.assertEqual(warning["level"], "error")
         self.assertIn(f"older than {tested['min']}", warning["message"])
+        # No key provided by an admin: its agents run on its own sign-in.
+        credentials = status["cursor"].pop("credentials")
+        self.assertEqual((credentials["choice"], credentials["active"]), ("automatic", "subscription"))
+        self.assertFalse(credentials["available"]["provided"])
         # No sbx here, so no backend can run in sandboxes.
         self.assertEqual(status["cursor"], {"name": "cursor", "status": "connected",
             "via": "CURSOR_API_KEY", "login": "omar connect cursor",
