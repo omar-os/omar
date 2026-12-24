@@ -33,6 +33,8 @@ use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 mod admin;
 #[path = "serve_recovery.rs"]
 mod recovery;
+#[path = "serve_sign_in.rs"]
+mod sign_in;
 use recovery::WorkflowFollowup;
 
 pub const SERVE_PROTOCOL_VERSION: u32 = 1;
@@ -1220,6 +1222,7 @@ impl Serve {
             managed: std::sync::OnceLock::new(),
             started: Instant::now(),
         });
+        sign_in::watch(context.clone());
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
         listener.set_nonblocking(true)?;
