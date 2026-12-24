@@ -8,16 +8,15 @@ export default function deterministicProvider(pi) {
     apiKey: "pi-e2e-local",
     headers: { "x-omar-pi-mode": mode },
     api: "openai-responses",
-    models: [
-      {
-        id: "tree",
-        name: "OMAR Pi E2E deterministic tool caller",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32768,
-        maxTokens: 4096,
-      },
-    ],
+    models: [true, false].map((strict) => ({
+      id: strict ? "tree" : "tree-no-strict",
+      compat: { supportsStrictMode: strict },
+      name: "OMAR Pi E2E deterministic tool caller",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 32768,
+      maxTokens: 4096,
+    })),
   });
 }
