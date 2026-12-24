@@ -230,14 +230,9 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     </header>
     {mainChat ? <nav className="main-chat" aria-label={t("history.main")}>
       <button className="main-chat-select" type="button" disabled={switching} aria-current={mainChat.id === activeId ? "true" : undefined} onClick={() => void select(mainChat.id)}>
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img className="main-chat-mark" src="/omar-logo.png" alt="" width={36} height={36} />
         <span className="main-chat-text"><strong>{t("history.main")}</strong><small>{mainChat.busy ? t("history.thinking") : mainChat.awaiting_input ? t("history.inputNeeded") : t("history.mainDescription")}</small></span>
       </button>
     </nav> : null}
-    <div className="sidebar-heading">
-      <h2 id="chat-history-title">{t("history.title")}</h2>
-    </div>
     <div className="history-actions">
       {readOnly ? null : <button className="new-workflow" type="button" disabled={switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>{t("history.new")}</button>}
       <label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label={t("history.search")} placeholder={t("history.searchPlaceholder")} value={query} onChange={(event) => setQuery(event.target.value)} /></label>

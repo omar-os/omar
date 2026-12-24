@@ -35,13 +35,18 @@ async function serveList(page: Page) {
 const sidebar = (page: Page) => page.locator("#chat-history");
 const mainRow = (page: Page) => sidebar(page).getByRole("navigation", { name: "Main chat" }).getByRole("button");
 
-/** The main chat's row is the sidebar's first row, above the heading, search and list. */
+/** The main chat's row is the sidebar's first row, above the search and list. */
 async function expectMainOnTop(page: Page, list = "Saved chats") {
   await expect(mainRow(page)).toBeVisible();
   const main = (await mainRow(page).boundingBox())!;
-  for (const below of [sidebar(page).getByRole("heading", { name: "Workflows" }), sidebar(page).getByLabel("Search workflows"), sidebar(page).getByRole("list", { name: list })]) {
+  for (const below of [sidebar(page).getByLabel("Search workflows"), sidebar(page).getByRole("list", { name: list })]) {
     expect((await below.boundingBox())!.y).toBeGreaterThan(main.y + main.height - 1);
   }
+  // No icon in the row and no heading in the sidebar: the title starts at the row's padding.
+  await expect(mainRow(page).locator("img, svg")).toHaveCount(0);
+  await expect(sidebar(page).getByRole("heading")).toHaveCount(0);
+  const title = (await mainRow(page).locator("strong").boundingBox())!;
+  expect(title.x - main.x).toBeLessThanOrEqual(13);
 }
 
 for (const device of [
