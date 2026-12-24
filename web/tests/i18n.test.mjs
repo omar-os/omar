@@ -8,7 +8,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
-import { dictionaries, english, HTML_LANG, LANGUAGE_KEY, resolveLanguage, translate } from "../app/lib/i18n.ts";
+import { dictionaries, english, HTML_LANG, isMessageKey, LANGUAGE_KEY, resolveLanguage, translate } from "../app/lib/i18n.ts";
 
 const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
 
@@ -46,6 +46,14 @@ test("placeholders are filled and English is the default", () => {
   assert.equal(translate("zh", "settings.language"), "语言");
   // A missing value leaves its placeholder visible rather than "undefined".
   assert.equal(translate("en", "settings.signedInAs"), "Signed in as {user}");
+});
+
+test("a key built from a value no dictionary knows reads as itself, never blank", () => {
+  // Run statuses come from the runtime; a newer one may send one this build lacks.
+  assert.equal(isMessageKey("runStatus.running"), true);
+  assert.equal(isMessageKey("runStatus.rebooting"), false);
+  assert.equal(isMessageKey("toString"), false);
+  assert.equal(translate("zh", "runStatus.rebooting"), "runStatus.rebooting");
 });
 
 test("the layout's pre-paint script resolves <html lang> as resolveLanguage does", async () => {

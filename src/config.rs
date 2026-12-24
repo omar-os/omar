@@ -21,6 +21,11 @@ pub struct Config {
 
     #[serde(default)]
     pub metrics: MetricsConfig,
+
+    /// Which credential each backend's agents run on (`crate::credential`),
+    /// kept here so saving other settings keeps it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub credentials: std::collections::BTreeMap<String, crate::credential::Choice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,12 +218,25 @@ impl Config {
         self.save_to_path(&Self::default_path());
     }
 
-    /// Save config to a specific path.
+    /// Save config to a specific path. `[credentials]` stays as the file has
+    /// it: Mission Control changes it there (`crate::credential`), so this
+    /// copy may be out of date.
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        if let Ok(contents) = toml::to_string_pretty(self) {
+        #[derive(Deserialize)]
+        struct Credentials {
+            #[serde(default)]
+            credentials: std::collections::BTreeMap<String, crate::credential::Choice>,
+        }
+        let mut config = self.clone();
+        config.credentials = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Credentials>(&text).ok())
+            .map(|file| file.credentials)
+            .unwrap_or_default();
+        if let Ok(contents) = toml::to_string_pretty(&config) {
             std::fs::write(path, contents).ok();
         }
     }

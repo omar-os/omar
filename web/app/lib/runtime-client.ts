@@ -108,6 +108,24 @@ export async function checkSignIn(
   if (!response.ok) throw new Error(await readError(response));
 }
 
+/**
+ * Keeps which credential `backend`'s agents run on (in the user's config, as
+ * it is no secret) and answers with its credentials as they now stand.
+ */
+export async function chooseCredential(
+  serveUrl: string,
+  backend: string,
+  choice: CredentialChoice,
+): Promise<Credentials> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/backends/${encodeURIComponent(backend)}/credential`,
+    { method: "POST", body: JSON.stringify({ choice }) },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as Credentials;
+}
+
 /** Stands for the assistant wherever an agent name is expected. */
 export const ASSISTANT = "\u0000assistant";
 
@@ -119,6 +137,8 @@ export type AgentBackends = {
   sandboxDefault: boolean;
   /** Whether Docker Sandboxes is installed, so there is a sandbox to offer. */
   sandboxInstalled: boolean;
+  /** The CLI the assistant runs, when it is not installed; null when it is. */
+  missing: string | null;
 };
 
 export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
@@ -133,6 +153,7 @@ export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
     available: Array.isArray(body.available) ? body.available : [],
     sandboxDefault: body.sandbox?.default === true,
     sandboxInstalled: body.sandbox?.installed === true,
+    missing: typeof body.missing === "string" ? body.missing : null,
   };
 }
 
@@ -150,7 +171,32 @@ export type BackendStatus = Connection & {
   tested?: { min: string; max: string };
   /** Set when `version` is older than supported (error) or newer than tested. */
   version_warning?: { level: "error" | "warning"; message: string };
+  /**
+   * Its key variables provided where this OMAR runs (`OMAR_PROVIDED_KEYS`),
+   * by name; never a value. Absent when none, or from older runtimes.
+   */
+  provided?: string[];
+  /** Which credential its agents run on; absent from older runtimes. */
+  credentials?: Credentials;
 };
+
+/** What a backend's agents can run on: never a key itself. */
+export type CredentialSource = "provided" | "own_key" | "subscription";
+export type CredentialChoice = "automatic" | CredentialSource;
+
+/** A backend's credentials, as the user chose and as they stand. */
+export type Credentials = {
+  choice: CredentialChoice;
+  /** Which it has: a key provided by the admin, the user's own key in the vault, their own sign-in. */
+  available: { provided: boolean; own_key: boolean; subscription: boolean };
+  /** What its next agents run on; null when it has none. */
+  active: CredentialSource | null;
+  /** The choices this backend offers, `automatic` first. */
+  options: CredentialChoice[];
+};
+
+/** A key provided where this OMAR runs: its variable and whose key it is. */
+export type ProvidedKey = { var: string; provider: string };
 
 type Connection = {
   status: "connected" | "signed_out" | "not_installed" | "unknown";
@@ -168,14 +214,28 @@ export async function fetchBackendStatus(
   /** Ask each CLI now rather than take the runtime's cached answer. */
   fresh = false,
 ): Promise<BackendStatus[] | null> {
+  return (await fetchBackendListing(serveUrl, fresh))?.backends ?? null;
+}
+
+/**
+ * [`fetchBackendStatus`], with the keys provided where this OMAR runs;
+ * `null` from a runtime that predates the endpoint.
+ */
+export async function fetchBackendListing(
+  serveUrl: string,
+  fresh = false,
+): Promise<{ backends: BackendStatus[]; provided: ProvidedKey[] } | null> {
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/agent/backends${fresh ? "?fresh=1" : ""}`,
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
-  const body = (await response.json()) as { backends?: unknown };
-  return Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [];
+  const body = (await response.json()) as { backends?: unknown; provided?: unknown };
+  return {
+    backends: Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [],
+    provided: Array.isArray(body.provided) ? (body.provided as ProvidedKey[]) : [],
+  };
 }
 
 /**

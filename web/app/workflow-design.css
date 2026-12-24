@@ -605,3 +605,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .main-chat-text strong { font-size: 0.9375rem; font-weight: 650; }
 .chat-history .main-chat-text small { overflow: hidden; font-size: 0.78125rem; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .message-body a.chat-link { font-weight: 600; }
+
+/* A chat's tokens and cost beside its name; the name gives way first. */
+.conversation-crumb .usage-line { flex-shrink: 0; margin-left: 10px; color: var(--text-3); font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.run-stats .usage-stat { white-space: nowrap; }

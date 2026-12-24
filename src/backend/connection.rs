@@ -67,11 +67,21 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<O
     run_until(program, args, Instant::now() + timeout)
 }
 
-/// Run a status command with no terminal, giving up at `deadline`.
+/// Run a status command with no terminal, giving up at `deadline`. It
+/// reports the CLI's own sign-in: without the keys provided where this OMAR
+/// runs, which the Backends page shows apart (`crate::credential`).
 pub(crate) fn run_until(program: &str, args: &[&str], deadline: Instant) -> Option<Output> {
     let mut command = Command::new(program);
     command.args(args);
+    without_provided(&mut command);
     run_command(command, deadline)
+}
+
+/// Leave the keys provided where this OMAR runs out of `command`.
+fn without_provided(command: &mut Command) {
+    for name in crate::provided::names() {
+        command.env_remove(name);
+    }
 }
 
 fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
@@ -156,6 +166,7 @@ pub fn check_sign_in(backend: &dyn Backend) -> Result<(), String> {
         .map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
     let mut run = Command::new(program);
     run.args(&args).current_dir(&dir);
+    without_provided(&mut run);
     let result = run_checked(run);
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -223,7 +234,7 @@ fn check_key_as(backend: &dyn Backend, program: &str, key: &str) -> KeyCheck {
     }
 }
 
-fn installed(program: &str) -> bool {
+pub(crate) fn installed(program: &str) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }
@@ -308,7 +319,10 @@ pub fn connection(backend: &dyn Backend) -> Connection {
     if super::version::probe(program).is_none() {
         return Connection::NotInstalled;
     }
-    backend.connection(program)
+    let connection = backend.connection(program);
+    // So a launch soon after need not ask again (`crate::credential`).
+    crate::credential::saw_sign_in(backend, matches!(connection, Connection::Connected { .. }));
+    connection
 }
 
 /// Every assistant backend, asked at once so the slowest bounds the wait.
@@ -374,12 +388,22 @@ pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Opti
 }
 
 /// One backend as the CLI, MCP and Mission Control report it: its sign-in,
-/// and its release against the range OMAR is tested with.
+/// its release against the range OMAR is tested with, which of its key
+/// variables were provided where this OMAR runs (`provided`; never values),
+/// and which credential its agents run on (`credentials`).
 pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::Value {
     let mut value = serde_json::to_value(connection).expect("a connection serializes");
     let name = backend.kind().name();
     value["name"] = name.into();
     value["login"] = format!("omar connect {name}").into();
+    // Its keys provided where this OMAR runs, by name only.
+    let provided = crate::provided::among(backend.credential_vars());
+    if !provided.is_empty() {
+        value["provided"] = provided.into();
+    }
+    // Which credential its agents run on; `status` is the CLI's own sign-in.
+    let signed_in = matches!(connection, Connection::Connected { .. });
+    value["credentials"] = crate::credential::describe(backend, signed_in);
     let version = installed_version(backend, connection);
     super::version::annotate(&mut value, backend, version.as_deref());
     value

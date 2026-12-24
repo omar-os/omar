@@ -3377,6 +3377,7 @@ mod tests {
                     endpoint: "127.0.0.1:1".into(),
                     token: "test".into(),
                     attempt: None,
+                    run: None,
                 });
             }
             assert!(!listed_tools(restricted.clone())
@@ -3835,6 +3836,7 @@ mod tests {
                 endpoint: "127.0.0.1:1".to_string(),
                 token: "t".to_string(),
                 attempt: None,
+                run: None,
             }),
             ..test_context()
         });
@@ -3975,6 +3977,7 @@ mod tests {
                     endpoint: "127.0.0.1:1".to_string(),
                     token: "t".to_string(),
                     attempt: None,
+                    run: None,
                 }),
                 ..test_context()
             },
@@ -4070,6 +4073,7 @@ mod tests {
                 endpoint: "127.0.0.1:1".to_string(),
                 token: "t".to_string(),
                 attempt: None,
+                run: None,
             }),
             ..test_context()
         };

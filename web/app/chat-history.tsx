@@ -7,7 +7,7 @@ import { WorkflowSortMenu, type WorkflowSort } from "./workflow-sort-menu";
 import type { ConversationSummary } from "./lib/protocol";
 import { cachedChats, cacheChats } from "./lib/chat-list-cache";
 import { describeError, fetchConversations, deleteConversation, fetchArchivedConversations, setConversationArchived, selectConversation } from "./lib/runtime-client";
-import { useT, type Translate } from "./lib/i18n";
+import { isMessageKey, useT, type Translate } from "./lib/i18n";
 
 /** Whether `query` matches now, re-rendering when that changes. False on the server. */
 export function useMediaQuery(query: string) {
@@ -285,7 +285,11 @@ function workflowStatus(chat: ConversationSummary): string {
 
 /** `workflowStatus` as shown, in this browser's language. */
 function workflowStatusLabel(chat: ConversationSummary, t: Translate): string {
-  if (chat.run) return t(`runStatus.${chat.run.status}`);
+  // A status this build has no word for, from a newer runtime, shows as it is.
+  if (chat.run) {
+    const key = `runStatus.${chat.run.status}`;
+    return isMessageKey(key) ? t(key) : workflowStatus(chat);
+  }
   if (chat.busy) return t("history.thinking");
   return chat.awaiting_input ? t("history.inputNeeded") : t("history.draft");
 }

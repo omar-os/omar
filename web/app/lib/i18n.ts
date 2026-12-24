@@ -34,9 +34,17 @@ export function resolveLanguage(stored: string | null | undefined, browser: stri
   return browser?.toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-/** `key` in `language`, with `{name}` placeholders filled from `vars`. */
+/** Whether `key` names a string: for keys built from values a server sends. */
+export function isMessageKey(key: string): key is MessageKey {
+  return Object.hasOwn(en, key);
+}
+
+/**
+ * `key` in `language`, with `{name}` placeholders filled from `vars`. A key
+ * neither dictionary has (one built from an unexpected value) reads as itself.
+ */
 export function translate(language: Language, key: MessageKey, vars?: Record<string, string | number>): string {
-  const text = dictionaries[language][key];
+  const text: string = dictionaries[language][key] ?? en[key] ?? key;
   if (!vars) return text;
   return text.replace(/\{(\w+)\}/g, (whole, name: string) => (name in vars ? String(vars[name]) : whole));
 }

@@ -273,6 +273,8 @@ impl Mapper {
                     &["inputTokens", "cachedReadTokens", "cachedWriteTokens"],
                 )),
                 output_tokens: usage["outputTokens"].as_u64(),
+                cache_read_tokens: usage["cachedReadTokens"].as_u64(),
+                cache_write_tokens: usage["cachedWriteTokens"].as_u64(),
                 cost_usd: None,
             });
         }

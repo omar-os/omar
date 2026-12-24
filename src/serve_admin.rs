@@ -28,18 +28,27 @@ pub(super) fn is_admin(route: &str) -> bool {
     route == PREFIX || route.starts_with("/v1/admin/")
 }
 
-/// Answer one admin request. `credentialed`: it carried the local token or
-/// a live sign-in.
+/// Answer one admin request (`path` with its query). `credentialed`: it
+/// carried the local token or a live sign-in.
 pub(super) fn handle(
     stream: &mut TcpStream,
     workspaces: &Workspaces,
     access: Access,
     listener: Listener,
     method: &str,
-    route: &str,
+    path: &str,
     credentialed: bool,
 ) -> Result<()> {
-    let (status, body) = answer(workspaces, access, listener, method, route, credentialed);
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (status, body) = answer(
+        workspaces,
+        access,
+        listener,
+        method,
+        route,
+        query,
+        credentialed,
+    );
     // No CORS: this is for tools, not pages.
     write_json(stream, status, &body, None)
 }
@@ -50,6 +59,7 @@ fn answer(
     listener: Listener,
     method: &str,
     route: &str,
+    query: &str,
     credentialed: bool,
 ) -> (u16, Value) {
     let error = |status: u16, message: &str| (status, json!({"api": ADMIN_API, "error": message}));
@@ -65,6 +75,11 @@ fn answer(
     let rest = &route[PREFIX.len()..];
     if rest == "/status" {
         return (200, status(workspaces));
+    }
+    if rest == "/usage" {
+        let (status, mut body) = usage(workspaces, query);
+        body["api"] = ADMIN_API.into();
+        return (status, body);
     }
     let chats = rest
         .strip_prefix("/chats")
@@ -104,6 +119,68 @@ fn answer(
             None => error(404, "unknown chat"),
         },
     }
+}
+
+/// Token usage and cost (`crate::usage`), in total and per each grouping
+/// `group_by` names (comma-separated; by default credential, conversation,
+/// run and day), from `since` (unix seconds or `YYYY-MM-DD`) on. Credential
+/// labels only, never a key.
+pub(super) fn usage(workspaces: &Workspaces, query: &str) -> (u16, Value) {
+    let since = match super::query_value(query, "since") {
+        None => 0,
+        Some(raw) => match crate::usage::parse_since(&raw) {
+            Some(since) => since,
+            None => {
+                return (
+                    400,
+                    json!({"error": "since is unix seconds or a YYYY-MM-DD day"}),
+                )
+            }
+        },
+    };
+    let requested = super::query_value(query, "group_by")
+        .unwrap_or_else(|| "credential,conversation,run,day".into());
+    let mut groups = Vec::new();
+    for group in requested
+        .split(',')
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+    {
+        match crate::usage::GROUPS.iter().find(|known| **known == group) {
+            Some(known) => groups.push(*known),
+            None => {
+                return (
+                    400,
+                    json!({"error": format!(
+                        "unknown group_by '{group}'; one or more of {}",
+                        crate::usage::GROUPS.join(", ")
+                    )}),
+                )
+            }
+        }
+    }
+    let omar_dir = &workspaces.settings.omar_dir;
+    let _ = crate::usage::compact(omar_dir, crate::backend::spool::now_secs());
+    let records = crate::usage::load(omar_dir, since);
+    let chats: BTreeMap<crate::ea::EaId, (String, String)> = {
+        let history = workspaces.history.lock().expect("history poisoned");
+        history
+            .conversations
+            .iter()
+            // A deleted chat's usage still counts, but not under its title.
+            .filter(|chat| !history.is_deleted(&chat.id))
+            .filter_map(|chat| Some((chat.ea_id?, (chat.id.clone(), chat.title.clone()))))
+            .collect()
+    };
+    let provided = std::env::var(crate::provided::VAR).ok();
+    let mut body = crate::usage::summary(
+        &records,
+        &groups,
+        &|ea| chats.get(&ea).cloned(),
+        provided.as_deref(),
+    );
+    body["since"] = since.into();
+    (200, body)
 }
 
 /// A chat without its messages.
@@ -245,7 +322,12 @@ mod tests {
         }
     }
 
-    const ROUTES: [&str; 3] = ["/v1/admin/status", "/v1/admin/chats", "/v1/admin/chats/any"];
+    const ROUTES: [&str; 4] = [
+        "/v1/admin/status",
+        "/v1/admin/chats",
+        "/v1/admin/chats/any",
+        "/v1/admin/usage",
+    ];
 
     #[test]
     fn every_admin_route_needs_a_credential_even_without_a_password() {
@@ -275,6 +357,99 @@ mod tests {
         assert_eq!((status, &body["api"]), (401, &json!(ADMIN_API)));
         let (status, _) = get(server.address(), "/v1/admin/status", &bearer(&server));
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn usage_totals_per_chat_run_credential_and_day_by_name_only() {
+        let home = scratch();
+        let server = server(home.path());
+        let omar_dir = &server.workspaces.settings.omar_dir;
+        let ea = server.context.ea_id;
+        let record =
+            |agent: &str, run: Option<&str>, credential: &str, at: u64| crate::usage::Record {
+                at,
+                turns: 1,
+                backend: "claude".into(),
+                model: Some("claude-opus-5-5".into()),
+                input_tokens: 1000,
+                output_tokens: 100,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: Some(0.5),
+                estimated_usd: None,
+                credential: credential.into(),
+                provided: false,
+                agent: agent.into(),
+                ea_id: ea,
+                run_id: run.map(str::to_owned),
+                team: run.map(|_| "Review".to_owned()),
+                instance: None,
+            };
+        let today = crate::backend::spool::now_secs();
+        for record in [
+            record("ea", None, crate::usage::LOGIN, today),
+            record("worker", None, "ANTHROPIC_API_KEY", today),
+            record("coder", Some("run-1"), "vault:backends/claude", today),
+            record("old", None, "ANTHROPIC_API_KEY", 86_400),
+        ] {
+            crate::usage::append(omar_dir, &record).unwrap();
+        }
+        let token = bearer(&server);
+        let since = crate::usage::day(today);
+        let (status, body) = get(
+            server.address(),
+            &format!("/v1/admin/usage?since={since}"),
+            &token,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["api"], ADMIN_API);
+        assert_eq!(body["total"]["turns"], 3);
+        assert_eq!(body["total"]["cost_usd"], 1.5);
+        let chats = body["groups"]["conversation"].as_array().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(
+            chats[0]["conversation_id"],
+            json!(server.context.conversation_id)
+        );
+        assert_eq!(chats[0]["turns"], 3);
+        let runs = body["groups"]["run"].as_array().unwrap();
+        assert_eq!(
+            (runs.len(), &runs[0]["run_id"], &runs[0]["turns"]),
+            (1, &json!("run-1"), &json!(1))
+        );
+        let credentials: Vec<&str> = body["groups"]["credential"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["credential"].as_str().unwrap())
+            .collect();
+        assert_eq!(credentials.len(), 3, "{credentials:?}");
+        assert_eq!(body["groups"]["day"].as_array().unwrap().len(), 1);
+        // One grouping on request; an unknown one or a bad day refused.
+        let (_, only) = get(server.address(), "/v1/admin/usage?group_by=day", &token);
+        assert_eq!(only["groups"]["day"].as_array().unwrap().len(), 2);
+        assert!(only["groups"].get("credential").is_none());
+        let (status, _) = get(server.address(), "/v1/admin/usage?group_by=key", &token);
+        assert_eq!(status, 400);
+        let (status, _) = get(server.address(), "/v1/admin/usage?since=yesterday", &token);
+        assert_eq!(status, 400);
+        // Mission Control's own route answers the same, and only on the
+        // full port.
+        let (status, ui) = get(server.address(), "/v1/usage", "");
+        assert_eq!((status, &ui["total"]["turns"]), (200, &json!(4)));
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_ne!(get(view, "/v1/usage", "").0, 200);
+        // A deleted chat's usage still counts, under no chat.
+        {
+            let mut history = server.workspaces.history.lock().unwrap();
+            let id = server.context.conversation_id.clone();
+            history.set_removed(&id, true).unwrap();
+            history.delete_archived(&id).unwrap();
+        }
+        let (_, deleted) = get(server.address(), "/v1/admin/usage", &token);
+        let chats = &deleted["groups"]["conversation"];
+        assert_eq!(chats[0]["conversation_id"], Value::Null, "{chats}");
+        assert_eq!(deleted["total"]["turns"], 4);
     }
 
     #[test]
