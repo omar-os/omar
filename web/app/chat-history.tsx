@@ -228,6 +228,9 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     <header>
       <div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div>
     </header>
+    <div className="sidebar-heading">
+      <h2 id="chat-history-title">{t("history.title")}</h2>
+    </div>
     {mainChat ? <nav className="main-chat" aria-label={t("history.main")}>
       <button className="main-chat-select" type="button" disabled={switching} aria-current={mainChat.id === activeId ? "true" : undefined} onClick={() => void select(mainChat.id)}>
         <span className="main-chat-text"><strong>{t("history.main")}</strong><small>{mainChat.busy ? t("history.thinking") : mainChat.awaiting_input ? t("history.inputNeeded") : t("history.mainDescription")}</small></span>

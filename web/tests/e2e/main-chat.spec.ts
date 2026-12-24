@@ -35,16 +35,24 @@ async function serveList(page: Page) {
 const sidebar = (page: Page) => page.locator("#chat-history");
 const mainRow = (page: Page) => sidebar(page).getByRole("navigation", { name: "Main chat" }).getByRole("button");
 
-/** The main chat's row is the sidebar's first row, above the search and list. */
+/** Brand logo, then the "Workflows" heading, then the main chat's row, above New workflow, search and list. */
 async function expectMainOnTop(page: Page, list = "Saved chats") {
   await expect(mainRow(page)).toBeVisible();
   const main = (await mainRow(page).boundingBox())!;
+  const heading = sidebar(page).getByRole("heading");
+  await expect(heading).toHaveText("Workflows");
+  const head = (await heading.boundingBox())!;
+  expect(head.y).toBeGreaterThan((await sidebar(page).locator(".brand-lockup").boundingBox())!.y);
+  expect(head.y + head.height).toBeLessThanOrEqual(main.y + 1);
+  // One gap each, not two stacked margins: heading → row, row → New workflow or search.
+  expect(main.y - (head.y + head.height)).toBeLessThanOrEqual(16);
+  const firstAction = (await sidebar(page).locator(".history-actions > *").first().boundingBox())!;
+  expect(firstAction.y - (main.y + main.height)).toBeLessThanOrEqual(17);
   for (const below of [sidebar(page).getByLabel("Search workflows"), sidebar(page).getByRole("list", { name: list })]) {
     expect((await below.boundingBox())!.y).toBeGreaterThan(main.y + main.height - 1);
   }
-  // No icon in the row and no heading in the sidebar: the title starts at the row's padding.
+  // No icon in the row: the title starts at the row's padding.
   await expect(mainRow(page).locator("img, svg")).toHaveCount(0);
-  await expect(sidebar(page).getByRole("heading")).toHaveCount(0);
   const title = (await mainRow(page).locator("strong").boundingBox())!;
   expect(title.x - main.x).toBeLessThanOrEqual(13);
 }

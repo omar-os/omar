@@ -3341,8 +3341,9 @@ test("workflow names save on Enter or blur, cancel on Escape, and survive reload
   await expect(history.locator(".workflow-title")).toHaveText("Launch review");
   // The top bar shows the title alone, with no "Workflow builder /" prefix.
   await expect(page.locator(".conversation-crumb")).toHaveText("Launch review");
-  // No heading above New workflow: no "Workflows" title, WORKSPACE label or count.
-  await expect(history.getByRole("heading")).toHaveCount(0);
+  // The sidebar's one heading is just "Workflows", above New workflow: no WORKSPACE label, no count.
+  await expect(history.getByRole("heading")).toHaveText("Workflows");
+  expect((await history.getByRole("heading").boundingBox())!.y).toBeLessThan((await history.getByRole("button", { name: "New workflow" }).boundingBox())!.y);
   await history.locator(".workflow-title").dblclick();
   await name.fill("Cancelled title");
   await name.press("Escape");
