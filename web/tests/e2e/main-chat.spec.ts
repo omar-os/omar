@@ -35,31 +35,36 @@ async function serveList(page: Page) {
 const sidebar = (page: Page) => page.locator("#chat-history");
 const mainRow = (page: Page) => sidebar(page).getByRole("navigation", { name: "Main chat" }).getByRole("button");
 
-/** Brand logo, then the "Workflows" heading, then the main chat's row, above New workflow, search and list. */
+/** Top to bottom: brand logo, "Workflows" heading, New workflow, the main chat's row, search, then the list. */
 async function expectMainOnTop(page: Page, list = "Saved chats") {
   await expect(mainRow(page)).toBeVisible();
-  const main = (await mainRow(page).boundingBox())!;
   const heading = sidebar(page).getByRole("heading");
   await expect(heading).toHaveText("Workflows");
-  const head = (await heading.boundingBox())!;
-  expect(head.y).toBeGreaterThan((await sidebar(page).locator(".brand-lockup").boundingBox())!.y);
-  expect(head.y + head.height).toBeLessThanOrEqual(main.y + 1);
-  // One gap each, not two stacked margins: heading → row, row → New workflow or search.
-  expect(main.y - (head.y + head.height)).toBeLessThanOrEqual(16);
-  const firstAction = (await sidebar(page).locator(".history-actions > *").first().boundingBox())!;
-  expect(firstAction.y - (main.y + main.height)).toBeLessThanOrEqual(17);
-  for (const below of [sidebar(page).getByLabel("Search workflows"), sidebar(page).getByRole("list", { name: list })]) {
-    expect((await below.boundingBox())!.y).toBeGreaterThan(main.y + main.height - 1);
-  }
+  const [logo, head, add, main, search, rows] = await Promise.all([
+    sidebar(page).locator(".brand-lockup"), heading, sidebar(page).getByRole("button", { name: "New workflow" }),
+    mainRow(page), sidebar(page).locator(".workflow-search"), sidebar(page).getByRole("list", { name: list }),
+  ].map(async (element) => (await element.boundingBox())!));
+  const order = [logo, head, add, main, search, rows];
+  for (let i = 1; i < order.length; i++) expect(order[i].y).toBeGreaterThanOrEqual(order[i - 1].y + order[i - 1].height - 1);
+  // New workflow ↔ main chat and main chat ↔ search: exactly the same gap, the actions' own.
+  const above = main.y - (add.y + add.height);
+  const below = search.y - (main.y + main.height);
+  expect(above).toBeCloseTo(below, 1);
+  expect(above).toBeCloseTo(await actionsGap(page), 1);
   // No icon in the row: the title starts at the row's padding.
   await expect(mainRow(page).locator("img, svg")).toHaveCount(0);
   const title = (await mainRow(page).locator("strong").boundingBox())!;
   expect(title.x - main.x).toBeLessThanOrEqual(13);
 }
 
+/** The sidebar actions' one row gap, in px. */
+const actionsGap = async (page: Page) => parseFloat(await sidebar(page).locator(".history-actions").evaluate((element) => getComputedStyle(element).rowGap));
+
 for (const device of [
   { name: "phone", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
   { name: "desktop", viewport: { width: 1440, height: 900 } },
+  // The short-screen layout tightens the sidebar's spacing.
+  { name: "short", viewport: { width: 1280, height: 480 } },
 ]) {
   test.describe(device.name, () => {
     test.use({ viewport: device.viewport, hasTouch: device.hasTouch ?? false, isMobile: device.isMobile ?? false });
@@ -116,6 +121,17 @@ for (const device of [
       await openList(page);
       await expect(mainRow(page)).not.toHaveAttribute("aria-current", "true");
       await expectMainOnTop(page);
+    });
+
+    test("with no main chat, search keeps the same gap below New workflow", async ({ page }) => {
+      await fake.close();
+      fake = (await startFakeServe({ port: FAKE_SERVE_PORT })) as FakeServe;
+      await page.goto("/");
+      await openList(page);
+      const add = (await sidebar(page).getByRole("button", { name: "New workflow" }).boundingBox())!;
+      await expect(sidebar(page).getByRole("navigation", { name: "Main chat" })).toHaveCount(0);
+      const search = (await sidebar(page).locator(".workflow-search").boundingBox())!;
+      expect(search.y - (add.y + add.height)).toBeCloseTo(await actionsGap(page), 1);
     });
 
     test("a workflow the main chat starts opens from its link and joins the list", async ({ page }) => {

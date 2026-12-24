@@ -426,6 +426,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   const [secretsOpen, setSecretsOpen] = useState(false);
   // The assistant's Memory manager, opened from the Settings menu.
   const [memoryOpen, setMemoryOpen] = useState(false);
+  /** The demo sidebar's search, over its one workflow. */
+  const [demoQuery, setDemoQuery] = useState("");
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -2234,7 +2236,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       </div>
 
       <div className="studio-content">
-        {isDemo ? <aside className="chat-history demo-history" aria-label={t("studio.workflowNav")}><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>{t("history.title")}</h2></div><div className="history-label">{t("studio.demoHeading")}</div><ul><li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">{t("studio.demoName")} <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">{t("studio.demoDescription")}</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />{t("studio.demo")}</small></span></button></li></ul></aside> : null}
+        {isDemo ? <aside className="chat-history demo-history" aria-label={t("studio.workflowNav")}><header><div className="brand-lockup"><OmarLogo /><strong>OMAR</strong></div></header><div className="sidebar-heading"><h2>{t("history.title")}</h2></div><div className="history-actions"><button className="new-workflow" type="button" onClick={() => composerRef.current?.focus()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>{t("history.new")}</button><nav className="main-chat" aria-label={t("history.main")}><button className="main-chat-select" type="button" onClick={() => composerRef.current?.focus()}><span className="main-chat-text"><strong>{t("history.main")}</strong><small>{t("history.mainDescription")}</small></span></button></nav><label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label={t("history.search")} placeholder={t("history.searchPlaceholder")} value={demoQuery} onChange={(event) => setDemoQuery(event.target.value)} /></label></div><div className="history-label">{t("studio.demoHeading")}</div><ul>{t("studio.demoName").toLowerCase().includes(demoQuery.toLowerCase()) ? <li><button type="button" aria-current="true" onClick={() => composerRef.current?.focus()}><span className="workflow-name">{t("studio.demoName")} <WorkflowIcon name="chevron" size={14} /></span><span className="workflow-description">{t("studio.demoDescription")}</span><span className="workflow-meta"><small className="workflow-status status-draft"><i />{t("studio.demo")}</small></span></button></li> : null}</ul></aside> : null}
         {!isDemo && (!historyDrawer || drawerOpen) ? (
           <ChatHistory
             serveUrl={historyUrl}

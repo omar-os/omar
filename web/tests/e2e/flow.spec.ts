@@ -3343,7 +3343,13 @@ test("workflow names save on Enter or blur, cancel on Escape, and survive reload
   await expect(page.locator(".conversation-crumb")).toHaveText("Launch review");
   // The sidebar's one heading is just "Workflows", above New workflow: no WORKSPACE label, no count.
   await expect(history.getByRole("heading")).toHaveText("Workflows");
-  expect((await history.getByRole("heading").boundingBox())!.y).toBeLessThan((await history.getByRole("button", { name: "New workflow" }).boundingBox())!.y);
+  const newWorkflow = (await history.getByRole("button", { name: "New workflow" }).boundingBox())!;
+  expect((await history.getByRole("heading").boundingBox())!.y).toBeLessThan(newWorkflow.y);
+  // With no main chat, search sits below New workflow by the same gap the main chat's row keeps on each side.
+  await expect(history.getByRole("navigation", { name: "Main chat" })).toHaveCount(0);
+  const search = (await history.locator(".workflow-search").boundingBox())!;
+  const gap = parseFloat(await history.locator(".history-actions").evaluate((element) => getComputedStyle(element).rowGap));
+  expect(search.y - (newWorkflow.y + newWorkflow.height)).toBeCloseTo(gap, 1);
   await history.locator(".workflow-title").dblclick();
   await name.fill("Cancelled title");
   await name.press("Escape");

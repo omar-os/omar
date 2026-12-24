@@ -34,9 +34,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .brand-lockup strong { font-size: 1rem; letter-spacing: -.01em; }
 .chat-history header .history-fold { width: 35px; height: 35px; background: var(--panel); border-radius: 9px; }
 .sidebar-heading { margin: 29px 7px 15px; }
-/* The heading's own bottom margin spaces New workflow when no main chat sits between. */
-.chat-history .history-actions { margin-top: 16px; }
-.chat-history .sidebar-heading + .history-actions { margin-top: 0; }
 .eyebrow { font-size: 0.75rem; font-weight: 700; letter-spacing: .16em; }
 .chat-history h2 { margin: 0; font-size: 1.3125rem; font-weight: 650; letter-spacing: -.03em; }
 .history-actions { gap: 10px; }
@@ -585,8 +582,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   .diagram-legend { right: 170px; overflow-x: auto; flex-wrap: nowrap; white-space: nowrap; scrollbar-width: none; }
   .history-content { padding-top: 8px; }
   .chat-history .sidebar-heading { margin: 6px 7px 8px; }
-  .chat-history .history-actions { margin-top: 10px; }
-  .chat-history .sidebar-heading + .history-actions { margin-top: 0; }
   .chat-history .history-label { margin: 10px 8px 4px; }
 }
 /* Typing on a touch screen with little height: the keyboard has the rest, so
