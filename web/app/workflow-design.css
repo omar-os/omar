@@ -341,7 +341,7 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   button { transition: none; }
 }
 
-.message.progress .message-body, .message.progress p { font-size: 0.8125rem; color: #9991a3; }
+.message.progress .message-body, .message.progress p { font-size: 1rem; color: #9991a3; }
 .builder-panel.opening .prompt-box textarea { height: 50px; font-size: 1rem; }
 .builder-panel.opening .prompt-box > div { padding-top: 0; }
 .diagram-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
@@ -437,8 +437,8 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 }
 
 /* Readable text needs room to wrap at small panel and viewport widths. */
-.message p, .message-body { font-size: 1rem; }
-.prompt-box textarea, .builder-panel.opening .prompt-box textarea { font-size: 1rem; }
+.message p, .message-body { font-size: 1.125rem; }
+.prompt-box textarea, .builder-panel.opening .prompt-box textarea { font-size: 1.125rem; }
 .conversation-header { flex-wrap: wrap; }
 .conversation-crumb { flex: 1 1 120px; }
 .conversation-actions { margin-left: auto; }
