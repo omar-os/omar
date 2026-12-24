@@ -971,6 +971,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
@@ -1033,6 +1034,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
