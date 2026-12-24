@@ -12,7 +12,6 @@ import {
   type BackendStatus,
   type CredentialChoice,
   type CredentialSource,
-  type ProvidedKey,
 } from "./lib/runtime-client";
 import { backendLabel } from "./backend-menu";
 import {
@@ -69,12 +68,6 @@ function versionNote(status: BackendStatus, t: Translate): string {
   }
 }
 
-/** Whose keys `vars` are, by the runtime's names for them. */
-function providers(vars: string[], provided: ProvidedKey[]): string {
-  const names = vars.map((name) => provided.find((key) => key.var === name)?.provider ?? name);
-  return [...new Set(names)].join(", ");
-}
-
 /**
  * Whether the page offers a choice of credential for the backend: a key is
  * provided by the admin, the user made a choice, or they have both a key of
@@ -87,22 +80,15 @@ function choosing(status: BackendStatus): boolean {
   return available.provided || choice !== "automatic" || (available.own_key && available.subscription);
 }
 
-/** A credential, as the status line and the selector name it. */
-function sourceLabel(
-  source: CredentialSource,
-  status: BackendStatus,
-  provided: ProvidedKey[],
-  t: Translate,
-): string {
+/** A credential, as the status line names it. */
+function sourceLabel(source: CredentialSource, t: Translate): string {
   switch (source) {
     case "provided":
-      return t("backends.source.provided", { providers: providers(status.provided ?? [], provided) });
+      return t("backends.source.provided");
     case "own_key":
       return t("backends.source.ownKey");
     case "subscription":
-      return status.status === "connected" && status.via
-        ? t("backends.source.subscriptionVia", { via: status.via })
-        : t("backends.source.subscription");
+      return t("backends.source.subscription");
   }
 }
 
@@ -124,16 +110,11 @@ function optionLabel(option: CredentialChoice, status: BackendStatus, t: Transla
   return credentials.available[option] ? label : t("backends.choice.unavailable", { choice: label });
 }
 
-function describe(
-  status: BackendStatus,
-  provided: ProvidedKey[],
-  t: Translate,
-  rejected?: string,
-): string {
+function describe(status: BackendStatus, t: Translate, rejected?: string): string {
   if (rejected) return t("backends.rejected");
   const active = status.credentials?.active;
   if (active && choosing(status)) {
-    const source = sourceLabel(active, status, provided, t);
+    const source = sourceLabel(active, t);
     return activeAvailable(status)
       ? t("backends.activeVia", { source })
       : t("backends.activeMissing", { source });
@@ -171,8 +152,6 @@ export function BackendsPage({
 }) {
   const t = useT();
   const [statuses, setStatuses] = useState<BackendStatus[] | null>(null);
-  // Keys provided where this OMAR runs, by name.
-  const [provided, setProvided] = useState<ProvidedKey[]>([]);
   const [error, setError] = useState("");
   const [connecting, setConnecting] = useState<string | null>(null);
   const [action, setAction] = useState<Action>("connect");
@@ -204,7 +183,6 @@ export function BackendsPage({
       setStatuses((all) =>
         all?.map((status) => (status.name === backend ? { ...status, credentials } : status)) ?? all,
       );
-      setKeyNote(t("backends.credentialChosen", { label: backendLabel(backend) }));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -277,6 +255,12 @@ export function BackendsPage({
     await refreshCredentials();
   }
 
+  /** Whether the backend's row shows the credential selector. */
+  function credentialChoice(backend: string): boolean {
+    const status = statuses?.find((entry) => entry.name === backend);
+    return Boolean(status && choosing(status));
+  }
+
   /** The API key line under a backend: stored, a form, or the reason there is none. */
   function apiKey(backend: string) {
     if (NO_VAULT_KEY[backend]) {
@@ -324,7 +308,9 @@ export function BackendsPage({
       <small className="backend-key">
         {stored ? (
           <>
-            {t("backends.keyStored", { hint: hint(stored, t), var: slot.var })}{" · "}
+            {credentialChoice(backend)
+              ? t("backends.keyStoredShort", { hint: hint(stored, t) })
+              : t("backends.keyStored", { hint: hint(stored, t), var: slot.var })}{" · "}
             <button type="button" className="link-button" aria-label={t("backends.replaceKey", { label })} onClick={() => setKeyFor(backend)}>
               {t("backends.replace")}
             </button>
@@ -347,7 +333,6 @@ export function BackendsPage({
     try {
       const listing = await fetchBackendListing(serveUrl, true);
       setStatuses(listing?.backends ?? []);
-      setProvided(listing?.provided ?? []);
       setError(listing ? "" : tr("backends.predates"));
       return listing?.backends ?? [];
     } catch (cause) {
@@ -362,7 +347,6 @@ export function BackendsPage({
       .then((listing) => {
         if (cancelled) return;
         setStatuses(listing?.backends ?? []);
-        setProvided(listing?.provided ?? []);
         if (!listing) setError(tr("backends.predates"));
       })
       .catch((cause) => {
@@ -474,13 +458,6 @@ export function BackendsPage({
               ? t("backends.noneConnected")
               : t("backends.count", { connected, total: statuses.length })}
         </p>
-        {provided.length > 0 ? (
-          <p className="backends-provided" role="note">
-            {t("backends.providedSummary", {
-              providers: providers(provided.map((key) => key.var), provided),
-            })}
-          </p>
-        ) : null}
         {error ? (
           <p className="backends-error" role="alert">
             {error}
@@ -499,20 +476,14 @@ export function BackendsPage({
                 <span className="backend-name">
                   {backendLabel(status.name)}
                   <small title={rejected[status.name]}>
-                    {describe(status, provided, t, rejected[status.name])}
+                    {describe(status, t, rejected[status.name])}
                   </small>
-                  {status.provided?.length ? (
-                    <small className="backend-provided">
-                      {t(NO_VAULT_KEY[status.name] ? "backends.providedKeyNoVault" : "backends.providedKey", {
-                        vars: status.provided.join(", "),
-                      })}
-                    </small>
-                  ) : null}
                   {choosing(status) && status.credentials ? (
                     <label className="backend-credential">
-                      <span>{t("backends.agentsUse")}</span>
+                      <span>{t("backends.use")}</span>
                       <select
                         aria-label={t("backends.credentialLabel", { label: backendLabel(status.name) })}
+                        title={t("backends.credentialHelp", { label: backendLabel(status.name) })}
                         value={status.credentials.choice}
                         disabled={choosingFor === status.name}
                         onChange={(event) =>

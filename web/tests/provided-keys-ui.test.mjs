@@ -1,7 +1,7 @@
 /**
  * Keys provided where this OMAR runs (`OMAR_PROVIDED_KEYS`), against a real
- * `omar up` session and Chromium: the Backends page lists them at a glance
- * and says Claude's agents run on the admin's key. The user still signs in
+ * `omar up` session and Chromium: the Backends page says, in one short
+ * line, that Claude's agents run on the admin's key. The user still signs in
  * with their own subscription there (the sign-in runs without the admin's
  * key), Automatic then picks it, and the credential selector switches
  * between the admin's key and their sign-in, kept in their config. The key's
@@ -123,7 +123,7 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
     rmSync(root, { recursive: true, force: true });
   });
 
-  test("the Backends page names the provided keys, never their values", async () => {
+  test("the Backends page says in one line which key agents use, never its value", async () => {
     const size = { width: 1280, height: 800 };
     const context = await browser.newContext({
       viewport: size,
@@ -148,47 +148,50 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
     backends = page.getByRole("dialog", { name: "Backends" });
     await backends.waitFor();
 
-    // At a glance: whose keys, not the unset one.
-    const glance = backends.getByRole("note").filter({ hasText: "Your admin provided" });
-    await glance.waitFor({ timeout: 30_000 });
-    assert.match(await glance.innerText(), /Your admin provided: Anthropic, OpenAI\./);
-
-    // Claude runs on the admin's key: said so, and why it stays.
+    // Claude runs on the admin's key: one status line and a short selector,
+    // the detail only in the selector's tooltip.
     const claude = backends.locator("li").filter({ hasText: "Claude Code" });
     const line = claude.locator("small").first();
-    await claude.getByText("Connected · Provided by your admin (Anthropic)").waitFor({ timeout: 30_000 });
-    await claude.getByText("Provided by your admin as ANTHROPIC_API_KEY").waitFor();
-    assert.match(await claude.innerText(), /can't be removed here; you can still sign in/);
-    const selector = claude.getByRole("combobox", { name: "Credential Claude Code's agents use" });
+    await claude.getByText("Connected · Admin key").waitFor({ timeout: 30_000 });
+    const selector = claude.getByRole("combobox", { name: "Credential for Claude Code" });
     assert.equal(await selector.inputValue(), "automatic");
-    assert.match(await selector.locator("option:checked").innerText(), /Automatic · now Provided by your admin/);
-    assert.match(await selector.innerText(), /My subscription \/ sign-in \(not set up\)/);
+    assert.match(await selector.locator("option:checked").innerText(), /^Auto · Admin key$/);
+    assert.match(await selector.innerText(), /My subscription · not set up/);
+    assert.match(await selector.getAttribute("title"), /admin key can't be removed here/);
+    await claude.getByText("Use", { exact: true }).waitFor();
+    const text = await backends.innerText();
+    assert.doesNotMatch(text, /Your admin provided|ANTHROPIC_API_KEY|set where this OMAR runs/);
+    // No admin key and only a sign-in: no selector, as before.
+    const cursor = backends.locator("li").filter({ hasText: "Cursor" });
+    await cursor.waitFor();
+    assert.equal(await cursor.getByRole("combobox").count(), 0);
     if (VIDEO) await page.waitForTimeout(2000);
+    if (VIDEO) await page.screenshot({ path: join(VIDEO, "desktop.png") });
 
     // The admin's key blocks nothing: the user signs in with their own
     // subscription, in a sign-in that runs without that key.
     await claude.getByRole("button", { name: "Connect Claude Code" }).click();
     // Automatic: their own sign-in now wins.
-    await claude.getByText("Connected · My subscription (Claude Max)").waitFor({ timeout: 60_000 });
+    await claude.getByText("Connected · My subscription").waitFor({ timeout: 60_000 });
     assert.equal(readFileSync(seenKey, "utf8").trim(), "none");
-    assert.match(await selector.locator("option:checked").innerText(), /Automatic · now My subscription/);
+    assert.match(await selector.locator("option:checked").innerText(), /^Auto · My subscription$/);
     await claude.getByRole("button", { name: "Replace Claude Code's sign-in" }).waitFor();
     if (VIDEO) await page.waitForTimeout(2000);
 
     // Picked explicitly: the admin's key, then their subscription, then back.
     await selector.selectOption("provided");
-    await claude.getByText("Connected · Provided by your admin (Anthropic)").waitFor();
+    await claude.getByText("Connected · Admin key").waitFor();
     assert.equal(chosen(), "provided");
     if (VIDEO) await page.waitForTimeout(1500);
     await selector.selectOption("subscription");
-    await claude.getByText("Connected · My subscription (Claude Max)").waitFor();
+    await claude.getByText("Connected · My subscription").waitFor();
     assert.equal(chosen(), "subscription");
     if (VIDEO) await page.waitForTimeout(1500);
     await selector.selectOption("automatic");
     await settled(() => chosen() === undefined);
-    await line.getByText("Connected · My subscription (Claude Max)").waitFor();
+    await line.getByText("Connected · My subscription").waitFor();
     await selector.selectOption("provided");
-    await line.getByText("Connected · Provided by your admin (Anthropic)").waitFor();
+    await line.getByText("Connected · Admin key").waitFor();
     if (VIDEO) await page.waitForTimeout(2000);
 
     const shown = `${await page.locator("body").innerText()}\n${await page.content()}`;
@@ -227,7 +230,7 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
       await settings.click();
       await page.getByRole("menuitem", { name: "Connect backends…" }).click();
     }
-    const selector = backends.getByRole("combobox", { name: "Credential Claude Code's agents use" });
+    const selector = backends.getByRole("combobox", { name: "Credential for Claude Code" });
     await selector.waitFor({ timeout: 30_000 });
     const box = await selector.boundingBox();
     assert.ok(box.height >= 44, `selector is ${box.height}px tall`);
