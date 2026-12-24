@@ -1432,20 +1432,22 @@ impl Serve {
         }
 
         let existing = crate::ea::ea_manager_session(ea_id, &config.dashboard.session_prefix);
-        if client.has_session(&existing)? {
-            if !restart && !context.chat.lock().expect("chat poisoned").needs_context {
-                return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
-            }
+        let running = client.has_session(&existing)?;
+        if running && !restart && !context.chat.lock().expect("chat poisoned").needs_context {
+            return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
+        }
+        // Checked before a running assistant is stopped for a CLI not there.
+        let command = context.command.lock().expect("command poisoned").clone();
+        if let Some(reason) = crate::backend::not_installed(&command) {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
+            return Ok(AttachEa::NotInstalled(reason));
+        }
+        if running {
             // Not `ensure_session_not_attached`: that resolves through the
             // prefix-filtered session list, and the manager session is named
             // `<prefix>ea-<id>`, which never matches the agent prefix. Kill it
             // directly, as `ensure_manager_session` itself does.
             stop_assistant(context)?;
-        }
-        let command = context.command.lock().expect("command poisoned").clone();
-        if let Some(reason) = crate::backend::not_installed(&command) {
-            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
-            return Ok(AttachEa::NotInstalled(reason));
         }
         context.chat.lock().expect("chat poisoned").owned = true;
         let (session, _) = crate::manager::ensure_manager_session(
