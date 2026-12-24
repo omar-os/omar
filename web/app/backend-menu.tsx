@@ -62,11 +62,14 @@ export function BackendMenu({
   serveUrl,
   live,
   onConnectMore,
+  onSwitched,
 }: {
   serveUrl: string;
   live: boolean;
   /** Opens the Backends page, offered while some backend is not connected. */
   onConnectMore?: () => void;
+  /** Called once the assistant has moved to another backend. */
+  onSwitched?: () => void;
 }) {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
@@ -152,6 +155,7 @@ export function BackendMenu({
     try {
       await switchBackend(serveUrl, backend);
       setCurrent(backend);
+      onSwitched?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -276,6 +280,68 @@ export function BackendMenu({
       ) : null}
 
       {error ? <span className="backend-error">{error}</span> : null}
+    </div>
+  );
+}
+
+/**
+ * Said in the conversation when the assistant's CLI is not installed, so the
+ * runtime could not start it: in its place, what to do. Asked again whenever
+ * `asked` changes, e.g. once the Backends page closes or the backend changes.
+ */
+export function MissingBackend({
+  serveUrl,
+  live,
+  asked,
+  onOpenBackends,
+}: {
+  serveUrl: string;
+  live: boolean;
+  asked: number;
+  onOpenBackends?: () => void;
+}) {
+  const t = useT();
+  const [missing, setMissing] = useState<{
+    backend: string | null;
+    program: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!live) return;
+    let cancelled = false;
+    fetchBackends(serveUrl)
+      .then((backends) => {
+        if (cancelled) return;
+        setMissing(
+          backends.missing
+            ? { backend: backends.backend, program: backends.missing }
+            : null,
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [serveUrl, live, asked]);
+
+  if (!live || !missing) return null;
+  return (
+    <div className="backend-missing" role="alert">
+      <p>
+        <strong>
+          {t("backend.missing", {
+            name: missing.backend
+              ? backendLabel(missing.backend)
+              : missing.program,
+          })}
+        </strong>{" "}
+        {t("backend.missingFix")}
+      </p>
+      {onOpenBackends ? (
+        <button type="button" onClick={onOpenBackends}>
+          {t("backend.openBackends")}
+        </button>
+      ) : null}
     </div>
   );
 }

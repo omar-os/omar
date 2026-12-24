@@ -904,28 +904,64 @@ fn is_environment_assignment(word: &str) -> bool {
 /// searched for backend names.
 pub(crate) fn executable(command: &str) -> Option<(Kind, usize)> {
     let mut offset = 0;
+    let word = program_word(command, &mut offset)?;
+    if Path::new(&word).file_name()?.to_str()? == "omar" {
+        return (command_word(command, &mut offset)? == "stub-agent")
+            .then_some((Kind::Stub, offset));
+    }
+    detect_token(&word).map(|backend| (backend.kind(), offset))
+}
+
+/// The program `command` runs when it is not installed: found in no `PATH`
+/// directory, or, given as a path, not there. Looked up rather than left to
+/// fail, so a missing CLI is reported before anything is launched. `omar`
+/// itself resolves to this binary, so it is never missing.
+pub(crate) fn missing_program(command: &str) -> Option<String> {
+    let word = program_word(command, &mut 0)?;
+    if Path::new(&word).file_name()?.to_str()? == "omar" || connection::installed(&word) {
+        return None;
+    }
+    Some(word)
+}
+
+/// Why `command` cannot start when its program is not installed, and how to
+/// fix that.
+pub(crate) fn not_installed(command: &str) -> Option<String> {
+    let program = missing_program(command)?;
+    Some(match detect(command) {
+        Some(backend) if ASSISTANT.contains(&backend.kind()) => format!(
+            "{program} is not installed (not found on PATH); install it with `omar connect {}`, or pick another backend",
+            backend.kind().name()
+        ),
+        _ => format!("{program} is not installed (not found on PATH)"),
+    })
+}
+
+/// The program word of `command`, after literal assignments and supported
+/// launch wrappers (`exec`, `command`, `env`).
+fn program_word(command: &str, offset: &mut usize) -> Option<String> {
     let mut word;
     loop {
-        let start = offset;
-        word = command_word(command, &mut offset)?;
-        if !is_environment_assignment(command[start..offset].trim_start()) {
+        let start = *offset;
+        word = command_word(command, offset)?;
+        if !is_environment_assignment(command[start..*offset].trim_start()) {
             break;
         }
     }
     if matches!(word.as_str(), "exec" | "command") {
-        word = command_word(command, &mut offset)?;
+        word = command_word(command, offset)?;
         if word == "--" {
-            word = command_word(command, &mut offset)?;
+            word = command_word(command, offset)?;
         }
     }
     if Path::new(&word).file_name()?.to_str()? == "env" {
         let mut options = true;
         loop {
-            word = command_word(command, &mut offset)?;
+            word = command_word(command, offset)?;
             match word.as_str() {
                 "-i" | "--ignore-environment" if options => continue,
                 "-u" | "--unset" | "-C" | "--chdir" if options => {
-                    command_word(command, &mut offset)?;
+                    command_word(command, offset)?;
                     continue;
                 }
                 "--" if options => {
@@ -944,11 +980,7 @@ pub(crate) fn executable(command: &str) -> Option<(Kind, usize)> {
             }
         }
     }
-    if Path::new(&word).file_name()?.to_str()? == "omar" {
-        return (command_word(command, &mut offset)? == "stub-agent")
-            .then_some((Kind::Stub, offset));
-    }
-    detect_token(&word).map(|backend| (backend.kind(), offset))
+    Some(word)
 }
 
 pub fn detect(command: &str) -> Option<&'static dyn Backend> {
@@ -963,6 +995,32 @@ pub fn command_name(command: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A CLI is looked up before launch, past assignments and wrappers, so a
+    /// missing one is named instead of exiting at once.
+    #[test]
+    fn missing_program_names_a_cli_that_is_not_installed() {
+        assert_eq!(
+            missing_program("omar-no-such-cli --yolo").as_deref(),
+            Some("omar-no-such-cli")
+        );
+        assert_eq!(
+            missing_program("FOO=1 env -u BAR /nonexistent/claude --x").as_deref(),
+            Some("/nonexistent/claude")
+        );
+        assert_eq!(missing_program("env FOO=1 sh -c true"), None);
+        assert_eq!(missing_program("/bin/sh -c true"), None);
+        // Resolved to this binary, wherever PATH points.
+        assert_eq!(missing_program("omar stub-agent"), None);
+        assert_eq!(
+            not_installed("/nonexistent/claude --dangerously-skip-permissions").as_deref(),
+            Some("/nonexistent/claude is not installed (not found on PATH); install it with `omar connect claude`, or pick another backend")
+        );
+        assert_eq!(
+            not_installed("omar-no-such-cli").as_deref(),
+            Some("omar-no-such-cli is not installed (not found on PATH)")
+        );
+    }
 
     /// `lang/Omar/Backends.lean` as it should be: omarc's copy of which
     /// backends may run an agent with a `per` lifetime. Committed, not built:

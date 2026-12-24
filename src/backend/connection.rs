@@ -223,7 +223,7 @@ fn check_key_as(backend: &dyn Backend, program: &str, key: &str) -> KeyCheck {
     }
 }
 
-fn installed(program: &str) -> bool {
+pub(crate) fn installed(program: &str) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }

@@ -119,6 +119,8 @@ export type AgentBackends = {
   sandboxDefault: boolean;
   /** Whether Docker Sandboxes is installed, so there is a sandbox to offer. */
   sandboxInstalled: boolean;
+  /** The CLI the assistant runs, when it is not installed; null when it is. */
+  missing: string | null;
 };
 
 export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
@@ -133,6 +135,7 @@ export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
     available: Array.isArray(body.available) ? body.available : [],
     sandboxDefault: body.sandbox?.default === true,
     sandboxInstalled: body.sandbox?.installed === true,
+    missing: typeof body.missing === "string" ? body.missing : null,
   };
 }
 

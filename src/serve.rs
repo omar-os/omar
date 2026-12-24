@@ -710,6 +710,9 @@ pub enum AttachEa {
         session: String,
         reason: String,
     },
+    /// Not launched: its CLI is not installed. Mission Control says so, and
+    /// the next message, or a switch to an installed backend, launches it.
+    NotInstalled(String),
 }
 
 pub struct Serve {
@@ -1439,10 +1442,15 @@ impl Serve {
             // directly, as `ensure_manager_session` itself does.
             stop_assistant(context)?;
         }
+        let command = context.command.lock().expect("command poisoned").clone();
+        if let Some(reason) = crate::backend::not_installed(&command) {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
+            return Ok(AttachEa::NotInstalled(reason));
+        }
         context.chat.lock().expect("chat poisoned").owned = true;
         let (session, _) = crate::manager::ensure_manager_session(
             &client,
-            &context.command.lock().expect("command poisoned").clone(),
+            &command,
             ea_id,
             &name,
             omar_dir,
@@ -3358,6 +3366,9 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
             .find(|kind| crate::backend::of(*kind).default_command() == command)
             .map(crate::backend::Kind::name),
         "available": crate::backend::assistant_names(),
+        // The CLI the assistant runs, when it is not installed: Mission
+        // Control says so instead of showing an assistant that never answers.
+        "missing": crate::backend::missing_program(&command),
         // What a run that says nothing does, so Mission Control's deploy
         // dialog starts from it, and whether sbx is here to offer at all.
         "sandbox": {
@@ -3802,6 +3813,11 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
         !context.shutdown.load(Ordering::SeqCst),
         "runtime is shutting down"
     );
+    // Checked first: a CLI that is not there would only exit at once, after
+    // the working assistant was stopped for it.
+    if let Some(reason) = crate::backend::not_installed(command) {
+        bail!(reason);
+    }
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let existing = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
     if client.has_session(&existing)? {
@@ -4363,6 +4379,13 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 409,
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
+        }
+        // Refused before it is shown: it could reach no assistant.
+        if chat.needs_relaunch {
+            let command = context.command.lock().expect("command poisoned").clone();
+            if let Some(reason) = crate::backend::not_installed(&command) {
+                return (409, json!({"error": reason}));
+            }
         }
         // A message sent mid-turn is delivered anyway: every backend's
         // delivery channel queues it behind the running turn.
