@@ -710,6 +710,9 @@ pub enum AttachEa {
         session: String,
         reason: String,
     },
+    /// Not launched: its CLI is not installed. Mission Control says so, and
+    /// the next message, or a switch to an installed backend, launches it.
+    NotInstalled(String),
 }
 
 pub struct Serve {
@@ -1431,10 +1434,17 @@ impl Serve {
         }
 
         let existing = crate::ea::ea_manager_session(ea_id, &config.dashboard.session_prefix);
-        if client.has_session(&existing)? {
-            if !restart && !context.chat.lock().expect("chat poisoned").needs_context {
-                return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
-            }
+        let running = client.has_session(&existing)?;
+        if running && !restart && !context.chat.lock().expect("chat poisoned").needs_context {
+            return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
+        }
+        // Checked before a running assistant is stopped for a CLI not there.
+        let command = context.command.lock().expect("command poisoned").clone();
+        if let Some(reason) = crate::backend::not_installed(&command) {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
+            return Ok(AttachEa::NotInstalled(reason));
+        }
+        if running {
             // Not `ensure_session_not_attached`: that resolves through the
             // prefix-filtered session list, and the manager session is named
             // `<prefix>ea-<id>`, which never matches the agent prefix. Kill it
@@ -1444,7 +1454,7 @@ impl Serve {
         context.chat.lock().expect("chat poisoned").owned = true;
         let (session, _) = crate::manager::ensure_manager_session(
             &client,
-            &context.command.lock().expect("command poisoned").clone(),
+            &command,
             ea_id,
             &name,
             omar_dir,
@@ -2569,6 +2579,15 @@ fn handle_client(
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
+            } else if let Some(reason) = workspaces
+                .launch_ea
+                .load(Ordering::Relaxed)
+                .then(|| assistant_not_installed(&context))
+                .flatten()
+            {
+                // Refused before it is shown: it could reach no assistant.
+                // Without one (`--no-ea`) a message is kept, as before.
+                (409, json!({"error": reason}))
             } else {
                 send_to_ea(&context, &read_body(content_length)?)
             }
@@ -3367,6 +3386,9 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
             .find(|kind| crate::backend::of(*kind).default_command() == command)
             .map(crate::backend::Kind::name),
         "available": crate::backend::assistant_names(),
+        // The CLI the assistant runs, when it is not installed: Mission
+        // Control says so instead of showing an assistant that never answers.
+        "missing": crate::backend::missing_program(&command),
         // What a run that says nothing does, so Mission Control's deploy
         // dialog starts from it, and whether sbx is here to offer at all.
         "sandbox": {
@@ -3872,6 +3894,11 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
         !context.shutdown.load(Ordering::SeqCst),
         "runtime is shutting down"
     );
+    // Checked first: a CLI that is not there would only exit at once, after
+    // the working assistant was stopped for it.
+    if let Some(reason) = crate::backend::not_installed(command) {
+        bail!(reason);
+    }
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let existing = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
     if client.has_session(&existing)? {
@@ -4376,6 +4403,15 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
         .summary();
     context.live_summary(&mut summary);
     (200, json!(summary))
+}
+
+/// Why the assistant, not running, cannot be launched for a message: its
+/// CLI is not installed.
+fn assistant_not_installed(context: &Context_) -> Option<String> {
+    if !context.chat.lock().expect("chat poisoned").needs_relaunch {
+        return None;
+    }
+    crate::backend::not_installed(&context.command.lock().expect("command poisoned"))
 }
 
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {

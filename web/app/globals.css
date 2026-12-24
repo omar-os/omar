@@ -1453,6 +1453,37 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 @keyframes offline-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .runtime-offline > i { animation: none; } }
 
+/* The assistant's CLI is not installed: in the conversation, where its
+   answers would be, with the way to install one. Amber like an outage: it
+   clears once a backend is there. */
+.backend-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+.backend-missing p { flex: 1; min-width: 14em; margin: 0; }
+.backend-missing strong { font-weight: 600; }
+.backend-missing button {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
 /* The chat's stream is reopening: small, since it clears by itself. */
 .stream-reconnecting {
   display: flex;

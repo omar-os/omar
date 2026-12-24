@@ -1233,6 +1233,11 @@ fn spawn_daemon(
         if let Ok(value) = rpc(&session, json!({"op":"hello"}), Duration::from_millis(300)) {
             let ready: Session = serde_json::from_value(value)?;
             if ready.state == "ready" {
+                // The daemon's warnings went to its log; whoever started it
+                // should see them, e.g. that its assistant's CLI is missing.
+                for line in startup_warnings(&directory.join("logs/runtime.log"), log_start) {
+                    eprintln!("{line}");
+                }
                 return Ok(ready);
             }
         }
@@ -1262,6 +1267,18 @@ fn startup_error(log: &Path, start: u64) -> Option<String> {
     let at = text.rfind("\nError: ").map(|at| at + 1);
     let at = at.or_else(|| text.starts_with("Error: ").then_some(0))?;
     Some(format!(": {}", text[at + "Error: ".len()..].trim_end()))
+}
+
+/// The `Warning:` lines the daemon printed past `start` in its log.
+fn startup_warnings(log: &Path, start: u64) -> Vec<String> {
+    let Ok(text) = fs::read(log) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(text.get(start as usize..).unwrap_or_default())
+        .lines()
+        .filter(|line| line.starts_with("Warning: "))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Replace a pinned executable in one rename. Returns the new build id.
@@ -1757,6 +1774,10 @@ async fn daemon(directory: &Path) -> Result<()> {
         ),
         crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
             eprintln!("OMAR agent {session} launched without serve context: {reason}")
+        }
+        // Mission Control still comes up, to say so and offer the fix.
+        crate::serve::AttachEa::NotInstalled(reason) => {
+            eprintln!("Warning: OMAR agent not started: {reason}")
         }
     }
     // A session owns exactly one scheduled-event delivery loop, even with no clients.
