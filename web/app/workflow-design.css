@@ -596,3 +596,6 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
   .prompt-box:has(> textarea:focus) > div { padding: 0; }
   .prompt-box:has(> textarea:focus) .composer-tools { display: none; }
 }
+/* A chat's tokens and cost beside its name; the name gives way first. */
+.conversation-crumb .usage-line { flex-shrink: 0; margin-left: 10px; color: var(--text-3); font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.run-stats .usage-stat { white-space: nowrap; }
