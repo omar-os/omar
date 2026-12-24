@@ -641,6 +641,7 @@ mod tests {
             ),
         );
         fake.context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "T".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

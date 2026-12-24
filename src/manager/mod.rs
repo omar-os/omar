@@ -46,6 +46,9 @@ pub struct TopologyMcpContext {
     /// attempt cannot answer for a later one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<TopologyAttempt>,
+    /// The `omar serve` run the agent works for, so its usage is the run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
 }
 
 /// One `per`-lifetime worker: the attempt OMAR started it for, and the
@@ -66,6 +69,10 @@ pub struct TopologyAttempt {
 pub struct ServeMcpContext {
     pub endpoint: String,
     pub token: String,
+    /// Launched for the main chat: lists the tools that read other chats and
+    /// start new ones. The server checks the token's chat as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -693,6 +700,7 @@ pub(crate) mod tests {
         ea.serve = Some(ServeMcpContext {
             endpoint: "127.0.0.1:1".into(),
             token: "test".into(),
+            main: false,
         });
         let ea_path = materialize_mcp_context_file(&ea).unwrap();
         let mut a = ea.clone();
@@ -719,6 +727,7 @@ pub(crate) mod tests {
         // A topology agent's identity, and its attempt's, stay in its own file.
         let mut scoped = a.clone();
         scoped.topology = Some(TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
@@ -908,6 +917,7 @@ pub(crate) mod tests {
             serve: Some(ServeMcpContext {
                 endpoint: "127.0.0.1:7340".to_string(),
                 token: "secret-token".to_string(),
+                main: false,
             }),
             ..test_mcp_context(&omar_dir)
         };

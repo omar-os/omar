@@ -32,6 +32,15 @@ pub(crate) fn backend_key_var(backend: &dyn crate::backend::Backend) -> Option<&
         .flatten()
 }
 
+/// Whether `backend`'s agents may run on the user's key from the vault: not
+/// when they chose another credential for it (`crate::credential`).
+fn own_key_chosen(backend: &dyn crate::backend::Backend) -> bool {
+    matches!(
+        crate::credential::choice(backend),
+        crate::credential::Choice::Automatic | crate::credential::Choice::OwnKey
+    )
+}
+
 /// The backend behind an agent, by any alias.
 fn agent_backend(agent: &AgentState) -> Option<&'static dyn crate::backend::Backend> {
     crate::backend::by_name(&agent.backend)
@@ -371,6 +380,22 @@ impl Secrets {
             .collect()
     }
 
+    /// Where `agent`'s own backend key comes from when OMAR delivers it from
+    /// the vault, as [`Secrets::environment`] decides: `vault:<entry>`. A
+    /// label, never the value.
+    pub fn credential_source(&self, agent: &AgentState, sandboxed: bool) -> Option<String> {
+        let backend = agent_backend(agent)?;
+        let var = backend_key_var(backend)?;
+        // A grant of the key's own variable replaces the vault's backend key.
+        if let Some(granted) = agent.env.iter().find(|granted| granted.name == var) {
+            return granted.vault.as_ref().map(|entry| format!("vault:{entry}"));
+        }
+        let entry = backend_entry(agent)?;
+        let values = self.values.lock().unwrap();
+        (!sandboxed && values.contains_key(&entry) && own_key_chosen(backend))
+            .then(|| format!("vault:{entry}"))
+    }
+
     /// What OMAR sets in `agent`'s environment beyond what every agent gets:
     /// its grants, in order, and on the host its backend's key if the vault
     /// holds one and no grant names that variable.
@@ -403,15 +428,10 @@ impl Secrets {
         if !sandboxed {
             if let (Some(backend), Some(entry)) = (agent_backend(agent), backend_entry(agent)) {
                 let var = backend_key_var(backend).expect("backend_entry has a key variable");
-                // Not when its user chose another credential for the backend.
-                let chosen = matches!(
-                    crate::credential::choice(backend),
-                    crate::credential::Choice::Automatic | crate::credential::Choice::OwnKey
-                );
                 if let (Some(value), false, true) = (
                     values.get(&entry),
                     agent.env.iter().any(|granted| granted.name == var),
-                    chosen,
+                    own_key_chosen(backend),
                 ) {
                     environment.push((var.to_string(), value.clone()));
                 }
@@ -671,6 +691,12 @@ team Payments[coder : Claude, reviewer : Claude] {
 
     #[test]
     fn the_vault_holds_a_backend_key_for_the_host_only() {
+        // Credential choices (`crate::credential`) are read from a home of
+        // its own, which no other test changes meanwhile.
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", home.path());
         let dir = tempfile::tempdir().unwrap();
         crate::vault::Vault::at(dir.path()).create("pw").unwrap();
         let holder = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
@@ -717,12 +743,38 @@ team Payments[coder : Claude, reviewer : Claude] {
             .environment("t.a", &state.agents["t.a"], true)
             .unwrap()
             .is_empty());
+        // Usage names where each key came from, never the key.
+        let source = |agent: &AgentState, sandboxed| secrets.credential_source(agent, sandboxed);
+        assert_eq!(
+            source(&state.agents["t.a"], false).as_deref(),
+            Some("vault:backends/claude")
+        );
+        assert_eq!(source(&state.agents["t.a"], true), None);
+        assert_eq!(source(&state.agents["t.c"], false), None);
+        let granted = agent("claude", vec![vault("ANTHROPIC_API_KEY")]);
+        assert_eq!(
+            source(&granted, true).as_deref(),
+            Some("vault:app/anthropic_api_key")
+        );
+        let literal = EnvVar {
+            name: "ANTHROPIC_API_KEY".into(),
+            vault: None,
+            value: Some("sk-ant-literal".into()),
+        };
+        assert_eq!(source(&agent("claude", vec![literal]), false), None);
+        // A grant of another variable leaves the vault's backend key, and
+        // its label, in place, as `environment` does.
+        let other = EnvVar {
+            name: "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            vault: None,
+            value: Some("x".into()),
+        };
+        assert_eq!(
+            source(&agent("claude", vec![other]), false).as_deref(),
+            Some("vault:backends/claude")
+        );
         // Not when the user chose another credential for Claude
         // (`crate::credential`): their sign-in, or the admin's key.
-        let _env = crate::test_env_lock();
-        let home = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("OMAR_HOME");
-        std::env::set_var("OMAR_HOME", home.path());
         let claude = crate::backend::by_name("claude").unwrap();
         let mut chosen = Vec::new();
         for choice in [
@@ -731,17 +783,26 @@ team Payments[coder : Claude, reviewer : Claude] {
             crate::credential::Choice::OwnKey,
         ] {
             crate::credential::set_choice(claude, choice).unwrap();
-            chosen.push(
+            chosen.push((
                 secrets
                     .environment("t.a", &state.agents["t.a"], false)
                     .unwrap()
                     .len(),
-            );
+                // Its usage label goes with the key.
+                source(&state.agents["t.a"], false),
+            ));
         }
         match previous {
             Some(value) => std::env::set_var("OMAR_HOME", value),
             None => std::env::remove_var("OMAR_HOME"),
         }
-        assert_eq!(chosen, [0, 0, 1]);
+        assert_eq!(
+            chosen,
+            [
+                (0, None),
+                (0, None),
+                (1, Some("vault:backends/claude".into()))
+            ]
+        );
     }
 }
