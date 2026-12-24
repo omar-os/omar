@@ -17,6 +17,7 @@
     "test:serve-ui": "node --test tests/serve-ui.test.mjs",
     "test:login-ui": "node --test tests/login-ui.test.mjs",
     "test:secrets-ui": "node --test tests/secrets-ui.test.mjs",
+    "test:provided-keys-ui": "node --test tests/provided-keys-ui.test.mjs",
     "test:upgrade-ui": "node --test tests/upgrade-ui.test.mjs",
     "test:managed-ui": "node --test tests/managed-ui.test.mjs",
     "test:reconnect-ui": "node --test tests/reconnect-ui.test.mjs",

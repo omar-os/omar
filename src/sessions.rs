@@ -42,7 +42,9 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         && key != "OMAR_RELEASES_URL"
         && key != "OMAR_SOURCE_URL"
         // The administrator's policy (`crate::managed`) holds in sessions too.
-        && key != "OMAR_MANAGED_CONFIG")
+        && key != "OMAR_MANAGED_CONFIG"
+        // Which of its keys the administrator provided (`crate::provided`).
+        && key != crate::provided::VAR)
         || key == "TMUX"
         || key == "TMUX_PANE"
         || key == "OMARC_BIN"
@@ -1231,6 +1233,11 @@ fn spawn_daemon(
         if let Ok(value) = rpc(&session, json!({"op":"hello"}), Duration::from_millis(300)) {
             let ready: Session = serde_json::from_value(value)?;
             if ready.state == "ready" {
+                // The daemon's warnings went to its log; whoever started it
+                // should see them, e.g. that its assistant's CLI is missing.
+                for line in startup_warnings(&directory.join("logs/runtime.log"), log_start) {
+                    eprintln!("{line}");
+                }
                 return Ok(ready);
             }
         }
@@ -1260,6 +1267,18 @@ fn startup_error(log: &Path, start: u64) -> Option<String> {
     let at = text.rfind("\nError: ").map(|at| at + 1);
     let at = at.or_else(|| text.starts_with("Error: ").then_some(0))?;
     Some(format!(": {}", text[at + "Error: ".len()..].trim_end()))
+}
+
+/// The `Warning:` lines the daemon printed past `start` in its log.
+fn startup_warnings(log: &Path, start: u64) -> Vec<String> {
+    let Ok(text) = fs::read(log) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(text.get(start as usize..).unwrap_or_default())
+        .lines()
+        .filter(|line| line.starts_with("Warning: "))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Replace a pinned executable in one rename. Returns the new build id.
@@ -1668,6 +1687,7 @@ impl Drop for RuntimeCleanup {
 async fn daemon(directory: &Path) -> Result<()> {
     // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
     crate::vault::harden_process();
+    crate::provided::init();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let https_url = launch.https_url()?;
     let managed = managed_start(launch.view_address)?;
@@ -1754,6 +1774,10 @@ async fn daemon(directory: &Path) -> Result<()> {
         ),
         crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
             eprintln!("OMAR agent {session} launched without serve context: {reason}")
+        }
+        // Mission Control still comes up, to say so and offer the fix.
+        crate::serve::AttachEa::NotInstalled(reason) => {
+            eprintln!("Warning: OMAR agent not started: {reason}")
         }
     }
     // A session owns exactly one scheduled-event delivery loop, even with no clients.
@@ -2642,6 +2666,7 @@ mod tests {
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
             "OMAR_MANAGED_CONFIG",
+            "OMAR_PROVIDED_KEYS",
             "PATH",
         ] {
             assert!(

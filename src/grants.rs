@@ -32,6 +32,15 @@ pub(crate) fn backend_key_var(backend: &dyn crate::backend::Backend) -> Option<&
         .flatten()
 }
 
+/// Whether `backend`'s agents may run on the user's key from the vault: not
+/// when they chose another credential for it (`crate::credential`).
+fn own_key_chosen(backend: &dyn crate::backend::Backend) -> bool {
+    matches!(
+        crate::credential::choice(backend),
+        crate::credential::Choice::Automatic | crate::credential::Choice::OwnKey
+    )
+}
+
 /// The backend behind an agent, by any alias.
 fn agent_backend(agent: &AgentState) -> Option<&'static dyn crate::backend::Backend> {
     crate::backend::by_name(&agent.backend)
@@ -383,7 +392,8 @@ impl Secrets {
         }
         let entry = backend_entry(agent)?;
         let values = self.values.lock().unwrap();
-        (!sandboxed && values.contains_key(&entry)).then(|| format!("vault:{entry}"))
+        (!sandboxed && values.contains_key(&entry) && own_key_chosen(backend))
+            .then(|| format!("vault:{entry}"))
     }
 
     /// What OMAR sets in `agent`'s environment beyond what every agent gets:
@@ -418,9 +428,10 @@ impl Secrets {
         if !sandboxed {
             if let (Some(backend), Some(entry)) = (agent_backend(agent), backend_entry(agent)) {
                 let var = backend_key_var(backend).expect("backend_entry has a key variable");
-                if let (Some(value), false) = (
+                if let (Some(value), false, true) = (
                     values.get(&entry),
                     agent.env.iter().any(|granted| granted.name == var),
+                    own_key_chosen(backend),
                 ) {
                     environment.push((var.to_string(), value.clone()));
                 }
@@ -680,6 +691,12 @@ team Payments[coder : Claude, reviewer : Claude] {
 
     #[test]
     fn the_vault_holds_a_backend_key_for_the_host_only() {
+        // Credential choices (`crate::credential`) are read from a home of
+        // its own, which no other test changes meanwhile.
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", home.path());
         let dir = tempfile::tempdir().unwrap();
         crate::vault::Vault::at(dir.path()).create("pw").unwrap();
         let holder = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
@@ -755,6 +772,37 @@ team Payments[coder : Claude, reviewer : Claude] {
         assert_eq!(
             source(&agent("claude", vec![other]), false).as_deref(),
             Some("vault:backends/claude")
+        );
+        // Not when the user chose another credential for Claude
+        // (`crate::credential`): their sign-in, or the admin's key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut chosen = Vec::new();
+        for choice in [
+            crate::credential::Choice::Subscription,
+            crate::credential::Choice::Provided,
+            crate::credential::Choice::OwnKey,
+        ] {
+            crate::credential::set_choice(claude, choice).unwrap();
+            chosen.push((
+                secrets
+                    .environment("t.a", &state.agents["t.a"], false)
+                    .unwrap()
+                    .len(),
+                // Its usage label goes with the key.
+                source(&state.agents["t.a"], false),
+            ));
+        }
+        match previous {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert_eq!(
+            chosen,
+            [
+                (0, None),
+                (0, None),
+                (1, Some("vault:backends/claude".into()))
+            ]
         );
     }
 }

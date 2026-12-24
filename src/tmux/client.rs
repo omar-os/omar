@@ -960,11 +960,13 @@ impl TmuxClient {
         self.new_session_with_backend_env(name, command, workdir, backend, &[], &Granted::default())
     }
 
-    /// `environment` goes on tmux's command line; `granted` never does: when
-    /// there is any, the whole `new-session` is sent to tmux on stdin
-    /// (`source-file -`), so a value is never in any process's argv, where
-    /// `ps` would show it. `granted.remove` names variables the pane's process
-    /// starts without (`env -u`).
+    /// `environment` goes on tmux's command line; `granted`, the keys
+    /// provided where OMAR runs (`crate::provided`) and the user's own key
+    /// (`crate::credential`) never do: when there is any, the whole
+    /// `new-session` is sent to tmux on stdin (`source-file -`), so a value is
+    /// never in any process's argv, where `ps` would show it. `granted.remove`
+    /// names variables the pane's process starts without (`env -u`), as do
+    /// the backend's credential variables when its user chose its own login.
     pub(crate) fn new_session_with_backend_env(
         &self,
         name: &str,
@@ -1052,26 +1054,74 @@ impl TmuxClient {
                 let program = crate::backend::version::program(backend);
                 thread::spawn(move || crate::backend::version::launching(program))
             });
+        // The credential its backend's agents run on, as the user chose
+        // (`crate::credential`): set, or unset so its CLI uses its own login.
+        let plan = backend.map(crate::credential::plan).unwrap_or_default();
+        let own_vars = backend.map_or(&[][..], |backend| backend.credential_vars());
+        // Which variables the keys provided where this OMAR runs are in
+        // (`crate::provided`), for what the pane starts in turn; not its
+        // backend's, when the pane holds none of them.
+        let all_provided = crate::provided::names();
+        let provided_names: Vec<String> = all_provided
+            .iter()
+            .filter(|name| !(plan.withheld && own_vars.contains(&name.as_str())))
+            .cloned()
+            .collect();
+        // None left to name: nor may the tmux server's copy.
+        let unnamed = provided_names.is_empty() && !all_provided.is_empty();
+        let provided_list = (!provided_names.is_empty())
+            .then(|| (crate::provided::VAR.to_string(), provided_names.join(",")));
         let env: Vec<String> = setup
             .env
             .iter()
             .chain(environment)
+            .chain(&provided_list)
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         for value in &env {
             args.extend(["-e", value]);
         }
-        let granted_env: Vec<Zeroizing<String>> = granted
-            .set
+        // Anything given to this pane outright wins over what follows.
+        let given = |key: &str| {
+            setup
+                .env
+                .iter()
+                .chain(environment)
+                .any(|(set, _)| set == key)
+                || granted.set.iter().any(|(set, _)| set == key)
+        };
+        // A key given otherwise is not the one its label names.
+        let unlabelled = plan.labels.is_some_and(given);
+        // Keys provided where this OMAR runs, set here rather than left to
+        // the tmux server's environment, which a server from an earlier start
+        // holds without them. The pane's own backend's are as its plan says.
+        let provided: Vec<(String, Zeroizing<String>)> = crate::provided::environment()
+            .into_iter()
+            .filter(|(key, _)| !own_vars.contains(&key.as_str()))
+            .chain(plan.set)
+            .filter(|(key, _)| !given(key))
+            .filter(|(key, _)| !(unlabelled && key == crate::credential::SOURCE_VAR))
+            .collect();
+        let granted_env: Vec<Zeroizing<String>> = provided
             .iter()
+            .chain(&granted.set)
             .map(|(key, value)| Zeroizing::new(format!("{key}={}", value.as_str())))
             .collect();
         for value in &granted_env {
             args.extend(["-e", value.as_str()]);
         }
-        if !granted.remove.is_empty() {
+        let mut remove: Vec<&str> = granted.remove.clone();
+        if unnamed {
+            remove.push(crate::provided::VAR);
+        }
+        for key in plan.remove {
+            if !given(key) && !remove.contains(&key) {
+                remove.push(key);
+            }
+        }
+        if !remove.is_empty() {
             args.push("env");
-            for key in &granted.remove {
+            for key in &remove {
                 args.extend(["-u", key]);
             }
         }
@@ -1104,7 +1154,7 @@ impl TmuxClient {
             // handles the exit of even an instant failure.
             args.extend([";", "set-option", "-w", "-t", hold, "remain-on-exit", "on"]);
         }
-        if granted.set.is_empty() {
+        if granted_env.is_empty() {
             self.run(&args)?;
         } else {
             self.run_on_stdin(&args)?;
@@ -1484,6 +1534,177 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
             format!("{value}|unset")
+        );
+    }
+
+    /// A provided key reaches the pane from a tmux server started before it
+    /// was set, and anything else given for the same variable wins.
+    #[test]
+    fn provided_keys_reach_a_pane_on_an_older_server_unless_given_otherwise() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let _env = crate::test_env_lock();
+        let dir = crate::manager::tests::short_tempdir();
+        let client = TmuxClient::on_socket(dir.path().join("s").display().to_string());
+        struct Server(TmuxClient);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.run(&["kill-server"]);
+            }
+        }
+        let _server = Server(client.clone());
+        // The server starts before the keys exist, as a stale one would.
+        client.new_session("keeper", "sleep 30", None).unwrap();
+        std::env::set_var("OMAR_TEST_PROVIDED_A", "provided-a-value");
+        std::env::set_var("OMAR_TEST_PROVIDED_B", "provided-b-value");
+        std::env::set_var(
+            crate::provided::VAR,
+            "OMAR_TEST_PROVIDED_A,OMAR_TEST_PROVIDED_B",
+        );
+        let out = dir.path().join("out");
+        let granted = Granted {
+            set: vec![(
+                "OMAR_TEST_PROVIDED_B".into(),
+                Zeroizing::new("own-b-value".into()),
+            )],
+            remove: Vec::new(),
+        };
+        let started = client.new_session_with_backend_env(
+            "provided",
+            &format!(
+                "printf '%s|%s' \"$OMAR_TEST_PROVIDED_A\" \"$OMAR_TEST_PROVIDED_B\" > {}; sleep 30",
+                out.display()
+            ),
+            None,
+            None,
+            &[],
+            &granted,
+        );
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("OMAR_TEST_PROVIDED_A");
+        std::env::remove_var("OMAR_TEST_PROVIDED_B");
+        started.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "provided-a-value|own-b-value"
+        );
+    }
+
+    /// Each credential choice for Claude reaches its agent's pane, on a tmux
+    /// server whose own environment holds the provided key (one started
+    /// before the choice): the admin's key, the user's own from the vault
+    /// with its source named, or neither, so Claude Code uses its login.
+    #[test]
+    fn each_credential_choice_reaches_a_claude_pane() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        use crate::credential::{set_choice, Choice};
+        let _env = crate::test_env_lock();
+        let dir = crate::manager::tests::short_tempdir();
+        let previous_state = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", dir.path());
+        std::env::set_var("ANTHROPIC_API_KEY", "admin-provided-value");
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        let client = TmuxClient::on_socket(dir.path().join("s").display().to_string());
+        struct Server(TmuxClient);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.run(&["kill-server"]);
+            }
+        }
+        let _server = Server(client.clone());
+        // Its global environment now holds the provided key.
+        client.new_session("keeper", "sleep 60", None).unwrap();
+        let vault = std::sync::Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+            &dir.path().join("vault"),
+        )));
+        vault.create("a test password").unwrap();
+        vault.set("backends/claude", b"own-vault-value").unwrap();
+        crate::credential::use_vault(vault);
+        let claude = crate::backend::by_name("claude").unwrap();
+        let pane = |name: &str, granted: &Granted| {
+            let out = dir.path().join(name);
+            client
+                .new_session_with_backend_env(
+                    name,
+                    &format!(
+                        "printf '%s|%s|%s' \"${{ANTHROPIC_API_KEY-unset}}\" \"${{OMAR_CREDENTIAL_SOURCE-unset}}\" \"${{OMAR_PROVIDED_KEYS-unset}}\" > {}; sleep 30",
+                        out.display()
+                    ),
+                    None,
+                    Some("claude"),
+                    &[],
+                    granted,
+                )
+                .map(|()| out)
+        };
+        let mut seen = Vec::new();
+        for (name, choice) in [
+            ("provided", Choice::Provided),
+            ("own", Choice::OwnKey),
+            ("subscription", Choice::Subscription),
+            ("automatic", Choice::Automatic),
+        ] {
+            set_choice(claude, choice).unwrap();
+            seen.push(pane(name, &Granted::default()));
+        }
+        // A program's grant of the same variable wins, and takes no label.
+        let program = Granted {
+            set: vec![(
+                "ANTHROPIC_API_KEY".into(),
+                Zeroizing::new("program-granted-value".into()),
+            )],
+            remove: Vec::new(),
+        };
+        seen.push(pane("granted", &program));
+        set_choice(claude, Choice::Automatic).unwrap();
+        crate::credential::use_vault(std::sync::Arc::new(crate::vault::Holder::new(
+            crate::vault::Vault::at(&dir.path().join("none")),
+        )));
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match previous_state {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        let read = |out: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !out.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(Duration::from_millis(100));
+            std::fs::read_to_string(out).unwrap()
+        };
+        let seen: Vec<String> = seen.into_iter().map(|out| read(&out.unwrap())).collect();
+        assert_eq!(
+            seen,
+            [
+                "admin-provided-value|unset|ANTHROPIC_API_KEY",
+                // What it starts is not told this key is the admin's.
+                "own-vault-value|vault:backends/claude|unset",
+                // The server's own copy of the admin's key is gone too.
+                "unset|unset|unset",
+                // Automatic: the user's own key wins over the admin's.
+                "own-vault-value|vault:backends/claude|unset",
+                "program-granted-value|unset|unset",
+            ]
         );
     }
 

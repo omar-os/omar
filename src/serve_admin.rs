@@ -172,7 +172,7 @@ pub(super) fn usage(workspaces: &Workspaces, query: &str) -> (u16, Value) {
             .filter_map(|chat| Some((chat.ea_id?, (chat.id.clone(), chat.title.clone()))))
             .collect()
     };
-    let provided = std::env::var(crate::usage::PROVIDED_KEYS_VAR).ok();
+    let provided = std::env::var(crate::provided::VAR).ok();
     let mut body = crate::usage::summary(
         &records,
         &groups,

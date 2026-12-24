@@ -44,12 +44,6 @@ pub const PRICES: &[(&str, f64, f64, f64, f64)] = &[
     ("claude-haiku-4", 1.0, 5.0, 0.10, 1.25),
 ];
 
-/// Names the variables whose keys an administrator provided where this OMAR
-/// runs, comma-separated. Read here only to mark usage on them.
-pub const PROVIDED_KEYS_VAR: &str = "OMAR_PROVIDED_KEYS";
-/// Set by OMAR in a workflow agent's environment when it delivers the
-/// agent's backend key from the vault: `vault:<entry>`. Never a value.
-pub const CREDENTIAL_SOURCE_VAR: &str = "OMAR_CREDENTIAL_SOURCE";
 /// A backend signed in on its own (an account or subscription login).
 pub const LOGIN: &str = "subscription/login";
 pub const UNKNOWN: &str = "unknown";
@@ -169,7 +163,7 @@ impl Source {
             cache_write_tokens: cache_write_tokens.unwrap_or(0),
             cost_usd: *cost_usd,
             estimated_usd: None,
-            provided: is_provided(&credential, env(PROVIDED_KEYS_VAR).as_deref()),
+            provided: is_provided(&credential, env(crate::provided::VAR).as_deref()),
             credential,
             agent: self.agent.clone(),
             ea_id: self.ea_id,
@@ -199,7 +193,7 @@ pub fn credential_label(
     model: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    if let Some(source) = env(CREDENTIAL_SOURCE_VAR).filter(|s| s.starts_with("vault:")) {
+    if let Some(source) = env(crate::credential::SOURCE_VAR).filter(|s| s.starts_with("vault:")) {
         return source;
     }
     let Some(backend) = crate::backend::by_name(backend) else {
@@ -683,14 +677,17 @@ mod tests {
         assert_eq!(credential_label("claude", None, &key), "ANTHROPIC_API_KEY");
         let vault = env(&[
             ("ANTHROPIC_API_KEY", "sk-ant-api03-never-in-the-ledger"),
-            (CREDENTIAL_SOURCE_VAR, "vault:backends/claude"),
+            (crate::credential::SOURCE_VAR, "vault:backends/claude"),
         ]);
         assert_eq!(
             credential_label("claude", None, &vault),
             "vault:backends/claude"
         );
         // Only a vault label is taken from the marker.
-        let forged = env(&[(CREDENTIAL_SOURCE_VAR, "sk-ant-api03-never-in-the-ledger")]);
+        let forged = env(&[(
+            crate::credential::SOURCE_VAR,
+            "sk-ant-api03-never-in-the-ledger",
+        )]);
         assert_eq!(credential_label("claude", None, &forged), LOGIN);
         assert_eq!(credential_label("agy", None, &env(&[])), LOGIN);
         assert_eq!(credential_label("stub", None, &env(&[])), UNKNOWN);

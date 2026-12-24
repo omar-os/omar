@@ -16,7 +16,7 @@ import { inMainChat, interleave } from "./lib/agent-events";
 import { TraceExplorer } from "./trace-explorer";
 import { firingComponents } from "./lib/run-trace";
 import { Timeline } from "./timeline";
-import { BackendMenu } from "./backend-menu";
+import { BackendMenu, MissingBackend } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
 import { SecretsPage } from "./secrets-page";
 import { UsagePage, useUsage } from "./usage-page";
@@ -415,6 +415,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   /** Open an agent the way this browser shows them. */
   const openAgent = useCallback((agent: string) => (showTerminal ? setTerminalAgent : setChatAgent)(agent), [showTerminal]);
   const [backendsOpen, setBackendsOpen] = useState(false);
+  // Bumped when the assistant's backend may have changed, to ask again
+  // whether its CLI is installed.
+  const [backendAsked, setBackendAsked] = useState(0);
   const [secretsOpen, setSecretsOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   // The assistant's Memory manager, opened from the Settings menu.
@@ -2337,6 +2340,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
               />
             ))}
+            <MissingBackend
+              serveUrl={hydratedUrl ?? serveUrl}
+              live={daemon.state === "live"}
+              asked={backendAsked}
+              onOpenBackends={readOnly ? undefined : () => setBackendsOpen(true)}
+            />
             {assistantBusy ? <Waiting key={run?.status} label={run?.status === "failed" ? t("studio.investigating") : run?.status === "completed" ? t("studio.reviewing") : undefined} onInterrupt={canInterrupt ? () => void interrupt() : undefined} /> : null}
             {phase === "spawning" ? <Waiting label={t("studio.startingRun")} /> : null}
             {awayFromLatest ? (
@@ -2443,6 +2452,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     serveUrl={hydratedUrl ?? serveUrl}
                     live={daemon.state === "live"}
                     onConnectMore={readOnly ? undefined : () => setBackendsOpen(true)}
+                    onSwitched={() => setBackendAsked((n) => n + 1)}
                   />
                 )}
                 {!isDemo ? assistantTerminal : null}
@@ -2820,7 +2830,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
 
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} chatFiles={[...new Map([...sharedFiles, ...messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : [])].map((file) => [file.id, file])).values()]} chatFileUrl={(id, download) => chatFileUrl(serveUrl, id, download)} /> : null}
       {backendsOpen && !readOnly ? (
-        <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setBackendsOpen(false)} />
+        <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => { setBackendsOpen(false); setBackendAsked((n) => n + 1); }} />
       ) : null}
       {usageOpen && !readOnly ? (
         <UsagePage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setUsageOpen(false)} />

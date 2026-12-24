@@ -1637,6 +1637,31 @@ test("with no assistant to switch between, the composer says nothing of a draft 
   await expect(page.locator(".prompt-box")).not.toContainText("Draft mode");
 });
 
+test("an assistant whose CLI is not installed is explained in the chat, with the way to install it", async ({
+  page,
+}) => {
+  // As the runtime answers when `claude` is on no PATH directory.
+  let missing: string | null = "claude";
+  await page.route("**/v1/agent", (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ json: { backend: "claude", available: ["claude", "codex"], missing, sandbox: { default: false, installed: false } } })
+      : route.fallback(),
+  );
+  await useFakeServe(page);
+
+  const notice = page.locator(".messages").getByRole("alert");
+  await expect(notice).toContainText("Claude Code is not installed, so the assistant can't start.");
+  await expect(notice).toContainText("Install it on the Backends page");
+  await notice.getByRole("button", { name: "Open Backends" }).click();
+  const backends = page.getByRole("dialog", { name: "Backends" });
+  await expect(backends).toBeVisible();
+
+  // Installed meanwhile: closing the page asks again, and the notice goes.
+  missing = null;
+  await backends.getByRole("button", { name: "Close" }).click();
+  await expect(page.locator(".backend-missing")).toHaveCount(0);
+});
+
 test("the composer says which assistant is answering, and can change it", async ({
   page,
 }) => {

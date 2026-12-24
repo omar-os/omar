@@ -6049,7 +6049,7 @@ impl AgentLauncher {
         // Which credential the agent's own backend key came from, by name,
         // for its usage records.
         if let Some(source) = self.secrets.credential_source(agent, self.sandboxed) {
-            environment.push((crate::usage::CREDENTIAL_SOURCE_VAR.into(), source));
+            environment.push((crate::credential::SOURCE_VAR.into(), source));
         }
         let granted = crate::tmux::Granted {
             set: self.secrets.environment(name, agent, self.sandboxed)?,
