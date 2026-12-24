@@ -1112,6 +1112,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: None,
         };
         context.topology = Some(topology.clone());
@@ -1129,6 +1130,7 @@ mod tests {
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
         assert!(!launch(&context).contains("CLAUDE_CODE_DISABLE_ORG_MEMORY"));
         context.topology = Some(TopologyMcpContext {
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
@@ -1180,6 +1182,7 @@ mod tests {
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: Some(crate::manager::TopologyAttempt {
                 id: "attempt".into(),
                 key: "key".into(),
@@ -1242,6 +1245,7 @@ mod tests {
             agent: "a".into(),
             endpoint: "localhost:1".into(),
             token: "t".into(),
+            effect_schemas: Default::default(),
             attempt: None,
         });
         assert_eq!(with_coordination_hooks(custom, &topology), custom);
