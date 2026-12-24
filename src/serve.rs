@@ -364,6 +364,12 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub agent_seq: Option<u64>,
+    /// When it was added, in milliseconds like the chat's timestamps; set by
+    /// `History::append_to`. Messages saved before it existed have none.
+    /// The admin activity metrics place messages in time by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub at: Option<u64>,
 }
 
 /// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
@@ -632,6 +638,7 @@ impl Context_ {
             selection,
             files: Vec::new(),
             agent_seq: None,
+            at: None,
         })
     }
 
@@ -672,6 +679,7 @@ impl Context_ {
             selection: Vec::new(),
             files: Vec::new(),
             agent_seq: None,
+            at: None,
         })
     }
 
@@ -5123,6 +5131,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         selection: Vec::new(),
         files,
         agent_seq: None,
+        at: None,
     }) {
         Ok(_) => {
             if !reply.progress {
@@ -7676,6 +7685,7 @@ mod tests {
                     selection: vec![],
                     files: Vec::new(),
                     agent_seq: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -7734,6 +7744,7 @@ mod tests {
             selection: vec![],
             files: Vec::new(),
             agent_seq: None,
+            at: None,
         };
         // Ordinary assistant text and unapproved designs are not registrations.
         server
@@ -8426,6 +8437,7 @@ mod tests {
             selection: vec![],
             files: Vec::new(),
             agent_seq: None,
+            at: None,
         }
     }
 
@@ -9047,6 +9059,7 @@ mod tests {
                 selection: vec![],
                 files: Vec::new(),
                 agent_seq: None,
+                at: None,
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -11327,6 +11340,7 @@ while True:
                     selection: Vec::new(),
                     files: Vec::new(),
                     agent_seq: None,
+                    at: None,
                 },
             )
             .unwrap()

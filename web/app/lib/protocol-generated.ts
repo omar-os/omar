@@ -249,7 +249,13 @@ files?: Array<ChatFile>,
  * added, so Mission Control can show the assistant's own actions
  * between the messages they came between. Optional, like `runtime`.
  */
-agent_seq?: number, };
+agent_seq?: number,
+/**
+ * When it was added, in milliseconds like the chat's timestamps; set by
+ * `History::append_to`. Messages saved before it existed have none.
+ * The admin activity metrics place messages in time by it.
+ */
+at?: number, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**
