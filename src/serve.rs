@@ -2577,6 +2577,15 @@ fn handle_client(
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
+            } else if let Some(reason) = workspaces
+                .launch_ea
+                .load(Ordering::Relaxed)
+                .then(|| assistant_not_installed(&context))
+                .flatten()
+            {
+                // Refused before it is shown: it could reach no assistant.
+                // Without one (`--no-ea`) a message is kept, as before.
+                (409, json!({"error": reason}))
             } else {
                 send_to_ea(&context, &read_body(content_length)?)
             }
@@ -4326,6 +4335,15 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
     (200, json!(summary))
 }
 
+/// Why the assistant, not running, cannot be launched for a message: its
+/// CLI is not installed.
+fn assistant_not_installed(context: &Context_) -> Option<String> {
+    if !context.chat.lock().expect("chat poisoned").needs_relaunch {
+        return None;
+    }
+    crate::backend::not_installed(&context.command.lock().expect("command poisoned"))
+}
+
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let operation = context
         .chat_operation
@@ -4381,13 +4399,6 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                 409,
                 json!({"error": "The active chat changed. Reopen it before sending."}),
             );
-        }
-        // Refused before it is shown: it could reach no assistant.
-        if chat.needs_relaunch {
-            let command = context.command.lock().expect("command poisoned").clone();
-            if let Some(reason) = crate::backend::not_installed(&command) {
-                return (409, json!({"error": reason}));
-            }
         }
         // A message sent mid-turn is delivered anyway: every backend's
         // delivery channel queues it behind the running turn.
