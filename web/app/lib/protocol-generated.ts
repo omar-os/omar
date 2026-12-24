@@ -249,7 +249,13 @@ files?: Array<ChatFile>,
  * added, so Mission Control can show the assistant's own actions
  * between the messages they came between. Optional, like `runtime`.
  */
-agent_seq?: number, };
+agent_seq?: number,
+/**
+ * When it was added, in milliseconds like the chat's timestamps; set by
+ * `History::append_to`. Messages saved before it existed have none.
+ * The admin activity metrics place messages in time by it.
+ */
+at?: number, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**
@@ -264,9 +270,15 @@ export type WorkflowState = { revision: number, name: string | null, draft: Work
  */
 discarded_proposal: number, };
 
-export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
+export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState,
+/**
+ * The OMAR main chat: one per history, always listed first, never
+ * archived, deleted or renamed. Its assistant reads the other chats and
+ * starts new ones (`serve::agent_chats`).
+ */
+main: boolean, };
 
-export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
+export type ConversationSummary = { id: string, title: string, main: boolean, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
 /**
  * The assistant's last word was a question the operator has not answered.
  */

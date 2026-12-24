@@ -29,9 +29,22 @@ pub(crate) struct Mapper {
     tools: HashMap<String, String>,
     counter: u64,
     pub(crate) model: Option<String>,
+    /// The conversation's cost so far as the last `result` gave it, which
+    /// Claude Code reports as a running total: each turn's cost is the
+    /// difference. `None` until known, when a resumed conversation's first
+    /// turn has no cost of its own to report.
+    pub(crate) cost_so_far: Option<f64>,
 }
 
 impl Mapper {
+    /// A mapper for a conversation whose running cost so far is `cost`.
+    pub(crate) fn starting_at(cost: Option<f64>) -> Self {
+        Mapper {
+            cost_so_far: cost,
+            ..Default::default()
+        }
+    }
+
     fn fresh(&mut self, kind: &str) -> String {
         self.counter += 1;
         format!("{}-{kind}-{}", self.message, self.counter)
@@ -42,7 +55,7 @@ impl Mapper {
             Some("stream_event") => self.partial(&event["event"]),
             Some("assistant") => self.assistant(event),
             Some("user") => self.user(event),
-            Some("result") => result(event, self.model.clone()),
+            Some("result") => self.result(event),
             Some("system") => match event["subtype"].as_str() {
                 Some("init") => {
                     self.model = event["model"].as_str().map(str::to_owned);
@@ -249,22 +262,38 @@ fn file_change(id: &str, detail: &Value) -> Option<Event> {
     Some(Event::file_change(Some(id), path, &diff))
 }
 
-fn result(event: &Value, model: Option<String>) -> Vec<Event> {
-    let usage = &event["usage"];
-    let input = tokens(
-        usage,
-        &[
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-        ],
-    );
-    vec![Event::Usage {
-        model,
-        input_tokens: Some(input),
-        output_tokens: usage["output_tokens"].as_u64(),
-        cost_usd: event["total_cost_usd"].as_f64(),
-    }]
+impl Mapper {
+    fn result(&mut self, event: &Value) -> Vec<Event> {
+        let usage = &event["usage"];
+        let input = tokens(
+            usage,
+            &[
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ],
+        );
+        let total = event["total_cost_usd"].as_f64();
+        let cost = match (total, self.cost_so_far) {
+            // Rounded to a billionth of a dollar: the difference of two
+            // running totals carries float noise.
+            (Some(total), Some(before)) if total >= before => {
+                Some(((total - before) * 1e9).round() / 1e9)
+            }
+            _ => None,
+        };
+        if total.is_some() {
+            self.cost_so_far = total;
+        }
+        vec![Event::Usage {
+            model: self.model.clone(),
+            input_tokens: Some(input),
+            output_tokens: usage["output_tokens"].as_u64(),
+            cache_read_tokens: usage["cache_read_input_tokens"].as_u64(),
+            cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
+            cost_usd: cost,
+        }]
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +425,46 @@ mod tests {
             }
         )));
         crate::backend::events::assert_finals(&events);
+    }
+
+    /// Claude Code's `total_cost_usd` is the conversation's running total
+    /// (seen rising turn by turn in 2.1.353): each usage event carries only
+    /// its own turn's share, and none when the total before it is unknown.
+    #[test]
+    fn a_turns_cost_is_its_share_of_the_running_total() {
+        let result = |total: f64| {
+            json!({"type":"result","total_cost_usd":total,"usage":{
+                "input_tokens":10,"cache_read_input_tokens":100,
+                "cache_creation_input_tokens":20,"output_tokens":5}})
+        };
+        let cost = |events: Vec<Event>| match &events[0] {
+            Event::Usage { cost_usd, .. } => *cost_usd,
+            other => panic!("{other:?}"),
+        };
+        let mut fresh = Mapper {
+            cost_so_far: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(cost(fresh.map(&result(0.5))), Some(0.5));
+        assert_eq!(cost(fresh.map(&result(0.75))), Some(0.25));
+        // 0.0375 - 0.0125 is 0.024999999999999998 in floating point.
+        let mut small = Mapper::starting_at(Some(0.0125));
+        assert_eq!(cost(small.map(&result(0.0375))), Some(0.025));
+        // Resumed: the first turn's share is unknown, the next one's is not.
+        let mut resumed = Mapper::default();
+        let first = resumed.map(&result(3.0));
+        assert_eq!(cost(first.clone()), None);
+        assert!(matches!(
+            first[0],
+            Event::Usage {
+                input_tokens: Some(130),
+                cache_read_tokens: Some(100),
+                cache_write_tokens: Some(20),
+                output_tokens: Some(5),
+                ..
+            }
+        ));
+        assert_eq!(cost(resumed.map(&result(3.5))), Some(0.5));
     }
 
     #[test]

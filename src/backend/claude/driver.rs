@@ -98,7 +98,9 @@ impl Claude {
         }
         Ok(Self {
             engine: Engine::start(&command, config, context)?,
-            mapper: Default::default(),
+            // A new conversation's running cost starts at nothing; a resumed
+            // one's is not known until its first turn reports it.
+            mapper: super::events::Mapper::starting_at((!resume).then_some(0.0)),
             session,
             pinned: sessions.attempt().is_some(),
             turn: Turn::default(),

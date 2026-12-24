@@ -1,3 +1,4 @@
+mod activity;
 mod agent_stream;
 mod app;
 mod backend;
@@ -55,6 +56,7 @@ mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod usage;
 mod vault;
 mod web_assets;
 mod workspace;

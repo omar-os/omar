@@ -349,6 +349,7 @@ mod tests {
         context.serve = Some(crate::manager::ServeMcpContext {
             endpoint: "localhost:1".into(),
             token: "test".into(),
+            main: false,
         });
         let session = dir.path().join("saved chat.jsonl");
         std::fs::write(&session, "{}").unwrap();
@@ -406,6 +407,7 @@ mod tests {
         std::fs::write(&prompt, "hello").unwrap();
         let mut context = crate::manager::tests::test_mcp_context(dir.path());
         context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

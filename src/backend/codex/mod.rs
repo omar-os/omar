@@ -1402,6 +1402,7 @@ mod tests {
             token: "token".into(),
             effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         });
         let worker = codex_server_command(&context, "hi", None, "codex").unwrap();
         assert!(worker.contains("; fi; codex app-server"), "{worker}");
@@ -1789,6 +1790,7 @@ mod tests {
         std::fs::write(&prompt, "be helpful").unwrap();
         let mut attempt = test_mcp_context(dir.path());
         attempt.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
@@ -1881,6 +1883,7 @@ mod tests {
             assert!(!launch(&context, "codex").contains("backend-runner"));
         }
         context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

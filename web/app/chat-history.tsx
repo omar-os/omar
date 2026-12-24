@@ -210,7 +210,9 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     } finally { mutation.current++; setSwitching(false); }
   }
 
-  const visible = (showArchive ? archivedChats : chats).filter((chat) => `${displayName(chat)} ${chat.run?.team ?? ""}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => {
+  // Pinned above the list: never searched, sorted, archived or renamed.
+  const mainChat = chats.find((chat) => chat.main);
+  const visible = (showArchive ? archivedChats : chats.filter((chat) => !chat.main)).filter((chat) => `${displayName(chat)} ${chat.run?.team ?? ""}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => {
     const byName = () => displayName(a).localeCompare(displayName(b), undefined, { sensitivity: "base", numeric: true });
     if (sort === "name") return byName() || updatedAt(b) - updatedAt(a);
     if (sort === "status") {
@@ -229,8 +231,14 @@ export function ChatHistory({ serveUrl, activeId, mobile, revision, collapsed, r
     <div className="sidebar-heading">
       <h2 id="chat-history-title">{t("history.title")}</h2>
     </div>
+    {/* One grid, one gap: New workflow, main chat and search sit equally apart, with or without the main chat. */}
     <div className="history-actions">
       {readOnly ? null : <button className="new-workflow" type="button" disabled={switching} onClick={() => void select()}><span className="new-icon"><WorkflowIcon name="plus" size={15} /></span>{t("history.new")}</button>}
+      {mainChat ? <nav className="main-chat" aria-label={t("history.main")}>
+        <button className="main-chat-select" type="button" disabled={switching} aria-current={mainChat.id === activeId ? "true" : undefined} onClick={() => void select(mainChat.id)}>
+          <span className="main-chat-text"><strong>{t("history.main")}</strong><small>{mainChat.busy ? t("history.thinking") : mainChat.awaiting_input ? t("history.inputNeeded") : t("history.mainDescription")}</small></span>
+        </button>
+      </nav> : null}
       <label className="workflow-search"><WorkflowIcon name="search" size={15} /><input aria-label={t("history.search")} placeholder={t("history.searchPlaceholder")} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
     </div>
     <div className="history-label"><span>{showArchive ? t("history.archiveHeading") : sort === "recent" ? t("history.recentHeading") : sort === "name" ? t("history.nameHeading") : t("history.statusHeading")}</span><div className="history-view-actions">

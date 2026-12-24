@@ -95,7 +95,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Token use the backend reported, as it reported it.
+    /// Token use the backend reported for one turn. `input_tokens` counts
+    /// every input token, cache reads and writes included; `cache_read_tokens`
+    /// and `cache_write_tokens` say how many of them were, where the backend
+    /// tells. `cost_usd` is the turn's, never a running total.
     Usage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -103,6 +106,10 @@ pub enum Event {
         input_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
     },
@@ -315,13 +322,33 @@ pub fn bounded(text: &str) -> (String, bool) {
 }
 
 /// One line of the log.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Record {
     pub seq: u64,
     /// Milliseconds since the Unix epoch.
     pub ts: u64,
     #[serde(flatten)]
     pub event: Event,
+}
+
+/// Read through a `Value`, not `flatten`: with serde_json's
+/// `arbitrary_precision` (which a dependency turns on) a flattened field
+/// cannot be a float, so a usage event's cost would fail the whole line.
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(deserializer)?;
+        let field = |name: &str| {
+            value[name]
+                .as_u64()
+                .ok_or_else(|| D::Error::missing_field(if name == "seq" { "seq" } else { "ts" }))
+        };
+        Ok(Record {
+            seq: field("seq")?,
+            ts: field("ts")?,
+            event: Event::deserialize(&value).map_err(D::Error::custom)?,
+        })
+    }
 }
 
 /// Where an agent's events are kept: by its tmux session name, the name
@@ -602,6 +629,28 @@ pub(crate) fn assert_finals(events: &[Event]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A usage event's cost is a float, which a flattened field could not
+    /// read back once serde_json's `arbitrary_precision` is on: the line
+    /// was dropped, and Mission Control never showed the turn's usage.
+    #[test]
+    fn a_usage_event_with_a_cost_reads_back() {
+        let line = r#"{"seq":2,"ts":1,"kind":"usage","model":"m","input_tokens":10,"output_tokens":2,"cache_read_tokens":4,"cost_usd":0.01}"#;
+        let record: Record = serde_json::from_str(line).unwrap();
+        assert_eq!((record.seq, record.ts), (2, 1));
+        assert_eq!(
+            record.event,
+            Event::Usage {
+                model: Some("m".into()),
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                cache_read_tokens: Some(4),
+                cache_write_tokens: None,
+                cost_usd: Some(0.01),
+            }
+        );
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+    }
 
     fn message(id: &str, text: &str, delta: bool) -> Event {
         Event::Message {

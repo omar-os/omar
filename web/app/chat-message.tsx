@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { type ComponentProps, useLayoutEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
@@ -41,6 +41,11 @@ function MessageQuote({ text }: { text: string }) {
   );
 }
 
+/** The chat a link opens: the main chat links chats as `?chat=<id>`. */
+export function chatLink(href: string | undefined): string | null {
+  return href?.match(/^\?chat=([\w-]+)$/)?.[1] ?? null;
+}
+
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
  * diagrams and lists, and reads as noise unrendered.
@@ -60,11 +65,13 @@ function MessageQuote({ text }: { text: string }) {
  * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
  * place follows the text.
  */
-export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
   fileUrl?: (id: string, download: boolean) => string;
+  /** Opens a chat a reply links to as `[name](?chat=<id>)`, in place. */
+  onOpenChat?: (id: string) => void;
 }) {
   const t = useT();
   if (message.interrupted) {
@@ -111,6 +118,9 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl }: {
                 components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
                   const file = files.find((f) => f.id === node?.properties?.dataFileId);
                   return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
+                }, a: ({ href, title, children }: ComponentProps<"a">) => {
+                  const chat = chatLink(href);
+                  return <a href={href} title={title} className={chat ? "chat-link" : undefined} onClick={chat && onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined}>{children}</a>;
                 } } as Components}
               >{part.text}</Markdown>
             </div>

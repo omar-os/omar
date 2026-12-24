@@ -261,6 +261,8 @@ fn map(event: &Value) -> Vec<crate::backend::events::Event> {
                 model: None,
                 input_tokens: usage["input_tokens"].as_u64(),
                 output_tokens: usage["output_tokens"].as_u64(),
+                cache_read_tokens: usage["cached_input_tokens"].as_u64(),
+                cache_write_tokens: usage["cache_write_input_tokens"].as_u64(),
                 cost_usd: None,
             }]
         }
@@ -327,6 +329,7 @@ mod tests {
             Event::Usage {
                 input_tokens: Some(47705),
                 output_tokens: Some(83),
+                cache_read_tokens: Some(44152),
                 ..
             }
         )));

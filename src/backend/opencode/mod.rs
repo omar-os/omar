@@ -967,6 +967,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut context = crate::manager::tests::test_mcp_context(dir.path());
         context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),
@@ -1030,6 +1031,7 @@ mod tests {
             assert!(!launch(&context).contains("backend-runner"));
         }
         context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
             team: "Scoped".into(),
             agent: "t.coder".into(),
             endpoint: "localhost:1".into(),

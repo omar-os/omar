@@ -509,6 +509,61 @@ mod tests {
         assert!(missing.remove.contains(&"ANTHROPIC_API_KEY"));
     }
 
+    /// What each choice gives a pane is what its usage records are labelled
+    /// with: the provided variable, marked provided; the vault entry; the
+    /// CLI's own sign-in.
+    #[test]
+    fn usage_names_the_credential_each_choice_runs_on() {
+        let label = |plan: Plan| {
+            let mut env: Vec<(String, String)> = plan
+                .set
+                .iter()
+                .map(|(name, value)| (name.clone(), value.to_string()))
+                .collect();
+            // As the pane is told (`TmuxClient`): not when it holds none.
+            if !plan.withheld {
+                env.push((crate::provided::VAR.into(), "ANTHROPIC_API_KEY".into()));
+            }
+            let value = |name: &str| {
+                env.iter()
+                    .find(|(set, _)| set == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let credential = crate::usage::credential_label("claude", None, &value);
+            let provided =
+                crate::usage::is_provided(&credential, value(crate::provided::VAR).as_deref());
+            (credential, provided)
+        };
+        let own = Some(("ANTHROPIC_API_KEY", Zeroizing::new("own-key".into())));
+        assert_eq!(
+            label(plan_for(
+                claude(),
+                Some(Source::Provided),
+                provided_key(),
+                None
+            )),
+            ("ANTHROPIC_API_KEY".into(), true)
+        );
+        assert_eq!(
+            label(plan_for(
+                claude(),
+                Some(Source::OwnKey),
+                provided_key(),
+                own
+            )),
+            ("vault:backends/claude".into(), false)
+        );
+        assert_eq!(
+            label(plan_for(
+                claude(),
+                Some(Source::Subscription),
+                provided_key(),
+                None
+            )),
+            (crate::usage::LOGIN.into(), false)
+        );
+    }
+
     /// Where no vault is open (an agent's MCP server starting a worker), the
     /// user's key the agent was given is passed on, and only that one.
     #[test]
