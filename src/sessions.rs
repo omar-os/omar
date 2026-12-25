@@ -772,6 +772,7 @@ pub fn prepare_process(cli: &Cli) -> Result<()> {
         // terminal `omar up` ran in. A launcher's NO_COLOR (Codex's shell tool
         // sets NO_COLOR=1) would otherwise turn every agent monochrome.
         std::env::remove_var("NO_COLOR");
+        crate::sd_notify::take_from_env();
     }
     if let Some(session) = dashboard_target(cli)? {
         prepare_dashboard(cli, session)?;
@@ -1460,6 +1461,7 @@ fn begin_shutdown(
     forced: bool,
 ) -> Result<Value> {
     force.fetch_or(forced, Ordering::SeqCst);
+    crate::sd_notify::notify("STOPPING=1");
     record.state = "stopping".into();
     publish(record)?;
     *shared.lock().unwrap() = record.clone();
@@ -1485,6 +1487,7 @@ fn request_stops(server: &Arc<Serve>) {
 /// A signal asks for a graceful shutdown.
 fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()> {
     let mut record = session.lock().unwrap();
+    crate::sd_notify::notify("STOPPING=1");
     record.state = "stopping".into();
     publish(&record)?;
     server.session_shutdown_now();
@@ -1710,6 +1713,12 @@ async fn daemon(directory: &Path) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A PID file still here means the last run never shut down cleanly.
+    if let Some(warning) = crate::daemon_run::check_previous(directory, session.pid) {
+        eprintln!("{warning}");
+    }
+    crate::daemon_run::write_pid(directory, session.pid)?;
+    let pid_file = crate::daemon_run::PidFile::new(directory);
     let mut cleanup = RuntimeCleanup(Some(session.clone()));
     let config = Config::load(directory.join("config.toml").to_str())?;
     crate::metrics::configure(config.metrics.spawn_metrics_enabled);
@@ -1788,6 +1797,8 @@ async fn daemon(directory: &Path) -> Result<()> {
     ));
     let listener = UnixListener::bind(&session.socket)?;
     listener.set_nonblocking(true)?;
+    // Before `ready`, so systemd knows the main PID before `omar up` exits.
+    crate::sd_notify::notify(&format!("READY=1\nMAINPID={}", session.pid));
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -1853,6 +1864,12 @@ async fn daemon(directory: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(error) => return Err(error.into()),
         }
+        // Debug builds only: `touch <session dir>/debug-panic` crashes the
+        // daemon, to exercise crash reports and supervisors' restarts.
+        #[cfg(debug_assertions)]
+        if fs::remove_file(directory.join("debug-panic")).is_ok() {
+            panic!("debug-panic requested");
+        }
         if session.lock().unwrap().state == "stopping" {
             // A handler past admission can still spawn a topology after the
             // last run check, so in-flight operations must drain first; a
@@ -1880,6 +1897,8 @@ async fn daemon(directory: &Path) -> Result<()> {
     // its record, logs, chats and workflows until `omar rm`, and `omar up
     // -s NAME` starts it again with them in place.
     session.state = "stopped".into();
+    // Gone before `stopped` is published, which `omar down` waits for.
+    drop(pid_file);
     publish(&session)?;
     Ok(())
 }
