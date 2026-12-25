@@ -146,13 +146,13 @@ fn panic_filename(now: SystemTime, pid: u32, attempt: u32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
 
     /// Serialise tests that swap the process-wide panic hook so they
-    /// don't race each other.
-    fn hook_lock() -> &'static Mutex<()> {
+    /// don't race each other, here and in `daemon_run`.
+    pub(crate) fn hook_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
@@ -163,12 +163,12 @@ mod tests {
     /// construction and restores it on drop — even if the test
     /// unwinds through an assertion. Prevents leaking a test hook
     /// into sibling tests.
-    struct PanicHookGuard {
+    pub(crate) struct PanicHookGuard {
         previous: Option<BoxedHook>,
     }
 
     impl PanicHookGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 previous: Some(panic::take_hook()),
             }
