@@ -2515,13 +2515,7 @@ fn test_daemon_pid_file_tracks_the_daemon_and_reports_an_unclean_exit() {
     down_named(home.path(), name);
     assert!(!pid_file.exists(), "omar down left daemon.pid");
     assert!(!directory.join("daemon.running").exists());
-    // `stopped` is published just before the process exits.
-    for _ in 0..50 {
-        if !pid_alive(pid) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    // As a unit's `ExecStop=omar down` needs: the process is gone too.
     assert!(!pid_alive(pid), "daemon {pid} outlived omar down");
 
     // As a SIGKILLed daemon leaves it.

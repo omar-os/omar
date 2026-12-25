@@ -2352,6 +2352,12 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             if s.state == "stopped" { return Ok(()); }
             rpc(&s,json!({"op":"down","force":force}),Duration::from_secs(10))?;
             let saved = wait_stopped(&s, Duration::from_secs(*timeout))?;
+            // `stopped` comes just before the process exits; a supervisor
+            // running this as its stop command takes the exit as the end.
+            let exited = Instant::now() + Duration::from_secs(5);
+            while crate::process::pid_alive(saved.pid) && Instant::now() < exited {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let runs = crate::serve::stored_runs(&saved.directory);
             if cli.json { let mut v = json!(saved); v["runs"] = json!(runs); return print_value(v); }
             let summary = runs_summary(&saved, &runs);
