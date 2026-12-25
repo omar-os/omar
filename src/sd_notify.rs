@@ -5,15 +5,27 @@
 //!
 //! `omar up` detaches the daemon, so the unit needs `NotifyAccess=all`; the
 //! daemon's `MAINPID=` then hands systemd the process to watch.
+//!
+//! Mission Control's upgrade stops the daemon and starts its successor from a
+//! detached `omar upgrade`. The daemon hands `MAINPID` to that process as it
+//! exits, instead of `STOPPING=1`, and the upgrade gives only this session's
+//! successor the socket; the successor then reports its own `MAINPID`.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 static SOCKET: OnceLock<Option<OsString>> = OnceLock::new();
+/// The process that takes over when this daemon exits, if any.
+static SUCCESSOR: AtomicU32 = AtomicU32::new(0);
+
+/// Names, for a detached `omar upgrade`, the session whose restart gets
+/// `NOTIFY_SOCKET`; other sessions it restarts are not this unit's.
+pub const SESSION_VAR: &str = "OMAR_NOTIFY_SESSION";
 
 /// Take `NOTIFY_SOCKET` out of the environment, before any thread starts.
 /// The daemon reports for itself; the tmux server and agents it starts must
@@ -22,6 +34,37 @@ pub fn take_from_env() {
     let socket = std::env::var_os("NOTIFY_SOCKET");
     std::env::remove_var("NOTIFY_SOCKET");
     let _ = SOCKET.set(socket);
+}
+
+/// The supervisor's socket, for a successor to report to.
+pub fn socket() -> Option<&'static OsStr> {
+    SOCKET.get()?.as_deref()
+}
+
+/// `pid` will stop this daemon and start its successor: supervision passes to
+/// it when the daemon exits.
+pub fn hand_off_on_exit(pid: u32) {
+    SUCCESSOR.store(pid, Ordering::SeqCst);
+}
+
+fn successor() -> Option<u32> {
+    let pid = SUCCESSOR.load(Ordering::SeqCst);
+    (pid != 0 && crate::process::pid_alive(pid)).then_some(pid)
+}
+
+/// Shutdown began: `STOPPING=1`, unless a successor takes over, as systemd
+/// would stop the whole unit, successor included.
+pub fn stopping() {
+    if successor().is_none() {
+        notify("STOPPING=1");
+    }
+}
+
+/// The daemon exits cleanly: a successor still running becomes the main PID.
+pub fn exiting() {
+    if let Some(pid) = successor() {
+        notify(&format!("MAINPID={pid}"));
+    }
 }
 
 /// Send `state` to the supervisor, if there is one. Best effort: a failure is

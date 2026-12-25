@@ -230,6 +230,13 @@ pub fn start_detached(home: &Path, executable: &Path, target: &str) -> Result<St
             Ok(())
         });
     }
+    // Under systemd, only this session's successor reports to the unit.
+    if let Some(socket) = crate::sd_notify::socket() {
+        command.env("NOTIFY_SOCKET", socket);
+        if let Ok(session) = std::env::var("OMAR_SESSION_ID") {
+            command.env(crate::sd_notify::SESSION_VAR, session);
+        }
+    }
     let id = uuid::Uuid::new_v4().simple().to_string();
     command.env("OMAR_UPGRADE_ID", &id);
     let started = command
@@ -240,6 +247,7 @@ pub fn start_detached(home: &Path, executable: &Path, target: &str) -> Result<St
         .trim()
         .parse()
         .map_err(|_| Refused::Invalid("cannot start omar upgrade".into()))?;
+    crate::sd_notify::hand_off_on_exit(pid);
     let started = Status {
         id,
         target: target.to_string(),
@@ -750,20 +758,30 @@ async fn download(
     Ok(path)
 }
 
+/// `executable`, to restart session `name`: with `NOTIFY_SOCKET` only if
+/// `name` is the session a systemd unit supervises (`sd_notify::SESSION_VAR`).
+fn up_command(executable: &Path, name: &str) -> Command {
+    let mut command = Command::new(executable);
+    if std::env::var(crate::sd_notify::SESSION_VAR).ok().as_deref() != Some(name) {
+        command.env_remove("NOTIFY_SOCKET");
+    }
+    command
+}
+
 /// Restart each session on the build installed at `executable`, and resume
 /// the workflows that were running in it. Returns what did not come back.
 fn restart(executable: &Path, paused: &[Paused]) -> Vec<String> {
     let mut failed = Vec::new();
     for entry in paused {
         let name = &entry.session.name;
-        let mut up = Command::new(executable)
+        let mut up = up_command(executable, name)
             .args(["up", "-s", name, "--json"])
             .output();
         // Builds before 0.4.4 restart a stopped session with `up --name`.
         if up.as_ref().is_ok_and(|output| {
             String::from_utf8_lossy(&output.stderr).contains("up creates a new session")
         }) {
-            up = Command::new(executable)
+            up = up_command(executable, name)
                 .args(["up", "--name", name, "--json"])
                 .output();
         }
@@ -852,6 +870,24 @@ fn inside_session_tmux() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under a systemd unit, only the supervised session's successor gets
+    /// the unit's socket: another session's would claim its main PID.
+    #[test]
+    fn only_the_supervised_session_restarts_with_notify_socket() {
+        let removed = |command: &Command| {
+            command
+                .get_envs()
+                .any(|(key, value)| key == "NOTIFY_SOCKET" && value.is_none())
+        };
+        std::env::set_var(crate::sd_notify::SESSION_VAR, "prod");
+        let prod = up_command(Path::new("omar"), "prod");
+        let other = up_command(Path::new("omar"), "scratch");
+        std::env::remove_var(crate::sd_notify::SESSION_VAR);
+        assert!(!removed(&prod));
+        assert!(removed(&other));
+        assert!(removed(&up_command(Path::new("omar"), "prod")));
+    }
 
     fn temp_home() -> PathBuf {
         let home = std::env::temp_dir().join(format!("omar-upgrade-test-{}", uuid::Uuid::new_v4()));

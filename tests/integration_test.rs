@@ -2537,7 +2537,7 @@ fn test_daemon_pid_file_tracks_the_daemon_and_reports_an_unclean_exit() {
         .unwrap()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("crash-") && name.ends_with("-999999.txt"))
+        .filter(|name| name.starts_with("crash-") && name.ends_with("-999999-unclean.txt"))
         .collect();
     assert_eq!(reports.len(), 1, "crash reports: {reports:?}");
     down_named(home.path(), name);

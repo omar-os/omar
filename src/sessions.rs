@@ -1245,6 +1245,8 @@ fn spawn_daemon(
         if Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
+            // Killed by its launcher, not a crash for the next start to report.
+            crate::daemon_run::clear(&directory);
             // The tmux server is unique to this attempt, never an inherited one.
             let _ = Command::new("tmux")
                 .args(["-L", &session.tmux_server, "kill-server"])
@@ -1461,7 +1463,7 @@ fn begin_shutdown(
     forced: bool,
 ) -> Result<Value> {
     force.fetch_or(forced, Ordering::SeqCst);
-    crate::sd_notify::notify("STOPPING=1");
+    crate::sd_notify::stopping();
     record.state = "stopping".into();
     publish(record)?;
     *shared.lock().unwrap() = record.clone();
@@ -1487,7 +1489,7 @@ fn request_stops(server: &Arc<Serve>) {
 /// A signal asks for a graceful shutdown.
 fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()> {
     let mut record = session.lock().unwrap();
-    crate::sd_notify::notify("STOPPING=1");
+    crate::sd_notify::stopping();
     record.state = "stopping".into();
     publish(&record)?;
     server.session_shutdown_now();
@@ -1899,6 +1901,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     session.state = "stopped".into();
     // Gone before `stopped` is published, which `omar down` waits for.
     drop(pid_file);
+    crate::sd_notify::exiting();
     publish(&session)?;
     Ok(())
 }
