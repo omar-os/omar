@@ -326,7 +326,8 @@ pub(crate) enum Started<T> {
 /// Start a backend's server with `start`, and start it again when it exits
 /// before it answers, up to `START_TRIES` times: servers started together on
 /// a data directory no one has used yet race to set it up, and the losers
-/// exit at once (codex's state database, opencode's data dir). Any other
+/// exit at once (codex's state database, opencode's data dir). Codex has
+/// answered once it has looked its account up, which can time out. Any other
 /// error from `start` ends the launch.
 pub(crate) async fn start_server<T>(
     name: &str,
