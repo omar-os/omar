@@ -2436,6 +2436,37 @@ pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -
     send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
+/// Finish task `task_id`, as `omar_complete` would, if its agent's `reply` is a
+/// JSON object of effects. One that is refused or does not parse returns the
+/// message that says why and asks again. Any other reply leaves the task open,
+/// as a turn that ends without `omar_complete` does: the agent may be asking
+/// the operator something.
+pub(crate) fn finish_by_reply(
+    context: &TopologyMcpContext,
+    task_id: u64,
+    reply: &str,
+) -> Option<String> {
+    // Some models put JSON in a code fence.
+    let reply = reply
+        .trim()
+        .trim_start_matches("```json")
+        .trim_matches('`')
+        .trim();
+    if !(reply.starts_with('{') && reply.ends_with('}')) {
+        return None;
+    }
+    let error = serde_json::from_str::<serde_json::Map<String, Value>>(reply)
+        .map_err(Into::into)
+        .and_then(|effects| mcp_complete(context, json!({"task_id": task_id, "effects": effects})))
+        .err()?;
+    // A task that is over needs nothing: its agent may have used the tool.
+    let pending = pending_invocations(context).ok()?;
+    let mut open = pending["pending"].as_array()?.iter();
+    open.any(|task| task["task_id"] == task_id).then(|| format!(
+        "OMAR INVOCATION\ntask_id: {task_id}\n\nOMAR refused your reply, so the task is still open: {error:#}\n\n{REPLY_ASK}"
+    ))
+}
+
 /// What this agent owes right now, for a panel to draw.
 ///
 /// Scoped to the asking agent, so what comes back is what that agent's
@@ -3165,7 +3196,11 @@ impl AgentReactionExecutor {
         // and the registry does not care which kind it is waiting on. Nor is
         // it retried: a person answering it is not stalled.
         let pane = !self.web.contains(&invocation.agent);
-        let message = invocation_message(invocation, rendered)?;
+        let by_reply = self
+            .agents
+            .get(&invocation.agent)
+            .is_some_and(|agent| takes_reply(&agent.backend, invocation));
+        let message = invocation_message(invocation, rendered, by_reply)?;
         let deliver = |text: &str| -> Result<()> {
             let session = self.client.session_for(&invocation.agent);
             self.client
@@ -3219,8 +3254,13 @@ impl AgentReactionExecutor {
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
                             invocation.agent
                         );
+                        let how = if by_reply {
+                            "as it asks"
+                        } else {
+                            "with the OMAR tools"
+                        };
                         match deliver(&format!(
-                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
+                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it {how}; if the work is done, answer now.\n\n{message}"
                         )) {
                             Ok(()) => continue,
                             // A hung worker may not take the reminder either:
@@ -6051,7 +6091,12 @@ impl AgentLauncher {
             ),
             _ => String::new(),
         };
-        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
+        let reply = if replies(&agent.backend) {
+            REPLY_PROTOCOL
+        } else {
+            ""
+        };
+        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}{reply}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
         let backend = canonical_backend(&agent.backend);
         let resolved = crate::backend::resolve(backend).map_err(anyhow::Error::msg)?;
         let mut base_command = resolved.default_command().to_string();
@@ -7447,14 +7492,49 @@ fn next_task_id() -> Result<u64> {
     }
 }
 
+/// How a task's message ends when a reply finishes it.
+const REPLY_ASK: &str = "When you are done, reply with only a JSON object of the effects you choose and their values (null for a signal), by the names above; leave out the others. That reply finishes the task, so call no tool for it. Any other reply leaves it open.";
+
+/// What agents that finish tasks with a reply are told besides `AGENT_PROTOCOL`.
+const REPLY_PROTOCOL: &str =
+    " When an invocation asks for a reply, finish it with that reply and no OMAR tool.";
+
+/// Whether this backend's agents finish tasks with a reply. Codex sends a
+/// tool's answer back to the model, which reads the whole conversation again
+/// just to end its turn.
+fn replies(backend: &str) -> bool {
+    use crate::backend::{by_name, protocol_workflow_agents, Kind};
+    by_name(canonical_backend(backend))
+        .map(|backend| backend.kind())
+        .is_some_and(|kind| kind == Kind::Codex && protocol_workflow_agents(kind))
+}
+
+/// Whether a reply finishes this task. Not one that may set state, which a
+/// reply does not carry, nor one with a check, which its agent retries within
+/// the turn.
+fn takes_reply(backend: &str, invocation: &InvocationSpec) -> bool {
+    replies(backend) && invocation.state_types.is_empty() && invocation.check.is_none()
+}
+
+/// The task `message` asks its agent to finish with a reply, if it does.
+pub(crate) fn reply_task(message: &str) -> Option<u64> {
+    let asked = message.trim_end().strip_suffix(REPLY_ASK)?;
+    let (_, task) = asked.split_once("OMAR INVOCATION\ntask_id: ")?;
+    task.lines().next()?.parse().ok()
+}
+
 /// The message an agent is handed, with `rendered` as its prompt.
 ///
 /// The header is one `key: value` per line up to the first blank line, which
 /// is what the stub agent parses. Effects are spelled as the program declared
 /// them, and `types` maps each name used back to the type the runtime checks.
 /// What the schema said about a type follows the header, where the agent
-/// reads it as prose.
-fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<String> {
+/// reads it as prose. `by_reply` is whether a reply finishes the task.
+fn invocation_message(
+    invocation: &InvocationSpec,
+    rendered: &str,
+    by_reply: bool,
+) -> Result<String> {
     let mut header = format!(
         "OMAR INVOCATION\ntask_id: {}\ntriggers: {}\neffects: {}\n",
         invocation.id,
@@ -7474,6 +7554,9 @@ fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<Str
         described.push('\n');
     }
     header.push_str(&format!("contract: {}\n", invocation.contract));
+    if by_reply {
+        return Ok(format!("{header}\n{described}{rendered}\n\n{REPLY_ASK}"));
+    }
     let mut state_note = String::new();
     // A context this agent shares is set out on its own line, with how to
     // keep it, and not repeated as state.
@@ -8290,7 +8373,7 @@ mod tests {
         .unwrap();
         assert_eq!(spec.effect_names["out"], "B");
         assert_eq!(spec.types.keys().collect::<Vec<_>>(), vec!["B"]);
-        let message = invocation_message(&spec, "p").unwrap();
+        let message = invocation_message(&spec, "p", false).unwrap();
         assert!(message.contains(r#"effects: {"out":"B"}"#), "{message}");
         assert!(
             message.contains("Type B is one of \"x\", \"y\". the second."),
@@ -8335,7 +8418,7 @@ mod tests {
             workspace: None,
             tag: Tag::default(),
         };
-        let message = invocation_message(&spec, "Decide.").unwrap();
+        let message = invocation_message(&spec, "Decide.", false).unwrap();
         let header: Vec<&str> = message
             .lines()
             .take_while(|line| !line.is_empty())
@@ -8369,7 +8452,7 @@ mod tests {
             effect_names: BTreeMap::from([("memo".to_string(), "string".to_string())]),
             ..spec
         };
-        let message = invocation_message(&plain, "Decide.").unwrap();
+        let message = invocation_message(&plain, "Decide.", false).unwrap();
         assert!(!message.contains("types:"), "{message}");
         assert!(
             message.contains(
@@ -11059,7 +11142,7 @@ mod tests {
         };
         let record = invocation_record("Shared", &spec).unwrap();
         assert_eq!(record.prompt, "Notes: old");
-        let message = invocation_message(&spec, &record.prompt).unwrap();
+        let message = invocation_message(&spec, &record.prompt, false).unwrap();
         assert!(
             message.contains("state: {\"t.notes\":\"old\"}\n"),
             "{message}"
@@ -11111,7 +11194,7 @@ mod tests {
     impl ReactionExecutor for ContextKeepers {
         fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
             let record = invocation_record("Ctx", &invocation)?;
-            let message = invocation_message(&invocation, &record.prompt)?;
+            let message = invocation_message(&invocation, &record.prompt, false)?;
             let completion = self.registry.register(record)?;
             let agent = invocation.agent.clone();
             let pending = self
@@ -11464,6 +11547,82 @@ mod tests {
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["opinion"], json!("second"));
         server.registry.remove(&1);
+    }
+
+    /// Asked of Codex agents only, and not for a task that may set state or has
+    /// a check. A reminder's reply counts too.
+    #[test]
+    fn a_task_asks_for_a_reply_when_one_can_finish_it() {
+        let mut spec = deadline_spec("memo", None);
+        let message = invocation_message(&spec, "Decide.", true).unwrap();
+        assert!(message.ends_with(REPLY_ASK), "{message}");
+        assert_eq!(reply_task(&message), Some(spec.id));
+        assert_eq!(
+            reply_task(&format!("OMAR REMINDER\n\n{message}")),
+            Some(spec.id)
+        );
+        let message = invocation_message(&spec, "Decide.", false).unwrap();
+        assert_eq!(reply_task(&message), None);
+
+        assert!(takes_reply("Codex", &spec));
+        assert!(!takes_reply("Claude", &spec) && !takes_reply("Stub", &spec));
+        spec.check = Some("true".into());
+        assert!(!takes_reply("Codex", &spec));
+        spec.check = None;
+        spec.state_types.insert("seen".into(), "int".into());
+        assert!(!takes_reply("Codex", &spec));
+    }
+
+    /// A reply finishes its task as `omar_complete` would. A refused one is
+    /// answered with why, and leaves the task open for the next.
+    #[test]
+    fn a_reply_finishes_its_task_and_a_refused_one_is_asked_again() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            effect_schemas: Default::default(),
+            attempt: None,
+            run: None,
+        };
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 7,
+                team: "Recovery".into(),
+                agent: "worker".into(),
+                reaction: "reaction.0".into(),
+                contract: "count".into(),
+                allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Words are no answer, and are left alone.
+        for reply in ["Seven, OK?", r#"{"count": 7} Shall I send this?"#] {
+            assert_eq!(finish_by_reply(&context, 7, reply), None);
+        }
+        let wrong = r#"{"count": "seven"}"#;
+        for (reply, why) in [
+            (wrong, "expected int"),
+            ("{}", "not satisfied"),
+            (r#"{"count": 7,}"#, "trailing comma"),
+        ] {
+            let again = finish_by_reply(&context, 7, reply).unwrap();
+            assert!(again.contains(why), "{again}");
+            assert_eq!(reply_task(&again), Some(7));
+        }
+        assert!(!server.registry.answered(&7));
+
+        let right = "```json\n{\"count\": 7}\n```";
+        assert_eq!(finish_by_reply(&context, 7, right), None);
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(writes["count"], json!(7));
+        // Whatever is said after that changes nothing.
+        assert_eq!(finish_by_reply(&context, 7, wrong), None);
+        server.registry.remove(&7);
     }
 
     /// One call carries the effects and the completion. A refused value stops

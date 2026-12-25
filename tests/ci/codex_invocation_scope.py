@@ -11,16 +11,22 @@ HOME and CODEX_HOME are new, holding only the model's provider, so no
 directory is trusted and no prompt was ever answered: the instance
 workspace is OMAR's fresh git worktree. The model is a local deterministic
 Responses server, so no credentials are needed: it answers each invocation
-by calling OMAR's tools, and records every request codex sent it, which is
-the whole conversation the model was shown.
+with the reply its message asks for, and records every request codex sent it,
+which is the whole conversation the model was shown.
 
-A second scenario runs two coder invocations of one tag under `per tag`, and
-checks they shared one window, one native conversation and one worker.
+A second scenario runs two coder invocations of one tag under `per tag`,
+finished with OMAR's tools instead, and checks they shared one window, one
+native conversation and one worker. In a third the coder asks something before
+it answers, and is interrupted.
 
 Checked:
 - every model request came from the app-server OMAR's runner drives: its
   `originator` is the client name OMAR gives (`omar`), where the TUI sends
   its own; and no TUI app-server was started for any agent;
+- a reply finishes its task in one model request, and one OMAR refuses goes
+  back to the model;
+- a question leaves the task open, and so does an interrupt; the reply of a
+  later turn finishes it;
 - the second coder request holds nothing of the first: its sentinel is in
   the first coder's requests and in none of the second's;
 - the keeper's second request still holds its first, so the check can tell;
@@ -33,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -78,12 +85,26 @@ main Scoped {
 }
 '''
 
+# The coder asks before it answers.
+ASKS = '''team Pipe[coder : Codex] {
+    input start : string
+    output result : string
+
+    task coder(start) -> result "Ask me first."
+}
+
+main Scoped {
+    p = Pipe()
+}
+'''
+
 requests = []
 originators = []
 
 
-def turn(request):
-    """The next tool call answering the latest task codex was handed, one per
+def turn(request, tools):
+    """The answer to the latest task codex was handed: the reply it asks for,
+    after one OMAR refuses for the first step. Or, with `tools`, one call per
     turn so they run in order: its port, then `omar_complete`, then a closing
     message."""
     items = request.get('input', [])
@@ -91,20 +112,41 @@ def turn(request):
     last = items[-1] if items else {}
     done = last.get('call_id', '') if last.get('type') == 'function_call_output' else ''
     if done.startswith('call_complete'):
-        return []
+        return 'done'
     task = int(re.findall(r'task_id: (\d+)', text)[-1])
     if done.startswith('call_set'):
         return [('call_complete', 'omar_complete', {'task_id': task})]
     # The latest task is the one named last.
-    step = max([m for m in ['Step two', 'Step one', 'Keeper two', 'Keeper one'] if m in text],
-               key=text.rindex)
+    step = max([m for m in ['Step two', 'Step one', 'Keeper two', 'Keeper one', 'Ask me first']
+                if m in text], key=text.rindex)
+    if step == 'Ask me first' and 'Go on.' not in text:
+        if 'Any news?' in text:
+            send(text='Go on.')
+            send(interrupt=True)
+            return '{"result": "too soon"}'
+        send(text='Any news?')
+        return 'Shall I go on?'
     port, value = {
         'Step one': ('mid', 'ok'),
         'Step two': ('result', 'leaked' if 'SENTINEL' in text else 'fresh'),
         'Keeper one': ('kmid', 'k'),
         'Keeper two': ('kept', 'remembered' if 'Keeper one' in text else 'forgot'),
+        'Ask me first': ('result', 'went on'),
     }[step]
+    if not tools and 'reply with only a JSON object' in text[text.rindex('task_id: '):]:
+        if step == 'Step one' and 'refused your reply' not in text:
+            return '{}'
+        return json.dumps({port: value})
     return [('call_set', 'omar_set_port', {'task_id': task, 'port': port, 'value': value})]
+
+
+def send(**request):
+    """What OMAR sends the coder: a message, or an interrupt."""
+    (config,) = [p for p in home.rglob('protocol-*.json') if not p.name.endswith('.inbox.json')]
+    with socket.socket(socket.AF_UNIX) as inbox:
+        inbox.connect(json.loads(config.read_text())['socket'])
+        inbox.sendall(json.dumps(request).encode() + b'\n')
+        inbox.recv(4096)
 
 
 def tool_names(request):
@@ -121,6 +163,8 @@ def tool_names(request):
 
 
 class Responses(BaseHTTPRequestHandler):
+    tools = False
+
     def log_message(self, *_):
         pass
 
@@ -130,13 +174,13 @@ class Responses(BaseHTTPRequestHandler):
         originators.append(self.headers.get('originator'))
         n = len(requests)
         try:
-            calls = turn(request)
+            answer = turn(request, self.tools)
         except (IndexError, ValueError):
             # Not a task: a title or other side request.
-            calls = []
+            answer = 'done'
         tools = tool_names(request)
         output = []
-        for kind, name, args in calls:
+        for kind, name, args in [] if isinstance(answer, str) else answer:
             namespace, full = tools[name]
             item = {'id': f'fc_{n}', 'type': 'function_call', 'status': 'completed',
                     'call_id': f'{kind}_{n}', 'name': full, 'arguments': json.dumps(args)}
@@ -146,7 +190,7 @@ class Responses(BaseHTTPRequestHandler):
         if not output:
             output = [{'id': f'msg_{n}', 'type': 'message', 'role': 'assistant',
                        'status': 'completed',
-                       'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}]}]
+                       'content': [{'type': 'output_text', 'text': answer, 'annotations': []}]}]
         response = {'id': f'resp_{n}', 'object': 'response', 'created_at': int(time.time()),
                     'status': 'completed', 'model': 'scope-test', 'output': output,
                     'usage': {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2,
@@ -169,6 +213,7 @@ class Responses(BaseHTTPRequestHandler):
 
 
 def execute(program_text):
+    global home
     requests.clear()
     originators.clear()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Responses)
@@ -233,6 +278,9 @@ def per_task():
     headless(servers)
     # What the model was shown, per invocation.
     shown = [json.dumps(r.get('input', [])) for r in requests]
+    # One for each task, and one more for the reply OMAR sent back.
+    tasks = sum('task_id: ' in s for s in shown)
+    assert tasks == 5, f'4 tasks took {tasks} model requests'
     first = [s for s in shown if 'Step one' in s]
     second = [s for s in shown if 'Step two' in s]
     assert first and second, shown
@@ -254,7 +302,16 @@ def per_task():
           'keeper kept its own')
 
 
+def asks():
+    result, _, _ = execute(ASKS)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and 'Output p.result = "went on"' in output, output
+    assert 'refused your reply' not in json.dumps(requests), requests
+    print('PASS: an agent asked first, was interrupted, and then finished its task')
+
+
 def per_tag():
+    Responses.tools = True
     result, attempts, servers = execute(PER_TAG)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -281,6 +338,7 @@ def per_tag():
 
 if __name__ == '__main__':
     per_task()
+    asks()
     per_tag()
     assert_none_left('omar-cx-scope-')
     print('PASS: no session, daemon or worker of the run is still running')
