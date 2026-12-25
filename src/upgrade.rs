@@ -406,10 +406,14 @@ async fn upgrade(
     // versions: main shares its version with the last release.
     let build = digest(&binary)?;
     let all = sessions::discover()?;
+    // A session another systemd unit runs keeps its build: stopping it would
+    // stop that unit, and restarting it here would put it outside the unit.
+    let other_unit =
+        |s: &Session| s.supervised && crate::sd_notify::unit_socket_for(&s.name).is_none();
     if digest(executable)? == build
         && all
             .iter()
-            .all(|s| s.state != "ready" || s.build_id == build)
+            .all(|s| s.state != "ready" || s.build_id == build || other_unit(s))
     {
         let already = format!("omar and its sessions already run {tag} ({version}); nothing to do");
         println!("{already}");
@@ -425,12 +429,10 @@ async fn upgrade(
         .filter(|s| s.state != "ready")
         .map(|s| s.name.clone())
         .collect();
-    // A session another systemd unit runs keeps its build: stopping it would
-    // stop that unit, and restarting it here would put it outside the unit.
-    let (ready, units): (Vec<Session>, Vec<Session>) = all
+    let (units, ready): (Vec<Session>, Vec<Session>) = all
         .into_iter()
         .filter(|s| s.state == "ready")
-        .partition(|s| !s.supervised || crate::sd_notify::unit_socket_for(&s.name).is_some());
+        .partition(other_unit);
     for session in &units {
         println!(
             "Session {name} runs under a systemd unit and stays on its build; restarting that unit moves it to {tag}",
@@ -501,8 +503,14 @@ async fn upgrade(
         let mut failed = restart(executable, &stopped);
         failed.extend(slow.iter().map(|entry| {
             format!(
-                "session {name} is still pausing; once it stops, omar up -s {name} restarts it{}",
+                "session {name} is still pausing; once it stops, {how} restarts it{}",
                 resume_hint(entry),
+                // Its unit, which stops with it, not a start outside the unit.
+                how = if crate::sd_notify::unit_socket_for(&entry.session.name).is_some() {
+                    "restarting its systemd unit".to_string()
+                } else {
+                    format!("omar up -s {}", entry.session.name)
+                },
                 name = entry.session.name
             )
         }));

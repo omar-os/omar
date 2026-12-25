@@ -34,6 +34,8 @@ const LOG_TAIL_LINES: usize = 200;
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
+/// How a report of a panic that ends the daemon begins.
+const FATAL: &str = "omar session daemon panicked, and exits";
 
 /// Write `pid` to `<directory>/daemon.pid` in one rename, mode 0644, and
 /// to the unclean-exit marker.
@@ -188,7 +190,7 @@ fn panic_report(
         .get()
         .map_or(0.0, |start| start.elapsed().as_secs_f64());
     format!(
-        "omar session daemon panicked{effect}\n\n\
+        "{headline}\n\n\
          time:     {now}\n\
          pid:      {pid}\n\
          session:  {session}\n\
@@ -199,10 +201,10 @@ fn panic_report(
          message:\n{message}\n\n\
          backtrace:\n{backtrace}\n\n\
          runtime.log, last {LOG_TAIL_LINES} lines:\n{tail}",
-        effect = if fatal {
-            ", and exits"
+        headline = if fatal {
+            FATAL
         } else {
-            " in one thread, and keeps running"
+            "omar session daemon panicked in one thread, and keeps running"
         },
         now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         pid = std::process::id(),
@@ -235,7 +237,7 @@ fn log_tail(directory: &Path) -> String {
     }
 }
 
-/// The latest panic report about `pid` written since `since`.
+/// The latest report of a fatal panic of `pid` written since `since`.
 fn panic_report_of(logs: &Path, pid: u32, since: SystemTime) -> Option<PathBuf> {
     let suffix = format!("-{pid}.txt");
     reports(logs).into_iter().rev().find(|path| {
@@ -243,6 +245,7 @@ fn panic_report_of(logs: &Path, pid: u32, since: SystemTime) -> Option<PathBuf> 
             && fs::metadata(path)
                 .and_then(|metadata| metadata.modified())
                 .is_ok_and(|modified| modified >= since)
+            && fs::read_to_string(path).is_ok_and(|text| text.starts_with(FATAL))
     })
 }
 
@@ -375,11 +378,16 @@ mod tests {
         fs::write(dir.path().join(RUNNING), "4000\n").unwrap();
         check_previous(dir.path(), 1).unwrap();
         assert!(latest().contains("No fatal panic was recorded"));
-        // This run's own panic report is named.
+        // This run's own panic report is named, if that panic was fatal.
         std::thread::sleep(Duration::from_millis(50));
         fs::write(dir.path().join(RUNNING), "4000\n").unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        let panic = write_report(&logs, "4000", "boom").unwrap();
+        write_report(&logs, "4000", "omar session daemon panicked in one thread").unwrap();
+        check_previous(dir.path(), 1).unwrap();
+        assert!(latest().contains("No fatal panic was recorded"));
+        fs::write(dir.path().join(RUNNING), "4000\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let panic = write_report(&logs, "4000", &format!("{FATAL}\n")).unwrap();
         check_previous(dir.path(), 1).unwrap();
         let expected = format!("It panicked during that run; see {}", panic.display());
         assert!(latest().contains(&expected), "{}", latest());
