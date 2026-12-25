@@ -807,8 +807,9 @@ validated immediately, callable many times, last writer wins. A context
 
 Writes remain private until `omar_complete`. Completion validates the final
 port snapshot against the contract, and commits state writes with the effects;
-an invocation that expires or fails commits neither. Calls after completion are
-rejected.
+an invocation that expires or fails commits neither. A completion that sets more
+than one port of an exclusive group is refused and those writes are dropped, so
+the agent can set one and complete again. Calls after completion are rejected.
 
 `omar_complete` may carry the effects itself: `effects` maps port names to
 values, each set as `omar_set_port` sets it, before the completion is checked.

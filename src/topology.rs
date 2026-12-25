@@ -2097,6 +2097,17 @@ impl InvocationRegistry {
                     .filter(|(name, _)| !invocation.record.state_types.contains_key(*name))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
+                // No call takes a write back, so an agent that set both of
+                // `(a | b)` would be refused whatever it did next.
+                if let Some(ports) = conflict(&invocation.record.contract, &effects)? {
+                    for port in &ports {
+                        invocation.record.writes.remove(port);
+                    }
+                    bail!(
+                        "only one of {} may be set; none was kept, so set one and complete again",
+                        ports.join(", ")
+                    );
+                }
                 validate_contract(&invocation.record.contract, &effects).with_context(|| {
                     format!(
                         "reaction '{}' invocation '{}' failed",
@@ -2857,6 +2868,15 @@ fn validate_contract(contract: &str, writes: &BTreeMap<String, Value>) -> Result
         }
     }
     Ok(())
+}
+
+/// The ports of an `(a | b)` in `contract` of which `writes` sets more than one.
+fn conflict(contract: &str, writes: &BTreeMap<String, Value>) -> Result<Option<Vec<String>>> {
+    Ok(parse_contract(contract)?.into_iter().find_map(|group| {
+        let ports = group.alternatives.into_iter().map(|(port, _)| port);
+        let set: Vec<_> = ports.filter(|port| writes.contains_key(port)).collect();
+        (set.len() > 1).then_some(set)
+    }))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -11514,6 +11534,41 @@ mod tests {
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["count"], json!(7));
         server.registry.remove(&5);
+    }
+
+    /// Of `(yes | no)` a task sets one. A completion refused for setting both
+    /// keeps neither, so the right one, sent next, goes through.
+    #[test]
+    fn a_completion_that_set_both_exclusive_ports_can_be_corrected() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Desk".into(),
+            agent: "clerk".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            effect_schemas: Default::default(),
+            attempt: None,
+            run: None,
+        };
+        let port = |name: &str| (name.to_string(), "string".to_string());
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 6,
+                team: "Desk".into(),
+                agent: "clerk".into(),
+                contract: "( yes | no )".into(),
+                allowed_effects: BTreeMap::from([port("yes"), port("no")]),
+                ..Default::default()
+            })
+            .unwrap();
+        let both = json!({"task_id": 6, "effects": {"yes": "a", "no": "b"}});
+        let error = mcp_complete(&context, both).unwrap_err().to_string();
+        assert!(error.contains("only one of yes, no may be set"), "{error}");
+        mcp_complete(&context, json!({"task_id": 6, "effects": {"yes": "a"}})).unwrap();
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(writes, BTreeMap::from([("yes".into(), json!("a"))]));
+        server.registry.remove(&6);
     }
 
     fn assert_port_write_recovery(
