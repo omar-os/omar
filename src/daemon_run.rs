@@ -45,9 +45,18 @@ pub fn write_pid(directory: &Path, pid: u32) -> io::Result<()> {
     fs::rename(&tmp, directory.join(PID_FILE))
 }
 
-/// Remove the PID file and marker: a clean exit, or a launcher that killed a
-/// daemon that never became ready.
-pub fn clear(directory: &Path) {
+/// Remove the PID file and marker, if they name `pid`: a launcher killed that
+/// daemon before it was ready. Ones it never replaced are a crash to report.
+pub fn clear_if(directory: &Path, pid: u32) {
+    let named = fs::read_to_string(directory.join(RUNNING))
+        .is_ok_and(|text| text.trim().parse() == Ok(pid));
+    if named {
+        clear(directory);
+    }
+}
+
+/// Remove the PID file and marker: a clean exit.
+fn clear(directory: &Path) {
     let _ = fs::remove_file(directory.join(PID_FILE));
     let _ = fs::remove_file(directory.join(RUNNING));
 }
@@ -300,6 +309,9 @@ mod tests {
         assert_eq!(mode, 0o644);
         // No temporary file is left beside it and the marker.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        // A launcher clears only the files of the daemon it killed.
+        clear_if(dir.path(), 999999);
+        assert!(path.exists());
         drop(PidFile::new(dir.path()));
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),

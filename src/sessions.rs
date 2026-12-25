@@ -408,6 +408,9 @@ pub struct Session {
     pub version: String,
     pub build_id: String,
     pub tmux_server: String,
+    /// Run by a systemd `Type=notify` unit (`NOTIFY_SOCKET`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -1139,6 +1142,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         version: env!("CARGO_PKG_VERSION").into(),
         build_id,
         tmux_server: format!("omar-{name}-{tag}"),
+        supervised: false,
     };
     write_json(
         &directory.join("launch.json"),
@@ -1246,7 +1250,7 @@ fn spawn_daemon(
             child.kill()?;
             child.wait()?;
             // Killed by its launcher, not a crash for the next start to report.
-            crate::daemon_run::clear(&directory);
+            crate::daemon_run::clear_if(&directory, session.pid);
             // The tmux server is unique to this attempt, never an inherited one.
             let _ = Command::new("tmux")
                 .args(["-L", &session.tmux_server, "kill-server"])
@@ -1461,9 +1465,13 @@ fn begin_shutdown(
     record: &mut Session,
     force: &AtomicBool,
     forced: bool,
+    handoff: bool,
 ) -> Result<Value> {
     force.fetch_or(forced, Ordering::SeqCst);
-    crate::sd_notify::stopping();
+    // A hand-off (an upgrade that restarts this session) keeps the unit up.
+    if !handoff {
+        crate::sd_notify::notify("STOPPING=1");
+    }
     record.state = "stopping".into();
     publish(record)?;
     *shared.lock().unwrap() = record.clone();
@@ -1489,7 +1497,7 @@ fn request_stops(server: &Arc<Serve>) {
 /// A signal asks for a graceful shutdown.
 fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()> {
     let mut record = session.lock().unwrap();
-    crate::sd_notify::stopping();
+    crate::sd_notify::notify("STOPPING=1");
     record.state = "stopping".into();
     publish(&record)?;
     server.session_shutdown_now();
@@ -1701,6 +1709,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     }
     let mut session = launch.session;
     session.pid = std::process::id();
+    session.supervised = crate::sd_notify::socket().is_some();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let saved = fs::read(registry().join(format!("{}.json", session.name)))
@@ -1845,7 +1854,15 @@ async fn daemon(directory: &Path) -> Result<()> {
                         }
                         if request.operation["op"] == "down" {
                             let forced = request.operation["force"].as_bool().unwrap_or(false);
-                            return begin_shutdown(&server, &session, &mut record, &force, forced);
+                            let handoff = request.operation["handoff"].as_bool().unwrap_or(false);
+                            return begin_shutdown(
+                                &server,
+                                &session,
+                                &mut record,
+                                &force,
+                                forced,
+                                handoff,
+                            );
                         }
                         handle_operation(&server, &scheduler, &mut record, request.operation)
                     });
@@ -1901,7 +1918,6 @@ async fn daemon(directory: &Path) -> Result<()> {
     session.state = "stopped".into();
     // Gone before `stopped` is published, which `omar down` waits for.
     drop(pid_file);
-    crate::sd_notify::exiting();
     publish(&session)?;
     Ok(())
 }
