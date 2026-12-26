@@ -11538,7 +11538,7 @@ mod tests {
 
     /// Of `(yes | no)` a task sets one. A completion refused for setting both
     /// keeps neither, in every such group, so the right ones, sent next, go
-    /// through.
+    /// through. What else it set is kept.
     #[test]
     fn a_completion_that_set_both_exclusive_ports_can_be_corrected() {
         let server = InvocationServer::start().unwrap();
@@ -11558,13 +11558,13 @@ mod tests {
                 id: 6,
                 team: "Desk".into(),
                 agent: "clerk".into(),
-                contract: "( yes | no ) , ( now | later )".into(),
-                allowed_effects: ["yes", "no", "now", "later"].map(port).into(),
+                contract: "( yes | no ) , ( now | later ) , note".into(),
+                allowed_effects: ["yes", "no", "now", "later", "note"].map(port).into(),
                 ..Default::default()
             })
             .unwrap();
         let answer = |effects| mcp_complete(&context, json!({"task_id": 6, "effects": effects}));
-        let all = json!({"yes": "a", "no": "b", "now": "c", "later": "d"});
+        let all = json!({"yes": "a", "no": "b", "now": "c", "later": "d", "note": "e"});
         let error = answer(all).unwrap_err().to_string();
         for ports in ["yes, no", "now, later"] {
             let why = format!("only one of {ports} may be set");
@@ -11572,7 +11572,7 @@ mod tests {
         }
         answer(json!({"yes": "a", "now": "c"})).unwrap();
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(json!(writes), json!({"yes": "a", "now": "c"}));
+        assert_eq!(json!(writes), json!({"yes": "a", "now": "c", "note": "e"}));
         server.registry.remove(&6);
     }
 
