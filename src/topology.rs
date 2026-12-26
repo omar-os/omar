@@ -2456,13 +2456,17 @@ pub(crate) fn finish_by_reply(
         return None;
     }
     let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
-    let error = match objects.next()? {
-        Ok(effects) if objects.byte_offset() == reply.len() => {
+    let object = objects.next()?;
+    let rest = reply[objects.byte_offset()..].trim_start();
+    let error = match object {
+        Ok(effects) if rest.is_empty() => {
             mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
         }
+        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => {
+            anyhow::anyhow!("it must be one JSON object and nothing else")
+        }
         // With words after it, it may be a question, as words alone may be.
-        Ok(_) if !reply.ends_with('}') => return None,
-        Ok(_) => anyhow::anyhow!("it must be one JSON object and nothing else"),
+        Ok(_) => return None,
         Err(error) => error.into(),
     };
     // A task that is over needs nothing: its agent may have used the tool.
@@ -11621,7 +11625,8 @@ mod tests {
             (r#"{"count": 7,}"#, "trailing comma"),
             (r#"{"count": 7"#, "EOF"),
             (r#"{"count": 7]"#, "expected `,` or `}`"),
-            (r#"{"count": 7} {}"#, "one JSON object"),
+            (r#"{"count": 7}}"#, "one JSON object"),
+            (r#"{"count": 7} {"count""#, "one JSON object"),
         ] {
             let again = finish_by_reply(&context, 7, reply).unwrap();
             assert!(again.contains(why), "{again}");
