@@ -2452,13 +2452,16 @@ pub(crate) fn finish_by_reply(
         .trim_start_matches("```json")
         .trim_matches('`')
         .trim();
-    if !(reply.starts_with('{') && reply.ends_with('}')) {
-        return None;
-    }
-    let error = serde_json::from_str::<serde_json::Map<String, Value>>(reply)
-        .map_err(Into::into)
-        .and_then(|effects| mcp_complete(context, json!({"task_id": task_id, "effects": effects})))
-        .err()?;
+    let error = match serde_json::from_str::<serde_json::Map<String, Value>>(reply) {
+        Ok(effects) => {
+            mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
+        }
+        // Meant as the answer, but broken or cut off.
+        Err(error) if reply.starts_with('{') && (reply.ends_with('}') || error.is_eof()) => {
+            error.into()
+        }
+        Err(_) => return None,
+    };
     // A task that is over needs nothing: its agent may have used the tool.
     let pending = pending_invocations(context).ok()?;
     let mut open = pending["pending"].as_array()?.iter();
@@ -11609,6 +11612,7 @@ mod tests {
             (wrong, "expected int"),
             ("{}", "not satisfied"),
             (r#"{"count": 7,}"#, "trailing comma"),
+            (r#"{"count": 7"#, "EOF"),
         ] {
             let again = finish_by_reply(&context, 7, reply).unwrap();
             assert!(again.contains(why), "{again}");
