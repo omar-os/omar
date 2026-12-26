@@ -2106,7 +2106,7 @@ impl InvocationRegistry {
                     writes.retain(|port, _| !ports.contains(port));
                 }
                 if !why.is_empty() {
-                    bail!("{why}none was kept, so set one and complete again");
+                    bail!("{why}none of them was kept, so set one and complete again");
                 }
                 validate_contract(&invocation.record.contract, &effects).with_context(|| {
                     format!(
