@@ -101,6 +101,7 @@ jobs:
           esac
 
       - name: Verify live agent CLIs
+        id: verify
         run: |
           case "$OMAR_TEST_BACKEND" in
             "")
@@ -115,7 +116,18 @@ jobs:
             agy) agy --version ;;
           esac
 
+      # Claude workflows on Omar: a Claude OMAR agent's Workflow agents run as real Omar
+      # workers, one on codex. Asserts from disk (see the script's docstring).
+      # Before the suite: it fails on session files that agents left by a
+      # failed case would write.
+      - name: Run live ultracode smoke
+        if: env.OMAR_TEST_BACKEND == '' && env.OMAR_TEST_CASE == ''
+        timeout-minutes: 20
+        run: env -u TMUX -u TMUX_PANE python3 tests/topology/claude_live.py
+
+      # Also after a failed smoke, which still fails the job.
       - name: Run live topology suite
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: env -u TMUX -u TMUX_PANE ./tests/topology/run_local.sh
 
       - name: Upload topology metrics and logs
@@ -136,59 +148,11 @@ jobs:
           done
           rm -rf "$OMAR_HOME"
 
-  # Claude workflows on Omar: a Claude OMAR agent's Workflow agents run as real Omar
-  # workers, one on codex. Asserts from disk (see the script's docstring).
-  claude-live:
-    name: Live Claude
-    runs-on: [self-hosted, omar-live]
-    timeout-minutes: 20
-    concurrency:
-      group: live-claude
-      cancel-in-progress: false
-    env:
-      CARGO_TERM_COLOR: always
-      DISABLE_AUTOUPDATER: "1"
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          clean: false
-
-      - name: Isolate run state
-        run: |
-          git clean -ffdx -e target -e lang/.lake
-          printf '%s\n' "$HOME/.local/bin" "$HOME/.cargo/bin" >>"$GITHUB_PATH"
-          mkdir -m 700 -p "$RUNNER_TEMP/tmux"
-          {
-            echo "TMUX_TMPDIR=$RUNNER_TEMP/tmux"
-            echo "OMAR_HOME=$RUNNER_TEMP/omar-home"
-          } >>"$GITHUB_ENV"
-
-      - name: Verify live agent CLIs
-        run: |
-          claude --version
-          codex --version
-          codex login status
-          claude auth status >/dev/null
-
-      - name: Run live Claude smoke
-        run: env -u TMUX -u TMUX_PANE python3 tests/topology/claude_live.py
-
-      - name: Stop run's agents
-        if: always()
-        run: |
-          for socket in "$TMUX_TMPDIR"/tmux-*/*; do
-            [[ -S $socket ]] && env -u TMUX tmux -S "$socket" kill-server 2>/dev/null || true
-          done
-          rm -rf "$OMAR_HOME"
-
   report:
     name: Report nightly run
     # Scheduled runs belong to the merge-queue bot, so GitHub tells no one how
     # they went. always(): also after a cancel or timeout, e.g. no runner.
-    needs: [live-topology, claude-live]
+    needs: live-topology
     if: always() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
