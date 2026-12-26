@@ -815,6 +815,13 @@ values, each set as `omar_set_port` sets it, before the completion is checked.
 One call then finishes a task. A refused value ends the call there, with
 nothing completed, so the agent reads the refusal and sends it again.
 
+Codex agents finish a task without a tool call when their team has no state
+and the task no `check` (those kept in Codex's terminal UI always use the
+tool): the invocation message asks for a reply that is one JSON object, port
+names to values, and OMAR completes the task with it, validated the same way.
+One that is refused or does not parse goes back to the agent with the reason,
+up to three times in a row. Any other reply leaves the task open.
+
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
 The contexts the agent shares (§2.2) are on their own line instead, and left
