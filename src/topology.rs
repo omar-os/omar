@@ -2446,21 +2446,24 @@ pub(crate) fn finish_by_reply(
     task_id: u64,
     reply: &str,
 ) -> Option<String> {
-    // Some models put JSON in a code fence.
-    let reply = reply
-        .trim()
-        .trim_start_matches("```json")
-        .trim_matches('`')
-        .trim();
-    let error = match serde_json::from_str::<serde_json::Map<String, Value>>(reply) {
-        Ok(effects) => {
+    // Some models put JSON in a code fence, which may name the language.
+    let reply = reply.trim().trim_matches('`');
+    let label = reply
+        .get(..4)
+        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
+    let reply = if label { &reply[4..] } else { reply }.trim();
+    if !reply.starts_with('{') {
+        return None;
+    }
+    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
+    let error = match objects.next()? {
+        Ok(effects) if objects.byte_offset() == reply.len() => {
             mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
         }
-        // Meant as the answer, but broken or cut off.
-        Err(error) if reply.starts_with('{') && (reply.ends_with('}') || error.is_eof()) => {
-            error.into()
-        }
-        Err(_) => return None,
+        // With words after it, it may be a question, as words alone may be.
+        Ok(_) if !reply.ends_with('}') => return None,
+        Ok(_) => anyhow::anyhow!("it must be one JSON object and nothing else"),
+        Err(error) => error.into(),
     };
     // A task that is over needs nothing: its agent may have used the tool.
     let pending = pending_invocations(context).ok()?;
@@ -11604,7 +11607,11 @@ mod tests {
             .unwrap();
 
         // Words are no answer, and are left alone.
-        for reply in ["Seven, OK?", r#"{"count": 7} Shall I send this?"#] {
+        for reply in [
+            "Seven, OK?",
+            r#"7 or {"count": 8}"#,
+            r#"{"count": 7} Shall I send this?"#,
+        ] {
             assert_eq!(finish_by_reply(&context, 7, reply), None);
         }
         let wrong = r#"{"count": "seven"}"#;
@@ -11613,6 +11620,8 @@ mod tests {
             ("{}", "not satisfied"),
             (r#"{"count": 7,}"#, "trailing comma"),
             (r#"{"count": 7"#, "EOF"),
+            (r#"{"count": 7]"#, "expected `,` or `}`"),
+            (r#"{"count": 7} {}"#, "one JSON object"),
         ] {
             let again = finish_by_reply(&context, 7, reply).unwrap();
             assert!(again.contains(why), "{again}");
@@ -11620,7 +11629,7 @@ mod tests {
         }
         assert!(!server.registry.answered(&7));
 
-        let right = "```json\n{\"count\": 7}\n```";
+        let right = "```JSON\n{\"count\": 7}\n```";
         assert_eq!(finish_by_reply(&context, 7, right), None);
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["count"], json!(7));
