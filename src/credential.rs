@@ -150,7 +150,39 @@ static VAULT: Mutex<Option<Arc<crate::vault::Holder>>> = Mutex::new(None);
 
 /// Read the user's own keys from `vault` for the agents this process starts.
 pub fn use_vault(vault: Arc<crate::vault::Holder>) {
-    *VAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
+    let mut used = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    if VAULT_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    *used = Some(vault);
+}
+
+/// Set, under [`VAULT`]'s lock, while a test holds the vault in use.
+#[cfg(test)]
+static VAULT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep reading from `vault` until this is dropped, whatever servers tests
+/// running beside this one start. The caller holds `test_env_lock`.
+#[cfg(test)]
+pub(crate) struct HeldVault;
+
+#[cfg(test)]
+impl HeldVault {
+    pub(crate) fn new(vault: Arc<crate::vault::Holder>) -> Self {
+        let mut used = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+        *used = Some(vault);
+        VAULT_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeldVault {
+    fn drop(&mut self) {
+        let _used = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+        VAULT_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The label [`SOURCE_VAR`] carries for `backend`'s key from the vault.

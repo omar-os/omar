@@ -3767,8 +3767,9 @@ fn chat_credential(context: &Context_, backend: Option<&str>) -> Value {
     if credential.source == crate::credential::Source::Subscription {
         credential.available = signed_in;
     }
-    // As the vault itself: no hint of a key while it is locked.
-    if !context.vault.is_unlocked() {
+    // As the vault itself: no hint of a key while it is locked. Reading
+    // nothing finds out that its password changed; `is_unlocked` would not.
+    if credential.last4.is_some() && context.vault.read(&[]).is_err() {
         credential.last4 = None;
     }
     json!({
@@ -12554,8 +12555,10 @@ while True:
         let _env = crate::test_env_lock();
         seed_backend_status();
         let server = test_server();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
         let header = format!("Authorization: {}\r\n", omar_view(&server));
-        let (value, key) = ("FAKE-view-secret-value-4321", "sk-FAKE-view-codex-key-8765");
+        // Endings no random id has.
+        let (value, key) = ("FAKE-view-secret-value-wxyz", "sk-FAKE-view-codex-key-qrst");
         server.vault().create("pw").unwrap();
         server
             .vault()
@@ -12581,8 +12584,8 @@ while True:
             .collect()
         };
         let unlocked = answers();
-        assert!(unlocked[2].contains(r#""last4":"4321""#), "{}", unlocked[2]);
-        assert!(unlocked[5].contains(r#""last4":"8765""#), "{}", unlocked[5]);
+        assert!(unlocked[2].contains(r#""last4":"wxyz""#), "{}", unlocked[2]);
+        assert!(unlocked[5].contains(r#""last4":"qrst""#), "{}", unlocked[5]);
         // The password changed elsewhere: this daemon is locked out.
         crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
             .change_password("root", "pw", "new")
@@ -12591,7 +12594,7 @@ while True:
         assert!(locked[2].contains(r#""unlocked":false"#), "{}", locked[2]);
         for answer in &locked {
             assert!(
-                !answer.contains("4321") && !answer.contains("8765"),
+                !answer.contains("wxyz") && !answer.contains("qrst"),
                 "{answer}"
             );
         }
@@ -12668,6 +12671,7 @@ while True:
         let mut config = Config::default();
         config.dashboard.session_prefix = format!("omar-stamp-{}-", Uuid::new_v4());
         let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, home.path(), 0).unwrap();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
         *server.context.command.lock().unwrap() = claude.default_command().to_string();
         let session = crate::ea::ea_manager_session(0, &config.dashboard.session_prefix);
         let client = TmuxClient::new("");
@@ -12747,10 +12751,20 @@ while True:
         assert_eq!(chat(), credential("own_key", true, null.clone(), true));
         assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
 
-        // Locked: a run is refused whatever the choice.
+        // Locked: a chat still running on a key gives no hint of it, though
+        // its stamp has one, and a run is refused whatever the choice.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        set_choice(claude, Choice::OwnKey).unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        set_choice(claude, Choice::Subscription).unwrap();
         crate::vault::Vault::at(home.path())
             .change_password("root", "pw", "new")
             .unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
         assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
         set_choice(claude, Choice::OwnKey).unwrap();
         assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
