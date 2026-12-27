@@ -59,7 +59,7 @@ ALLOWED = {
     'tests/ci/protocol_runner.py':
         "drives `omar backend-runner` with deterministic fake peers, not a real backend.",
     'tests/ci/native_protocol_agents.py':
-        "opt-in manual probe, in no workflow; live nightly coverage of cursor and agy is "
+        "opt-in manual probe, in no workflow; live coverage of cursor and agy is on demand, in "
         "topology-live.yml, which runs them through `omar run`.",
     'tests/benchmarks/workflow.py':
         "locates the installed cursor-agent to pin a launcher OMAR itself starts.",
