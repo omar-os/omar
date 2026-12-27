@@ -6,9 +6,11 @@ import {
   checkSignIn,
   chooseCredential,
   connectTerminalUrl,
+  fetchBackends,
   fetchBackendListing,
   startConnect,
   startDisconnect,
+  type AgentBackends,
   type BackendStatus,
   type CredentialChoice,
   type CredentialSource,
@@ -22,6 +24,7 @@ import {
   saveBackendKey,
   type Secrets,
 } from "./lib/secrets-client";
+import { credentialUse } from "./lib/credential-use";
 import { SetPasswordForm } from "./secrets-page";
 import { tr, useT, type MessageKey, type Translate } from "./lib/i18n";
 
@@ -141,13 +144,17 @@ function describe(status: BackendStatus, t: Translate, rejected?: string): strin
  * (`omar disconnect <backend>`); both are done when their terminal ends.
  * Where Docker Sandboxes is installed, each backend also shows its sandbox
  * sign-in, with a Sandbox button that runs `omar connect <backend> --sandbox`,
- * done when its terminal ends too.
+ * done when its terminal ends too. Each row also says what its agents use:
+ * the chat's assistant, on the backend it runs on, and workflow agents.
  */
 export function BackendsPage({
   serveUrl,
+  readOnly = false,
   onClose,
 }: {
   serveUrl: string;
+  /** A view: everything is shown, and nothing can be changed. */
+  readOnly?: boolean;
   onClose: () => void;
 }) {
   const t = useT();
@@ -174,8 +181,24 @@ export function BackendsPage({
   const [testingKey, setTestingKey] = useState(false);
   // The backend whose credential choice is being saved.
   const [choosingFor, setChoosingFor] = useState<string | null>(null);
+  // The chat's backend, and what its assistant runs on.
+  const [chat, setChat] = useState<AgentBackends | null>(null);
+
+  // Again with each new listing: the chat's sign-in is read off the same check.
+  useEffect(() => {
+    let cancelled = false;
+    fetchBackends(serveUrl)
+      .then((next) => {
+        if (!cancelled) setChat(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [serveUrl, statuses]);
 
   async function choose(backend: string, choice: CredentialChoice) {
+    if (readOnly) return;
     setError("");
     setChoosingFor(backend);
     try {
@@ -223,6 +246,7 @@ export function BackendsPage({
 
   async function storeKey(event: FormEvent, backend: string) {
     event.preventDefault();
+    if (readOnly) return;
     setError("");
     const label = backendLabel(backend);
     setTestingKey(true);
@@ -244,6 +268,7 @@ export function BackendsPage({
   }
 
   async function dropKey(backend: string) {
+    if (readOnly) return;
     setError("");
     try {
       await removeBackendKey(serveUrl, backend);
@@ -253,12 +278,6 @@ export function BackendsPage({
     }
     await refreshVault();
     await refreshCredentials();
-  }
-
-  /** Whether the backend's row shows the credential selector. */
-  function credentialChoice(backend: string): boolean {
-    const status = statuses?.find((entry) => entry.name === backend);
-    return Boolean(status && choosing(status));
   }
 
   /** The API key line under a backend: stored, a form, or the reason there is none. */
@@ -308,19 +327,17 @@ export function BackendsPage({
       <small className="backend-key">
         {stored ? (
           <>
-            {credentialChoice(backend)
-              ? t("backends.keyStoredShort", { hint: hint(stored, t) })
-              : t("backends.keyStored", { hint: hint(stored, t), var: slot.var })}{" · "}
-            <button type="button" className="link-button" aria-label={t("backends.replaceKey", { label })} onClick={() => setKeyFor(backend)}>
+            {t("backends.keyStoredShort", { hint: hint(stored, t) })}{" · "}
+            <button type="button" className="link-button" disabled={readOnly} aria-label={t("backends.replaceKey", { label })} onClick={() => setKeyFor(backend)}>
               {t("backends.replace")}
             </button>
             {" · "}
-            <button type="button" className="link-button" aria-label={t("backends.removeKey", { label })} onClick={() => void dropKey(backend)}>
+            <button type="button" className="link-button" disabled={readOnly} aria-label={t("backends.removeKey", { label })} onClick={() => void dropKey(backend)}>
               {t("backends.remove")}
             </button>
           </>
         ) : (
-          <button type="button" className="link-button" aria-label={t("backends.useKeyFor", { label })} onClick={() => setKeyFor(backend)}>
+          <button type="button" className="link-button" disabled={readOnly} aria-label={t("backends.useKeyFor", { label })} onClick={() => setKeyFor(backend)}>
             {t("backends.useKey")}
           </button>
         )}
@@ -399,6 +416,7 @@ export function BackendsPage({
   }, [connecting, action, phase, refresh, check]);
 
   async function connect(backend: string, next: Action = "connect") {
+    if (readOnly) return;
     setError("");
     setConfirming(null);
     try {
@@ -432,8 +450,11 @@ export function BackendsPage({
 
   const working = (status: BackendStatus) =>
     status.status === "connected" && !rejected[status.name];
+  // A sign-in counts once it works, a key once it is there.
   const connected =
-    statuses?.filter((status) => working(status) || activeAvailable(status)).length ?? 0;
+    statuses?.filter(
+      (status) => working(status) || (activeAvailable(status) && status.credentials?.active !== "subscription"),
+    ).length ?? 0;
 
   return (
     <div
@@ -471,6 +492,7 @@ export function BackendsPage({
         <ul>
           {(statuses ?? []).map((status) => {
             const sandbox = describeSandbox(status, t);
+            const uses = credentialUse(status, chat?.backend === status.name ? chat.credential : null, t);
             return (
               <li key={status.name} data-status={status.status}>
                 <span className="backend-name">
@@ -478,6 +500,11 @@ export function BackendsPage({
                   <small title={rejected[status.name]}>
                     {describe(status, t, rejected[status.name])}
                   </small>
+                  {uses ? (
+                    <small className="backend-uses" title={t("backends.uses.help")}>
+                      {uses}
+                    </small>
+                  ) : null}
                   {choosing(status) && status.credentials ? (
                     <label className="backend-credential">
                       <span>{t("backends.use")}</span>
@@ -485,7 +512,7 @@ export function BackendsPage({
                         aria-label={t("backends.credentialLabel", { label: backendLabel(status.name) })}
                         title={t("backends.credentialHelp", { label: backendLabel(status.name) })}
                         value={status.credentials.choice}
-                        disabled={choosingFor === status.name}
+                        disabled={readOnly || choosingFor === status.name}
                         onChange={(event) =>
                           void choose(status.name, event.target.value as CredentialChoice)
                         }
@@ -507,6 +534,7 @@ export function BackendsPage({
                           <button
                             type="button"
                             className="link-button"
+                            disabled={readOnly}
                             aria-label={t("backends.setUpSandboxFor", { label: backendLabel(status.name) })}
                             onClick={() => void connect(status.name, "sandbox")}
                           >
@@ -551,6 +579,7 @@ export function BackendsPage({
                         <button
                           type="button"
                           className="secondary-button"
+                          disabled={readOnly}
                           aria-label={t("backends.disconnectLabel", { label: backendLabel(status.name) })}
                           onClick={() => setConfirming(status.name)}
                         >
@@ -561,6 +590,7 @@ export function BackendsPage({
                         <button
                           type="button"
                           className="secondary-button"
+                          disabled={readOnly}
                           aria-label={t("backends.replaceSignIn", { label: backendLabel(status.name) })}
                           onClick={() => void connect(status.name, "replace")}
                         >
@@ -569,6 +599,7 @@ export function BackendsPage({
                       ) : (
                         <button
                           type="button"
+                          disabled={readOnly}
                           aria-label={t("backends.connectLabel", { label: backendLabel(status.name) })}
                           onClick={() => void connect(status.name)}
                         >

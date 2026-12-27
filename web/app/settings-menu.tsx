@@ -86,11 +86,11 @@ export function SettingsMenu({
   account,
   advanced = false,
 }: {
-  /** Opens the Backends page; absent where nothing can be connected. */
+  /** Opens the Backends page; absent on a public view. */
   onOpenBackends?: () => void;
-  /** Opens the Secrets page; absent on a read-only view. */
+  /** Opens the Secrets page; absent on a public view. */
   onOpenSecrets?: () => void;
-  /** Opens the Usage page; absent on a read-only view. */
+  /** Opens the Usage page; absent on a public view. */
   onOpenUsage?: () => void;
   /** Opens the assistant's Memory manager; absent on a read-only view. */
   onOpenMemory?: () => void;

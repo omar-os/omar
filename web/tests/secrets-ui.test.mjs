@@ -247,8 +247,7 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     await field.fill(BACKEND);
     await backends.getByRole("button", { name: "Save" }).click();
     await backends.getByText("Claude Code's API key works").waitFor();
-    await backends.getByText("API key in the vault …5555").waitFor();
-    await backends.getByText("ANTHROPIC_API_KEY").first().waitFor();
+    await backends.getByText("My API key …5555").waitFor();
     assertNeverShown(await shown(page));
     if (VIDEO) await page.waitForTimeout(1500);
     await backends.getByRole("button", { name: "Close" }).click();

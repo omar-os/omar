@@ -35,6 +35,15 @@ test("health without an access field is full access", async () => {
   assert.deepEqual(await healthWith({ status: "ok", protocol_version: 1, access: "view" }), { ok: true, access: "view" });
 });
 
+test("a view is credentialed only when health says so", async () => {
+  const view = { status: "ok", protocol_version: 1, access: "view" };
+  assert.deepEqual(await healthWith({ ...view, credentialed: true }), { ok: true, access: "view", credentialed: true });
+  // What an older build, the public port or anything unclear answers is not.
+  for (const credentialed of [undefined, false, null, "true", 1]) {
+    assert.deepEqual(await healthWith({ ...view, credentialed }), { ok: true, access: "view" });
+  }
+});
+
 test("a run's diagram is reached through serve's relay", () => {
   assert.equal(
     diagramUrlFor(record, "http://viewer.example:8080/chats/abc/"),
@@ -60,6 +69,8 @@ test("the fake's view port refuses writes and relays the diagram", async () => {
       ["/v1/chats", { method: "POST", body: "{}" }],
       [`/v1/runs/${run.run_id}/panel`, {}],
       ["/v1/workspaces/anything", {}],
+      ["/v1/usage", {}],
+      ["/v1/secrets", {}],
     ]) {
       const response = await fetch(`${fake.viewUrl}${path}`, init);
       assert.equal(response.status, 403, path);
@@ -69,5 +80,27 @@ test("the fake's view port refuses writes and relays the diagram", async () => {
     assert.equal(relayed.team, run.team);
   } finally {
     await fake.close();
+  }
+});
+
+test("the fake's credentialed view adds usage, secrets and what agents use", async () => {
+  const fake = await startFakeServe({ viewPort: 0, credentialed: true });
+  const open = await startFakeServe({ viewPort: 0 });
+  try {
+    assert.deepEqual(await checkServeHealth(fake.viewUrl), { ok: true, access: "view", credentialed: true });
+    const status = async (path, init) => (await fetch(`${fake.viewUrl}${path}`, init)).status;
+    assert.equal(await status("/v1/usage"), 200);
+    assert.equal(await status("/v1/secrets"), 200);
+    assert.equal(await status("/v1/secrets", { method: "POST", body: "{}" }), 403);
+    assert.equal(await status("/v1/secrets/remove", { method: "POST", body: "{}" }), 403);
+    assert.equal(await status("/v1/workflows"), 403);
+    const read = async (base, path) => (await fetch(`${base}${path}`)).json();
+    assert.ok("credential" in (await read(fake.viewUrl, "/v1/agent")));
+    assert.ok(!("credential" in (await read(open.viewUrl, "/v1/agent"))));
+    assert.ok("workflows" in (await read(fake.viewUrl, "/v1/agent/backends")).backends[0].credentials);
+    assert.ok(!("workflows" in (await read(open.viewUrl, "/v1/agent/backends")).backends[0].credentials));
+  } finally {
+    await fake.close();
+    await open.close();
   }
 });

@@ -82,6 +82,83 @@ pub fn window_size(session: &str) -> Result<WindowSize> {
     parse_window_size(String::from_utf8_lossy(&output.stdout).trim())
 }
 
+/// What a session shows at one moment, for a viewer that only watches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// The window's size, which watching never changes.
+    pub cols: u16,
+    pub rows: u16,
+    /// Clears the viewer's terminal, then draws the pane and its cursor.
+    pub frame: Vec<u8>,
+}
+
+/// Read the session's screen without attaching to it. Any tmux client, even
+/// a read-only one, resizes the window while it is the only one.
+pub fn screen(session: &str) -> Result<Screen> {
+    let target = exact_target(session);
+    let output = tmux_command()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{window_width} #{window_height} #{cursor_x} #{cursor_y} #{cursor_flag}",
+            ";",
+            // -J rejoins wrapped lines, so a vault value split by a wrap is
+            // whole when redacted; the viewer's terminal wraps them again.
+            "capture-pane",
+            "-p",
+            "-e",
+            "-J",
+            "-t",
+            &target,
+        ])
+        .output()
+        .context("failed to read the session's screen")?;
+    if !output.status.success() {
+        bail!(
+            "tmux could not show session '{session}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_screen(&output.stdout).context("tmux described the screen unreadably")
+}
+
+fn parse_screen(output: &[u8]) -> Option<Screen> {
+    let end = output.iter().position(|byte| *byte == b'\n')?;
+    let state: Vec<u16> = std::str::from_utf8(&output[..end])
+        .ok()?
+        .split(' ')
+        .map(|field| field.parse().ok())
+        .collect::<Option<_>>()?;
+    let [cols, rows, cursor_x, cursor_y, cursor_shown] = state[..] else {
+        return None;
+    };
+    let content = &output[end + 1..];
+    let content = crate::redact::bytes(content.strip_suffix(b"\n").unwrap_or(content));
+    // Plain attributes and G1 as line drawing, which tmux's captures shift
+    // to for box characters.
+    let mut frame = b"\x1b[?25l\x0f\x1b)0\x1b[0m\x1b[H\x1b[2J".to_vec();
+    for (row, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        if row > 0 {
+            frame.extend_from_slice(b"\r\n");
+        }
+        frame.extend_from_slice(line);
+    }
+    frame.extend_from_slice(
+        format!(
+            "\x1b[{};{}H",
+            cursor_y.saturating_add(1),
+            cursor_x.saturating_add(1)
+        )
+        .as_bytes(),
+    );
+    if cursor_shown == 1 {
+        frame.extend_from_slice(b"\x1b[?25h");
+    }
+    Some(Screen { cols, rows, frame })
+}
+
 /// All viewers served by this daemon share one baseline. Serializing open/drop
 /// prevents one viewer from restoring over another (including opposite close
 /// orders). Immutable tmux IDs prevent cleanup from touching a replacement
@@ -178,17 +255,10 @@ impl Attachment {
     /// Start the PTY at the viewer's measured geometry, before tmux emits its
     /// first redraw. The optional size is in client cells, including status.
     pub fn open_session_sized(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
-        Self::open(session, dimensions, false)
+        Self::open(session, dimensions)
     }
 
-    /// Attach as a read-only tmux client, for a viewer that may watch and
-    /// fit the session to its screen, as `open_session_sized` does, but must
-    /// not type into it.
-    pub fn open_session_read_only(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
-        Self::open(session, dimensions, true)
-    }
-
-    fn open(session: &str, dimensions: Option<(u16, u16)>, read_only: bool) -> Result<Self> {
+    fn open(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
         if let Some((cols, rows)) = dimensions {
             validate_dimensions(cols, rows)?;
         }
@@ -244,9 +314,6 @@ impl Attachment {
             command.args(["-T", "RGB"]);
         }
         command.args(["attach-session", "-t", target]);
-        if read_only {
-            command.arg("-r");
-        }
         // A nested tmux would refuse to attach.
         command.env_remove("TMUX");
         // tmux refuses to attach without a terminal it recognises, and the
@@ -533,6 +600,53 @@ mod tests {
                 .args(["kill-session", "-t", &exact_session(&self.0)])
                 .output();
         }
+    }
+
+    #[test]
+    fn a_screen_is_drawn_whole_with_its_colors_box_characters_and_cursor() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = "omar-terminal-screen-probe";
+        let _ = tmux_command()
+            .args(["kill-session", "-t", &exact_session(session)])
+            .output();
+        let _guard = SessionGuard(session.to_string());
+        tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                "60",
+                "-y",
+                "12",
+                "printf '\\033[31mred\\033[0m\\n\\033(0lqk\\033(B\\nlast'; sleep 60",
+            ])
+            .output()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (seen, text) = loop {
+            let seen = screen(session).unwrap();
+            let text = String::from_utf8_lossy(&seen.frame).into_owned();
+            if text.contains("last") || std::time::Instant::now() > deadline {
+                break (seen, text);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!((seen.cols, seen.rows), (60, 12));
+        assert!(
+            text.starts_with("\x1b[?25l\x0f\x1b)0\x1b[0m\x1b[H\x1b[2J"),
+            "{text:?}"
+        );
+        assert!(text.contains("\x1b[31mred"), "{text:?}");
+        assert!(text.contains("lqk") && text.contains('\x0e'), "{text:?}");
+        assert!(text.ends_with("\x1b[3;5H\x1b[?25h"), "{text:?}");
+        // As many rows as the window: one more would scroll the first away.
+        assert_eq!(text.matches("\r\n").count(), 11, "{text:?}");
+        assert!(screen("omar-terminal-does-not-exist").is_err());
     }
 
     #[test]

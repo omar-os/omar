@@ -185,6 +185,26 @@ fn own_key(backend: &dyn Backend) -> Option<(&'static str, Zeroizing<String>)> {
     Some((var, value))
 }
 
+fn last4(value: &Zeroizing<String>) -> Option<String> {
+    crate::vault::last4(value.as_bytes())
+}
+
+/// What `backend`'s next agent would be launched with, as [`plan`] decides,
+/// without running its CLI: `signed_in` is its own sign-in, as last found.
+/// With nothing to run on, that is a sign-in it lacks.
+pub fn next(backend: &dyn Backend, signed_in: bool) -> Launched {
+    let (choice, available) = state(backend, signed_in);
+    let source = choice.resolve(available).unwrap_or(Source::Subscription);
+    Launched {
+        source,
+        available: usable(backend, signed_in),
+        last4: (source == Source::OwnKey)
+            .then(|| own_key(backend))
+            .flatten()
+            .and_then(|(_, value)| last4(&value)),
+    }
+}
+
 /// Keep `value` redacted for the life of the process, once per value.
 fn redact_own(var: &str, value: &str) {
     static REDACTED: Mutex<Vec<(Zeroizing<String>, crate::redact::Registration)>> =
@@ -252,6 +272,70 @@ pub struct Plan {
     /// The pane holds none of the backend's provided keys, so it must not
     /// name them as provided (`crate::provided::VAR`) to what it starts.
     pub withheld: bool,
+    /// What the pane is launched with, for its session to remember
+    /// ([`Launched`]).
+    pub launched: Launched,
+}
+
+/// The credential a pane was launched with. Its process keeps that one,
+/// whatever is chosen or saved later. Never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launched {
+    pub source: Source,
+    /// False when it was chosen and not to hand, so the pane has none.
+    pub available: bool,
+    /// An own key's last four characters, when it is long enough to show them.
+    pub last4: Option<String>,
+}
+
+impl Default for Launched {
+    /// Nothing given, nor taken away: its CLI signs in on its own.
+    fn default() -> Self {
+        Self {
+            source: Source::Subscription,
+            available: true,
+            last4: None,
+        }
+    }
+}
+
+impl Launched {
+    /// As its session's option keeps it: `own_key:<last4>`, `own_key`,
+    /// `provided`, `subscription`, or `missing:<source>`.
+    pub fn stamp(&self) -> String {
+        let source = match self.source {
+            Source::OwnKey => "own_key",
+            Source::Provided => "provided",
+            Source::Subscription => "subscription",
+        };
+        match &self.last4 {
+            _ if !self.available => format!("missing:{source}"),
+            Some(last4) => format!("{source}:{last4}"),
+            None => source.to_string(),
+        }
+    }
+
+    pub fn parse(stamp: &str) -> Option<Self> {
+        let (available, stamp) = match stamp.strip_prefix("missing:") {
+            Some(source) => (false, source),
+            None => (true, stamp),
+        };
+        let (source, last4) = match stamp.split_once(':') {
+            Some((source, last4)) => (source, Some(last4.to_string())),
+            None => (stamp, None),
+        };
+        let source = match source {
+            "own_key" => Source::OwnKey,
+            "provided" => Source::Provided,
+            "subscription" => Source::Subscription,
+            _ => return None,
+        };
+        Some(Self {
+            source,
+            available,
+            last4,
+        })
+    }
 }
 
 /// What `backend`'s next agent runs on, as the user chose.
@@ -290,6 +374,11 @@ fn plan_for(
             ..Plan::default()
         },
         Some(Source::Provided) => {
+            let launched = Launched {
+                source: Source::Provided,
+                available: !provided.is_empty(),
+                last4: None,
+            };
             let mut set = provided;
             // The vendor's key, where this backend reads one: Codex reads
             // CODEX_API_KEY, the admin provides OPENAI_API_KEY.
@@ -316,6 +405,7 @@ fn plan_for(
             Plan {
                 set,
                 remove,
+                launched,
                 ..Plan::default()
             }
         }
@@ -323,6 +413,11 @@ fn plan_for(
             let mut set = Vec::new();
             let mut remove = Vec::new();
             let mut labels = None;
+            let launched = Launched {
+                source: Source::OwnKey,
+                available: own.is_some(),
+                last4: own.as_ref().and_then(|(_, value)| last4(value)),
+            };
             match own {
                 Some((var, value)) => {
                     set.push((var.to_string(), value));
@@ -340,6 +435,7 @@ fn plan_for(
                 remove,
                 labels,
                 withheld: true,
+                launched,
             }
         }
         Some(Source::Subscription) => Plan {
@@ -507,6 +603,45 @@ mod tests {
         let missing = plan_for(claude(), Some(Source::OwnKey), provided_key(), None);
         assert!(missing.set.is_empty());
         assert!(missing.remove.contains(&"ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn a_launch_stamp_names_the_credential_and_never_its_value() {
+        let key = |value: &str| Some(("ANTHROPIC_API_KEY", Zeroizing::new(value.into())));
+        for (source, provided, own, stamp) in [
+            (
+                Some(Source::OwnKey),
+                provided_key(),
+                key("sk-ant-FAKE-1234"),
+                "own_key:1234",
+            ),
+            (
+                Some(Source::OwnKey),
+                provided_key(),
+                key("short"),
+                "own_key",
+            ),
+            (
+                Some(Source::OwnKey),
+                provided_key(),
+                None,
+                "missing:own_key",
+            ),
+            (Some(Source::Provided), provided_key(), None, "provided"),
+            (Some(Source::Provided), Vec::new(), None, "missing:provided"),
+            (
+                Some(Source::Subscription),
+                provided_key(),
+                None,
+                "subscription",
+            ),
+            (None, Vec::new(), None, "subscription"),
+        ] {
+            let launched = plan_for(claude(), source, provided, own).launched;
+            assert_eq!(launched.stamp(), stamp);
+            assert_eq!(Launched::parse(stamp), Some(launched));
+        }
+        assert_eq!(Launched::parse("something newer"), None);
     }
 
     /// What each choice gives a pane is what its usage records are labelled

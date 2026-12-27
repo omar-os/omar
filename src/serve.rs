@@ -59,7 +59,8 @@ const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const DIAGRAM_RELAY: &str = "/diagram";
 
 /// Which listener a request arrived on. The view listener may be public and
-/// is unauthenticated, so it answers reads only.
+/// is unauthenticated, so it answers reads only. A full-access listener gives
+/// `View` too, to a request that asks for no more (`OMAR-View`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Full,
@@ -82,6 +83,8 @@ const TERMINAL_SUFFIX: &str = "/terminal";
 const CONNECT_PREFIX: &str = "/v1/backends/";
 /// How long the relay waits on each side before checking the other.
 const TERMINAL_POLL: Duration = Duration::from_millis(25);
+/// How often a watched terminal's screen is read.
+const WATCH_POLL: Duration = Duration::from_millis(250);
 /// A selection names diagram components, and a diagram the operator can click
 /// through is far smaller than this. The cap is here because the names are
 /// echoed into the OMAR agent's pane, not because a real selection approaches it.
@@ -1826,6 +1829,7 @@ fn handle_client(
     access: Access,
     listener: Listener,
 ) -> Result<()> {
+    let mut access = access;
     let https = listener != Listener::Loopback;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -1848,6 +1852,10 @@ fn handle_client(
     // original line, as they are case-sensitive.
     let mut cookie = None;
     let mut bearer = None;
+    // `Authorization: OMAR-View <local token>`: the read-only view, with what
+    // the public view port leaves out. A scheme of its own, so a build that
+    // predates it finds no credential rather than full access.
+    let mut view_token = None;
     let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
     loop {
         let mut line = String::new();
@@ -1896,6 +1904,18 @@ fn handle_client(
                 line["authorization: bearer ".len()..].trim().to_string(),
             ));
         }
+        if let Some((_, value)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            let value = value.trim();
+            let (scheme, token) = value
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .unwrap_or((value, ""));
+            if scheme.eq_ignore_ascii_case("omar-view") {
+                view_token = Some(Zeroizing::new(token.trim().to_string()));
+            }
+        }
     }
     // Over HTTPS the page's own origin is the one it was served from; the
     // certificate already ties that name to this server.
@@ -1925,10 +1945,20 @@ fn handle_client(
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    // Before anything that grants access: whatever else the request carries,
+    // it gets the view or nothing.
+    let mut credentialed = false;
+    if let Some(token) = view_token.filter(|_| access == Access::Full) {
+        if !workspaces.login.is_local(&token) {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+        access = Access::View;
+        credentialed = true;
+    }
     let admin_route = path.split('?').next().unwrap_or("");
     if admin::is_admin(admin_route) {
         let login = &workspaces.login;
-        let credentialed = bearer.as_deref().is_some_and(|token| login.is_local(token))
+        let signed_in = bearer.as_deref().is_some_and(|token| login.is_local(token))
             || cookie.as_deref().is_some_and(|token| login.resolve(token));
         return admin::handle(
             &mut stream,
@@ -1937,7 +1967,7 @@ fn handle_client(
             listener,
             &method,
             &path,
-            credentialed,
+            signed_in,
         );
     }
     if access == Access::Full {
@@ -2023,8 +2053,23 @@ fn handle_client(
         None
     };
     if access == Access::View {
-        if let Some(reason) = view_refusal(&method, &path) {
+        if let Some(reason) = view_refusal(&method, &path, credentialed) {
             return write_json(&mut stream, 403, &json!({"error": reason}), None);
+        }
+        // Only the credentialed view gets here with it, and only to list.
+        if path.split('?').next() == Some("/v1/secrets") {
+            let check = *workspaces.key_check.lock().unwrap();
+            let crate::vault::web::Reply::Json(status, value) = crate::vault::web::handle(
+                &workspaces.login,
+                "GET",
+                "",
+                &[],
+                || saved_workflows(&workspaces),
+                check,
+            ) else {
+                unreachable!("listing signs nobody in");
+            };
+            return write_json(&mut stream, status, &value, origin);
         }
     }
     let context = if is_agent_route(&path) {
@@ -2265,6 +2310,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // A backend's sign-in, started by `POST /v1/backends/<name>/connect`.
@@ -2292,6 +2338,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // The assistant is not one of the agents: its session is named
@@ -2320,6 +2367,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
 
@@ -2530,18 +2578,23 @@ fn handle_client(
         }
     }
 
+    // Which credentials agents use, beyond what the public view port says.
+    let shows_credentials = access == Access::Full || credentialed;
     let (status, body) = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => (
-            200,
-            json!({
+        ("GET", "/health") => {
+            let mut health = json!({
                 "status": "ok",
                 "protocol_version": SERVE_PROTOCOL_VERSION,
                 "access": match access {
                     Access::Full => "full",
                     Access::View => "view",
                 },
-            }),
-        ),
+            });
+            if credentialed {
+                health["credentialed"] = json!(true);
+            }
+            (200, health)
+        }
         ("POST", "/v1/runs") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -2668,14 +2721,25 @@ fn handle_client(
                 Err(refusal) => (403, json!({"error": refusal.to_string()})),
             }
         }
-        ("GET", "/v1/agent") => (200, describe_agent(&context)),
+        ("GET", "/v1/agent") => {
+            let mut agent = describe_agent(&context);
+            if shows_credentials {
+                agent["credential"] = chat_credential(&context, agent["backend"].as_str());
+            }
+            (200, agent)
+        }
         ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
         ("POST", "/v1/agents/blocked/dismiss") => {
             dismiss_blocked(&context, &read_body(content_length)?)
         }
         ("GET", "/v1/agents") => (200, chat_agents(&context)),
-        ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
-        ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
+        ("GET", "/v1/agent/backends" | "/v1/agent/backends?fresh=1") => (
+            200,
+            backend_connections(
+                path.ends_with("?fresh=1"),
+                shows_credentials.then_some(&*context.vault),
+            ),
+        ),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/connect") => {
             #[derive(Deserialize, Default)]
@@ -2723,7 +2787,7 @@ fn handle_client(
             let name = rest
                 .trim_start_matches(CONNECT_PREFIX)
                 .trim_end_matches("/credential");
-            choose_credential(name, &body)
+            choose_credential(&context.vault, name, &body)
         }
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/check") => {
             let _ = read_body(content_length)?;
@@ -2995,13 +3059,16 @@ fn attach_terminal(
     same_origin: bool,
     query: &str,
     access: Access,
+    credentialed: bool,
 ) -> Result<()> {
     // Same-origin policy does not cover WebSockets. Without this check any page
     // the operator happens to visit could open a terminal into their agents and
     // type into it, loopback binding notwithstanding. A missing Origin is not a
     // browser, which cannot suppress it. A view terminal takes no input and
-    // shows what the view port already shows anyone, so any origin may watch.
-    if access == Access::Full && !same_origin {
+    // shows what the view port already shows anyone, so any origin may watch;
+    // not the credentialed one, whose credential a proxy may add to whatever
+    // a browser sends it.
+    if (access == Access::Full || credentialed) && !same_origin {
         return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
     }
     let Some(key) = websocket_key else {
@@ -3019,19 +3086,17 @@ fn attach_terminal(
             return write_json(&mut stream, 400, &json!({"error": error.to_string()}), None)
         }
     };
-    // A viewer fits the window to its screen like an operator does; only its
-    // keystrokes are dropped.
-    let attachment = match (access, dimensions) {
-        (Access::View, dimensions) => {
-            crate::terminal::Attachment::open_session_read_only(session, dimensions)
+    // A viewer watches the window at its own size, whatever it asked for.
+    let terminal = match access {
+        Access::View => crate::terminal::screen(session).map(Terminal::Watched),
+        Access::Full => match dimensions {
+            Some(size) => crate::terminal::Attachment::open_session_sized(session, Some(size)),
+            None => crate::terminal::Attachment::open_session(session),
         }
-        (Access::Full, Some(size)) => {
-            crate::terminal::Attachment::open_session_sized(session, Some(size))
-        }
-        (Access::Full, None) => crate::terminal::Attachment::open_session(session),
+        .map(Terminal::Attached),
     };
-    let attachment = match attachment {
-        Ok(attachment) => attachment,
+    let terminal = match terminal {
+        Ok(terminal) => terminal,
         // The socket has not been upgraded yet, so this can still be an
         // ordinary HTTP error the client can read.
         Err(error) => {
@@ -3053,13 +3118,18 @@ fn attach_terminal(
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
 
-    relay_terminal(stream, attachment, access)
+    match terminal {
+        Terminal::Watched(screen) => watch_terminal(stream, session, screen),
+        Terminal::Attached(attachment) => relay_terminal(stream, attachment),
+    }
 }
 
-/// Why the view port refuses a request, if it does. Anything that is not a
-/// read, plus reads that hand out more than the view shows: host files and
-/// editors under `/v1/workspaces`, operator memory, and a run's web-agent
-/// panel credentials.
+/// A terminal ready to be served: a viewer's, or an operator's.
+enum Terminal {
+    Watched(crate::terminal::Screen),
+    Attached(crate::terminal::Attachment),
+}
+
 /// The login cookie's name, with the daemon's port appended: cookies are
 /// per host, not per port, so each session on this machine needs its own.
 const COOKIE: &str = "omar_login";
@@ -3238,7 +3308,13 @@ fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Valu
     }
 }
 
-fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
+/// Why a view refuses a request, if it does. Anything that is not a read,
+/// plus reads that hand out more than the view shows: host files and editors
+/// under `/v1/workspaces`, operator memory, and a run's web-agent panel
+/// credentials. A `credentialed` view also reads usage and the list of
+/// secrets, which the public view port does not; it has no use for a
+/// backend's sign-in terminal.
+fn view_refusal(method: &str, path: &str, credentialed: bool) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
@@ -3247,8 +3323,10 @@ fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
         || workspaces
         || route == "/v1/workflows"
         || route == "/v1/memory"
-        || route == "/v1/usage"
-        || route.starts_with("/v1/secrets"))
+        || admin::is_admin(route)
+        || (route == "/v1/usage" && !credentialed)
+        || (route.starts_with("/v1/secrets") && !(credentialed && route == "/v1/secrets"))
+        || (credentialed && route.starts_with(CONNECT_PREFIX) && route.ends_with(TERMINAL_SUFFIX)))
     .then_some("read-only view")
 }
 
@@ -3312,12 +3390,70 @@ struct Resize {
     rows: u16,
 }
 
-/// Pump bytes between the socket and the pseudo-terminal until either ends.
-fn relay_terminal(
+/// Tell the page its terminal is over because the session is.
+fn close_ended(socket: &mut tungstenite::WebSocket<TcpStream>) {
+    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: "ended".into(),
+    }));
+    let _ = socket.flush();
+}
+
+/// Show a viewer the session's screen as it changes, until either ends. The
+/// screen is read on its own clock, never sooner for what the viewer sends,
+/// all of which is dropped.
+fn watch_terminal(
     stream: TcpStream,
-    mut attachment: crate::terminal::Attachment,
-    access: Access,
+    session: &str,
+    mut screen: crate::terminal::Screen,
 ) -> Result<()> {
+    use tungstenite::{Message, WebSocket};
+
+    stream.set_read_timeout(Some(TERMINAL_POLL))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut socket = WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+
+    let mut size = None;
+    let mut frame = None;
+    loop {
+        let shown = Instant::now();
+        if size != Some((screen.cols, screen.rows)) {
+            size = Some((screen.cols, screen.rows));
+            let message = json!({"cols": screen.cols, "rows": screen.rows}).to_string();
+            if socket.send(Message::Text(message)).is_err() {
+                return Ok(());
+            }
+        }
+        if frame.as_ref() != Some(&screen.frame) {
+            if socket.send(Message::Binary(screen.frame.clone())).is_err() {
+                return Ok(());
+            }
+            frame = Some(screen.frame);
+        }
+        while shown.elapsed() < WATCH_POLL {
+            match socket.read() {
+                Ok(Message::Close(_)) => return Ok(()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        screen = match crate::terminal::screen(session) {
+            Ok(screen) => screen,
+            Err(_) => {
+                close_ended(&mut socket);
+                return Ok(());
+            }
+        };
+    }
+}
+
+/// Pump bytes between the socket and the pseudo-terminal until either ends.
+fn relay_terminal(stream: TcpStream, mut attachment: crate::terminal::Attachment) -> Result<()> {
     use tungstenite::{Message, WebSocket};
 
     // Reads have to give up regularly so the other direction gets a turn; this
@@ -3336,8 +3472,6 @@ fn relay_terminal(
     loop {
         // Keystrokes travelling to the agent.
         match socket.read() {
-            // A viewer's keystrokes go nowhere.
-            Ok(Message::Binary(_)) if access == Access::View => {}
             Ok(Message::Binary(bytes)) => attachment.write(&bytes)?,
             // Text is the control channel: the viewer says what shape it is and
             // the session reflows to match, the way a terminal does when its
@@ -3350,7 +3484,6 @@ fn relay_terminal(
                         json!({"cols": size.cols, "rows": size.client_rows()}).to_string(),
                     ));
                 }
-                Err(_) if access == Access::View => {}
                 Err(_) => attachment.write(text.as_bytes())?,
             },
             Ok(Message::Close(_)) => break,
@@ -3374,11 +3507,7 @@ fn relay_terminal(
         // The session is gone, with all it drew sent: say so, so a page
         // waiting on a sign-in knows it finished.
         if ended {
-            let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
-                reason: "ended".into(),
-            }));
-            let _ = socket.flush();
+            close_ended(&mut socket);
             break;
         }
         if socket.flush().is_err() {
@@ -3549,8 +3678,8 @@ const BACKEND_STATUS_FRESH: Duration = Duration::from_secs(30);
 /// Whether each backend is installed and signed in. Cached unless `fresh`:
 /// the menu gets the last answer at once, and a stale one is refreshed in
 /// the background for its next open. The Backends page asks `fresh`, to see
-/// a sign-in land.
-fn backend_connections(fresh: bool) -> Value {
+/// a sign-in land. With the `vault`, it says what workflow agents use.
+fn backend_connections(fresh: bool, vault: Option<&crate::vault::Holder>) -> Value {
     let cached = (!fresh)
         .then(|| {
             let cached = BACKEND_STATUS.lock().expect("backend status poisoned");
@@ -3561,27 +3690,98 @@ fn backend_connections(fresh: bool) -> Value {
             Some(cached.listing.clone())
         })
         .flatten();
-    with_credentials(cached.unwrap_or_else(ask_backend_status))
+    with_credentials(cached.unwrap_or_else(ask_backend_status), vault)
 }
 
 /// Each backend in `listing` with its credentials (`crate::credential`),
 /// read now: a choice just made shows at once, without asking every CLI.
-fn with_credentials(mut listing: Value) -> Value {
+fn with_credentials(mut listing: Value, vault: Option<&crate::vault::Holder>) -> Value {
     if let Some(backends) = listing["backends"].as_array_mut() {
         for item in backends {
             let Some(backend) = item["name"].as_str().and_then(crate::backend::by_name) else {
                 continue;
             };
             let signed_in = item["status"] == "connected";
-            item["credentials"] = crate::credential::describe(backend, signed_in);
+            item["credentials"] = describe_credentials(backend, signed_in, vault);
         }
     }
     listing
 }
 
+/// `backend`'s credentials as the Backends page shows them, with what a
+/// workflow run on this host would give its agents. A run needs the vault
+/// open once it holds the backend's key, whatever is chosen
+/// (`grants::vault_reads`).
+fn describe_credentials(
+    backend: &dyn crate::backend::Backend,
+    signed_in: bool,
+    vault: Option<&crate::vault::Holder>,
+) -> Value {
+    let mut credentials = crate::credential::describe(backend, signed_in);
+    let Some(vault) = vault else {
+        return credentials;
+    };
+    // Before asking whether the vault is open: reading a key finds out that
+    // its password changed.
+    let next = crate::credential::next(backend, signed_in);
+    let entry = crate::grants::backend_vault_id(backend.kind().name());
+    let locked = !vault.is_unlocked() && vault.names().is_ok_and(|names| names.contains(&entry));
+    credentials["workflows"] = if locked {
+        json!({"state": "locked", "source": crate::credential::Source::OwnKey, "last4": null})
+    } else {
+        json!({
+            "state": if next.available { "ready" } else { "missing" },
+            "source": next.source,
+            "last4": next.last4,
+        })
+    };
+    credentials
+}
+
+/// What the chat's assistant runs on: what it was launched with while it is
+/// `live`, else what its next start would use. The source is null when
+/// nothing says, as for one an older build launched.
+fn chat_credential(context: &Context_, backend: Option<&str>) -> Value {
+    let client = TmuxClient::new("");
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    let live = client.session_has_live_pane(&session).unwrap_or(false);
+    let backend = backend.and_then(crate::backend::by_name);
+    let signed_in = backend.is_some_and(|backend| {
+        // However old: asking its CLI now would hold the page up.
+        let known = BACKEND_STATUS.lock().expect("backend status poisoned");
+        matches!(
+            known
+                .as_ref()
+                .and_then(|known| known.connections.get(backend.kind().name())),
+            Some(crate::backend::connection::Connection::Connected { .. })
+        )
+    });
+    let credential = if live {
+        client.session_credential(&session)
+    } else {
+        backend.map(|backend| crate::credential::next(backend, signed_in))
+    };
+    let Some(mut credential) = credential else {
+        return json!({"source": null, "available": false, "last4": null, "live": live});
+    };
+    if credential.source == crate::credential::Source::Subscription {
+        credential.available = signed_in;
+    }
+    // As the vault itself: no hint of a key while it is locked.
+    if !context.vault.is_unlocked() {
+        credential.last4 = None;
+    }
+    json!({
+        "source": credential.source,
+        "available": credential.available,
+        "last4": credential.last4,
+        "live": live,
+    })
+}
+
 /// Keep which credential `name`'s agents run on, and answer with its
 /// credentials as the Backends page shows them.
-fn choose_credential(name: &str, body: &[u8]) -> (u16, Value) {
+fn choose_credential(vault: &crate::vault::Holder, name: &str, body: &[u8]) -> (u16, Value) {
     #[derive(Deserialize)]
     struct Request {
         choice: crate::credential::Choice,
@@ -3603,7 +3803,7 @@ fn choose_credential(name: &str, body: &[u8]) -> (u16, Value) {
         cached_connection(backend),
         Some(crate::backend::connection::Connection::Connected { .. })
     );
-    (200, crate::credential::describe(backend, signed_in))
+    (200, describe_credentials(backend, signed_in, Some(vault)))
 }
 
 /// Ask every backend now, and keep the answer.
@@ -8000,7 +8200,7 @@ mod tests {
         let response = request(server.address(), "GET", "/v1/workflows", None);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("web-News-"));
-        assert!(view_refusal("GET", "/v1/workflows").is_some());
+        assert!(view_refusal("GET", "/v1/workflows", false).is_some());
         server
             .context
             .history
@@ -10734,9 +10934,12 @@ while True:
         // Their own sign-in, which it lacks: no longer.
         let unswitchable = unusable(claude, &Connection::SignedOut);
         // The listing says so too, read at once rather than cached.
-        let listing = with_credentials(json!({
-            "backends": [{"name": "claude", "status": "signed_out"}]
-        }))
+        let listing = with_credentials(
+            json!({
+                "backends": [{"name": "claude", "status": "signed_out"}]
+            }),
+            Some(server.vault()),
+        )
         .to_string();
         responses.push(chose.clone());
         std::env::remove_var(crate::provided::VAR);
@@ -11955,95 +12158,642 @@ while True:
         assert!(request(view, "GET", "/v1/runs/nobody/diagram/v1/events", None).contains(" 404 "));
     }
 
-    #[test]
-    fn a_view_terminal_fits_the_viewer_but_takes_no_keystrokes() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux is not installed");
-            return;
+    /// A tmux session of the test server's, killed when dropped.
+    struct Pane(String);
+
+    impl Pane {
+        fn new(session: &str, cols: &str, rows: &str, command: &str) -> Self {
+            let pane = Self(session.to_owned());
+            pane.tmux(&["kill-session", "-t", &format!("={session}")]);
+            pane.tmux(&[
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                cols,
+                "-y",
+                rows,
+                command,
+            ]);
+            pane
         }
-        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
-        let session = format!("{prefix}wsview");
-        let tmux = |args: &[&str]| {
+
+        fn tmux(&self, args: &[&str]) -> String {
             crate::tmux::tmux_command()
                 .args(args)
                 .output()
                 .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
                 .unwrap_or_default()
-        };
-        tmux(&["kill-session", "-t", &session]);
-        tmux(&[
-            "new-session",
-            "-d",
-            "-s",
-            &session,
-            "-x",
-            "120",
-            "-y",
-            "40",
-            "sh",
-        ]);
+        }
 
-        let server = test_server();
-        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
-        // Any origin may watch: the view port is public by design.
-        let mut handshake = tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "ws://{view}/v1/agents/wsview/terminal?cols=93&rows=31"
-        ))
-        .unwrap();
-        handshake
-            .headers_mut()
-            .insert("Origin", "https://display.example".parse().unwrap());
-        let (mut socket, _) = tungstenite::connect(handshake).expect("view terminal connects");
-        let size: Value =
-            serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(size["cols"], json!(93), "the viewer's geometry is used");
+        fn size(&self) -> (u16, u16) {
+            let size = crate::terminal::window_size(&self.0).expect("window");
+            (size.cols, size.rows)
+        }
+    }
 
-        socket
-            .send(tungstenite::Message::Binary(
-                b"echo omar-view-typed\n".to_vec(),
-            ))
-            .unwrap();
-        socket
-            .send(tungstenite::Message::Text(
-                r#"{"cols":50,"rows":10}"#.into(),
-            ))
-            .unwrap();
-        // The operator's own typing still shows up for the viewer.
-        tmux(&["send-keys", "-t", &session, "echo omar-view-shown", "Enter"]);
-        let mut seen = String::new();
-        let mut resized = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !(seen.contains("omar-view-shown") && resized) && std::time::Instant::now() < deadline
-        {
-            match socket.read() {
-                Ok(tungstenite::Message::Binary(bytes)) => {
-                    seen.push_str(&String::from_utf8_lossy(&bytes))
+    impl Drop for Pane {
+        fn drop(&mut self) {
+            self.tmux(&["kill-session", "-t", &format!("={}", self.0)]);
+        }
+    }
+
+    type ViewSocket =
+        tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+    /// Open a terminal's socket with these extra headers.
+    fn watch(url: &str, headers: &[(&'static str, &str)]) -> Result<ViewSocket, u16> {
+        let mut handshake =
+            tungstenite::client::IntoClientRequest::into_client_request(url).unwrap();
+        for (name, value) in headers {
+            handshake
+                .headers_mut()
+                .insert(*name, value.parse().unwrap());
+        }
+        match tungstenite::connect(handshake) {
+            Ok((socket, _)) => Ok(socket),
+            Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("{url}: {error}"),
+        }
+    }
+
+    /// Read a watched terminal until `done` of its text frames and of its
+    /// newest screen, or panic after a while.
+    fn watch_until(
+        socket: &mut ViewSocket,
+        done: impl Fn(&[Value], &str) -> bool,
+    ) -> (Vec<Value>, String) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut sizes, mut screen) = (Vec::new(), String::new());
+        while !done(&sizes, &screen) {
+            assert!(Instant::now() < deadline, "{sizes:?}\n{screen}");
+            match socket.read().expect("a frame") {
+                tungstenite::Message::Binary(bytes) => {
+                    screen = String::from_utf8_lossy(&bytes).into_owned()
                 }
-                Ok(tungstenite::Message::Text(text)) => {
-                    resized |= serde_json::from_str::<Value>(&text).unwrap()["cols"] == json!(50)
+                tungstenite::Message::Text(text) => {
+                    sizes.push(serde_json::from_str(&text).unwrap())
                 }
                 _ => {}
             }
         }
-        let pane = tmux(&["capture-pane", "-p", "-t", &session]);
-        let attached = crate::terminal::window_size(&session).map(|size| size.cols);
-        // Leaving gives the window back its own size.
-        drop(socket);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut left = crate::terminal::window_size(&session).map(|size| size.cols);
-        while left.as_ref().ok() != Some(&120) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            left = crate::terminal::window_size(&session).map(|size| size.cols);
+        (sizes, screen)
+    }
+
+    fn omar_view(server: &Serve) -> String {
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        format!("OMAR-View {}", token.as_str())
+    }
+
+    #[test]
+    fn a_viewers_terminal_never_resizes_the_window_nor_types_into_it() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
         }
-        tmux(&["kill-session", "-t", &session]);
-        assert!(
-            seen.contains("omar-view-shown"),
-            "pane: {pane}\ngot: {seen}"
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        // Any origin may watch the view port: it is public by design.
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            let pane = Pane::new(&format!("{prefix}wsview"), "120", "40", "sh");
+            let options = || pane.tmux(&["show-options", "-t", &format!("={}:", pane.0)]);
+            let set = options();
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal?cols=50&rows=10"),
+                &[header],
+            )
+            .expect("a viewer's terminal");
+            let (sizes, _) = watch_until(&mut socket, |_, screen| !screen.is_empty());
+            assert_eq!(sizes, [json!({"cols": 120, "rows": 40})]);
+            for message in [
+                tungstenite::Message::Text(r#"{"cols":50,"rows":10}"#.into()),
+                tungstenite::Message::Binary(b"echo omar-view-typed\n".to_vec()),
+                tungstenite::Message::Text("echo omar-view-typed\n".into()),
+            ] {
+                socket.send(message).unwrap();
+            }
+            // The operator's own typing still shows up for the viewer.
+            pane.tmux(&[
+                "send-keys",
+                "-t",
+                &pane.0,
+                "echo omar-view-$((40 + 2))",
+                "Enter",
+            ]);
+            let (sizes, _) = watch_until(&mut socket, |_, screen| screen.contains("omar-view-42"));
+            assert_eq!(sizes, [] as [Value; 0], "a resize was acknowledged");
+            assert_eq!(pane.size(), (120, 40), "while a viewer watches");
+            assert_eq!(pane.tmux(&["list-clients"]), "");
+            assert_eq!(options(), set, "watching sets no option");
+            let shown = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+            assert!(
+                !shown.contains("omar-view-typed"),
+                "a viewer typed: {shown}"
+            );
+
+            // The window's own resize reaches the viewer.
+            pane.tmux(&["resize-window", "-t", &pane.0, "-x", "100", "-y", "30"]);
+            watch_until(&mut socket, |sizes, _| {
+                sizes.contains(&json!({"cols": 100, "rows": 30}))
+            });
+            drop(socket);
+            thread::sleep(WATCH_POLL * 2);
+            assert_eq!(pane.size(), (100, 30), "after the viewer left");
+
+            // The session ends, and says so.
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal"),
+                &[header],
+            )
+            .unwrap();
+            drop(pane);
+            let close = loop {
+                if let tungstenite::Message::Close(close) = socket.read().unwrap() {
+                    break close.expect("a reason");
+                }
+            };
+            assert_eq!((u16::from(close.code), &*close.reason), (1000, "ended"));
+            // One that is not there, and a size that makes no sense, are
+            // refused before the upgrade.
+            for (query, status) in [("", 404), ("?cols=1&rows=10", 400)] {
+                let url = format!("ws://{address}/v1/agents/wsview/terminal{query}");
+                assert_eq!(watch(&url, &[header]).err(), Some(status), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_value_wrapped_across_rows_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let value = "FAKE-wrapped-vault-value-0123456789-abcdefghij";
+        let _registration = crate::redact::register([("WRAPPED_KEY", value)]);
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let pane = Pane::new(
+            &format!("{prefix}wswrap"),
+            "40",
+            "10",
+            &format!("printf 'the key is {value} ok\\n'; sleep 60"),
         );
-        assert!(!pane.contains("omar-view-typed"), "a viewer typed: {pane}");
-        assert!(resized, "the resize was not acknowledged");
-        assert_eq!(attached.expect("window"), 50, "the window fits the viewer");
-        assert_eq!(left.expect("window"), 120, "the window got its size back");
+        let server = test_server();
+        let mut socket = watch(
+            &format!("ws://{}/v1/agents/wswrap/terminal", server.address()),
+            &[("Authorization", &omar_view(&server))],
+        )
+        .unwrap();
+        let (_, screen) = watch_until(&mut socket, |_, screen| screen.contains(" ok"));
+        // The pane does show it on two rows, so neither holds it whole.
+        let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+        assert!(
+            !rows.contains(value) && rows.contains("FAKE-wrapped"),
+            "{rows}"
+        );
+        assert!(
+            screen.contains("the key is [secret WRAPPED_KEY] ok"),
+            "{screen}"
+        );
+        assert!(!screen.contains("FAKE-wrapped"), "{screen}");
+    }
+
+    #[test]
+    fn a_credentialed_terminal_refuses_an_origin_it_does_not_know() {
+        let server = test_server();
+        let credential = omar_view(&server);
+        let open = |origin: &str| {
+            watch(
+                &format!("ws://{}/v1/agents/nobody/terminal", server.address()),
+                &[("Authorization", &credential), ("Origin", origin)],
+            )
+            .err()
+        };
+        assert_eq!(open("https://evil.example"), Some(403));
+        // Its own page gets as far as the missing session.
+        assert_eq!(open(&format!("http://{}", server.address())), Some(404));
+    }
+
+    #[test]
+    fn an_omar_view_credential_gets_the_view_or_nothing() {
+        let server = test_server();
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let path = dir.path().join("mc.sock");
+        let _socket = server.serve_unix(&path, None).unwrap();
+        let send = |method: &str, route: &str, headers: &str| {
+            let response = unix_request(&path, method, route, headers, "");
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            (
+                status(&response),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            )
+        };
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let signed_in = unix_request(
+            &path,
+            "POST",
+            "/auth/login",
+            "Origin: https://omar.example.com\r\n",
+            &json!({"user": crate::login::user(), "password": "pw"}).to_string(),
+        );
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .and_then(|rest| rest.split(';').next())
+            .map(|cookie| format!("Cookie: {cookie}\r\n"))
+            .expect("a login cookie");
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let token = token.as_str();
+        let bearer = format!("Authorization: Bearer {token}\r\n");
+        let view = format!("Authorization: OMAR-View {token}\r\n");
+
+        let health =
+            json!({"status": "ok", "protocol_version": 1, "access": "view", "credentialed": true});
+        for headers in [
+            view.clone(),
+            format!("authorization:  omar-VIEW   {token} \r\n"),
+            format!("{bearer}{view}{cookie}"),
+            format!("{view}{bearer}"),
+        ] {
+            assert_eq!(send("GET", "/health", &headers), (200, health.clone()));
+            assert_eq!(send("GET", "/v1/chats", &headers).0, 200);
+            let refused = (403, json!({"error": "read-only view"}));
+            assert_eq!(send("POST", "/v1/chats", &headers), refused, "{headers}");
+        }
+        assert_eq!(
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            2
+        );
+        // A wrong one never falls back to what came beside it.
+        for wrong in [
+            "OMAR-View forged".to_string(),
+            "OMAR-View".to_string(),
+            format!("OMAR-View {}", token.to_uppercase()),
+            format!("OMAR-View {token}x"),
+        ] {
+            for beside in ["", &bearer, &cookie] {
+                for route in ["/health", "/", "/v1/chats", "/auth/me", "/v1/admin/status"] {
+                    let headers = format!("{beside}Authorization: {wrong}\r\n");
+                    assert_eq!(
+                        send("GET", route, &headers),
+                        (401, json!({"error": "sign in"})),
+                        "{route} {wrong}"
+                    );
+                }
+            }
+        }
+        // Without one, nothing changes.
+        let full = json!({"status": "ok", "protocol_version": 1, "access": "full"});
+        assert_eq!(send("GET", "/health", &bearer), (200, full));
+        assert_eq!(send("GET", "/v1/chats", &cookie).0, 200);
+    }
+
+    /// Every route a view treats apart, on both views, at the root and under
+    /// a chat.
+    #[test]
+    fn the_credentialed_view_also_reads_usage_and_secrets_and_the_view_port_does_not() {
+        seed_backend_status();
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The view port takes no notice of the credential.
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        let chat = format!("/chats/{}", server.context.conversation_id);
+        // What each answers: the view port, then the credentialed view.
+        for (method, path, public, credentialed) in [
+            ("GET", "/v1/usage", 403, 200),
+            ("GET", "/v1/usage?group_by=day", 403, 200),
+            ("GET", "/v1/secrets", 403, 200),
+            ("GET", "/v1/secrets?x=1", 403, 200),
+            ("POST", "/v1/usage", 403, 403),
+            ("POST", "/v1/secrets", 403, 403),
+            ("DELETE", "/v1/secrets", 403, 403),
+            ("OPTIONS", "/v1/secrets", 403, 403),
+            ("GET", "/v1/secrets/", 403, 403),
+            ("GET", "/v1/secrets/password", 403, 403),
+            ("GET", "/v1/secretsx", 403, 403),
+            ("POST", "/v1/secrets/password", 403, 403),
+            ("POST", "/v1/secrets/remove", 403, 403),
+            ("POST", "/v1/secrets/backend", 403, 403),
+            ("GET", "/v1/workspaces", 403, 403),
+            ("GET", "/v1/workspaces/w/raw?path=x", 403, 403),
+            ("GET", "/v1/memory", 403, 403),
+            ("GET", "/v1/workflows", 403, 403),
+            ("GET", "/v1/runs/r/panel", 403, 403),
+            ("GET", "/v1/admin/status", 403, 403),
+            ("GET", "/v1/admin/chats", 403, 403),
+            ("GET", "/v1/backends/claude/terminal", 400, 403),
+            ("POST", "/v1/backends/claude/connect", 403, 403),
+            ("POST", "/v1/backends/claude/credential", 403, 403),
+            ("POST", "/v1/chat", 403, 403),
+            ("POST", "/v1/runs", 403, 403),
+            ("POST", "/v1/upgrade", 403, 403),
+            ("GET", "/v1/chats", 200, 200),
+            ("GET", "/v1/chat", 200, 200),
+            ("GET", "/v1/runs", 200, 200),
+            ("GET", "/v1/agent", 200, 200),
+            ("GET", "/v1/agent/backends", 200, 200),
+            ("GET", "/v1/workflow", 200, 200),
+            ("GET", "/v1/agents/worker/terminal", 400, 400),
+        ] {
+            for (address, expected) in [(view, public), (server.address(), credentialed)] {
+                for prefix in ["", chat.as_str()] {
+                    let response =
+                        request_with(address, method, &format!("{prefix}{path}"), &header, "");
+                    assert_eq!(
+                        status(&response),
+                        expected,
+                        "{method} {prefix}{path} on the {} view: {response}",
+                        if address == view {
+                            "public"
+                        } else {
+                            "credentialed"
+                        }
+                    );
+                    if expected == 403 && !(prefix.is_empty() && path.contains("/admin/")) {
+                        assert!(
+                            response.contains(r#"{"error":"read-only view"}"#),
+                            "{response}"
+                        );
+                    }
+                    if address == view && expected == 200 {
+                        for field in ["credentialed", "\"credential\"", "workflows", "last4"] {
+                            assert!(!response.contains(field), "{path} has {field}: {response}");
+                        }
+                    }
+                }
+            }
+        }
+        let health = request_with(view, "GET", "/health", &header, "");
+        assert!(!health.contains("credentialed"), "{health}");
+        // The same answers do name the credentials for the other view.
+        let own = |path| request_with(server.address(), "GET", path, &header, "");
+        assert!(own("/v1/agent").contains(r#""credential":{"#));
+        assert!(own("/v1/agent/backends").contains(r#""workflows":{"#));
+    }
+
+    #[test]
+    fn the_credentialed_view_never_carries_a_vault_value() {
+        let _env = crate::test_env_lock();
+        seed_backend_status();
+        let server = test_server();
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        let (value, key) = ("FAKE-view-secret-value-4321", "sk-FAKE-view-codex-key-8765");
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("stripe/api_key", value.as_bytes())
+            .unwrap();
+        server
+            .vault()
+            .set("backends/codex", key.as_bytes())
+            .unwrap();
+        let answers = || -> Vec<String> {
+            [
+                "/",
+                "/health",
+                "/v1/secrets",
+                "/v1/usage",
+                "/v1/agent",
+                "/v1/agent/backends",
+                "/v1/chats",
+                "/v1/chat",
+            ]
+            .iter()
+            .map(|path| request_with(server.address(), "GET", path, &header, ""))
+            .collect()
+        };
+        let unlocked = answers();
+        assert!(unlocked[2].contains(r#""last4":"4321""#), "{}", unlocked[2]);
+        assert!(unlocked[5].contains(r#""last4":"8765""#), "{}", unlocked[5]);
+        // The password changed elsewhere: this daemon is locked out.
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let locked = answers();
+        assert!(locked[2].contains(r#""unlocked":false"#), "{}", locked[2]);
+        for answer in &locked {
+            assert!(
+                !answer.contains("4321") && !answer.contains("8765"),
+                "{answer}"
+            );
+        }
+        for answer in unlocked.iter().chain(&locked) {
+            assert!(!answer.contains(value) && !answer.contains(key), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_viewers_event_stream_is_no_operator_window() {
+        let server = test_server();
+        let context = &server.context;
+        // As a restarted daemon is, before any operator arrives.
+        server.workspaces.launch_ea.store(true, Ordering::Relaxed);
+        context.chat.lock().unwrap().needs_relaunch = true;
+        *context.command.lock().unwrap() = "omar-view-must-not-launch".into();
+        let mut browser = TcpStream::connect(server.address()).unwrap();
+        write!(
+            browser,
+            "GET /v1/chat/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n\r\n",
+            omar_view(&server)
+        )
+        .unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0; 4096];
+        while !seen.contains("event: chat_state") {
+            let read = browser.read(&mut buffer).unwrap();
+            assert!(read > 0, "{seen}");
+            seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        let presence = server.workspaces.presence.lock().unwrap();
+        assert_eq!((presence.clients, presence.seen), (0, false));
+        drop(presence);
+        assert!(context.chat.lock().unwrap().needs_relaunch);
+        assert!(!context.chat.lock().unwrap().owned, "nothing was launched");
+    }
+
+    /// The chat keeps what it was launched with; what workflows use follows
+    /// the vault and the choice.
+    #[test]
+    fn the_chats_credential_is_the_one_it_was_launched_with() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        use crate::credential::{set_choice, Choice};
+        /// Puts the environment back, a failed assertion included.
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _env = crate::test_env_lock();
+        let _restore = Restore(
+            ["OMAR_HOME", "ANTHROPIC_API_KEY", crate::provided::VAR]
+                .map(|name| (name, std::env::var_os(name)))
+                .into(),
+        );
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("OMAR_HOME", home.path());
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var(crate::provided::VAR);
+
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("omar-stamp-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, home.path(), 0).unwrap();
+        *server.context.command.lock().unwrap() = claude.default_command().to_string();
+        let session = crate::ea::ea_manager_session(0, &config.dashboard.session_prefix);
+        let client = TmuxClient::new("");
+        struct Killed(String);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = TmuxClient::new("").kill_session(&self.0);
+            }
+        }
+        let _killed = Killed(session.clone());
+        let launch = || {
+            let _ = client.kill_session(&session);
+            client
+                .launch_session(&session, "sleep 60", None, Some("claude"))
+                .unwrap();
+        };
+        let bearer = format!(
+            "Authorization: Bearer {}\r\n",
+            crate::login::local_token(home.path()).unwrap().as_str()
+        );
+        let chat = || {
+            // Claude signed out, whatever a real check found meanwhile.
+            seed_backend_status();
+            let response = request_with(server.address(), "GET", "/v1/agent", &bearer, "");
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["credential"].clone()
+        };
+        let workflows =
+            || describe_credentials(claude, false, Some(server.vault()))["workflows"].clone();
+        let credential = |source: &str, available: bool, last4: Value, live: bool| json!({"source": source, "available": available, "last4": last4, "live": live});
+        let runs = |state: &str, source: &str, last4: Value| json!({"state": state, "source": source, "last4": last4});
+        let null = Value::Null;
+
+        // Not running, with nothing to run on: a sign-in it lacks.
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), false)
+        );
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+        launch();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+
+        // A key saved now is for the next launch: this chat goes on without.
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+        assert_eq!(workflows(), runs("ready", "own_key", json!("1234")));
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        client.kill_session(&session).unwrap();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), false));
+
+        // tmux takes a trailing `;` for the end of a command.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-ab1;")
+            .unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("ab1;"), true));
+
+        // Too short to hint at.
+        server.vault().set("backends/claude", b"FAKE123").unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+
+        set_choice(claude, Choice::Subscription).unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+
+        // Locked: a run is refused whatever the choice.
+        crate::vault::Vault::at(home.path())
+            .change_password("root", "pw", "new")
+            .unwrap();
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        set_choice(claude, Choice::OwnKey).unwrap();
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("own_key", false, null.clone(), true));
+
+        // The admin's key, chosen while there is none, then provided.
+        crate::vault::Vault::at(home.path())
+            .remove("backends/claude")
+            .unwrap();
+        set_choice(claude, Choice::Provided).unwrap();
+        assert_eq!(workflows(), runs("missing", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", false, null.clone(), true));
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-FAKE-provided-9999");
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        assert_eq!(workflows(), runs("ready", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", true, null.clone(), true));
+
+        // The choice's own answer says it too, as the page shows that answer.
+        let chosen = request_with(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            &bearer,
+            r#"{"choice": "provided"}"#,
+        );
+        assert!(
+            chosen.contains(r#""workflows":{"last4":null,"source":"provided","state":"ready"}"#),
+            "{chosen}"
+        );
+
+        // One an older build launched says nothing.
+        client.kill_session(&session).unwrap();
+        crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &session, "sleep 60"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chat(),
+            json!({"source": null, "available": false, "last4": null, "live": true})
+        );
     }
 
     /// A WebSocket handshake for the terminal, with whatever Origin is given.
@@ -12814,7 +13564,7 @@ while True:
         assert_eq!((code, list["password"].clone()), (200, json!(true)));
 
         // The read-only view never has them.
-        assert!(view_refusal("GET", "/v1/secrets").is_some());
+        assert!(view_refusal("GET", "/v1/secrets", false).is_some());
 
         for response in &responses {
             for value in values {

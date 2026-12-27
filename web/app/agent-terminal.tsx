@@ -16,8 +16,13 @@ import { tr, useT } from "./lib/i18n";
  */
 const SETTLE_MS = 100;
 
+/** A viewer's text shrinks to fit the agent's window in the panel, this far. */
+const MAX_FONT_PX = 15;
+const MIN_FONT_PX = 6;
+
 /** A live, fitted terminal. The daemon restores the original geometry after
- * the last web viewer detaches, provided no external client owns the window. */
+ * the last web viewer detaches, provided no external client owns the window.
+ * A read-only one is shown at the window's own size instead. */
 export function AgentTerminal({
   serveUrl,
   agent,
@@ -36,7 +41,7 @@ export function AgentTerminal({
   title?: string;
   /** What the footer says in place of the agent's, when `url` is given. */
   note?: ReactNode;
-  /** A view port drops keystrokes, so none are sent; it still fits the screen. */
+  /** A view drops whatever is sent, so nothing is; the window keeps its size. */
   readOnly?: boolean;
   /** Its session ended, as a sign-in's does when its command finishes. */
   onEnded?: () => void;
@@ -66,7 +71,8 @@ export function AgentTerminal({
       cursorBlink: !readOnly,
       disableStdin: readOnly,
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-      fontSize: 15,
+      fontSize: MAX_FONT_PX,
+      ...(readOnly ? { scrollback: 0 } : {}),
       theme: { background: "#0b0b0e", foreground: "#d8d5e0" },
       // tmux's mouse takes a plain drag. Shift-drag selects in xterm.js
       // instead; on a Mac that needs Option, which is off by default.
@@ -99,10 +105,12 @@ export function AgentTerminal({
 
     // Fit before any bytes arrive, and start the PTY at this same geometry.
     // Otherwise the first full redraw wraps in xterm's default 80x24 buffer.
-    fit.fit();
+    if (!readOnly) fit.fit();
     const url = new URL(socketUrl ?? terminalUrlFor(serveUrl, agent));
-    url.searchParams.set("cols", String(terminal.cols));
-    url.searchParams.set("rows", String(terminal.rows));
+    if (!readOnly) {
+      url.searchParams.set("cols", String(terminal.cols));
+      url.searchParams.set("rows", String(terminal.rows));
+    }
     const socket = new WebSocket(url);
     socket.binaryType = "arraybuffer";
 
@@ -118,9 +126,27 @@ export function AgentTerminal({
       socket.send(JSON.stringify(asked));
     };
 
+    // The largest text the whole window fits the panel in; below the minimum
+    // the frame scrolls.
+    const scale = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const panel = frameRef.current;
+        const drawn = screen.querySelector<HTMLElement>(".xterm-screen");
+        if (!panel || !drawn?.offsetWidth) return;
+        const fits = (px: number) => {
+          terminal.options.fontSize = px;
+          return drawn.offsetWidth <= panel.clientWidth && drawn.offsetHeight <= panel.clientHeight;
+        };
+        let px = MAX_FONT_PX;
+        while (!fits(px) && px > MIN_FONT_PX) px -= 1;
+      });
+    };
+
     // Ask for the shape this panel can hold. The daemon acknowledges PTY
     // dimensions; tmux arbitrates the shared window if other viewers exist.
     const claim = (immediate = false) => {
+      if (readOnly) return scale();
       // Measuring inside the observer that reported the change is what makes a
       // browser complain about undelivered notifications; a frame later the
       // layout has settled.
@@ -151,7 +177,12 @@ export function AgentTerminal({
     socket.onmessage = (event) => {
       // Text acknowledges the PTY geometry; everything else is raw bytes.
       if (typeof event.data === "string") {
-        setSize(JSON.parse(event.data) as { cols: number; rows: number });
+        const shape = JSON.parse(event.data) as { cols: number; rows: number };
+        setSize(shape);
+        if (readOnly) {
+          terminal.resize(shape.cols, shape.rows);
+          scale();
+        }
         return;
       }
       terminal.write(new Uint8Array(event.data as ArrayBuffer));
@@ -259,7 +290,7 @@ export function AgentTerminal({
             {t("common.close")}
           </button>
         </header>
-        <div className="terminal-frame" ref={frameRef}>
+        <div className={`terminal-frame${readOnly ? " watched" : ""}`} ref={frameRef}>
           <div className="terminal-screen" ref={screenRef} />
         </div>
         {copied && (
@@ -285,8 +316,8 @@ export function AgentTerminal({
         <p className="terminal-note">
           {note ? <>{note} </> : readOnly ? "" : t("terminal.escape")}
           {
-            // A plain drag is tmux's, which copies on release; a read-only
-            // client's mouse does nothing. The modifier selects in xterm.js.
+            // A plain drag is tmux's, which copies on release; a viewer has
+            // no tmux client. The modifier selects in xterm.js.
             `${readOnly ? "" : t("terminal.dragCopies")}${
               isMac() ? t("terminal.selectMac") : t("terminal.selectOther")
             }`

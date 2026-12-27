@@ -81,6 +81,8 @@ export async function startFakeServe({
   webFailure = /** @type {string | null} */ (null),
   /** Also serve a view-only port over the same state, as `omar serve` can. */
   viewPort = /** @type {number | null} */ (null),
+  /** Make that port what a proxy sending `OMAR-View <local token>` shows. */
+  credentialed = false,
   /** Extra reaction events a second, as a busy real run streams them. */
   eventFlood = 0,
   /** Hold each relayed diagram snapshot this long, as a flooded serve does. */
@@ -130,7 +132,7 @@ export async function startFakeServe({
   };
   const agentBusy = (log) => log.records.findLast((record) => record.kind === "status")?.state === "busy";
 
-  const handle = async (request, response) => {
+  const handle = async (request, response, publicView = false) => {
     const url = new URL(request.url, `http://${request.headers.host}`);
     const scoped = /^\/chats\/([^/]+)(\/.*)$/.exec(url.pathname);
     const chat = scoped ? chats.get(scoped[1]) : activeChat;
@@ -511,6 +513,9 @@ export async function startFakeServe({
         backend,
         available: ["claude", "codex", "cursor", "opencode", "agy"],
         sandbox: { default: sandboxDefault, installed: true },
+        ...(publicView
+          ? {}
+          : { credential: { source: "subscription", available: backendStatus[backend]?.status === "connected", last4: null, live: true } }),
       });
     }
     if (request.method === "GET" && url.pathname === "/v1/agent/backends") {
@@ -518,9 +523,36 @@ export async function startFakeServe({
         backends: Object.entries(backendStatus).map(([name, status]) => ({
           name,
           ...status,
+          credentials: credentialsOf(name, status, publicView),
           login: `omar connect ${name}`,
           sandbox: { ...sandboxStatus[name], login: `omar connect ${name} --sandbox` },
         })),
+      });
+    }
+    if (credentialed && request.method === "GET" && url.pathname === "/v1/secrets") {
+      return json(response, 200, {
+        password: true,
+        unlocked: true,
+        user: "alice",
+        secrets: [
+          { name: "backends/claude", last4: "1234", changed: 1_750_000_000, workflows: [], managedBy: "backends" },
+          { name: "stripe/api_key", last4: "9876", changed: 1_750_000_000, workflows: [], managedBy: null },
+        ],
+        backends: [{ backend: "claude", var: "ANTHROPIC_API_KEY" }, { backend: "codex", var: "CODEX_API_KEY" }],
+      });
+    }
+    if (credentialed && request.method === "GET" && url.pathname === "/v1/usage") {
+      const totals = { turns: 3, input_tokens: 11_500, output_tokens: 800, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.0123, estimated_usd: 0, unpriced_turns: 0 };
+      return json(response, 200, {
+        since: 0,
+        total: totals,
+        groups: {
+          credential: [{ credential: "vault:backends/claude", provided: false, ...totals }],
+          conversation: [...chats.values()].map((chat) => ({ ea_id: 0, conversation_id: chat.id, title: chat.title, ...totals })),
+          run: [],
+          day: [],
+        },
+        prices: { as_of: "2026-11-03", note: "" },
       });
     }
     // The daemon starts `omar connect <name>` in a session; here, pressing
@@ -799,15 +831,18 @@ export async function startFakeServe({
   const viewServer = viewPort === null ? null : createServer((request, response) => {
     const path = new URL(request.url, "http://view").pathname.replace(/^\/chats\/[^/]+/, "");
     if (request.method === "GET" && path === "/health") {
-      return json(response, 200, { status: "ok", protocol_version: 1, access: "view" });
+      return json(response, 200, { status: "ok", protocol_version: 1, access: "view", ...(credentialed ? { credentialed: true } : {}) });
     }
     const refused = (request.method !== "GET" && request.method !== "OPTIONS") ||
-      path.startsWith("/v1/workspaces") || /^\/v1\/runs\/[^/]+\/panel$/.test(path);
+      path.startsWith("/v1/workspaces") || /^\/v1\/runs\/[^/]+\/panel$/.test(path) ||
+      path === "/v1/workflows" || path === "/v1/memory" ||
+      (!credentialed && path === "/v1/usage") ||
+      (path.startsWith("/v1/secrets") && !(credentialed && path === "/v1/secrets"));
     if (refused) return json(response, 403, { error: "read-only view" });
-    return handle(request, response);
+    return handle(request, response, !credentialed);
   });
-  /** Keystrokes a client sent up a view port's terminal, which it should not. */
-  let viewKeystrokes = 0;
+  /** What a client sent up a view port's terminal: it should send nothing. */
+  let viewMessages = 0;
 
   // A stand-in for the agent's tmux session: it announces a size the way the
   // daemon does, then echoes what is typed so a test can prove keystrokes
@@ -828,6 +863,11 @@ export async function startFakeServe({
     const origin = request.headers.origin;
     const local =
       !origin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+    if (view && credentialed && signIn) {
+      socket.write("HTTP/1.1 403 Refused\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     if (!match || !local) {
       socket.write(`HTTP/1.1 ${match ? 403 : 404} Refused\r\n\r\n`);
       socket.destroy();
@@ -835,7 +875,8 @@ export async function startFakeServe({
     }
     terminals.handleUpgrade(request, socket, head, (client) => {
       const agent = decodeURIComponent(match[1]);
-      let size = url.searchParams.has("cols")
+      // A viewer is shown the window at its own size, whatever it asks for.
+      let size = !view && url.searchParams.has("cols")
         ? { cols: Number(url.searchParams.get("cols")), rows: Number(url.searchParams.get("rows")) }
         : terminalSize;
       const draw = () => {
@@ -857,9 +898,9 @@ export async function startFakeServe({
       let typed = "";
       let dragging = false;
       client.on("message", (data, isBinary) => {
-        // A view port discards keystrokes; a resize it honours.
-        if (view && isBinary) {
-          viewKeystrokes += 1;
+        // A view discards all it is sent, and its page sends nothing.
+        if (view) {
+          viewMessages += 1;
           return;
         }
         // Text is a resize control frame, binary is keystrokes. The daemon
@@ -962,6 +1003,24 @@ export async function startFakeServe({
     pi: { status: "not_installed" },
     agy: { status: "not_installed" },
   };
+  /**
+   * What each backend's agents run on, as the daemon describes it. With
+   * `credentialed`, Claude has a saved key beside its sign-in. The public view
+   * port is not told what workflow agents use.
+   */
+  function credentialsOf(name, status, publicView) {
+    const available = { provided: false, own_key: credentialed && name === "claude", subscription: status.status === "connected" };
+    const active = available.own_key ? "own_key" : available.subscription ? "subscription" : null;
+    return {
+      choice: "automatic",
+      available,
+      active,
+      options: ["automatic", "provided", "own_key", "subscription"],
+      ...(publicView
+        ? {}
+        : { workflows: { state: active ? "ready" : "missing", source: active ?? "subscription", last4: available.own_key ? "1234" : null } }),
+    };
+  }
   function newChat() {
     return { id: randomUUID(), title: "New chat", created_at: Date.now(), updated_at: Date.now(), messages: [], subscribers: new Set(), sequence: 0, busy: false, runs: new Map(), workspace: { revision: 0, name: null, draft: null } };
   }
@@ -1522,8 +1581,8 @@ export async function startFakeServe({
   return {
     url: `http://${host}:${server.address().port}`,
     viewUrl: viewServer ? `http://${host}:${viewServer.address().port}` : null,
-    get viewKeystrokes() {
-      return viewKeystrokes;
+    get viewMessages() {
+      return viewMessages;
     },
     agentToken,
     /** Who the page dismissed: an agent's name, or null for the assistant. */

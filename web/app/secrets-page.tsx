@@ -90,7 +90,16 @@ export function SetPasswordForm({
  * Entries OMAR owns (backend keys, Slack tokens) are listed read-only with
  * where they are changed, so the operator sees everything the vault holds.
  */
-export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: () => void }) {
+export function SecretsPage({
+  serveUrl,
+  readOnly = false,
+  onClose,
+}: {
+  serveUrl: string;
+  /** A view: everything is listed, and nothing can be changed. */
+  readOnly?: boolean;
+  onClose: () => void;
+}) {
   const t = useT();
   const [secrets, setSecrets] = useState<Secrets | null>(null);
   const [error, setError] = useState("");
@@ -127,6 +136,7 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
   }, [serveUrl]);
 
   async function act(run: () => Promise<void>, done: string) {
+    if (readOnly) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -219,10 +229,10 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
               </>
             ) : (
               <>
-                <button type="button" className="secondary-button" aria-label={t("secrets.rotateLabel", { name: secret.name })} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
+                <button type="button" className="secondary-button" disabled={readOnly} aria-label={t("secrets.rotateLabel", { name: secret.name })} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
                   {t("secrets.rotate")}
                 </button>
-                <button type="button" className="secondary-button" aria-label={t("secrets.deleteLabel", { name: secret.name })} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
+                <button type="button" className="secondary-button" disabled={readOnly} aria-label={t("secrets.deleteLabel", { name: secret.name })} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
                   {t("secrets.delete")}
                 </button>
               </>
@@ -255,6 +265,8 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
         {error ? <p className="backends-error" role="alert">{error}</p> : null}
         {secrets === null ? (
           error ? null : <p role="status">{t("secrets.opening")}</p>
+        ) : !secrets.password && readOnly ? (
+          <p className="backends-intro">{t("secrets.noPasswordView")}</p>
         ) : !secrets.password ? (
           <SetPasswordForm
             serveUrl={serveUrl}
@@ -275,6 +287,7 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
                 placeholder={t("secrets.namePlaceholder")}
                 autoComplete="off"
                 spellCheck={false}
+                disabled={readOnly}
                 value={name}
                 onChange={(event) => setName(event.target.value)}
               />
@@ -283,10 +296,11 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
                 aria-label={t("secrets.value")}
                 placeholder={t("secrets.value")}
                 autoComplete="off"
+                disabled={readOnly}
                 value={value}
                 onChange={(event) => setValue(event.target.value)}
               />
-              <button type="submit" disabled={busy || !name.trim() || !value}>{t("quote.add")}</button>
+              <button type="submit" disabled={readOnly || busy || !name.trim() || !value}>{t("quote.add")}</button>
             </form>
             {own.length === 0 ? <p className="backends-intro">{t("secrets.none")}</p> : null}
             <ul aria-label={t("secrets.yours")}>{own.map(row)}</ul>
