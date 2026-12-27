@@ -135,7 +135,7 @@ fn parse_screen(output: &[u8]) -> Option<Screen> {
         return None;
     };
     let content = &output[end + 1..];
-    let content = crate::redact::bytes(content.strip_suffix(b"\n").unwrap_or(content));
+    let content = crate::redact::screen(content.strip_suffix(b"\n").unwrap_or(content));
     // Plain attributes and G1 as line drawing, which tmux's captures shift
     // to for box characters.
     let mut frame = b"\x1b[?25l\x0f\x1b)0\x1b[0m\x1b[H\x1b[2J".to_vec();
@@ -255,10 +255,6 @@ impl Attachment {
     /// Start the PTY at the viewer's measured geometry, before tmux emits its
     /// first redraw. The optional size is in client cells, including status.
     pub fn open_session_sized(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
-        Self::open(session, dimensions)
-    }
-
-    fn open(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
         if let Some((cols, rows)) = dimensions {
             validate_dimensions(cols, rows)?;
         }

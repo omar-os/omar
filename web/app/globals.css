@@ -3206,6 +3206,13 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 0.78125rem;
 }
 
+/* No keys or Shift-drag on a touch screen: leave the room to the rest. */
+@media (hover: none) and (pointer: coarse) {
+  .terminal-keys {
+    display: none;
+  }
+}
+
 /* Which assistant is answering. It sits at the bottom of the composer, so the
    list opens upward. */
 .backend-menu {

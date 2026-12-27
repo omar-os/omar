@@ -12365,6 +12365,77 @@ while True:
     }
 
     #[test]
+    fn a_vault_value_cut_by_scrolling_or_half_printed_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        // Three rows of the pane, red, printed in two pieces.
+        let (half, rest) = (
+            "FAKE-Qw7Zp2Lx9Vb4Nm6Rt8Ky3Hj5Gd1Sf0AcUeIoXqWz",
+            "PlMkJnBhVgYtFrDcEsRaT-Tg5Yh7Uj9Ik2Ol4Pz6Xs8Cd",
+        );
+        let value = format!("{half}{rest}");
+        let _registration = crate::redact::register([("SCROLLED_KEY", value.as_str())]);
+        let leaks = |screen: &str| {
+            value
+                .as_bytes()
+                .windows(crate::redact::MIN)
+                .any(|piece| screen.contains(std::str::from_utf8(piece).unwrap()))
+        };
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            // Each Enter prints the next piece.
+            let pane = Pane::new(
+                &format!("{prefix}wsscroll"),
+                "40",
+                "10",
+                &format!(
+                    "stty -echo; echo ready; read x; printf 'k=\\033[31m{half}'; read x; \
+                     printf '{rest}\\033[0m ok\\n'; n=0; \
+                     while read x; do n=$((n+1)); echo line$n.; done"
+                ),
+            );
+            let open = || {
+                let url = format!("ws://{address}/v1/agents/wsscroll/terminal");
+                watch(&url, &[header]).unwrap()
+            };
+            // Every frame is checked, not only the one waited for.
+            let until = |socket: &mut ViewSocket, wanted: &str| {
+                watch_until(socket, |_, screen| {
+                    assert!(!leaks(screen), "{address}, before {wanted:?}: {screen}");
+                    screen.contains(wanted)
+                })
+                .1
+            };
+            let mut early = open();
+            until(&mut early, "ready");
+            let mut cut = 0;
+            for step in 0..14 {
+                pane.tmux(&["send-keys", "-t", &pane.0, "Enter"]);
+                let wanted = match step {
+                    0 => "[secret SCROLLED_KEY]".to_string(),
+                    1 => " ok".to_string(),
+                    _ => format!("line{}.", step - 1),
+                };
+                until(&mut early, &wanted);
+                until(&mut open(), &wanted);
+                let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+                if leaks(&rows) && !rows.contains("k=") {
+                    cut += 1;
+                }
+            }
+            assert_eq!(cut, 2, "the screen started at the value's 2nd and 3rd rows");
+        }
+    }
+
+    #[test]
     fn a_credentialed_terminal_refuses_an_origin_it_does_not_know() {
         let server = test_server();
         let credential = omar_view(&server);

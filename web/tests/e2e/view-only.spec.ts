@@ -184,3 +184,18 @@ test("a credentialed view also shows backends, secrets and usage, with every cha
   expect([...methods]).toEqual(["GET"]);
   expect(errors).toEqual([]);
 });
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("a watched terminal's note says view only in full, without keyboard hints", async ({ page }) => {
+    await post("/v1/chat", { text: "Prepare a product launch" });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Inspect terminal" }).click();
+    const note = page.getByRole("dialog", { name: "Terminal for the assistant" }).locator(".terminal-note");
+    await expect(note).toBeVisible();
+    expect((await note.innerText()).trim()).toBe("View only: typing here is not sent. Closing detaches.");
+    // Longer notes are cut after two lines.
+    expect(await note.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
+  });
+});

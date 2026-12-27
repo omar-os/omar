@@ -314,14 +314,17 @@ export function AgentTerminal({
           </p>
         )}
         <p className="terminal-note">
-          {note ? <>{note} </> : readOnly ? "" : t("terminal.escape")}
-          {
-            // A plain drag is tmux's, which copies on release; a viewer has
-            // no tmux client. The modifier selects in xterm.js.
-            `${readOnly ? "" : t("terminal.dragCopies")}${
-              isMac() ? t("terminal.selectMac") : t("terminal.selectOther")
-            }`
-          }{t("terminal.closeWith")}{" "}
+          {note ? <>{note} </> : null}
+          <span className="terminal-keys">
+            {note || readOnly ? "" : t("terminal.escape")}
+            {
+              // A plain drag is tmux's, which copies on release; a viewer has
+              // no tmux client. The modifier selects in xterm.js.
+              `${readOnly ? "" : t("terminal.dragCopies")}${
+                isMac() ? t("terminal.selectMac") : t("terminal.selectOther")
+              }`
+            }{t("terminal.closeWith")}{" "}
+          </span>
           {note ? null : readOnly
             ? t("terminal.viewOnly")
             : agent === ASSISTANT
