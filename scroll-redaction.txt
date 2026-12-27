@@ -1,0 +1,15 @@
+A made-up 66-character vault value printed in a 40x10 pane, then one line every 0.6 s.
+Viewer on the public view port. "longest": the longest piece of the value in the bytes it received.
+
+=== 4c2f909
+viewer connected before the value was printed: longest=28 "eIoXqWzPlMkJnBhVgYtFrDcEsRaT"
+viewer connected after its first row scrolled: longest=28 "eIoXqWzPlMkJnBhVgYtFrDcEsRaT"
+=== bb7840e
+viewer connected before the value was printed: longest=2 "KE"  (from the label, [secret PROBE_KEY])
+viewer connected after its first row scrolled: longest=2 "KE"  (the same)
+
+=== the new test, without the fix
+a_vault_value_cut_by_scrolling_or_half_printed_reaches_a_viewer_redacted ... FAILED
+  the first frame of the half-printed value held FAKE-Qw7Zp2Lx9Vb4Nm6Rt8Ky3Hj5Gd1Sf0AcUeIoXqWz
+=== with it
+a_vault_value_cut_by_scrolling_or_half_printed_reaches_a_viewer_redacted ... ok

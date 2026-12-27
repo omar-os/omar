@@ -1,0 +1,32 @@
+=== main 89ca444, view port
+before:        120x40, clients: 0
+viewer open:   50x14, clients: 1, messages received: yes
+viewer closed: 120x40, clients: 0
+=== 6538856, OMAR-View
+before:        120x40, clients: 0
+viewer open:   120x40, clients: 0, messages received: yes
+viewer closed: 120x40, clients: 0
+=== 6538856, full access (an operator still fits the window)
+before:        120x40, clients: 0
+viewer open:   50x14, clients: 1, messages received: yes
+viewer closed: 120x40, clients: 0
+
+=== 6538856, the page itself (record.mjs view)
+Backends: enabled controls = ["Close"], disabled = 19
+Secrets: enabled controls = ["Close"], disabled = 5
+Usage: enabled controls = ["Close"], disabled = 0
+window before a viewer:           120x40 clients=0
+window, 1280x800 viewer open:     120x40 clients=0   page says: 120×40 · attached
+window, viewer shrunk to 700x500: 120x40 clients=0   page says: 120×40 · attached
+window after the viewer left:     120x40 clients=0
+typed text in the pane: 0
+request methods the page used: GET
+phone Backends: sideways overflow = 0px
+phone Secrets: sideways overflow = 0px
+window, 390x844 viewer open:      120x40 clients=0
+
+=== 6538856, the Backends line (record.mjs backends)
+signed in: 200
+Chat: using the admin key. Workflows: using the admin key.
+Chat: using the admin key. Workflows: not signed in. Chat keeps this until its assistant restarts.
+Chat: when it starts, not signed in. Workflows: not signed in.

@@ -1,0 +1,39 @@
+main 89ca444
+no credential          GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+OMAR-View token        GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+OMAR-View token        GET  /v1/chats                        401 {"error":"sign in"}
+OMAR-View token        GET  /v1/agent                        401 {"error":"sign in"}
+OMAR-View token        GET  /v1/agent/backends               401 {"error":"sign in"}
+OMAR-View token        GET  /v1/usage                        401 {"error":"sign in"}
+OMAR-View token        GET  /v1/secrets                      401 {"error":"sign in"}
+OMAR-View token        GET  /v1/backends/claude/terminal     401 {"error":"sign in"}
+OMAR-View token        GET  /v1/admin/status                 401 {"api":1,"error":"sign in or send the local token"}
+OMAR-View token        POST /v1/chats                        401 {"error":"sign in"}
+OMAR-View token        POST /v1/secrets                      401 {"error":"sign in"}
+OMAR-View token        POST /v1/agent/backend                401 {"error":"sign in"}
+OMAR-View wrong        GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+OMAR-View wrong        GET  /                                401 {"error":"sign in"}
+OMAR-View wrong        GET  /v1/chats                        401 {"error":"sign in"}
+OMAR-View wrong        GET  /auth/me                         401 {"error":"sign in","user":"alice"}
+OMAR-View (empty)      GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+Bearer token           GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+
+feat/authenticated-read-only-view 6538856
+no credential          GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
+OMAR-View token        GET  /health                          200 {"access":"view","credentialed":true,"protocol_version":1,"status":"ok"}
+OMAR-View token        GET  /v1/chats                        200 {"active_id":"db69a22c-fdcc-4736-ba97-0e5e7b1a86f1","conversations":[{"awaiting_input":false,"busy":false,"created_at":1798351415976,"ea_id":1,"id":"4
+OMAR-View token        GET  /v1/agent                        200 {"available":["claude","codex","cursor","opencode","pi","agy"],"backend":"claude","credential":{"available":true,"last4":null,"live":true,"source":"pr
+OMAR-View token        GET  /v1/agent/backends               200 {"backends":[{"credentials":{"active":"provided","available":{"own_key":false,"provided":true,"subscription":false},"choice":"automatic","options":["a
+OMAR-View token        GET  /v1/usage                        200 {"groups":{"conversation":[],"credential":[],"day":[],"run":[]},"prices":{"as_of":"2026-11-03","note":"estimated_usd is from OMAR's bundled per-model 
+OMAR-View token        GET  /v1/secrets                      200 {"backends":[{"backend":"claude","var":"ANTHROPIC_API_KEY"},{"backend":"codex","var":"CODEX_API_KEY"},{"backend":"cursor","var":"CURSOR_API_KEY"}],"pa
+OMAR-View token        GET  /v1/backends/claude/terminal     403 {"error":"read-only view"}
+OMAR-View token        GET  /v1/admin/status                 403 {"api":1,"error":"the admin API is not served on the view port"}
+OMAR-View token        POST /v1/chats                        403 {"error":"read-only view"}
+OMAR-View token        POST /v1/secrets                      403 {"error":"read-only view"}
+OMAR-View token        POST /v1/agent/backend                403 {"error":"read-only view"}
+OMAR-View wrong        GET  /health                          401 {"error":"sign in"}
+OMAR-View wrong        GET  /                                401 {"error":"sign in"}
+OMAR-View wrong        GET  /v1/chats                        401 {"error":"sign in"}
+OMAR-View wrong        GET  /auth/me                         401 {"error":"sign in"}
+OMAR-View (empty)      GET  /health                          401 {"error":"sign in"}
+Bearer token           GET  /health                          200 {"access":"full","protocol_version":1,"status":"ok"}
