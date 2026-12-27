@@ -288,6 +288,10 @@ async function readError(response: Response): Promise<string> {
   return `Runtime returned HTTP ${response.status}.`;
 }
 
+/** A message the assistant did not get because it could not be started or
+ * reached: restarting it may help. The runtime says which failures are. */
+export class AssistantUnreachable extends Error {}
+
 /** Send an operator message to the OMAR agent. Replies arrive on the chat stream. */
 export async function sendChat(
   serveUrl: string,
@@ -303,6 +307,16 @@ export async function sendChat(
     body: JSON.stringify({ text, selection, conversation_id: conversationId }),
     signal,
   });
+  if (!response.ok) {
+    const restart = await response.clone().json().then((body) => body?.restart === true, () => false);
+    throw new (restart ? AssistantUnreachable : Error)(await readError(response));
+  }
+}
+
+/** Restart the chat's assistant in its saved conversation, interrupting a
+ * turn in progress. Answers once it is up, or fails with why it is not. */
+export async function restartAssistant(serveUrl: string): Promise<void> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agent/restart`, { method: "POST" });
   if (!response.ok) {
     throw new Error(await readError(response));
   }

@@ -742,6 +742,17 @@ impl History {
             .expect("chat exists")
     }
 
+    /// What a resumed assistant is told of chat `id` with the message numbered
+    /// `sequence`, which it gets by itself; empty when nothing came before.
+    pub fn resume_before(&self, id: &str, sequence: u64) -> Result<String> {
+        let mut chat = self.conversation(id).clone();
+        chat.messages.retain(|message| message.sequence < sequence);
+        if !chat.has_saved_context() {
+            return Ok(String::new());
+        }
+        chat.resume_context()
+    }
+
     #[cfg(test)]
     pub fn append(&mut self, message: ChatMessage) -> Result<ChatMessage> {
         self.append_to(&self.active_id.clone(), message)

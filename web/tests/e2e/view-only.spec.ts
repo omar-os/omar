@@ -54,6 +54,7 @@ test("a view port watches conversations and runs without offering a write", asyn
   await expect(page.getByRole("button", { name: "New workflow" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Files & versions" })).toHaveCount(0);
   await expect(page.locator(".backend-menu")).toHaveCount(0);
+  await expect(page.getByText("Restart assistant")).toHaveCount(0);
 
   // Selecting a conversation stays in this tab: no activate.
   const history = page.getByRole("complementary", { name: "Chat history" });

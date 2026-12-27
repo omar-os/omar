@@ -51,7 +51,7 @@ const INVALID_MARKER = "!!invalid!!";
  * Marker a test can put in a message to fail its delivery. As serve does, the
  * message is still recorded, and the chat is no busier than before it.
  */
-const UNDELIVERABLE_MARKER = "!!undeliverable!!";
+export const UNDELIVERABLE_MARKER = "!!undeliverable!!";
 /** Delivered, but the assistant's sign-in has expired: it never replies. */
 const SIGNED_OUT_MARKER = "!!signed-out!!";
 /** Delivered, and the assistant never replies, for no reason the runtime sees. */
@@ -557,6 +557,12 @@ export async function startFakeServe({
             : json(response, 200, { ok: true }),
       );
     }
+    if (request.method === "POST" && url.pathname === "/v1/agent/restart") {
+      if (restartFailure) return json(response, 502, { error: restartFailure });
+      restarts += 1;
+      if (chat.busy) publishChat("assistant", "Interrupted · the assistant was restarted", null, false, [], chat, true, false, [], true, true);
+      return json(response, 200, { session: "omar-agent-ea-0" });
+    }
     if (request.method === "POST" && url.pathname === "/v1/agent/backend") {
       return readBody(request).then((body) => {
         let chosen;
@@ -927,6 +933,9 @@ export async function startFakeServe({
   viewServer?.on("upgrade", upgrade(true));
 
   let backend = "codex";
+  /** Times the assistant was restarted, and why the next restart fails. */
+  let restarts = 0;
+  let restartFailure = "";
   /** Whether a run that says nothing runs in sandboxes (`[sandbox] enabled`). */
   const sandboxDefault = process.env.FAKE_SANDBOX_DEFAULT === "1";
   /** Each backend's key for sandboxes. */
@@ -1062,7 +1071,7 @@ export async function startFakeServe({
     const operator = publishChat("operator", request.text, null, false, selection, chat);
     if (request.text.includes(UNDELIVERABLE_MARKER)) {
       chat.busy = wasBusy;
-      return json(response, 502, { error: "the assistant is not running" });
+      return json(response, 502, { error: "could not resume assistant: claude exited (status 1): the disk is full", restart: true });
     }
     json(response, 202, operator);
     if (chat.main) {
@@ -1550,6 +1559,12 @@ export async function startFakeServe({
     setAgentSteers(agent, steers, unsupported) {
       agentLog(agent).steers = steers;
       agentLog(agent).unsupported = steers ? undefined : unsupported;
+    },
+    get restarts() {
+      return restarts;
+    },
+    failRestart(why) {
+      restartFailure = why;
     },
     /** What the page posted to agents' controls. */
     get agentControls() {

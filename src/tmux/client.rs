@@ -1424,6 +1424,7 @@ impl TmuxClient {
             if stderr.contains("can't find")
                 || stderr.contains("no server running")
                 || stderr.contains("no sessions")
+                || stderr.contains("server exited unexpectedly")
                 || stderr.contains("error connecting to")
             {
                 return Ok(false);

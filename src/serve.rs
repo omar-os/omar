@@ -42,6 +42,8 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ea start` waits for the assistant it launched to take messages.
 const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a relaunched assistant has to fail before it counts as started.
+const RELAUNCH_SETTLE: Duration = Duration::from_secs(1);
 const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Where the composer uploads a file. Browsers never expose a picked file's
 /// real path, so the runtime saves a copy the local assistant can open.
@@ -476,7 +478,7 @@ struct Workspaces {
     selection: Mutex<()>,
     editors: Mutex<crate::editor::Editors>,
     presence: Mutex<Presence>,
-    launch_ea: AtomicBool,
+    launch_ea: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     /// Who may use this daemon once root has a password: see `crate::login`.
     login: Arc<crate::login::Login>,
@@ -505,6 +507,8 @@ struct Context_ {
     /// The main chat's: its assistant gets the tools that read other chats
     /// and start new ones, and only it may call their endpoints.
     main: bool,
+    /// The session's `Workspaces::launch_ea`: false under `--no-ea`.
+    launch_ea: Arc<AtomicBool>,
     omar_dir: PathBuf,
     ea_id: EaId,
     session_prefix: String,
@@ -1162,10 +1166,12 @@ impl Serve {
         )));
         // Where the agents this process starts get the user's own keys.
         crate::credential::use_vault(vault.clone());
+        let launch_ea = Arc::new(AtomicBool::new(false));
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
             main,
+            launch_ea: launch_ea.clone(),
             omar_dir: omar_dir.to_path_buf(),
             ea_id: workspace_ea,
             session_prefix: config.dashboard.session_prefix.clone(),
@@ -1213,7 +1219,7 @@ impl Serve {
             selection: Mutex::new(()),
             editors: Mutex::new(crate::editor::Editors::default()),
             presence: Mutex::new(Presence::default()),
-            launch_ea: AtomicBool::new(false),
+            launch_ea,
             shutdown,
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
@@ -2676,6 +2682,8 @@ fn handle_client(
         ("GET", "/v1/agents") => (200, chat_agents(&context)),
         ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
         ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
+        ("POST", "/v1/agent/restart") if !same_origin => (403, json!({"error": "origin rejected"})),
+        ("POST", "/v1/agent/restart") => restart_assistant(&context),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/connect") => {
             #[derive(Deserialize, Default)]
@@ -3950,7 +3958,100 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
             }),
         },
     )?;
+    // Its native conversation may be gone or behind, so the next message
+    // brings the saved one.
+    context.chat.lock().expect("chat poisoned").needs_context = true;
     Ok(session)
+}
+
+/// Wait until a relaunched assistant takes messages, or fail with what its
+/// terminal showed. A runner opens its inbox before its CLI has got anywhere,
+/// and a message put there dies with a CLI that cannot start, so one gets a
+/// moment to fail first.
+fn wait_relaunched(session: &str) -> Result<()> {
+    thread::sleep(RELAUNCH_SETTLE);
+    TmuxClient::new("").wait_backend_ready(session, MANAGER_START_READY_TIMEOUT)
+}
+
+/// Whether this chat's assistant is the daemon's to start: always, except
+/// under `--no-ea`, where only `ea start` or a reopened chat starts one.
+fn launches_assistant(context: &Context_) -> bool {
+    context.launch_ea.load(Ordering::Relaxed) || context.chat.lock().expect("chat poisoned").owned
+}
+
+/// Whether the assistant must be launched before a message can reach it:
+/// flagged so, or its terminal went away while this daemon ran (session
+/// closed, tmux server gone, or a pane held after its process exited).
+fn assistant_lost(context: &Context_) -> Result<bool> {
+    if context.chat.lock().expect("chat poisoned").needs_relaunch {
+        return Ok(true);
+    }
+    Ok(launches_assistant(context) && !assistant_live(context)?)
+}
+
+fn assistant_live(context: &Context_) -> Result<bool> {
+    TmuxClient::new("").session_has_live_pane(&crate::ea::ea_manager_session(
+        context.ea_id,
+        &context.session_prefix,
+    ))
+}
+
+/// The operator restarts the chat's assistant, gone or stuck, in its saved
+/// conversation. A turn in progress ends as interrupted; Mission Control asks
+/// first. The chat, its runs and its other agents are left as they are.
+fn restart_assistant(context: &Arc<Context_>) -> (u16, Value) {
+    let session = {
+        let _operation = context
+            .chat_operation
+            .lock()
+            .expect("chat operation poisoned");
+        if context
+            .history
+            .lock()
+            .expect("history poisoned")
+            .is_removed(&context.conversation_id)
+        {
+            return (
+                409,
+                json!({"error": "Restore this workflow before continuing."}),
+            );
+        }
+        if !launches_assistant(context) {
+            return (409, json!({"error": no_assistant(context)}));
+        }
+        let _assistant = context.assistant.wait();
+        let command = context.command.lock().expect("command poisoned").clone();
+        let relaunched = relaunch_ea(context, &command);
+        // A refused restart leaves the assistant, and its turn, running.
+        if relaunched.is_ok() || matches!(assistant_live(context), Ok(false)) {
+            let text = "Interrupted · the assistant was restarted".into();
+            let busy = context.chat.lock().expect("chat poisoned").busy;
+            if let Some(Err(error)) = busy.then(|| context.publish_status(text, true, true)) {
+                eprintln!("Could not end the interrupted turn: {error:#}");
+            }
+        }
+        match relaunched {
+            Ok(session) => session,
+            Err(error) => return (502, json!({"error": format!("{error:#}")})),
+        }
+    };
+    // Outside the chat's locks, as for `ea start`: sends and replies go on.
+    match wait_relaunched(&session) {
+        Ok(()) => {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+            recovery::kick(context);
+            (200, json!({"session": session}))
+        }
+        Err(error) => (502, json!({"error": format!("{error:#}")})),
+    }
+}
+
+/// Why a message reaches nobody in a session started with `--no-ea`.
+fn no_assistant(context: &Context_) -> String {
+    format!(
+        "this session was started without an assistant; start one with `omar ea start {}`",
+        context.ea_id
+    )
 }
 
 impl Workspaces {
@@ -4062,6 +4163,7 @@ impl Workspaces {
             history: self.history.clone(),
             conversation_id: id.to_string(),
             main,
+            launch_ea: self.launch_ea.clone(),
             omar_dir: self.settings.omar_dir.clone(),
             ea_id,
             session_prefix: self.settings.session_prefix.clone(),
@@ -4446,7 +4548,8 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
 /// Why the assistant, not running, cannot be launched for a message: its
 /// CLI is not installed.
 fn assistant_not_installed(context: &Context_) -> Option<String> {
-    if !context.chat.lock().expect("chat poisoned").needs_relaunch {
+    // tmux not answering is reported by the send itself.
+    if !assistant_lost(context).unwrap_or(false) {
         return None;
     }
     crate::backend::not_installed(&context.command.lock().expect("command poisoned"))
@@ -4496,36 +4599,18 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let resume = {
-        let chat = context.chat.lock().expect("serve chat poisoned");
-        if request
-            .conversation_id
-            .as_ref()
-            .is_some_and(|id| id != &context.conversation_id)
-        {
-            return (
-                409,
-                json!({"error": "The active chat changed. Reopen it before sending."}),
-            );
-        }
-        // A message sent mid-turn is delivered anyway: every backend's
-        // delivery channel queues it behind the running turn.
-        let resume = if chat.needs_context {
-            match context
-                .history
-                .lock()
-                .expect("history poisoned")
-                .conversation(&context.conversation_id)
-                .resume_context()
-            {
-                Ok(context) => context,
-                Err(error) => return (500, json!({"error": error.to_string()})),
-            }
-        } else {
-            String::new()
-        };
-        resume
-    };
+    if request
+        .conversation_id
+        .as_ref()
+        .is_some_and(|id| id != &context.conversation_id)
+    {
+        return (
+            409,
+            json!({"error": "The active chat changed. Reopen it before sending."}),
+        );
+    }
+    // A message sent mid-turn is delivered anyway: every backend's
+    // delivery channel queues it behind the running turn.
     // Shown to the operator before the assistant is started or reached:
     // only delivery waits for it.
     let message = match context.publish_with_selection(
@@ -4544,35 +4629,39 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let ticket = context.assistant.ticket();
     drop(operation);
     let _assistant = ticket.wait();
-    // Read now, not at publish: an earlier send or the chat's opening may
+    // Asked now, not at publish: an earlier send or the chat's opening may
     // have relaunched the assistant or given it the context meanwhile.
-    let (relaunch, resume, was_busy) = {
-        let chat = context.chat.lock().expect("serve chat poisoned");
-        let resume = if chat.needs_context {
-            resume
-        } else {
-            String::new()
-        };
-        (chat.needs_relaunch, resume, chat.busy)
-    };
-    if relaunch {
-        let command = context
-            .command
-            .lock()
-            .expect("serve command poisoned")
-            .clone();
-        if let Err(error) = relaunch_ea(context, &command) {
+    let relaunched = assistant_lost(context).and_then(|lost| {
+        if lost {
+            let command = context.command.lock().expect("command poisoned").clone();
+            wait_relaunched(&relaunch_ea(context, &command)?)?;
+            context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+        }
+        Ok(lost)
+    });
+    let relaunched = match relaunched {
+        Ok(relaunched) => relaunched,
+        Err(error) => {
             return (
                 502,
-                json!({"error": format!("could not resume assistant: {error:#}")}),
-            );
+                json!({"error": format!("could not resume assistant: {error:#}"), "restart": true}),
+            )
         }
-        context
-            .chat
-            .lock()
-            .expect("serve chat poisoned")
-            .needs_relaunch = false;
-    }
+    };
+    let (needs_context, was_busy) = {
+        let chat = context.chat.lock().expect("serve chat poisoned");
+        // A turn the lost assistant was on ended with it.
+        (chat.needs_context, chat.busy && !relaunched)
+    };
+    let resume = if needs_context {
+        let history = context.history.lock().expect("history poisoned");
+        match history.resume_before(&context.conversation_id, message.sequence) {
+            Ok(resume) => resume,
+            Err(error) => return (500, json!({"error": error.to_string()})),
+        }
+    } else {
+        String::new()
+    };
     context.chat.lock().expect("serve chat poisoned").busy = true;
     // Counted before delivery: the sign-in can fail as soon as it arrives.
     let watch = SignInWatch::start(context);
@@ -4595,7 +4684,10 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Err(error) => {
             // A failed queued message leaves the turn it queued behind running.
             context.chat.lock().expect("serve chat poisoned").busy = was_busy;
-            (502, json!({"error": format!("{error:#}")}))
+            (
+                502,
+                json!({"error": format!("{error:#}"), "restart": launches_assistant(context)}),
+            )
         }
     }
 }
@@ -5108,10 +5200,12 @@ fn interrupt_assistant(context: &Context_) -> Result<(&'static str, Interrupt)> 
 fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> Result<()> {
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
-    anyhow::ensure!(
-        client.has_session(&session)?,
-        "the OMAR agent is not running; start it with `omar` first"
-    );
+    if !client.has_session(&session)? {
+        if launches_assistant(context) {
+            bail!("the assistant's terminal closed before it got the message");
+        }
+        bail!(no_assistant(context));
+    }
     let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
     // Under the protocol runner the operator's message is marked as theirs,
     // and joins a running turn when the backend can take it mid-turn.
@@ -11211,7 +11305,10 @@ while True:
         // No assistant runs in the test server, so delivery itself fails; the
         // point is that a busy chat no longer turns the message away.
         assert!(!response.contains(" 409 "), "{response}");
-        assert!(response.contains("not running"), "{response}");
+        assert!(
+            response.contains("started without an assistant"),
+            "{response}"
+        );
         let history = server.context.history.lock().unwrap();
         assert!(history
             .active()
