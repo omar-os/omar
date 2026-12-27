@@ -372,11 +372,26 @@ impl Running {
 }
 
 /// Move a turn from its running file to the ledger, under the ledger's lock.
-/// The file goes first: a crash between the two loses the turn rather than
-/// counting it twice.
+/// The file is set aside first: a crash before the end loses the turn rather
+/// than counting it twice, and a ledger that cannot be written (a full disk)
+/// leaves the file for a later [`compact`].
 fn settle(dir: &Path, running: &Path, record: Option<&Record>) -> Result<()> {
-    std::fs::remove_file(running).context("remove running usage")?;
-    record.map_or(Ok(()), |record| write_row(dir, record))
+    let aside = running.with_extension("settling");
+    let held = match std::fs::rename(running, &aside) {
+        Ok(()) => true,
+        // Someone cleared the directory: the turn still ended.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("set running usage aside"),
+    };
+    let written = record.map_or(Ok(()), |record| write_row(dir, record));
+    if held {
+        match &written {
+            Ok(()) => std::fs::remove_file(&aside),
+            Err(_) => std::fs::rename(&aside, running),
+        }
+        .context("settle running usage")?;
+    }
+    written
 }
 
 fn read(path: &Path) -> Vec<Record> {
@@ -429,8 +444,9 @@ fn add(sum: &mut Record, record: &Record) {
     sum.estimated_usd = plus(sum.estimated_usd, record.estimated_usd);
 }
 
-/// Move turns whose runner died to the ledger, then fold every month before
-/// `now`'s into per-day sums, in place. A month
+/// Move turns whose runner died to the ledger.
+///
+/// Then fold every month before `now`'s into per-day sums, in place. A month
 /// already folded is left alone; a turn appended to it late is folded in
 /// next time. The new file replaces the old in one rename, so a reader or a
 /// crash sees one or the other, never both.
@@ -888,6 +904,34 @@ mod tests {
             assert_eq!(load(dir.path(), 0), std::slice::from_ref(&record));
         }
         assert!(months(&running_dir(&ledger_dir(dir.path()))).is_empty());
+    }
+
+    /// Neither a ledger that cannot be written nor a cleared running
+    /// directory loses a turn.
+    #[test]
+    fn a_turn_survives_a_failed_write_and_a_cleared_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = 1_766_000_000;
+        let record = Source::new("claude", &context(dir.path()))
+            .record(&usage("claude-opus-5-5", None), at)
+            .unwrap();
+        let ledger = ledger_dir(dir.path());
+        // A directory in the month file's place fails every write to it.
+        let blocked = ledger.join(format!("{}.jsonl", month(at)));
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut running = Running::start(dir.path()).unwrap();
+        running.update(&record).unwrap();
+        drop(running);
+        assert!(compact(dir.path(), at).is_err());
+        assert_eq!(load(dir.path(), 0).len(), 1);
+        std::fs::remove_dir(&blocked).unwrap();
+        compact(dir.path(), at).unwrap();
+        assert_eq!(read(&blocked).len(), 1);
+
+        let running = Running::start(dir.path()).unwrap();
+        std::fs::remove_dir_all(&ledger).unwrap();
+        running.finish(dir.path(), &record).unwrap();
+        assert_eq!(load(dir.path(), 0), [record]);
     }
 
     #[test]
