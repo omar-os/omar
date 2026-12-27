@@ -27,7 +27,7 @@ def _directory(env):
 def server_of(shared, target, env=None):
     """The server `target` is on: its own, or the shared one for a session
     the test itself made there."""
-    session = re.split('[:.]', target.lstrip('='))[0]
+    session = target.lstrip('=').split(':')[0].replace('.', '_')
     own = f'omar.{_hash(shared, 8)}.{_hash(session, 12)}'
     return own if (_directory(env) / own).exists() else shared
 

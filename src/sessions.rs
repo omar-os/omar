@@ -823,11 +823,14 @@ fn prepare_dashboard(cli: &Cli, session: Session) -> Result<()> {
     if explicit || !running {
         ea::save_active_ea(&session.directory, ea.id)?;
     }
-    if inside_tmux_server(&session.tmux_server) {
-        if current_tmux_session(&session.tmux_server).as_deref() == Some(crate::DASHBOARD_SESSION) {
+    if inside_tmux_server(|name| crate::tmux::serves(&session.tmux_server, name)) {
+        if inside_tmux_server(|name| name == session.tmux_server)
+            && current_tmux_session(&session.tmux_server).as_deref()
+                == Some(crate::DASHBOARD_SESSION)
+        {
             return Ok(());
         }
-        // An agent pane on this server switches to the dedicated dashboard
+        // An agent pane switches to the dedicated dashboard
         // session rather than running a second dashboard inside the workload.
         return relaunch_dashboard(&session, ea.id, explicit, running, true);
     }
@@ -858,20 +861,22 @@ fn dashboard_running(session: &Session) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn inside_tmux_server(server: &str) -> bool {
+fn inside_tmux_server(named: impl Fn(&str) -> bool) -> bool {
     std::env::var("TMUX")
         .ok()
         .and_then(|value| {
             let socket = value.split(',').next()?.to_string();
-            Path::new(&socket).file_name().map(|name| name == server)
+            Path::new(&socket)
+                .file_name()
+                .map(|name| named(&name.to_string_lossy()))
         })
         .unwrap_or(false)
 }
 
 /// Relaunch inside the session's own tmux server.
 /// A dashboard that is already running there is joined (with a launch handoff
-/// when an OMAR agent was named); otherwise a fresh one is started. From a pane on
-/// that server (`nested`) this client switches to the dashboard session.
+/// when an OMAR agent was named); otherwise a fresh one is started. From a pane of
+/// the session (`nested`) this client switches to the dashboard session.
 /// Never returns on success: the process becomes the tmux client.
 fn relaunch_dashboard(
     session: &Session,
@@ -931,14 +936,23 @@ fn relaunch_dashboard(
         }
         // Switch this client to the dashboard; a pane without a client of its
         // own (a script, say) attaches nested instead.
-        let switched = Command::new("tmux")
-            .args([
+        let mut switch = Command::new("tmux");
+        if inside_tmux_server(|name| name == session.tmux_server) {
+            switch.args([
                 "-L",
                 &session.tmux_server,
                 "switch-client",
                 "-t",
                 &dashboard,
-            ])
+            ]);
+        } else {
+            // A client cannot move to another server: it becomes a new one.
+            switch.args(["detach-client", "-E"]).arg(format!(
+                "exec env -u TMUX tmux -L {} -2 attach-session -t '{dashboard}'",
+                session.tmux_server
+            ));
+        }
+        let switched = switch
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -1737,6 +1751,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     crate::daemon_run::write_pid(directory, session.pid)?;
     let pid_file = crate::daemon_run::PidFile::new(directory);
     let mut cleanup = RuntimeCleanup(Some(session.clone()));
+    crate::tmux::TmuxClient::new("").hold_session_server()?;
     let config = Config::load(directory.join("config.toml").to_str())?;
     crate::metrics::configure(config.metrics.spawn_metrics_enabled);
     ea::ensure_default_ea(directory)?;

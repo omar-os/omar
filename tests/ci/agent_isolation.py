@@ -15,11 +15,13 @@ built-in stub backend answers the workflow.
 import json
 import os
 from pathlib import Path
+import pty
 import shlex
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -63,6 +65,14 @@ def alive(pid):
     return bool(state) and not state.startswith('Z')
 
 
+def drain(terminal):
+    try:
+        while os.read(terminal, 65536):
+            pass
+    except OSError:
+        pass
+
+
 def main():
     with scratch('omar-iso-', BIN, 'iso') as root:
         home, sockets = root / 'home', root / 'tmux'
@@ -89,6 +99,8 @@ def main():
         compiler.chmod(0o755)
         (home / '.omar').mkdir()
         (home / '.omar/config.toml').write_text(f'[agent]\ndefault_command = {json.dumps(str(assistant))}\n')
+        # A user's sessions must not hold an agent's server open.
+        (home / '.tmux.conf').write_text('new-session -d -s main\n')
         env = {k: v for k, v in os.environ.items() if not k.startswith('OMAR_') and k not in ('TMUX', 'TMUX_PANE')}
         env.update(HOME=str(home), TMUX_TMPDIR=str(sockets), OMARC_BIN=str(compiler))
 
@@ -120,6 +132,10 @@ def main():
                                         env=env, capture_output=True, text=True).stdout
                 found.update((line.split()[0], (int(line.split()[1]), path)) for line in listed.splitlines())
             return found
+
+        def clients(server):
+            return subprocess.run(['tmux', '-S', str(server), 'list-clients', '-F', '#{client_pid} #{session_name}'],
+                                  env=env, capture_output=True, text=True).stdout
 
         asked = 0
 
@@ -201,16 +217,45 @@ def main():
         # The session's server is not the agents' business.
         assert 'OMAR_TMUX_SERVER' not in seen, seen
 
-        # A killed agent takes its server along, with what it had started there.
-        omar('-s', 'iso', 'spawn', '-n', 'helper', '-c', str(assistant))
+        # A worker starts from the session's environment, not its parent's.
+        call = root / 'spawn.json'
+        call.write_text(''.join(json.dumps(dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(
+            name=name, arguments=arguments))) + '\n' for name, arguments in [
+                ('add_project', dict(name='help')),
+                ('spawn_agent', dict(name='helper', project_id=1, command=str(assistant), task='Wait.'))]))
+        context = Path(session['directory']) / 'mcp/ea-0/context.json'
+        spawned = ask(attacker, f'PARENT_ONLY=1 {BIN} mcp-server --context-file {context} < {call}')
         helper = 'omar-agent-0-helper'
-        wait_for('the helper', (root / 'box' / helper).is_dir)
+        wait_for(f'the helper: {spawned}', (root / 'box' / helper).is_dir)
+        given = ask(helper, 'env')
+        assert 'PARENT_ONLY' not in given and f'HOME={home}\n' in given, given
+
+        assert ask(helper, "tmux list-sessions -F '#S'") == f'{helper}\n'
+
+        # The dashboard opened in an agent's pane takes over that terminal.
+        keeper, terminal = pty.openpty()
+        viewer = subprocess.Popen(['tmux', '-S', str(panes()[helper][1]), 'attach-session', '-t', f'={helper}'],
+                                  env=dict(env, TERM='xterm-256color'), stdin=terminal, stdout=terminal, stderr=terminal)
+        threading.Thread(target=drain, args=(keeper,), daemon=True).start()
+        wait_for('a terminal on the helper', lambda: str(viewer.pid) in clients(panes()[helper][1]))
+        ask(helper, f'{BIN} attach -s iso --tui')
+        shared_socket = panes()[helper][1].with_name(session['tmux_server'])
+        wait_for('the dashboard in that terminal', lambda: f'{viewer.pid} omar-dashboard' in clients(shared_socket))
+        assert helper in panes()
+        viewer.terminate()
+        viewer.wait(timeout=10)
+
+        # A killed agent takes its server along, with what it had started there,
+        # even deaf to its terminal closing.
         ask(helper, 'tmux new-session -d -s omar-agent-0-decoy "sleep 600"')
+        ask(helper, """tmux new-session -d -s deaf "trap '' HUP; exec sleep 600" """)
+        deaf = panes()['deaf'][0]
         listed = omar('-s', 'iso', 'list')
         assert 'helper' in listed and 'decoy' not in listed, listed
         own = panes()[helper][1]
         omar('-s', 'iso', 'kill', 'helper')
         assert not own.exists(), 'a killed agent left its tmux server'
+        assert not alive(deaf), 'a killed agent left a process running'
         # So does a stopped workflow's.
         own = panes()[worker][1]
         omar('-s', 'iso', 'stop', 'Beat')
