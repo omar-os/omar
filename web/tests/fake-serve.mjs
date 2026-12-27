@@ -1563,6 +1563,10 @@ export async function startFakeServe({
     get restarts() {
       return restarts;
     },
+    /** The assistant's terminal went away mid-turn, as the daemon records it. */
+    loseTurn() {
+      activeChat.busy = false;
+    },
     failRestart(why) {
       restartFailure = why;
     },

@@ -4631,27 +4631,25 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let _assistant = ticket.wait();
     // Asked now, not at publish: an earlier send or the chat's opening may
     // have relaunched the assistant or given it the context meanwhile.
-    let relaunched = assistant_lost(context).and_then(|lost| {
+    let ready = assistant_lost(context).and_then(|lost| {
         if lost {
+            // A turn it was on ended with it, whether or not it comes back.
+            context.chat.lock().expect("chat poisoned").busy = false;
             let command = context.command.lock().expect("command poisoned").clone();
             wait_relaunched(&relaunch_ea(context, &command)?)?;
             context.chat.lock().expect("chat poisoned").needs_relaunch = false;
         }
-        Ok(lost)
+        Ok(())
     });
-    let relaunched = match relaunched {
-        Ok(relaunched) => relaunched,
-        Err(error) => {
-            return (
-                502,
-                json!({"error": format!("could not resume assistant: {error:#}"), "restart": true}),
-            )
-        }
-    };
+    if let Err(error) = ready {
+        return (
+            502,
+            json!({"error": format!("could not resume assistant: {error:#}"), "restart": true}),
+        );
+    }
     let (needs_context, was_busy) = {
         let chat = context.chat.lock().expect("serve chat poisoned");
-        // A turn the lost assistant was on ended with it.
-        (chat.needs_context, chat.busy && !relaunched)
+        (chat.needs_context, chat.busy)
     };
     let resume = if needs_context {
         let history = context.history.lock().expect("history poisoned");

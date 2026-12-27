@@ -202,15 +202,18 @@ def main():
         assert messages()[-1]["text"].startswith("turn 8 "), "an idle restart wrote to the chat"
 
         # A relaunch that fails says why, and what to press; then it recovers.
+        # The turn lost with the terminal does not leave the chat busy.
+        assert call("POST", "/v1/chat", {"text": "PLEASE HANG"})[0] == 202
         tmux("kill-session", "-t", f"={pane}")
         (home / "broken").touch()
         status, body = call("POST", "/v1/chat", {"text": "while broken"})
         assert status == 502 and body["restart"] and "the disk is full" in body["error"], (status, body)
+        assert not call("GET", "/v1/chats")[1]["conversations"][0]["busy"]
         status, body = call("POST", "/v1/agent/restart")
         assert status == 502 and "the disk is full" in body["error"], (status, body)
         (home / "broken").unlink()
         assert call("POST", "/v1/agent/restart")[0] == 200
-        answered("after a repair", 9)
+        answered("after a repair", len(entries("message")) + 1)
 
         # No CLI, no launch, and the message is not kept.
         tmux("kill-session", "-t", f"={pane}")

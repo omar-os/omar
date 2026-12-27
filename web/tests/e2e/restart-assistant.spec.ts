@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { startFakeServe, UNDELIVERABLE_MARKER } from "../fake-serve.mjs";
 
-type FakeServe = { restarts: number; failRestart(why: string): void; say(role: string, text: string): void; close(): Promise<void> };
+type FakeServe = { restarts: number; failRestart(why: string): void; loseTurn(): void; say(role: string, text: string): void; close(): Promise<void> };
 let fake: FakeServe;
 
 test.beforeEach(async () => {
@@ -73,6 +73,18 @@ for (const [name, viewport] of [
       await restart.click();
       await expect(error).toHaveCount(0);
       expect(fake.restarts).toBe(1);
+    });
+
+    test("a turn lost with the terminal stops waiting once restarted", async ({ page }) => {
+      await page.goto("/");
+      await send(page, "Review the release plan");
+      await expect(page.locator(".messages .waiting")).toBeVisible();
+      await send(page, UNDELIVERABLE_MARKER);
+      await page.locator(".connection-error").getByRole("button", { name: "Restart assistant" }).click();
+      fake.loseTurn();
+      await ask(page).getByRole("button", { name: "Restart", exact: true }).click();
+      await expect(page.locator(".messages .waiting")).toHaveCount(0);
+      await expect(page.locator(".turn-interrupted")).toHaveCount(0);
     });
   });
 }

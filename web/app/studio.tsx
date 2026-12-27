@@ -1069,6 +1069,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     try {
       // A turn it interrupts ends with a line on the stream, as Esc's does.
       await agent.restart?.();
+      if (scope !== scopeRef.current) return;
+      // One already lost with its terminal ends here, with no line to say so.
+      awaitingRef.current.awaiting = false;
+      setAssistantBusy(false);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
