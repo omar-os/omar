@@ -41,9 +41,10 @@ jobs:
           BACKEND: ${{ inputs.backend }}
         run: |
           # Blank: each program on the backends it names. agy is off until
-          # the runner has a paid Antigravity plan.
+          # the runner has a paid Antigravity plan; cursor until OMAR supports
+          # Grok Build, which replaced the Cursor CLI (#715).
           case "$EVENT" in
-            schedule) backends='["","cursor","opencode","pi"]' ;;
+            schedule) backends='["","opencode","pi"]' ;;
             *) backends=$(jq -cn --arg b "$BACKEND" '[$b]') ;;
           esac
           echo "backends=$backends" | tee -a "$GITHUB_OUTPUT"
