@@ -1487,6 +1487,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   cursor: pointer;
 }
 
+/* Above the composer, lined up with it as an error is. */
+.restart-ask { margin: 10px; }
 .restart-button { border-color: currentColor; white-space: nowrap; }
 
 /* The chat's stream is reopening: small, since it clears by itself. */
@@ -2036,7 +2038,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .builder-panel.solo .messages > *,
 .builder-panel.solo .prompt-box,
 .builder-panel.solo .runtime-offline,
-.builder-panel.solo .connection-error {
+.builder-panel.solo .connection-error,
+.builder-panel.solo .restart-ask {
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
