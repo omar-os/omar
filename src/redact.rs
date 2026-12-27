@@ -78,7 +78,10 @@ pub fn register<'a>(secrets: impl IntoIterator<Item = (&'a str, &'a str)>) -> Re
 /// Every known form and its label, longest first, so a value that contains
 /// another is replaced whole.
 fn forms() -> Vec<(Zeroizing<Vec<u8>>, String)> {
-    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    forms_of(&ACTIVE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn forms_of(active: &Active) -> Vec<(Zeroizing<Vec<u8>>, String)> {
     let mut forms: Vec<_> = active
         .registrations
         .iter()
@@ -126,6 +129,28 @@ pub fn text(text: &str) -> Cow<'_, str> {
         Some(out) => Cow::Owned(String::from_utf8_lossy(&out).into_owned()),
         None => Cow::Borrowed(text),
     }
+}
+
+/// `text`, redacted, for a panic hook: None if the values stay locked for a
+/// second (a panic inside this module holds them), as blocking there could
+/// hang the process.
+pub fn try_text(text: &str) -> Option<String> {
+    let mut attempts = 0;
+    let forms = loop {
+        match ACTIVE.try_lock() {
+            Ok(active) => break forms_of(&active),
+            Err(std::sync::TryLockError::Poisoned(active)) => break forms_of(&active.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    };
+    Some(match replace(text.as_bytes(), &forms) {
+        Some(out) => String::from_utf8_lossy(&out).into_owned(),
+        None => text.to_string(),
+    })
 }
 
 /// Like `text`, for bytes.

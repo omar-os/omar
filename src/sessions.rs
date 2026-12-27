@@ -408,6 +408,9 @@ pub struct Session {
     pub version: String,
     pub build_id: String,
     pub tmux_server: String,
+    /// Run by a systemd `Type=notify` unit (`NOTIFY_SOCKET`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -772,6 +775,7 @@ pub fn prepare_process(cli: &Cli) -> Result<()> {
         // terminal `omar up` ran in. A launcher's NO_COLOR (Codex's shell tool
         // sets NO_COLOR=1) would otherwise turn every agent monochrome.
         std::env::remove_var("NO_COLOR");
+        crate::sd_notify::take_from_env();
     }
     if let Some(session) = dashboard_target(cli)? {
         prepare_dashboard(cli, session)?;
@@ -1138,6 +1142,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         version: env!("CARGO_PKG_VERSION").into(),
         build_id,
         tmux_server: format!("omar-{name}-{tag}"),
+        supervised: false,
     };
     write_json(
         &directory.join("launch.json"),
@@ -1244,6 +1249,8 @@ fn spawn_daemon(
         if Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
+            // Killed by its launcher, not a crash for the next start to report.
+            crate::daemon_run::clear_if(&directory, session.pid);
             // The tmux server is unique to this attempt, never an inherited one.
             let _ = Command::new("tmux")
                 .args(["-L", &session.tmux_server, "kill-server"])
@@ -1458,8 +1465,13 @@ fn begin_shutdown(
     record: &mut Session,
     force: &AtomicBool,
     forced: bool,
+    handoff: bool,
 ) -> Result<Value> {
     force.fetch_or(forced, Ordering::SeqCst);
+    // A hand-off (an upgrade that restarts this session) keeps the unit up.
+    if !handoff {
+        crate::sd_notify::notify("STOPPING=1");
+    }
     record.state = "stopping".into();
     publish(record)?;
     *shared.lock().unwrap() = record.clone();
@@ -1485,6 +1497,7 @@ fn request_stops(server: &Arc<Serve>) {
 /// A signal asks for a graceful shutdown.
 fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()> {
     let mut record = session.lock().unwrap();
+    crate::sd_notify::notify("STOPPING=1");
     record.state = "stopping".into();
     publish(&record)?;
     server.session_shutdown_now();
@@ -1696,6 +1709,7 @@ async fn daemon(directory: &Path) -> Result<()> {
     }
     let mut session = launch.session;
     session.pid = std::process::id();
+    session.supervised = crate::sd_notify::socket().is_some();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let saved = fs::read(registry().join(format!("{}.json", session.name)))
@@ -1710,6 +1724,12 @@ async fn daemon(directory: &Path) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A PID file still here means the last run never shut down cleanly.
+    if let Some(warning) = crate::daemon_run::check_previous(directory, session.pid) {
+        eprintln!("{warning}");
+    }
+    crate::daemon_run::write_pid(directory, session.pid)?;
+    let pid_file = crate::daemon_run::PidFile::new(directory);
     let mut cleanup = RuntimeCleanup(Some(session.clone()));
     let config = Config::load(directory.join("config.toml").to_str())?;
     crate::metrics::configure(config.metrics.spawn_metrics_enabled);
@@ -1788,6 +1808,8 @@ async fn daemon(directory: &Path) -> Result<()> {
     ));
     let listener = UnixListener::bind(&session.socket)?;
     listener.set_nonblocking(true)?;
+    // Before `ready`, so systemd knows the main PID before `omar up` exits.
+    crate::sd_notify::notify(&format!("READY=1\nMAINPID={}", session.pid));
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -1832,7 +1854,15 @@ async fn daemon(directory: &Path) -> Result<()> {
                         }
                         if request.operation["op"] == "down" {
                             let forced = request.operation["force"].as_bool().unwrap_or(false);
-                            return begin_shutdown(&server, &session, &mut record, &force, forced);
+                            let handoff = request.operation["handoff"].as_bool().unwrap_or(false);
+                            return begin_shutdown(
+                                &server,
+                                &session,
+                                &mut record,
+                                &force,
+                                forced,
+                                handoff,
+                            );
                         }
                         handle_operation(&server, &scheduler, &mut record, request.operation)
                     });
@@ -1852,6 +1882,12 @@ async fn daemon(directory: &Path) -> Result<()> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(error) => return Err(error.into()),
+        }
+        // Debug builds only: `touch <session dir>/debug-panic` crashes the
+        // daemon, to exercise crash reports and supervisors' restarts.
+        #[cfg(debug_assertions)]
+        if fs::remove_file(directory.join("debug-panic")).is_ok() {
+            panic!("debug-panic requested");
         }
         if session.lock().unwrap().state == "stopping" {
             // A handler past admission can still spawn a topology after the
@@ -1880,6 +1916,8 @@ async fn daemon(directory: &Path) -> Result<()> {
     // its record, logs, chats and workflows until `omar rm`, and `omar up
     // -s NAME` starts it again with them in place.
     session.state = "stopped".into();
+    // Gone before `stopped` is published, which `omar down` waits for.
+    drop(pid_file);
     publish(&session)?;
     Ok(())
 }
@@ -2314,6 +2352,12 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             if s.state == "stopped" { return Ok(()); }
             rpc(&s,json!({"op":"down","force":force}),Duration::from_secs(10))?;
             let saved = wait_stopped(&s, Duration::from_secs(*timeout))?;
+            // `stopped` comes just before the process exits; a supervisor
+            // running this as its stop command takes the exit as the end.
+            let exited = Instant::now() + Duration::from_secs(5);
+            while crate::process::pid_alive(saved.pid) && Instant::now() < exited {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let runs = crate::serve::stored_runs(&saved.directory);
             if cli.json { let mut v = json!(saved); v["runs"] = json!(runs); return print_value(v); }
             let summary = runs_summary(&saved, &runs);

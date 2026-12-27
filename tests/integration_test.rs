@@ -2430,3 +2430,141 @@ fn a_run_never_admitted_leaves_no_session() {
         );
     }
 }
+
+/// `omar` with no session environment of its own, as a service would run it.
+fn service_omar(home: &Path) -> Command {
+    let mut cmd = Command::new(omar_bin());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("OMAR_") || key == "TMUX" || key == "TMUX_PANE" {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("HOME", home)
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    cmd
+}
+
+/// Stops a named session when the test ends, passing or not.
+struct NamedSession<'a>(&'a Path, &'a str);
+
+impl Drop for NamedSession<'_> {
+    fn drop(&mut self) {
+        let _ = service_omar(self.0)
+            .args(["down", "-s", self.1, "--force", "--timeout", "5"])
+            .output();
+    }
+}
+
+fn up_named(home: &Path, name: &str, env: &[(&str, &str)]) -> (Value, String) {
+    let output = service_omar(home)
+        .args(["up", "-s", name, "--no-ea", "--json"])
+        .envs(env.iter().copied())
+        .output()
+        .expect("run omar up");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "omar up failed: {stderr}\n{}",
+        runtime_logs(home)
+    );
+    (
+        serde_json::from_slice(&output.stdout).expect("session record"),
+        stderr,
+    )
+}
+
+fn down_named(home: &Path, name: &str) {
+    let output = service_omar(home)
+        .args(["down", "-s", name])
+        .output()
+        .expect("run omar down");
+    assert!(
+        output.status.success(),
+        "omar down failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn pid_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A systemd unit tracks the daemon through `PIDFile=`: `omar up` returns
+/// with daemon.pid naming the live daemon, `omar down` removes it, and a
+/// stale one (the daemon was SIGKILLed) is reported and overwritten.
+#[test]
+fn test_daemon_pid_file_tracks_the_daemon_and_reports_an_unclean_exit() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let name = "pidfile";
+    let _session = NamedSession(home.path(), name);
+    let (record, _) = up_named(home.path(), name, &[]);
+    let directory = PathBuf::from(record["directory"].as_str().unwrap());
+    let pid_file = directory.join("daemon.pid");
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    assert!(pid_alive(pid), "daemon {pid} is not running");
+
+    down_named(home.path(), name);
+    assert!(!pid_file.exists(), "omar down left daemon.pid");
+    assert!(!directory.join("daemon.running").exists());
+    // As a unit's `ExecStop=omar down` needs: the process is gone too.
+    assert!(!pid_alive(pid), "daemon {pid} outlived omar down");
+
+    // As a SIGKILLed daemon leaves it.
+    fs::write(&pid_file, "999999\n").unwrap();
+    let (record, stderr) = up_named(home.path(), name, &[]);
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    assert!(
+        stderr.contains("Warning: previous daemon exited uncleanly (pid 999999); see "),
+        "omar up did not report it: {stderr}"
+    );
+    let reports: Vec<_> = fs::read_dir(directory.join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("crash-") && name.ends_with("-999999-unclean.txt"))
+        .collect();
+    assert_eq!(reports.len(), 1, "crash reports: {reports:?}");
+    down_named(home.path(), name);
+}
+
+/// Under a `Type=notify` unit the daemon, not `omar up`, reports READY with
+/// its own PID as MAINPID, and STOPPING when it shuts down.
+#[test]
+fn test_daemon_notifies_systemd_readiness_and_main_pid() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let name = "notify";
+    let _session = NamedSession(home.path(), name);
+    let socket_path = home.path().join("notify.sock");
+    let socket = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let receive = || {
+        let mut buffer = [0u8; 512];
+        let len = socket.recv(&mut buffer).expect("sd_notify datagram");
+        String::from_utf8_lossy(&buffer[..len]).into_owned()
+    };
+    let (record, _) = up_named(
+        home.path(),
+        name,
+        &[("NOTIFY_SOCKET", socket_path.to_str().unwrap())],
+    );
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(receive(), format!("READY=1\nMAINPID={pid}"));
+    down_named(home.path(), name);
+    assert_eq!(receive(), "STOPPING=1");
+}
