@@ -151,3 +151,45 @@ test("a dismissed notice stays dismissed until that agent is blocked again", asy
   await expect(notice).toBeHidden();
   await expect.poll(() => fake.dismissed).toEqual(["worker-1", "worker-2", null]);
 });
+
+/** A protocol-run agent's screen: log lines far wider than the chat. */
+const WIDE = [
+  `› Bash cd /home/alice/project && ${"git -c credential.helper= ".repeat(12)}…`,
+  `› Read /home/alice/${"a-long-directory-name-".repeat(12)}/lib.rs`,
+  "? Bash asks for approval; answer it in Mission Control",
+].join("\n");
+
+for (const [label, viewport] of [["desktop", { width: 1280, height: 860 }], ["phone", { width: 390, height: 844 }]] as const) {
+  test.describe(label, () => {
+    test.use({ viewport, hasTouch: label === "phone", isMobile: label === "phone" });
+
+    test("a wide screen fits the notice, and its buttons stay in reach", async ({ page }, testInfo) => {
+      fake.setBlocked({ assistant: WIDE, agents: [{ agent: "worker-with-a-rather-long-name-1", prompt: WIDE }] });
+      const notice = page.getByRole("alert", { name: "The assistant is waiting on a prompt" });
+      const summary = page.getByRole("status", { name: "Agents waiting on a prompt" });
+      await notice.getByRole("button", { name: "Show The assistant's screen" }).click();
+      await page.screenshot({ path: testInfo.outputPath("notice.png") });
+      await summary.getByRole("button", { name: /may need you/ }).click();
+      await summary.getByRole("button", { name: /^Show worker/ }).click();
+
+      // Nothing is wider than the notices, nor the notices than the page.
+      const notices = page.locator(".blocked-prompts");
+      for (const box of [notices, notice, summary, notice.locator("pre"), summary.locator("pre")]) {
+        expect(await box.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+      }
+      const frame = (await notices.boundingBox())!;
+      expect(frame.x).toBeGreaterThanOrEqual(0);
+      expect(frame.x + frame.width).toBeLessThanOrEqual(viewport.width);
+      // The title is whole, and every button is inside the notice and takes a finger on a phone.
+      expect(await notice.locator("strong").evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+      for (const button of await notices.getByRole("button").all()) {
+        const box = (await button.boundingBox())!;
+        expect(box.x + box.width).toBeLessThanOrEqual(frame.x + frame.width);
+        if (label === "phone") {
+          expect(box.height).toBeGreaterThanOrEqual(44);
+          expect(box.width).toBeGreaterThanOrEqual(44);
+        }
+      }
+    });
+  });
+}

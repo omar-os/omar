@@ -4297,6 +4297,8 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
    many agents wait. One line each collapsed; screens open on demand. */
 .blocked-prompts {
   display: grid;
+  /* Not auto: a wide screen would stretch the notice past the chat. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   max-height: min(32vh, 240px);
   margin: 0 16px 8px;
@@ -4328,6 +4330,7 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .blocked-toggle strong { flex: 1; font-weight: 600; }
 .blocked-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 4px 0 2px;
   padding: 4px 0 0;
@@ -4387,12 +4390,26 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   background: var(--pre-bg);
   color: var(--text-2);
   font-size: 0.75rem;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .builder-panel.solo .blocked-prompts {
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
+}
+/* A phone: the title keeps the first line, its buttons take the next, and
+   each takes a finger. */
+@media (max-width: 760px) {
+  .blocked-toggle { min-height: 44px; }
+  .blocked-line { flex-wrap: wrap; padding: 4px 0; }
+  .blocked-line strong {
+    flex-basis: calc(100% - 96px);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .blocked-line button { flex: 1; min-height: 44px; }
+  .blocked-line .blocked-dismiss { flex: none; min-width: 44px; }
 }
 .omar-reaction.blocked-on-prompt .omar-reaction-body {
   stroke: var(--warn);
