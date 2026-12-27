@@ -15,6 +15,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from legacy_supervision import MCP, BIN
 
+from agent_tmux import tmux as agent_tmux
+
 requests = []
 class Mock(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
@@ -63,7 +65,7 @@ supports_websockets=false
         for key in ['TMUX', 'OMAR_AGENT_NAME', 'OMAR_EA_ID', 'OMAR_MCP_CONTEXT_FILE']:
             env.pop(key, None)
         def tmux(*args):
-            return subprocess.run(['tmux', '-L', server, *args], env=env, text=True, capture_output=True, check=True).stdout
+            return agent_tmux(server, *args, env=env, check=True).stdout
         def wait(check, label):
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
@@ -99,7 +101,7 @@ supports_websockets=false
             print('PASS: real Codex profile/search/config launch, startup and idle follow-up, same native conversation, short socket, no prompt history', flush=True)
         finally:
             if parent: parent.stop()
-            subprocess.run(['tmux', '-L', server, 'kill-server'], capture_output=True)
+            agent_tmux(server, 'kill-server')
             http.shutdown(); http.server_close()
 
 if __name__ == '__main__': main()

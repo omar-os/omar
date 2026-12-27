@@ -51,7 +51,7 @@ default_workdir = "."
 EOF
 
 tmux_cmd() {
-  HOME="$home_dir" OMAR_TMUX_SERVER="$server" tmux -L "$server" "$@"
+  HOME="$home_dir" python3 "$REPO_ROOT/tests/ci/agent_tmux.py" "$server" "$@"
 }
 
 wait_for_session() {
@@ -77,7 +77,7 @@ tmux_cmd set-option -g default-shell "$(command -v zsh)"
 wait_for_session omar-dashboard
 wait_for_session omar-agent-ea-0
 
-python3 - "$server" <<'PY'
+python3 - "$server" "$REPO_ROOT/tests/ci/agent_tmux.py" <<'PY'
 import os
 import pty
 import signal
@@ -89,7 +89,7 @@ server = sys.argv[1]
 
 def tmux(*args):
     return subprocess.run(
-        ["tmux", "-L", server, *args],
+        [sys.executable, sys.argv[2], server, *args],
         text=True,
         capture_output=True,
     )

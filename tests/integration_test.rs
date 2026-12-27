@@ -15,6 +15,8 @@ use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod agent_tmux;
+
 const TEST_PREFIX: &str = "omar-test-";
 static FALLBACK_TMUX_SERVER: OnceLock<String> = OnceLock::new();
 
@@ -162,9 +164,33 @@ fn test_tmux_server() -> String {
 }
 
 fn tmux_command() -> Command {
+    tmux_on(&test_tmux_server())
+}
+
+fn tmux_on(server: &str) -> Command {
     let mut cmd = Command::new("tmux");
-    cmd.args(["-L", &test_tmux_server()]);
+    cmd.args(["-L", server]);
     cmd
+}
+
+/// tmux on the server the session is on.
+fn tmux_for(session_name: &str) -> Command {
+    tmux_on(&agent_tmux::server_of(&test_tmux_server(), session_name))
+}
+
+/// One `list-sessions` line per session, the agents' included.
+fn list_all_sessions(format: &str) -> String {
+    agent_tmux::servers(&test_tmux_server())
+        .iter()
+        .filter_map(|server| {
+            let output = tmux_on(server)
+                .args(["list-sessions", "-F", format])
+                .output()
+                .ok()?;
+            output.status.success().then_some(output.stdout)
+        })
+        .map(|listed| String::from_utf8_lossy(&listed).into_owned())
+        .collect()
 }
 
 /// A command that runs outside any session: internal commands such as
@@ -208,7 +234,9 @@ fn omar_command(home: &Path) -> Command {
 
 /// Helper to run tmux commands
 fn tmux(args: &[&str]) -> Result<String, String> {
-    let output = tmux_command()
+    let target = args.iter().position(|arg| *arg == "-t");
+    let output = target
+        .map_or_else(tmux_command, |at| tmux_for(args[at + 1]))
         .args(args)
         .output()
         .map_err(|e| format!("Failed to run tmux: {}", e))?;
@@ -443,7 +471,7 @@ fn cli_output(home: &Path, args: &[&str]) -> String {
 }
 
 fn tmux_has_session(session_name: &str) -> bool {
-    tmux_command()
+    tmux_for(session_name)
         .args(["has-session", "-t", session_name])
         .output()
         .map(|o| o.status.success())
@@ -451,18 +479,7 @@ fn tmux_has_session(session_name: &str) -> bool {
 }
 
 fn tmux_session_attached(session_name: &str) -> bool {
-    let output = match tmux_command()
-        .args(["list-sessions", "-F", "#{session_name}|#{session_attached}"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(_) => return false,
-    };
-    if !output.status.success() {
-        return false;
-    }
-
-    String::from_utf8_lossy(&output.stdout)
+    list_all_sessions("#{session_name}|#{session_attached}")
         .lines()
         .filter_map(|line| line.split_once('|'))
         .find_map(|(name, attached)| {
@@ -492,7 +509,7 @@ fn attach_session_in_tmux_background(session_name: &str) -> Option<Child> {
                 "-qec",
                 &format!(
                     "tmux -L {} attach-session -t {}",
-                    test_tmux_server(),
+                    agent_tmux::server_of(&test_tmux_server(), session_name),
                     session_name
                 ),
                 "/dev/null",
@@ -875,14 +892,14 @@ fn test_omar_spawn_and_kill() {
     // Resolve the full spawned session name — prefix depends on active OMAR agent.
     thread::sleep(Duration::from_millis(200));
     let suffix = format!("-{}", agent_name);
-    let all_sessions = tmux(&["list-sessions", "-F", "#{session_name}"]).unwrap_or_default();
+    let all_sessions = list_all_sessions("#{session_name}");
     let full_session = all_sessions
         .lines()
         .find(|line| *line == agent_name || line.ends_with(&suffix))
         .map(ToString::to_string)
         .unwrap_or_else(|| panic!("Expected a spawned session ending with {:?}", suffix));
 
-    let result = tmux_command()
+    let result = tmux_for(&full_session)
         .args(["has-session", "-t", &full_session])
         .output()
         .unwrap();
@@ -914,7 +931,7 @@ fn test_omar_spawn_and_kill() {
 
     // Verify session is gone.
     thread::sleep(Duration::from_millis(100));
-    let result = tmux_command()
+    let result = tmux_for(&full_session)
         .args(["has-session", "-t", &full_session])
         .output()
         .unwrap();

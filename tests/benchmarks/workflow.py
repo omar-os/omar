@@ -21,6 +21,9 @@ import tempfile
 import threading
 import time
 import uuid
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from agent_tmux import tmux as agent_tmux
 from context_interventions import native_compact, fresh_conversation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -238,7 +241,7 @@ def run_case(binary, revision, variant, parent_backend, scenario, seed, output, 
         result['task_sha256'] = hashlib.sha256(assignment.encode()).hexdigest()
         (case_dir/'assignment.txt').write_text(assignment)
         def tmux(*args,check=True):
-            proc = subprocess.run(['tmux','-L',server,*args],env=env,capture_output=True,text=True,timeout=10)
+            proc = agent_tmux(server,*args,env=env)
             if check and proc.returncode: raise RuntimeError(proc.stderr.strip())
             return proc.stdout
         def snapshot():

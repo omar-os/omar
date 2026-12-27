@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from agent_tmux import tmux as agent_tmux
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 TICK_NS = 400_000_000
@@ -204,8 +206,8 @@ def main():
             assert record("alpha", "Ticker")["state"] == "PAUSED", record("alpha", "Ticker")
             assert any(event["state"] == "PAUSING" for event in record("alpha", "Ticker")["history"]), "down did not pause the ticker"
             assert any("pause" in l for l in checkpoints_offline(alpha, "Ticker")), "no pause checkpoint"
-            # Nothing is listening: its agents and tmux server are gone.
-            assert not subprocess.run(["tmux", "-L", alpha["tmux_server"], "has-session"], capture_output=True).returncode == 0
+            # Nothing is listening: its agents and tmux servers are gone.
+            assert agent_tmux(alpha["tmux_server"], "list-sessions").returncode != 0
             # beta, a different session, is still running.
             assert status("beta", "Ticker")["status"] == "running"
 

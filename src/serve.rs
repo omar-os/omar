@@ -1395,7 +1395,7 @@ impl Serve {
             default_workdir: config.agent.default_workdir.clone(),
             health_idle_warning: config.health.idle_warning,
             agent_name: None,
-            tmux_server: std::env::var("OMAR_TMUX_SERVER").ok(),
+            tmux_server: crate::tmux::session_server(),
             topology: None,
             serve: Some(crate::manager::ServeMcpContext {
                 endpoint: self.address.to_string(),
@@ -9667,18 +9667,11 @@ while True:
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let listed = crate::tmux::tmux_command()
-                    .args(["list-sessions", "-F", "#{session_name}"])
-                    .output();
-                for name in listed
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                    .unwrap_or_default()
-                    .lines()
-                    .filter(|name| name.starts_with(&self.0))
-                {
-                    let _ = crate::tmux::tmux_command()
-                        .args(["kill-session", "-t", &format!("={name}")])
-                        .output();
+                let listed = TmuxClient::new("").list_all_sessions();
+                for session in listed.unwrap_or_default() {
+                    if session.name.starts_with(&self.0) {
+                        let _ = TmuxClient::new("").kill_session(&session.name);
+                    }
                 }
             }
         }
@@ -9858,9 +9851,7 @@ while True:
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &format!("={}", self.0)])
-                    .output();
+                let _ = TmuxClient::new("").kill_session(&self.0);
             }
         }
         let _cleanup = Cleanup(session);
@@ -12268,7 +12259,9 @@ while True:
             client
                 .set_waiting_mark(session, Some("Do you want to proceed?"))
                 .unwrap();
-            crate::tmux::tmux_command()
+            client
+                .on(session)
+                .command()
                 .args(["set-option", "-t", session, "@omar_launch_since", "1"])
                 .output()
                 .unwrap();

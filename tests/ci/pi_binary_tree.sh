@@ -102,6 +102,7 @@ export OMAR_DIR
 export OMAR_STATE_DIR="$OMAR_DIR"
 export OMAR_EA_ID=0
 export OMAR_TMUX_SERVER="$server"
+export AGENT_TMUX="$REPO_ROOT/tests/ci/agent_tmux.py"
 
 mcp_call() {
   local tool="$1" args="$2"
@@ -235,7 +236,7 @@ ready = False
 
 def check_leaves():
     """A session alone can be a dead pane, a shell, or a blocked trust dialog."""
-    tmux = ["tmux", "-L", os.environ["OMAR_TMUX_SERVER"]]
+    tmux = [sys.executable, os.environ["AGENT_TMUX"], os.environ["OMAR_TMUX_SERVER"]]
     pending = {"leaf1", "leaf2"}
     deadline = time.monotonic() + 90
     snapshots = {}
@@ -444,7 +445,7 @@ for session, task in expected_tasks.items():
     assert projects.get(session) == project_id, (session, projects)
 PY
 
-sessions="$(tmux -L "$server" list-sessions -F '#{session_name}')"
+sessions="$(python3 "$AGENT_TMUX" "$server" list-sessions -F '#{session_name}')"
 grep -qx 'omar-agent-0-leaf1' <<<"$sessions"
 grep -qx 'omar-agent-0-leaf2' <<<"$sessions"
 

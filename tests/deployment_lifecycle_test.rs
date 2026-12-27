@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod agent_tmux;
+
 const TEAM: &str = "Pulse";
 
 /// Bytecode the fake compiler passes through. A 300ms timer keeps the run
@@ -168,24 +170,19 @@ impl Harness {
     }
 
     fn sessions(&self) -> Vec<String> {
-        let output = Command::new("tmux")
-            .args([
-                "-L",
-                self.tmux_server(),
-                "list-sessions",
-                "-F",
-                "#{session_name}",
-            ])
-            .output()
-            .expect("run tmux");
-        // No server left is the cleanest possible answer.
-        if !output.status.success() {
-            return Vec::new();
+        let mut sessions = Vec::new();
+        for server in agent_tmux::servers(self.tmux_server()) {
+            let output = Command::new("tmux")
+                .args(["-L", &server, "list-sessions", "-F", "#{session_name}"])
+                .output()
+                .expect("run tmux");
+            // No server left is the cleanest possible answer.
+            if output.status.success() {
+                let listed = String::from_utf8_lossy(&output.stdout);
+                sessions.extend(listed.lines().map(str::to_string));
+            }
         }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect()
+        sessions
     }
 
     fn deployment_dir(&self) -> PathBuf {
@@ -212,9 +209,11 @@ impl Harness {
     }
 
     fn kill_server(&self) {
-        let _ = Command::new("tmux")
-            .args(["-L", self.tmux_server(), "kill-server"])
-            .output();
+        for server in agent_tmux::servers(self.tmux_server()) {
+            let _ = Command::new("tmux")
+                .args(["-L", &server, "kill-server"])
+                .output();
+        }
     }
 }
 
@@ -503,4 +502,15 @@ fn a_dead_runtime_is_reported_and_never_signalled_blindly() {
     assert!(!down.status.success());
     harness.kill_server();
     assert!(agent_sessions(&harness).is_empty(), "orphan agent session");
+}
+
+#[test]
+fn an_agent_that_ends_its_tmux_server_ends_nobody_else() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ci/agent_isolation.py");
+    let status = Command::new("python3")
+        .arg(script)
+        .env("OMAR_BIN", env!("CARGO_BIN_EXE_omar"))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

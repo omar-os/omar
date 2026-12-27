@@ -167,9 +167,7 @@ impl DeploymentRecord {
 
     pub fn create(team: &str, sessions: BTreeMap<String, String>) -> Self {
         let now = now_unix();
-        let named = std::env::var("OMAR_TMUX_SERVER")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let named = crate::tmux::session_server();
         let inherited = if named.is_none() {
             std::env::var("TMUX").ok().filter(|s| !s.is_empty())
         } else {

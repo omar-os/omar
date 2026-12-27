@@ -523,10 +523,7 @@ pub fn run_server_with_default_context(bare_tool_names: bool, hold: bool) -> Res
         default_workdir: config.agent.default_workdir,
         health_idle_warning: config.health.idle_warning,
         agent_name: None,
-        tmux_server: std::env::var("OMAR_TMUX_SERVER")
-            .ok()
-            .map(|server| server.trim().to_string())
-            .filter(|server| !server.is_empty()),
+        tmux_server: crate::tmux::session_server(),
         topology: None,
         serve: None,
     };
@@ -2393,14 +2390,11 @@ impl OmarMcpServer {
 }
 
 fn generate_agent_name_in_ea(prefix: &str) -> String {
+    let client = TmuxClient::new("");
     for i in 1..1000 {
         let name = format!("{}{}", prefix, i);
-        let result = crate::tmux::tmux_command()
-            .args(["has-session", "-t", &name])
-            .output();
-        match result {
-            Ok(output) if !output.status.success() => return name,
-            _ => continue,
+        if matches!(client.has_session(&name), Ok(false)) {
+            return name;
         }
     }
     format!("{}{}", prefix, &Uuid::new_v4().to_string()[..8])

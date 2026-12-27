@@ -17,6 +17,8 @@ import time
 import urllib.error
 import urllib.request
 
+from agent_tmux import tmux as agent_tmux
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 COMPILER = Path(os.environ.get("OMARC_BIN", REPO / "lang/.lake/build/bin/omarc")).resolve()
@@ -104,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="omar-delete-") as folder:
         master = terminal = None
 
     def tmux(session, *args):
-        return subprocess.run(["tmux", "-L", session["tmux_server"], *args], capture_output=True, text=True)
+        return agent_tmux(session["tmux_server"], *args)
 
     def ready(session):
         record = cli("info", "-s", session["name"])["session"]

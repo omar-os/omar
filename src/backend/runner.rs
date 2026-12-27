@@ -137,25 +137,8 @@ impl TurnIo {
         let Some(session) = &self.session else {
             return;
         };
-        let target = format!("={session}");
-        let mut command = crate::tmux::tmux_command();
-        match self.asked.values().next() {
-            Some(excerpt) => command.args([
-                "set-option",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-                excerpt,
-            ]),
-            None => command.args([
-                "set-option",
-                "-u",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-            ]),
-        };
-        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = crate::tmux::TmuxClient::new("")
+            .set_blocked_on_prompt(session, self.asked.values().next().map(String::as_str));
     }
     /// Record every approval still waiting as cancelled: its turn ended or
     /// was interrupted, so nobody can answer it now.
@@ -819,7 +802,7 @@ fn events_path(
     context: &crate::manager::McpLaunchContext,
 ) -> (PathBuf, Option<String>) {
     let pane_session = std::env::var("TMUX_PANE").ok().and_then(|pane| {
-        let output = crate::tmux::tmux_command()
+        let output = crate::tmux::pane_command()
             .args(["display-message", "-p", "-t", &pane, "#S"])
             .stderr(Stdio::null())
             .output()

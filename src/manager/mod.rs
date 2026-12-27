@@ -167,13 +167,6 @@ pub(crate) fn backend_native_disallowed_tools_csv() -> String {
         .join(",")
 }
 
-fn current_tmux_server() -> Option<String> {
-    std::env::var("OMAR_TMUX_SERVER")
-        .ok()
-        .map(|server| server.trim().to_string())
-        .filter(|server| !server.is_empty())
-}
-
 #[cfg(test)]
 pub(crate) fn global_home_env_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::test_env_lock()
@@ -663,7 +656,7 @@ pub fn ensure_manager_session(
             default_workdir: options.default_workdir.clone(),
             health_idle_warning: options.health_idle_warning,
             agent_name: None,
-            tmux_server: current_tmux_server(),
+            tmux_server: crate::tmux::session_server(),
             topology: None,
             serve: options.serve.clone(),
         },
@@ -811,15 +804,17 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(client.session_backend(&session).as_deref(), Some("pi"));
-        let pane_id = || {
-            let output = crate::tmux::tmux_command()
-                .args(["display-message", "-p", "-t", &session, "#{pane_id}"])
+        let pane_pid = || {
+            let output = client
+                .on(&session)
+                .command()
+                .args(["display-message", "-p", "-t", &session, "#{pane_pid}"])
                 .output()
                 .unwrap();
             assert!(output.status.success());
             String::from_utf8(output.stdout).unwrap()
         };
-        let original_pane = pane_id();
+        let original_pane = pane_pid();
         // A harmless executable with a recognized backend basename receives
         // the normal generated launch flags without needing any real backend.
         let executable = dir.path().join(if replace { "claude" } else { "pi" });
@@ -844,11 +839,11 @@ pub(crate) mod tests {
         assert!(client.session_has_live_pane(&sibling).unwrap());
         if replace {
             assert_eq!(result, ManagerEnsureResult::ReplacedBackend);
-            assert_ne!(pane_id(), original_pane);
+            assert_ne!(pane_pid(), original_pane);
             assert_eq!(client.session_backend(&session).as_deref(), Some("claude"));
         } else {
             assert_eq!(result, ManagerEnsureResult::AlreadyRunning);
-            assert_eq!(pane_id(), original_pane);
+            assert_eq!(pane_pid(), original_pane);
             assert_eq!(client.session_backend(&session).as_deref(), Some("pi"));
         }
     }

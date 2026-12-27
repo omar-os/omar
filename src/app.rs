@@ -561,10 +561,7 @@ impl App {
             default_workdir: self.default_workdir.clone(),
             health_idle_warning: self.health_threshold,
             agent_name: None,
-            tmux_server: std::env::var("OMAR_TMUX_SERVER")
-                .ok()
-                .map(|server| server.trim().to_string())
-                .filter(|server| !server.is_empty()),
+            tmux_server: crate::tmux::session_server(),
             topology: None,
             serve: None,
         };

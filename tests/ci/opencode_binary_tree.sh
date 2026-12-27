@@ -96,7 +96,7 @@ default_workdir = "."
 EOF
 
 tmux_cmd() {
-  HOME="$home_dir" tmux -L "$server" "$@"
+  HOME="$home_dir" python3 "$REPO_ROOT/tests/ci/agent_tmux.py" "$server" "$@"
 }
 
 omar_cmd() {

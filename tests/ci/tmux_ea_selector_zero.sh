@@ -52,7 +52,7 @@ server="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tmux_server"]
 state_dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["directory"])' <<<"$session_json")"
 
 tmux_cmd() {
-  HOME="$home_dir" tmux -L "$server" "$@"
+  HOME="$home_dir" python3 "$REPO_ROOT/tests/ci/agent_tmux.py" "$server" "$@"
 }
 
 wait_for_session() {

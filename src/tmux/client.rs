@@ -1,5 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -83,11 +85,63 @@ pub struct Granted {
     pub remove: Vec<&'static str>,
 }
 
+/// tmux, as one OMAR session sees it.
+///
+/// Every agent has a tmux server of its own, so that an agent running `tmux
+/// kill-server` or `kill-session -a` ends its own terminal and nobody
+/// else's: `TMUX` in its pane names a server with nothing else on it. This
+/// client is made with the *session's* server and finds each agent's from
+/// it: `on` is the one place that maps an agent to its server. The session's
+/// server holds the terminal dashboard, and the agents an OMAR from before
+/// this started there.
 #[derive(Debug, Clone)]
 pub struct TmuxClient {
     prefix: String,
     server: Option<Option<String>>,
     socket: Option<String>,
+    /// Commands go to `server`/`socket` itself, whichever session they name.
+    exact: bool,
+}
+
+/// How long a tmux server may take to exit once told to.
+const SERVER_EXIT: Duration = Duration::from_secs(5);
+
+/// The directory tmux keeps `-L` sockets in.
+fn socket_directory() -> PathBuf {
+    std::env::var_os("TMUX_TMPDIR")
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .unwrap_or_else(|| std::fs::canonicalize("/tmp").unwrap_or_else(|_| "/tmp".into()))
+        .join(format!("tmux-{}", unsafe { libc::getuid() }))
+}
+
+/// What the servers of the agents of the session on `server` are named by.
+/// Hashed: a socket path is capped near 104 bytes, and an agent that reads
+/// its own server's name should not find the session's in it.
+fn agent_server_prefix(server: &str) -> String {
+    format!("omar.{}.", short_hash(server, 8))
+}
+
+fn short_hash(text: &str, length: usize) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..length].to_string()
+}
+
+/// Whether the tmux server named `name` is `session_server` or one of its
+/// agents'.
+pub fn serves(session_server: &str, name: &str) -> bool {
+    name == session_server || name.starts_with(&agent_server_prefix(session_server))
+}
+
+/// The tmux server of the OMAR session this process belongs to, by name. An
+/// agent's environment does not name it, so there it is read from the
+/// session's own record.
+pub fn session_server() -> Option<String> {
+    std::env::var("OMAR_TMUX_SERVER")
+        .ok()
+        .or_else(crate::sessions::recorded_tmux_server)
+        .map(|server| server.trim().to_string())
+        .filter(|server| !server.is_empty())
 }
 
 /// An agent name as tmux will store it.
@@ -106,9 +160,19 @@ thread_local! {
     pub(super) static TEST_TMUX: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// tmux on the session's own server, which holds no agent: see `TmuxClient`.
 pub fn tmux_command() -> Command {
-    let mut command = tmux_command_for_server(std::env::var("OMAR_TMUX_SERVER").ok().as_deref());
+    let mut command = tmux_command_for_server(session_server().as_deref());
     // Ordinary interactive operations retain the caller's tmux context.
+    if let Some(tmux) = std::env::var_os("TMUX") {
+        command.env("TMUX", tmux);
+    }
+    command
+}
+
+/// tmux on the server of the pane this process runs in.
+pub fn pane_command() -> Command {
+    let mut command = tmux_command_for_server(None);
     if let Some(tmux) = std::env::var_os("TMUX") {
         command.env("TMUX", tmux);
     }
@@ -122,6 +186,9 @@ fn tmux_command_for_server(server: Option<&str>) -> Command {
     }
     let mut cmd = Command::new("tmux");
     cmd.env_remove("TMUX");
+    // A server passes on the environment it is started from, and an agent
+    // has no use for the name of any server but its own.
+    cmd.env_remove("OMAR_TMUX_SERVER");
     if let Some(server) = server {
         let server = server.trim();
         if !server.is_empty() {
@@ -165,19 +232,12 @@ fn exact_pane_target(target: &str) -> String {
     }
 }
 
-fn popup_attach_command(target: &str) -> String {
-    let tmux_server = std::env::var("OMAR_TMUX_SERVER")
-        .ok()
-        .map(|server| server.trim().to_string())
-        .filter(|server| !server.is_empty());
-    popup_attach_command_with_server(target, tmux_server.as_deref())
-}
-
-fn popup_attach_command_with_server(target: &str, tmux_server: Option<&str>) -> String {
+/// `server` is the `-L` or `-S` pair naming the server `target` is on.
+fn popup_attach_command(target: &str, server: &[String]) -> String {
     let mut command = String::from("env -u TMUX tmux");
-    if let Some(server) = tmux_server {
-        command.push_str(" -L ");
-        command.push_str(server);
+    for arg in server {
+        command.push(' ');
+        command.push_str(arg);
     }
     let popup_target = target.strip_prefix('=').unwrap_or(target);
     command.push_str(" attach-session -t ");
@@ -191,6 +251,7 @@ impl TmuxClient {
             prefix: prefix.into(),
             server: None,
             socket: None,
+            exact: false,
         }
     }
 
@@ -200,6 +261,7 @@ impl TmuxClient {
             prefix: prefix.into(),
             server: Some(server),
             socket: None,
+            exact: false,
         }
     }
 
@@ -208,10 +270,156 @@ impl TmuxClient {
             prefix: String::new(),
             server: Some(None),
             socket: Some(socket),
+            exact: false,
         }
     }
 
-    fn command(&self) -> Command {
+    /// The socket of the session's server.
+    fn socket_path(&self) -> PathBuf {
+        if let Some(socket) = &self.socket {
+            return socket.into();
+        }
+        let name = match &self.server {
+            Some(server) => server.clone(),
+            None => match (session_server(), std::env::var("TMUX")) {
+                (None, Ok(tmux)) if tmux.starts_with('/') => {
+                    return tmux.rsplitn(3, ',').last().unwrap_or(&tmux).into();
+                }
+                (name, _) => name,
+            },
+        };
+        let name = name.filter(|name| !name.trim().is_empty());
+        socket_directory().join(name.as_deref().map_or("default", str::trim))
+    }
+
+    /// The server at `socket` and no other.
+    fn exactly(&self, socket: &Path) -> Self {
+        let named = socket.parent() == Some(&socket_directory());
+        let text = |part: &std::ffi::OsStr| part.to_string_lossy().into_owned();
+        Self {
+            prefix: self.prefix.clone(),
+            // By name where tmux can: it then makes and checks the directory.
+            server: Some(socket.file_name().filter(|_| named).map(text)),
+            socket: (!named).then(|| text(socket.as_os_str())),
+            exact: true,
+        }
+    }
+
+    /// The server the agent in `session` is launched on.
+    fn agent_server(&self, session: &str) -> Self {
+        let shared = self.socket_path();
+        let name = shared.file_name().unwrap_or_default().to_string_lossy();
+        // As tmux will name it: see `flatten_agent_name`.
+        let session = flatten_agent_name(session);
+        let own = format!("{}{}", agent_server_prefix(&name), short_hash(&session, 12));
+        self.exactly(&shared.with_file_name(own))
+    }
+
+    /// The server `target`'s session is on: its own, or the session's for
+    /// the dashboard and for an agent an older OMAR started.
+    pub fn on(&self, target: &str) -> Self {
+        if self.exact {
+            return self.clone();
+        }
+        let session = target.trim_start_matches('=');
+        let session = session.split([':', '.']).next().unwrap_or(session);
+        let own = self.agent_server(session);
+        if own.socket_path().exists() {
+            return own;
+        }
+        Self {
+            exact: true,
+            ..self.clone()
+        }
+    }
+
+    /// The live servers of this session's agents.
+    fn agent_servers(&self) -> Vec<Self> {
+        self.agent_sockets()
+            .into_iter()
+            .filter(|socket| UnixStream::connect(socket).is_ok())
+            .map(|socket| self.exactly(&socket))
+            .collect()
+    }
+
+    /// The session's own server and its agents', each to be asked for all
+    /// that is on it, an agent's own tmux sessions included.
+    pub fn servers(&self) -> Vec<Self> {
+        let mut servers = vec![self.exactly(&self.socket_path())];
+        servers.extend(self.agent_servers());
+        servers
+    }
+
+    /// Their sockets, with those of servers that are gone: tmux leaves them.
+    fn agent_sockets(&self) -> Vec<PathBuf> {
+        if self.exact {
+            return Vec::new();
+        }
+        let shared = self.socket_path();
+        let prefix = agent_server_prefix(&shared.file_name().unwrap_or_default().to_string_lossy());
+        let mut sockets: Vec<PathBuf> = shared
+            .parent()
+            .and_then(|directory| std::fs::read_dir(directory).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect();
+        sockets.sort();
+        sockets
+    }
+
+    /// Wait out a server whose last session just ended: one still exiting
+    /// would swallow the next launch under its name.
+    fn await_exit(&self) -> Result<()> {
+        let socket = self.socket_path();
+        let deadline = Instant::now() + SERVER_EXIT;
+        while UnixStream::connect(&socket).is_ok()
+            && self.on_this_server()?.is_empty()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// End this one server with whatever is on it.
+    fn end_server(&self) {
+        let socket = self.socket_path();
+        if UnixStream::connect(&socket).is_ok() {
+            let _ = self.command().arg("kill-server").output();
+        }
+        let deadline = Instant::now() + SERVER_EXIT;
+        while UnixStream::connect(&socket).is_ok() {
+            if Instant::now() >= deadline {
+                // Its socket is the only way left to reach it.
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// End every tmux server of this OMAR session, its agents' and its own.
+    pub fn end_servers(&self) {
+        for socket in self.agent_sockets() {
+            self.exactly(&socket).end_server();
+        }
+        self.exactly(&self.socket_path()).end_server();
+    }
+
+    /// The `-L` or `-S` arguments that name this server.
+    pub fn server_args(&self) -> Vec<String> {
+        let socket = self.socket_path();
+        let exact = self.exactly(&socket);
+        match (exact.server.flatten(), exact.socket) {
+            (Some(name), _) => vec!["-L".into(), name],
+            (None, socket) => vec!["-S".into(), socket.unwrap_or_default()],
+        }
+    }
+
+    pub fn command(&self) -> Command {
         if let Some(socket) = &self.socket {
             let mut command = tmux_command_for_server(None);
             command.args(["-S", socket]);
@@ -232,8 +440,12 @@ impl TmuxClient {
         format!("{}{}", self.prefix, flatten_agent_name(agent))
     }
 
+    /// Run one tmux command, on the server of the session its `-t` names.
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self
+        let target = args.iter().position(|arg| *arg == "-t");
+        let output = target
+            .and_then(|at| args.get(at + 1))
+            .map_or_else(|| self.clone(), |target| self.on(target))
             .command()
             .args(args)
             .output()
@@ -246,6 +458,7 @@ impl TmuxClient {
             if args.first() == Some(&"list-sessions")
                 && (stderr.contains("no server running")
                     || stderr.contains("no sessions")
+                    || stderr.contains("server exited")
                     || stderr.contains("error connecting to"))
             {
                 return Ok(String::new());
@@ -307,38 +520,30 @@ impl TmuxClient {
 
     /// List all sessions matching the prefix
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
-        let output = self.run(&[
-            "list-sessions",
-            "-F",
-            "#{session_name}|#{session_activity}|#{session_attached}|#{pane_pid}",
-        ])?;
-
-        if output.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let sessions = output
-            .lines()
-            .filter(|line| self.prefix.is_empty() || line.starts_with(&self.prefix))
-            .filter_map(|line| {
-                let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() != 4 {
-                    return None;
-                }
-                Some(Session::new(
-                    parts[0].to_string(),
-                    parts[1].parse().ok()?,
-                    parts[2] == "1",
-                    parts[3].parse().ok()?,
-                ))
-            })
-            .collect();
-
+        let mut sessions = self.list_all_sessions()?;
+        sessions.retain(|session| session.name.starts_with(&self.prefix));
         Ok(sessions)
     }
 
-    /// List all sessions (regardless of prefix)
+    /// List all sessions (regardless of prefix): the agents', and what is on
+    /// the session's own server. A session an agent made for itself is not
+    /// one of them.
     pub fn list_all_sessions(&self) -> Result<Vec<Session>> {
+        let mut sessions = self.on_this_server()?;
+        for server in self.agent_servers() {
+            let socket = server.socket_path();
+            sessions.extend(
+                server
+                    .on_this_server()?
+                    .into_iter()
+                    .filter(|session| self.agent_server(&session.name).socket_path() == socket),
+            );
+        }
+        sessions.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(sessions)
+    }
+
+    fn on_this_server(&self) -> Result<Vec<Session>> {
         let output = self.run(&[
             "list-sessions",
             "-F",
@@ -500,8 +705,9 @@ impl TmuxClient {
                 .path()
                 .to_str()
                 .context("Temp file path is not valid UTF-8")?;
-            self.run(&["load-buffer", path_str])?;
-            self.run(&["paste-buffer", "-t", &target])?;
+            let server = self.on(&target);
+            server.run(&["load-buffer", path_str])?;
+            server.run(&["paste-buffer", "-t", &target])?;
         }
         Ok(())
     }
@@ -1028,7 +1234,9 @@ impl TmuxClient {
         let (cols, rows) = agent_dimensions(crossterm::terminal::size().ok());
         let cols = cols.to_string();
         let rows = rows.to_string();
-        let mut args = vec!["new-session", "-d", "-s", name, "-x", &cols, "-y", &rows];
+        // An agent's server ends with it, whatever the user's tmux.conf says.
+        let mut args = vec!["set-option", "-s", "exit-empty", "on", ";"];
+        args.extend(["new-session", "-d", "-s", name, "-x", &cols, "-y", &rows]);
 
         if let Some(dir) = workdir {
             args.extend(["-c", dir]);
@@ -1154,10 +1362,17 @@ impl TmuxClient {
             // handles the exit of even an instant failure.
             args.extend([";", "set-option", "-w", "-t", hold, "remain-on-exit", "on"]);
         }
-        if granted_env.is_empty() {
-            self.run(&args)?;
+        anyhow::ensure!(!self.has_session(name)?, "duplicate session: {name}");
+        let server = if self.exact {
+            self.clone()
         } else {
-            self.run_on_stdin(&args)?;
+            self.agent_server(name)
+        };
+        server.await_exit()?;
+        if granted_env.is_empty() {
+            server.run(&args)?;
+        } else {
+            server.run_on_stdin(&args)?;
         }
         self.run(&["set-option", "-t", name, "history-limit", "10000"])?;
         // Record which backend this session was launched with. Everything that
@@ -1302,8 +1517,13 @@ impl TmuxClient {
     /// Kill a session
     pub fn kill_session(&self, name: &str) -> Result<()> {
         let target = exact_session_target(name);
-        self.run(&["kill-session", "-t", &target])?;
-        Ok(())
+        let server = self.on(name);
+        let killed = server.run(&["kill-session", "-t", &target]);
+        // With what else the agent started there.
+        if server.socket_path() != self.socket_path() {
+            server.end_server();
+        }
+        killed.map(drop)
     }
 
     /// Stop the assistant and its sidecars, including background children
@@ -1342,38 +1562,42 @@ impl TmuxClient {
         Ok(tree)
     }
 
-    /// The process of every live pane on the server outside session
-    /// `except`: no server is none.
+    /// The process of every live pane outside session `except`, on every
+    /// server of this OMAR session: no server is none.
     #[cfg(target_os = "macos")]
     pub(crate) fn other_pane_pids(&self, except: &str) -> Result<Vec<u32>> {
-        let output = self
-            .command()
-            .args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{session_name}|#{pane_dead}|#{pane_pid}",
-            ])
-            .output()
-            .context("Failed to execute tmux - is tmux installed?")?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            anyhow::ensure!(
-                stderr.contains("no server running") || stderr.contains("error connecting to"),
-                "tmux list-panes failed: {stderr}"
-            );
-            return Ok(Vec::new());
-        }
         let mut pids = Vec::new();
-        for pane in String::from_utf8_lossy(&output.stdout).lines() {
-            let mut fields = pane.rsplitn(3, '|');
-            let (Some(pid), Some(dead), Some(session)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                anyhow::bail!("invalid tmux pane identity: {pane}");
-            };
-            if session != except && dead != "1" {
-                pids.push(pid.parse()?);
+        for server in self.servers() {
+            let output = server
+                .command()
+                .args([
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{session_name}|#{pane_dead}|#{pane_pid}",
+                ])
+                .output()
+                .context("Failed to execute tmux - is tmux installed?")?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() {
+                anyhow::ensure!(
+                    stderr.contains("no server running")
+                        || stderr.contains("server exited")
+                        || stderr.contains("error connecting to"),
+                    "tmux list-panes failed: {stderr}"
+                );
+                continue;
+            }
+            for pane in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut fields = pane.rsplitn(3, '|');
+                let (Some(pid), Some(dead), Some(session)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    anyhow::bail!("invalid tmux pane identity: {pane}");
+                };
+                if session != except && dead != "1" {
+                    pids.push(pid.parse()?);
+                }
             }
         }
         Ok(pids)
@@ -1383,6 +1607,7 @@ impl TmuxClient {
     pub fn has_session(&self, name: &str) -> Result<bool> {
         let target = exact_session_target(name);
         let result = self
+            .on(name)
             .command()
             .args(["has-session", "-t", &target])
             .output()
@@ -1396,7 +1621,7 @@ impl TmuxClient {
             || error.contains("no server running")
             || error.contains("no sessions")
             // Asked while it shut down after its last session: none left.
-            || error.contains("server exited unexpectedly")
+            || error.contains("server exited")
             || (error.contains("error connecting to")
                 && (error.contains("No such file or directory")
                     || error.contains("Connection refused")))
@@ -1414,6 +1639,7 @@ impl TmuxClient {
     pub fn session_has_live_pane(&self, name: &str) -> Result<bool> {
         let target = exact_session_target(name);
         let result = self
+            .on(name)
             .command()
             .args(["list-panes", "-t", &target, "-F", "#{pane_dead}"])
             .output()
@@ -1424,6 +1650,7 @@ impl TmuxClient {
             if stderr.contains("can't find")
                 || stderr.contains("no server running")
                 || stderr.contains("no sessions")
+                || stderr.contains("server exited")
                 || stderr.contains("error connecting to")
             {
                 return Ok(false);
@@ -1447,7 +1674,7 @@ impl TmuxClient {
     /// it.
     pub fn get_session(&self, name: &str) -> Result<Option<Session>> {
         let target = exact_session_target(name);
-        let sessions = self.list_all_sessions()?;
+        let sessions = self.on(name).list_all_sessions()?;
         Ok(sessions
             .into_iter()
             .find(|session| exact_session_target(&session.name) == target))
@@ -1467,7 +1694,7 @@ impl TmuxClient {
     /// Open a popup attached to a session
     pub fn attach_popup(&self, session: &str, width: &str, height: &str) -> Result<()> {
         let target = exact_session_target(session);
-        let command = popup_attach_command(&target);
+        let command = popup_attach_command(&target, &self.on(session).server_args());
         let status = self
             .command()
             .args(["display-popup", "-E", "-w", width, "-h", height, &command])
@@ -1502,7 +1729,7 @@ mod tests {
         struct Server(TmuxClient);
         impl Drop for Server {
             fn drop(&mut self) {
-                let _ = self.0.run(&["kill-server"]);
+                self.0.end_servers();
             }
         }
         let _server = Server(client.clone());
@@ -1555,7 +1782,7 @@ mod tests {
         struct Server(TmuxClient);
         impl Drop for Server {
             fn drop(&mut self) {
-                let _ = self.0.run(&["kill-server"]);
+                self.0.end_servers();
             }
         }
         let _server = Server(client.clone());
@@ -1626,7 +1853,7 @@ mod tests {
         struct Server(TmuxClient);
         impl Drop for Server {
             fn drop(&mut self) {
-                let _ = self.0.run(&["kill-server"]);
+                self.0.end_servers();
             }
         }
         let _server = Server(client.clone());
@@ -1708,6 +1935,82 @@ mod tests {
         );
     }
 
+    /// A session server's client, with its servers ended however a test ends.
+    struct Isolated(TmuxClient);
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            self.0.end_servers();
+        }
+    }
+    impl Isolated {
+        fn new() -> Self {
+            let name = format!("omar-test-own-{}", uuid::Uuid::new_v4());
+            Self(TmuxClient::on_server("", Some(name)))
+        }
+        fn names(&self) -> Vec<String> {
+            let sessions = self.0.list_all_sessions().unwrap();
+            sessions.into_iter().map(|session| session.name).collect()
+        }
+    }
+
+    #[test]
+    fn ending_one_agents_tmux_server_leaves_the_others() {
+        if !tmux_available() {
+            return;
+        }
+        let tmux = Isolated::new();
+        for name in ["one", "two"] {
+            tmux.0.new_session(name, "exec sleep 60", None).unwrap();
+        }
+        assert_eq!(tmux.names(), ["one", "two"]);
+        // An agent's own session is neither listed nor mistaken for an agent,
+        // even under another's name, and does not outlive its agent.
+        let one = tmux.0.on("one");
+        for name in ["mine", "two"] {
+            one.run(&["new-session", "-d", "-s", name, "sleep 60"])
+                .unwrap();
+        }
+        assert_eq!(tmux.names(), ["one", "two"]);
+        one.run(&["kill-server"]).unwrap();
+        assert_eq!(tmux.names(), ["two"]);
+        assert!(!tmux.0.has_session("one").unwrap());
+
+        // Relaunched at once, on a server that may still be exiting.
+        for _ in 0..10 {
+            tmux.0.new_session("one", "exec sleep 60", None).unwrap();
+            assert!(tmux.0.new_session("one", "exec sleep 60", None).is_err());
+            tmux.0.kill_session("one").unwrap();
+            assert!(!tmux.0.agent_server("one").socket_path().exists());
+        }
+        tmux.0.end_servers();
+        assert!(tmux.0.agent_sockets().is_empty());
+        assert!(tmux.names().is_empty());
+    }
+
+    #[test]
+    fn an_agent_on_the_shared_server_of_an_older_omar_is_still_reached() {
+        if !tmux_available() {
+            return;
+        }
+        let tmux = Isolated::new();
+        let shared = tmux.0.exactly(&tmux.0.socket_path());
+        for name in ["old", "omar-dashboard"] {
+            shared
+                .run(&["new-session", "-d", "-s", name, "sleep 60"])
+                .unwrap();
+        }
+        tmux.0.new_session("new", "exec sleep 60", None).unwrap();
+        assert_eq!(tmux.names(), ["new", "old", "omar-dashboard"]);
+        assert!(tmux.0.session_has_live_pane("old").unwrap());
+        assert!(tmux.0.new_session("old", "exec sleep 60", None).is_err());
+        tmux.0.kill_session("old").unwrap();
+        assert_eq!(tmux.names(), ["new", "omar-dashboard"]);
+        // Relaunched, it gets a server of its own.
+        tmux.0.new_session("old", "exec sleep 60", None).unwrap();
+        shared.run(&["kill-server"]).unwrap();
+        assert_eq!(tmux.names(), ["new", "old"]);
+    }
+
     #[test]
     fn a_gone_session_or_server_is_missing_and_other_errors_propagate() {
         use std::os::unix::fs::PermissionsExt;
@@ -1765,16 +2068,16 @@ mod tests {
             return;
         }
         let session = "omar-test-pane-size";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         TmuxClient::new("")
             .new_session(session, "exec sh", None)
             .expect("session");
 
-        let reported = tmux_command()
+        let reported = TmuxClient::new("")
+            .on(session)
+            .command()
             .args([
                 "display-message",
                 "-p",
@@ -2194,11 +2497,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
                     .openpty(portable_pty::PtySize::default())
                     .unwrap();
                 let mut command = portable_pty::CommandBuilder::new("tmux");
-                if let Ok(server) = std::env::var("OMAR_TMUX_SERVER") {
-                    if !server.trim().is_empty() {
-                        command.args(["-L", server.trim()]);
-                    }
-                }
+                command.args(TmuxClient::new("").on(session).server_args());
                 command.args(["attach-session", "-t", &exact_session_target(session)]);
                 if read_only {
                     command.arg("-r");
@@ -2338,7 +2637,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         assert!(told
             .payload
             .starts_with("Agent worker is blocked on a prompt"));
-        assert!(told.payload.contains(&format!("tmux attach -t {worker}")));
+        assert!(told.payload.contains("omar attach --tui"));
         // The OMAR agent reads the worker's notice: it is delivered, so gone.
         assert!(scheduler.cancel_if_ea(&told.id, 3).is_ok());
 
@@ -2619,16 +2918,16 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             return;
         }
         let session = "omar-test-claude-inbound";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         TmuxClient::new("")
             .new_session(session, "claude --version; exec sh", None)
             .expect("session");
 
-        let reported = tmux_command()
+        let reported = TmuxClient::new("")
+            .on(session)
+            .command()
             .args([
                 "display-message",
                 "-p",
@@ -2753,7 +3052,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     #[test]
     fn test_popup_attach_command_unsets_nested_tmux_and_quotes_target() {
         assert_eq!(
-            popup_attach_command_with_server("=omar-agent-ea-0", None),
+            popup_attach_command("=omar-agent-ea-0", &[]),
             "env -u TMUX tmux attach-session -t omar-agent-ea-0"
         );
     }
@@ -2761,7 +3060,10 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     #[test]
     fn test_popup_attach_command_preserves_custom_tmux_server() {
         assert_eq!(
-            popup_attach_command_with_server("=omar-agent-ea-0", Some("omar-test-server")),
+            popup_attach_command(
+                "=omar-agent-ea-0",
+                &TmuxClient::on_server("", Some("omar-test-server".into())).server_args()
+            ),
             "env -u TMUX tmux -L omar-test-server attach-session -t omar-agent-ea-0"
         );
     }
@@ -2823,7 +3125,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         struct Server(TmuxClient);
         impl Drop for Server {
             fn drop(&mut self) {
-                let _ = self.0.run(&["kill-server"]);
+                self.0.end_servers();
             }
         }
         let _server = Server(client.clone());
@@ -2867,9 +3169,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     struct SessionGuard(String);
     impl Drop for SessionGuard {
         fn drop(&mut self) {
-            let _ = tmux_command()
-                .args(["kill-session", "-t", &self.0])
-                .output();
+            let _ = TmuxClient::new("").kill_session(&self.0);
         }
     }
 
@@ -2917,9 +3217,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-wait-stable";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -2961,9 +3259,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-wait-markers";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -2994,9 +3290,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             return;
         }
         let session = "omar-test-wait-markers-killed";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
         let ok = tmux_command()
             .args(["new-session", "-d", "-s", session])
@@ -3049,9 +3343,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-backend-stamp";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -3080,9 +3372,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-backend-unstamped";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -3107,9 +3397,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-pane-activity";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -3159,9 +3447,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-ansi-marker";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -3218,9 +3504,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-wait-markers-all";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()
@@ -3285,9 +3569,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         }
 
         let session = "omar-test-claude-glyph-marker";
-        let _ = tmux_command()
-            .args(["kill-session", "-t", session])
-            .output();
+        let _ = TmuxClient::new("").kill_session(session);
         let _guard = SessionGuard(session.to_string());
 
         let ok = tmux_command()

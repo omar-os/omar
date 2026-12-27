@@ -6092,7 +6092,7 @@ impl AgentLauncher {
             default_workdir: workdir.to_string(),
             health_idle_warning: self.health_idle_warning,
             agent_name: None,
-            tmux_server: std::env::var("OMAR_TMUX_SERVER").ok(),
+            tmux_server: crate::tmux::session_server(),
             // Topology agents answer invocations; they do not chat with the
             // operator, so they get no serve context.
             serve: None,

@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websocket
 
+from agent_tmux import tmux as agent_tmux
+
 OMAR = str(Path(os.environ.get('OMAR_BIN', 'target/debug/omar')).resolve())
 requests = []
 
@@ -109,8 +111,10 @@ trust_level="trusted"
     # The tool runner disables colors; this fixture explicitly tests RGB UI.
     env.pop('NO_COLOR', None)
     clients = []
+    # Each agent's tmux server reads it as it starts.
+    tmux_conf = home/'.tmux.conf'
     def tmux(*args, check=True):
-        return subprocess.run(['tmux', '-L', server, *args], env=env, capture_output=True, text=True, check=check).stdout
+        return agent_tmux(server, *args, env=env, check=check).stdout
     def pane(name):
         return tmux('capture-pane', '-p', '-t', name)
     def draft_kept(name, draft):
@@ -127,9 +131,9 @@ trust_level="trusted"
     try:
         for index in [0, 1]:
             if index == 1:
-                tmux('set-option', '-gw', 'window-style', 'fg=#abcdef,bg=#112233')
-                tmux('set-environment', '-g', 'CODEX_HOME', str(work/'stale-home'))
-                tmux('set-environment', '-g', 'NO_COLOR', '1')
+                tmux_conf.write_text('set -gw window-style "fg=#abcdef,bg=#112233"\n'
+                                     f'set-environment -g CODEX_HOME "{work}/stale-home"\n'
+                                     'set-environment -g NO_COLOR 1\n')
             if index == 0:
                 # The runtime launches OMAR agent 0; the dashboard then attaches inside
                 # a PTY, which must join that OMAR agent rather than allocate another.
@@ -169,11 +173,9 @@ trust_level="trusted"
             else:
                 assert thread != first_thread
                 assert tmux('display-message', '-p', '-t', tmux_session, '#{window-style}').strip() == 'fg=#abcdef,bg=#112233'
-                tmux('set-option', '-gw', 'window-style', 'default')
                 assert tmux('show-environment', '-t', tmux_session, 'CODEX_HOME').strip() == 'CODEX_HOME='+str(codex_home)
-                until(lambda: any(dot in pane(tmux_session) for dot in '⠁⠂⠄⠈⠐⠠⡀⢀'), 'starfield despite stale server NO_COLOR', seconds=8)
-                tmux('set-environment', '-g', 'CODEX_HOME', str(codex_home))
-                tmux('set-environment', '-gu', 'NO_COLOR')
+                until(lambda: any(dot in pane(tmux_session) for dot in '⠁⠂⠄⠈⠐⠠⡀⢀'), 'starfield despite NO_COLOR in tmux.conf', seconds=8)
+                tmux_conf.unlink()
         print('PASS: real OMAR launches two OMAR agents with distinct sockets, working MCP, shared history home, and correct cwd', flush=True)
         tmux('send-keys', '-t', first_session, '-l', 'UNSENT_DRAFT')
         until(lambda: 'UNSENT_DRAFT' in pane(first_session), 'draft')
@@ -198,7 +200,7 @@ trust_level="trusted"
         assert not (state/'codex').exists()
         print('PASS: ordinary codex resume restores the OMAR conversation after its pane exits', flush=True)
         tmux('kill-session', '-t', 'plain-resume')
-        tmux('set-option', '-g', 'remain-on-exit', 'on')
+        tmux_conf.write_text('set -g remain-on-exit on\n')
         # The OMAR agent's assistant-command override is what a start launches.
         (state/'ea/0/assistant-command').write_text('codex resume '+first_thread)
         result = omar('ea', 'start', '0', timeout=120)
@@ -218,7 +220,7 @@ trust_level="trusted"
         until(lambda: len(requests) > before, 'resumed event request')
         assert 'RESUMED_EVENT_SENTINEL' in json.dumps(requests[-1])
         print('PASS: resume inside OMAR preserves the thread and restores MCP plus event delivery', flush=True)
-        second_pane = tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_id}')
+        second_pane = tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_pid}')
         port = int(session['url'].rsplit(':', 1)[1])
         assert omar('ea', 'create', '--name', 'ServeTrial', '--agent', 'codex', timeout=30).returncode == 0
         assert omar('ea', 'start', 'ServeTrial', timeout=120).returncode == 0
@@ -231,7 +233,7 @@ trust_level="trusted"
         assert omar('--ea', 'ServeTrial', 'ea', 'event', 'schedule', '--receiver', 'ea', '--payload', 'LIVE_SCHEDULER_SENTINEL', '--in-seconds', '0', timeout=30).returncode == 0
         until(lambda: 'LIVE_SCHEDULER_SENTINEL' in json.dumps(requests), 'real scheduler event')
         draft_kept(served, 'SERVE_UNSENT_DRAFT')
-        assert tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_id}') == second_pane
+        assert tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_pid}') == second_pane
         print('PASS: a named OMAR agent joins the session and the real scheduler delivers through its socket without consuming the draft', flush=True)
         # Exercise Mission Control through the same shared delivery path used by
         # initial tasks and MCP follow-ups, while a native-terminal draft exists.

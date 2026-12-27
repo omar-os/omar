@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from agent_tmux import tmux as agent_tmux
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 TICK_NS = 400_000_000  # 0.4s between timer firings, in logical nanoseconds
@@ -113,8 +115,7 @@ total = Some(self.count);
             raise AssertionError(f"timed out waiting for {what}")
 
         def agent_alive():
-            return subprocess.run(["tmux", "-L", server, "has-session", "-t", record()["sessions"]["w.agent"]],
-                                  capture_output=True).returncode == 0
+            return agent_tmux(server, "has-session", "-t", record()["sessions"]["w.agent"]).returncode == 0
 
         try:
           try:

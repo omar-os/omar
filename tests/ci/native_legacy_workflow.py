@@ -16,6 +16,8 @@ import time
 import uuid
 from legacy_supervision import MCP, Backend, receipts
 
+from agent_tmux import tmux as agent_tmux
+
 def main():
     if os.environ.get('OMAR_LIVE_BACKENDS') != '1':
         raise SystemExit('Set OMAR_LIVE_BACKENDS=1 for authenticated model calls')
@@ -47,7 +49,7 @@ def main():
         context.write_text(json.dumps(dict(omar_dir=str(root), ea_id=0, session_prefix='reg-',
             default_command='cat', default_workdir=str(root), health_idle_warning=15, tmux_server=server)))
         def tmux(*args):
-            return subprocess.run(['tmux', '-L', server, *args], env=env, check=True, text=True, capture_output=True).stdout
+            return agent_tmux(server, *args, env=env, check=True).stdout
         try:
             tmux('new-session', '-d', '-s', 'reg-ea-0', 'cat')
             tmux('set-environment', '-t', 'reg-ea-0', 'OMAR_BACKEND', 'opencode')
@@ -78,7 +80,7 @@ def main():
             print(f'PASS: live {native} worker completed through OMAR MCP; host woke scripted OpenCode parent; result read, acknowledged, retired and project settled', flush=True)
         finally:
             if parent: parent.stop()
-            subprocess.run(['tmux', '-L', server, 'kill-server'], capture_output=True)
+            agent_tmux(server, 'kill-server')
             backend.shutdown(); backend.server_close()
 
 if __name__ == '__main__': main()

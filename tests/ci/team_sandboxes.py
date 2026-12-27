@@ -83,7 +83,8 @@ elif args[0] == "stop":
     if faults.get("FAIL_STOP"): sys.exit(1)
     box = root/args[1]
     if not box.exists(): sys.exit(1)
-    subprocess.run(["tmux", "-L", args[1], "kill-server"], capture_output=True)
+    # Stopping a VM ends every tmux server in it.
+    subprocess.run([sys.executable, os.environ["AGENT_TMUX"], args[1], "kill-server"], capture_output=True)
     if (box/"pid").exists():
         try: os.kill(int((box/"pid").read_text()), signal.SIGTERM)
         except ProcessLookupError: pass
@@ -225,6 +226,7 @@ total = Some(self.count);
         env = dict(os.environ, HOME=str(home), PATH=str(shims) + os.pathsep + os.environ["PATH"],
                    REAL_OMAR=str(BIN), OMAR_SBX_BIN=str(sbx), OMARC_BIN=str(compiler),
                    FAKE_BOXES=str(boxes), FAKE_CALLS=str(calls), FAKE_TOGGLES=str(toggles),
+                   AGENT_TMUX=str(Path(__file__).resolve().with_name("agent_tmux.py")),
                    CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home()/".cargo")),
                    RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home()/".rustup")))
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID", "XDG_CONFIG_HOME",

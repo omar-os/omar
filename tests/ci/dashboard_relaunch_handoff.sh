@@ -94,7 +94,7 @@ server="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tmux_server"]
 state_dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["directory"])' <<<"$session_json")"
 
 tmux_cmd() {
-  HOME="$home_dir" tmux -L "$server" "$@"
+  HOME="$home_dir" python3 "$(dirname "${BASH_SOURCE[0]}")/agent_tmux.py" "$server" "$@"
 }
 
 fail() {
@@ -144,7 +144,7 @@ launch_handoff() {
 
 # The runtime launched OMAR agent 0 with the fixture backend; a second OMAR agent is the handoff target.
 assert_backend_alive 0
-original_pane="$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_id}')"
+original_pane="$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_pid}')"
 HOME="$home_dir" "$OMAR_BIN" -s "$session_id" ea create --name second >/dev/null || fail "ea create failed"
 
 # Case 1: naming an OMAR agent for a dashboard that is already running hands it off.
@@ -168,7 +168,7 @@ if h.get("restart_manager") is not False:
 if errs:
     raise SystemExit("handoff field mismatch (case: --ea second with a running dashboard):\n  " + "\n  ".join(errs))
 PY
-[ "$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_id}')" = "$original_pane" ] || fail "existing OMAR agent was replaced by a handoff"
+[ "$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_pid}')" = "$original_pane" ] || fail "existing OMAR agent was replaced by a handoff"
 
 # Case 2: attaching without naming an OMAR agent keeps the running dashboard's OMAR agent: no handoff.
 start_fake_dashboard

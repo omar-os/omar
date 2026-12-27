@@ -65,7 +65,7 @@ default_workdir = "."
 EOF
 
 tmux_cmd() {
-  HOME="$home_dir" OMAR_TMUX_SERVER="$server" tmux -L "$server" "$@"
+  HOME="$home_dir" python3 "$REPO_ROOT/tests/ci/agent_tmux.py" "$server" "$@"
 }
 
 wait_for_session() {
@@ -151,10 +151,11 @@ wait_for_live_manager omar-agent-ea-0 || fail "manager session never became live
 # The managed console is idle until a side-channel message starts native exec.
 # Never type into the agent's terminal to trigger this test.
 export OMAR_TEST_SERVER="$server"
+export AGENT_TMUX="$REPO_ROOT/tests/ci/agent_tmux.py"
 python3 - <<'PYTHON'
 import json, os, socket, subprocess, time
 for _ in range(120):
-    stamp = subprocess.run(['tmux', '-L', os.environ['OMAR_TEST_SERVER'], 'show-environment',
+    stamp = subprocess.run(['python3', os.environ['AGENT_TMUX'], os.environ['OMAR_TEST_SERVER'], 'show-environment',
                             '-t', 'omar-agent-ea-0', 'OMAR_DELIVERY'], capture_output=True, text=True).stdout.strip()
     if stamp.startswith('OMAR_DELIVERY=managed:'):
         path = stamp.split('managed:', 1)[1]

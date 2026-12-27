@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from agent_tmux import tmux as agent_tmux
+
 BINARY = str(Path(os.environ.get("OMAR_BIN", "target/debug/omar")).resolve())
 
 
@@ -148,7 +150,7 @@ while True: time.sleep(1)
         assert first.wait(timeout=15) == 0
         original = launches()[0]
         eventually(lambda: dead(original["pid"]) and dead(original["child"]))
-        assert subprocess.run(["tmux", "-L", sessions[0]["tmux_server"], "has-session", "-t", "=omar-agent-ea-0"], capture_output=True).returncode != 0
+        assert agent_tmux(sessions[0]["tmux_server"], "has-session", "-t", "=omar-agent-ea-0").returncode != 0
         second = launch()
         reopened = window()
         after = api("GET", "/v1/chat")

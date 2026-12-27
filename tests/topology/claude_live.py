@@ -20,6 +20,9 @@ import time
 import uuid
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from agent_tmux import tmux as agent_tmux  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 CODEX_SESSIONS = Path.home() / ".codex/sessions"
@@ -54,11 +57,11 @@ def run(cmd, **kw):
 
 
 def pane(tmux, session):
-    return run(["tmux", "-L", tmux, "capture-pane", "-p", "-t", session]).stdout
+    return agent_tmux(tmux, "capture-pane", "-p", "-t", session).stdout
 
 
 def send(tmux, session, *keys, literal=False):
-    run(["tmux", "-L", tmux, "send-keys", "-t", session, *(["-l"] if literal else []), *keys])
+    agent_tmux(tmux, "send-keys", "-t", session, *(["-l"] if literal else []), *keys)
 
 
 def claude_ready(tmux, session):
@@ -138,7 +141,7 @@ def main():
 
     def poll():
         while not stop.is_set():
-            out = run(["tmux", "-L", tmux_server, "ls", "-F", "#{session_name}"]).stdout.split()
+            out = agent_tmux(tmux_server, "list-sessions", "-F", "#{session_name}").stdout.split()
             for name in out:
                 seen.setdefault(name, [time.time(), 0])[1] = time.time()
             stop.wait(1)

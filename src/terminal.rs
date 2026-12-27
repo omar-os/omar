@@ -13,7 +13,7 @@ use std::thread;
 use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 
-use crate::tmux::tmux_command;
+use crate::tmux::{tmux_command, TmuxClient};
 
 /// A window smaller than this is not worth attaching to, and a size that large
 /// is a tmux answer we did not understand.
@@ -63,7 +63,9 @@ impl WindowSize {
 
 /// Ask tmux how large the session's window is (excluding status lines).
 pub fn window_size(session: &str) -> Result<WindowSize> {
-    let output = tmux_command()
+    let output = TmuxClient::new("")
+        .on(session)
+        .command()
         .args([
             "display-message",
             "-p",
@@ -92,6 +94,8 @@ struct Viewers {
     original: WindowSize,
     target: String,
     server_pid: String,
+    /// The agent's tmux server, where these IDs mean something.
+    tmux: TmuxClient,
     policy: Option<String>,
 }
 
@@ -100,16 +104,19 @@ fn viewers() -> &'static Mutex<HashMap<String, Viewers>> {
     VIEWERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn tmux_text(args: &[&str]) -> Result<String> {
-    let output = tmux_command().args(args).output()?;
+fn tmux_text(tmux: &TmuxClient, args: &[&str]) -> Result<String> {
+    let output = tmux.command().args(args).output()?;
     if !output.status.success() {
         bail!("tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn local_policy(target: &str) -> Result<Option<String>> {
-    let policy = tmux_text(&["show-options", "-w", "-t", target, "-v", "window-size"])?;
+fn local_policy(tmux: &TmuxClient, target: &str) -> Result<Option<String>> {
+    let policy = tmux_text(
+        tmux,
+        &["show-options", "-w", "-t", target, "-v", "window-size"],
+    )?;
     Ok((!policy.is_empty()).then_some(policy))
 }
 
@@ -193,19 +200,23 @@ impl Attachment {
             validate_dimensions(cols, rows)?;
         }
         let mut registry = viewers().lock().unwrap_or_else(|e| e.into_inner());
+        let tmux = TmuxClient::new("").on(session);
         let original = window_size(session)?;
-        let identity = tmux_text(&[
-            "display-message",
-            "-p",
-            "-t",
-            &exact_target(session),
-            "#{socket_path}|#{pid}|#{session_id}:#{window_id}",
-        ])?;
+        let identity = tmux_text(
+            &tmux,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &exact_target(session),
+                "#{socket_path}|#{pid}|#{session_id}:#{window_id}",
+            ],
+        )?;
         let (server, target) = identity.rsplit_once('|').context("missing tmux identity")?;
         let (_, server_pid) = server.rsplit_once('|').context("missing tmux server PID")?;
         let window = target.split_once(':').context("missing window ID")?.1;
         let viewer_key = format!("{server}|{window}");
-        let policy = local_policy(target)?;
+        let policy = local_policy(&tmux, target)?;
         let (cols, rows) = dimensions.unwrap_or((original.cols, original.client_rows()));
         let size = WindowSize {
             cols,
@@ -224,12 +235,7 @@ impl Attachment {
 
         // Immutable IDs avoid prefix matching and name reuse during setup.
         let mut command = CommandBuilder::new("tmux");
-        if let Ok(server) = std::env::var("OMAR_TMUX_SERVER") {
-            let server = server.trim().to_string();
-            if !server.is_empty() {
-                command.args(["-L", &server]);
-            }
-        }
+        command.args(tmux.server_args());
         // tmux before 3.6 does not infer RGB support from COLORTERM. Declare
         // it for this client, without changing the user's server options.
         // Probe without connecting to a server: tmux 3.0/3.1 lack -T and must
@@ -281,19 +287,24 @@ impl Attachment {
                 original,
                 target: target.to_string(),
                 server_pid: server_pid.to_string(),
+                tmux: tmux.clone(),
                 policy,
             })
             .count += 1;
         // Mouse is a session option and also enables tmux scrollback.
-        let _ = tmux_command()
+        let _ = tmux
+            .command()
             .args(["set-option", "-t", target, "mouse", "on"])
             .output();
         // Agents copy with OSC 52 (Claude Code's "c to copy" on its sign-in
         // link). tmux's default, `external`, drops an application's OSC 52;
         // `on` forwards it to clients, this browser among them. It is a server
         // option, so an operator's explicit `off` is left alone.
-        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "external") {
-            let _ = tmux_command()
+        if tmux_text(&tmux, &["show-options", "-sv", "set-clipboard"])
+            .is_ok_and(|v| v == "external")
+        {
+            let _ = tmux
+                .command()
                 .args(["set-option", "-s", "set-clipboard", "on"])
                 .output();
         }
@@ -403,7 +414,11 @@ impl Drop for Attachment {
         let viewers = registry.remove(&self.viewer_key).expect("last viewer");
 
         // A server restart can reuse both session and window IDs.
-        if tmux_text(&["display-message", "-p", "-t", &viewers.target, "#{pid}"]).ok()
+        if tmux_text(
+            &viewers.tmux,
+            &["display-message", "-p", "-t", &viewers.target, "#{pid}"],
+        )
+        .ok()
             != Some(viewers.server_pid.clone())
         {
             return;
@@ -411,12 +426,14 @@ impl Drop for Attachment {
         // Never pin a window that another terminal (or another daemon) still
         // owns. list-clients is server-wide: linked windows in other sessions
         // count too. On any uncertainty leave tmux in control.
-        let Ok(clients) = tmux_text(&["list-clients", "-F", "#{session_id}"]) else {
+        let Ok(clients) = tmux_text(&viewers.tmux, &["list-clients", "-F", "#{session_id}"]) else {
             return;
         };
         let window = viewers.target.split_once(':').expect("window ID").1;
-        let Ok(sessions) = tmux_text(&["list-windows", "-a", "-F", "#{session_id} #{window_id}"])
-        else {
+        let Ok(sessions) = tmux_text(
+            &viewers.tmux,
+            &["list-windows", "-a", "-F", "#{session_id} #{window_id}"],
+        ) else {
             return;
         };
         let occupied = sessions
@@ -428,10 +445,12 @@ impl Drop for Attachment {
         }
         // Respect an operator changing the sizing policy while a viewer is
         // open. We do not own that new policy and must not unset it.
-        if local_policy(&viewers.target).ok() != Some(viewers.policy.clone()) {
+        if local_policy(&viewers.tmux, &viewers.target).ok() != Some(viewers.policy.clone()) {
             return;
         }
-        let _ = tmux_command()
+        let _ = viewers
+            .tmux
+            .command()
             .args([
                 "resize-window",
                 "-t",
@@ -446,7 +465,9 @@ impl Drop for Attachment {
         // policy, including inheritance, rather than always unsetting it.
         match viewers.policy {
             Some(policy) => {
-                let _ = tmux_command()
+                let _ = viewers
+                    .tmux
+                    .command()
                     .args([
                         "set-option",
                         "-w",
@@ -458,7 +479,9 @@ impl Drop for Attachment {
                     .output();
             }
             None => {
-                let _ = tmux_command()
+                let _ = viewers
+                    .tmux
+                    .command()
                     .args([
                         "set-option",
                         "-w",
@@ -476,6 +499,15 @@ impl Drop for Attachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests make their sessions on the shared server.
+    fn tmux_text(args: &[&str]) -> Result<String> {
+        super::tmux_text(&TmuxClient::new(""), args)
+    }
+
+    fn local_policy(target: &str) -> Result<Option<String>> {
+        super::local_policy(&TmuxClient::new(""), target)
+    }
 
     /// Requires tmux, so it is skipped where the binary is absent.
     fn tmux_available() -> bool {

@@ -17,6 +17,8 @@ import time
 import shlex
 import uuid
 
+from agent_tmux import tmux as agent_tmux
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 
@@ -43,7 +45,7 @@ def main():
                            f"with open({str(launches)!r}, 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
                            f"try: faults = json.load(open({str(toggles)!r}))\n"
                            "except FileNotFoundError: faults = {}\n"
-                           f"if faults.get('SERVER_VANISH') and '#{{pane_pid}}' in sys.argv: subprocess.run([{tmux!r}, '-L', os.environ['OMAR_TMUX_SERVER'], 'kill-server'], capture_output=True)\n"
+                           f"if faults.get('SERVER_VANISH') and '#{{pane_pid}}' in sys.argv: subprocess.run([{tmux!r}, '-L', sys.argv[sys.argv.index('-L') + 1], 'kill-server'], capture_output=True)\n"
                            "if faults.get('KILL_FAIL') and ('kill-session' in sys.argv or '#{pane_pid}' in sys.argv): sys.exit(1)\n"
                            f"if 'new-session' in sys.argv and (not faults.get('KILL_FAIL') or faults.get('REPLACE_SIDECAR')): sys.argv[-1] = {('python3 ' + shlex.quote(str(sidecar)) + ' & ')!r} + sys.argv[-1]\n"
                            f"os.execv({tmux!r}, [{tmux!r}, *sys.argv[1:]])\n")
@@ -193,15 +195,14 @@ out = Some(cwd.display().to_string());
             cleanup = omar("kill", "Workspaces", timeout=30)
             assert cleanup.returncode == 0, cleanup.stderr
             for session in record["sessions"].values():
-                assert subprocess.run([tmux, "-L", server, "has-session", "-t", session],
-                                      capture_output=True).returncode != 0
+                assert agent_tmux(server, "has-session", "-t", session, program=tmux).returncode != 0
                 assert subprocess.run([tmux, "-L", other_server, "has-session", "-t", session],
                                       capture_output=True).returncode == 0, "killed caller's session"
             run("workspace", "snapshot", later[0]["id"], "--label", "after recorded-server cleanup")
             subprocess.run([tmux, "-L", other_server, "kill-server"], check=True, capture_output=True)
 
-            # (Every run here shares the session's tmux server, so a second
-            # deployment cannot hide an older one on another server.)
+            # (Every run here belongs to one session, so a second deployment
+            # cannot hide an older one on another session's servers.)
             # Replacing leftover sessions must also terminate their sidecars.
             fault(KILL_FAIL=True, REPLACE_SIDECAR=True)
             run("run", str(program), "--input", "left.tick=1", "--input", "left.child.tick=1",

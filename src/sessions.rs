@@ -474,6 +474,14 @@ pub(crate) fn owner(directory: &Path) -> Result<Option<Session>> {
     }
 }
 
+/// The tmux server of the session this process runs in, as recorded.
+pub(crate) fn recorded_tmux_server() -> Option<String> {
+    is_managed()
+        .then(|| owner(&state_root()).ok().flatten())
+        .flatten()
+        .map(|session| session.tmux_server)
+}
+
 pub fn is_managed() -> bool {
     std::env::var_os("OMAR_SESSION_ID").is_some() && std::env::var_os("OMAR_STATE_DIR").is_some()
 }
@@ -791,9 +799,9 @@ fn dashboard_target(cli: &Cli) -> Result<Option<Session>> {
 }
 
 /// The terminal dashboard is a client of one session: it reads that session's
-/// state directory, drives its tmux server, and runs inside that server so
-/// popups and agent attachment keep working. The daemon stays the owner of
-/// the scheduler, assistant launches, and every workload.
+/// state directory and runs inside its tmux server, where it opens popups
+/// attached to its agents, each on a server of its own. The daemon stays the
+/// owner of the scheduler, assistant launches, and every workload.
 fn prepare_dashboard(cli: &Cli, session: Session) -> Result<()> {
     anyhow::ensure!(
         session.state == "ready",
@@ -1251,10 +1259,8 @@ fn spawn_daemon(
             child.wait()?;
             // Killed by its launcher, not a crash for the next start to report.
             crate::daemon_run::clear_if(&directory, session.pid);
-            // The tmux server is unique to this attempt, never an inherited one.
-            let _ = Command::new("tmux")
-                .args(["-L", &session.tmux_server, "kill-server"])
-                .status();
+            // The tmux servers are unique to this attempt, never inherited ones.
+            end_tmux_servers(&session);
             session.state = "failed".into();
             publish(&session)?;
             bail!(
@@ -1359,11 +1365,9 @@ fn relaunch(
     session.source_executable = source_executable;
     session.build_id = build_id;
     session.version = version;
-    // The tmux server is per session; a stale server from the last run
+    // The tmux servers are per session; a stale server from the last run
     // would answer for agents that are gone.
-    let _ = Command::new("tmux")
-        .args(["-L", &session.tmux_server, "kill-server"])
-        .output();
+    end_tmux_servers(&session);
     let _ = fs::remove_file(&session.socket);
     // Resolve today's private directory instead of recreating a vanished login
     // directory from a saved path. The HTTP address and chat history stay put.
@@ -1676,13 +1680,15 @@ impl RuntimeCleanup {
             return;
         };
         // Code reactions/compiler helpers are descendants of the daemon, while
-        // agent panes may belong to a daemonized tmux server. Capture both.
+        // agent panes belong to daemonized tmux servers. Capture both.
         let children = crate::process::process_tree(std::process::id());
         let client = crate::tmux::TmuxClient::new("");
-        for agent in client.list_all_sessions().unwrap_or_default() {
-            let _ = client.kill_session_tree(&agent.name);
+        for server in client.servers() {
+            for agent in server.list_all_sessions().unwrap_or_default() {
+                let _ = server.kill_session_tree(&agent.name);
+            }
         }
-        let _ = crate::tmux::tmux_command().arg("kill-server").output();
+        client.end_servers();
         crate::process::signal_tree(&children, "-TERM");
         std::thread::sleep(Duration::from_millis(500));
         crate::process::signal_tree(&children, "-KILL");
@@ -1921,11 +1927,13 @@ async fn daemon(directory: &Path) -> Result<()> {
     publish(&session)?;
     Ok(())
 }
-/// Remove a stopped session: its tmux server, record and state directory.
+/// End the session's tmux server and each of its agents'.
+fn end_tmux_servers(session: &Session) {
+    crate::tmux::TmuxClient::on_server("", Some(session.tmux_server.clone())).end_servers();
+}
+/// Remove a stopped session: its tmux servers, record and state directory.
 fn remove_session(session: &Session) -> Result<()> {
-    let _ = Command::new("tmux")
-        .args(["-L", &session.tmux_server, "kill-server"])
-        .output();
+    end_tmux_servers(session);
     let _ = fs::remove_file(registry().join(format!("{}.json", session.name)));
     fs::remove_dir_all(&session.directory).or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

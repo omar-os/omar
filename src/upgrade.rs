@@ -888,8 +888,8 @@ fn writable(directory: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// Whether this terminal is a pane of a session's own tmux server, which a
-/// restart replaces.
+/// Whether this terminal is a pane of one of a session's tmux servers, which
+/// a restart replaces.
 fn inside_session_tmux() -> Result<bool> {
     let Some(socket) = std::env::var_os("TMUX") else {
         return Ok(false);
@@ -906,7 +906,7 @@ fn inside_session_tmux() -> Result<bool> {
         .unwrap_or_default();
     Ok(sessions::discover()?
         .iter()
-        .any(|session| session.tmux_server == name))
+        .any(|session| crate::tmux::serves(&session.tmux_server, &name)))
 }
 
 #[cfg(test)]

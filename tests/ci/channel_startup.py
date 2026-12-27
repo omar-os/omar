@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from agent_tmux import tmux as agent_tmux
+
 OMAR = str(Path(os.environ.get('OMAR_BIN', 'target/debug/omar')).resolve())
 with tempfile.TemporaryDirectory(prefix='omar-channel-startup-') as folder:
     root = Path(folder)
@@ -64,9 +66,7 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
                                   capture_output=True, text=True, timeout=120)
         # Non-TTY attach can fail after setup. Inspect the actual channel, not
         # that attach status, and only after the launcher has fully exited.
-        stamp = subprocess.run(['tmux', '-L', server, 'show-environment', '-t',
-                                'omar-agent-ea-0', 'OMAR_DELIVERY'],
-                               capture_output=True, text=True)
+        stamp = agent_tmux(server, 'show-environment', '-t', 'omar-agent-ea-0', 'OMAR_DELIVERY')
         assert stamp.returncode == 0, (launched.stdout, launched.stderr, stamp.stderr)
         assert stamp.stdout.strip().endswith(':startup-session'), stamp.stdout
         context = dict(omar_dir=state, ea_id=0, session_prefix='omar-agent-',

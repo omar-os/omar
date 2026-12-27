@@ -599,12 +599,12 @@ fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<S
 }
 
 /// What the OMAR agent is told about an agent waiting on a prompt.
-fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
+fn blocked_notice(agent: &str, excerpt: &str) -> String {
     format!(
         "Agent {agent} is blocked on a prompt in its terminal and cannot continue \
          until someone answers it. Its screen:\n{excerpt}\n\
          Tell the operator. They can answer it in Mission Control (Attach to answer) \
-         or with `tmux attach -t {session}`. list_agents and get_agent show its health \
+         or in `omar attach --tui`. list_agents and get_agent show its health \
          as blocked_on_prompt until it moves on."
     )
 }
@@ -647,7 +647,7 @@ pub(crate) fn report_prompts(
             let queued = queue.len();
             queue.retain(|event| event.id != id);
             let payload = match &change {
-                Change::Blocked(excerpt) => blocked_notice(&agent, &session, excerpt),
+                Change::Blocked(excerpt) => blocked_notice(&agent, excerpt),
                 // Moved on before the OMAR agent was told: it need not be.
                 Change::Cleared if queue.len() < queued => return,
                 // The OMAR agent was told it waits, so it is told it no longer does.

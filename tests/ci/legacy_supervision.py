@@ -18,6 +18,8 @@ import threading
 import time
 import uuid
 
+from agent_tmux import tmux as agent_tmux
+
 BIN = Path(os.environ.get("OMAR_BIN", "target/debug/omar")).resolve()
 receipts = queue.Queue()
 
@@ -73,7 +75,7 @@ def main():
     env.pop("OMAR_MCP_CONTEXT_FILE", None)
 
     def tmux(*args):
-        return subprocess.run(["tmux", "-L", server_name, *args], check=True, capture_output=True, text=True)
+        return agent_tmux(server_name, *args, check=True)
 
     try:
         with tempfile.TemporaryDirectory(prefix="omar-supervision-") as directory, contextlib.ExitStack() as cleanup:
@@ -180,7 +182,7 @@ def main():
             process.stop()
         backend.shutdown()
         backend.server_close()
-        subprocess.run(["tmux", "-L", server_name, "kill-server"], capture_output=True)
+        agent_tmux(server_name, "kill-server")
 
 
 if __name__ == "__main__":
