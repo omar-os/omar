@@ -33,7 +33,7 @@ impl Backend for Pi {
     fn tested(&self) -> Option<super::version::Tested> {
         Some(super::version::Tested {
             min: "0.85.1",
-            max: "1.4.0",
+            max: "1.10.0",
         })
     }
     fn default_command(&self) -> &'static str {
