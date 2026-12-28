@@ -22,6 +22,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::backend::runner::Left;
 use crate::backend::Interrupt;
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
@@ -42,6 +43,8 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ea start` waits for the assistant it launched to take messages.
 const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a message a notice quotes.
+const QUOTED_CHARS: usize = 100;
 /// How long a relaunched assistant has to fail before it counts as started.
 const RELAUNCH_SETTLE: Duration = Duration::from_secs(1);
 const MAX_BODY_BYTES: usize = 512 * 1024;
@@ -677,8 +680,9 @@ impl Context_ {
         self.publish_status(text, ends_turn, false)
     }
 
-    /// The assistant's process is gone, and the turn it was on with it.
-    fn publish_stopped(&self, why: &Stopped) -> Result<ChatMessage> {
+    /// The assistant's process is gone, and the turn it was on with it. What
+    /// waited behind it, its next launch answers.
+    fn publish_stopped(&self, why: &Stopped, left: &Left) -> Result<ChatMessage> {
         let why = match why {
             Stopped::Reason(reason) => format!("**The assistant stopped before it finished:** {reason}"),
             // Quoted: among them may be lines of the reply it was writing.
@@ -687,12 +691,43 @@ impl Context_ {
                 lines.replace("```", "'''")
             ),
         };
-        let text = format!(
-            "{why}\n\nRestart it, then send your message again if you still need an answer."
-        );
-        let mut notice = status_message(text, true, false);
+        let next = match (&left.waiting, self.unanswered(left)) {
+            (None, _) => {
+                "Restart it, then send your message again if you still need an answer.".into()
+            }
+            (Some(_), None) => {
+                "Restart it, and it answers what is still waiting. You do not need to send anything again.".into()
+            }
+            (Some(_), Some(message)) => format!(
+                "Restart it, and it answers what is still waiting. Send again only the message it was working on, if you still need an answer:\n\n> {message}"
+            ),
+        };
+        let mut notice = status_message(format!("{why}\n\n{next}"), true, false);
         notice.restart = true;
         self.publish_message(notice)
+    }
+
+    /// The start of the operator's message whose turn was cut short, unless the
+    /// chat has its answer, or was told that the turn ended.
+    fn unanswered(&self, left: &Left) -> Option<String> {
+        let (delivered, began) = left.cut_short.as_ref()?;
+        let history = self.history.lock().expect("history poisoned");
+        let chat = history.conversation(&self.conversation_id);
+        if chat.turn_ended_since(*began) {
+            return None;
+        }
+        let Some(message) = chat.delivered_as(delivered) else {
+            return Some("(a follow-up OMAR sent, or a message typed in the terminal)".into());
+        };
+        let words = message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(match words.char_indices().nth(QUOTED_CHARS) {
+            Some((end, _)) => format!("{}…", &words[..end]),
+            None => words,
+        })
     }
 
     fn publish_status(
@@ -710,20 +745,32 @@ impl Context_ {
             &self.omar_dir,
             &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
         ));
+        // The turn is over, but the assistant goes on to what waited behind it.
+        let goes_on = draft.is_answer()
+            && peek_waiting(self).waiting.is_some()
+            && runs_inbox(&crate::ea::ea_manager_session(
+                self.ea_id,
+                &self.session_prefix,
+            ));
         let mut chat = self.chat.lock().expect("serve chat poisoned");
         let message = self
             .history
             .lock()
             .expect("history poisoned")
             .append_to(&self.conversation_id, draft)?;
-        if message.role == ChatRole::Assistant && !message.progress && !message.runtime
-            || message.ends_turn
-        {
-            chat.busy = false;
+        if message.is_answer() || message.ends_turn {
+            chat.busy &= goes_on;
         }
         chat.subscribers
             .retain(|subscriber| subscriber.try_send(message.clone()).is_ok());
         Ok(message)
+    }
+}
+
+impl ChatMessage {
+    /// An assistant's answer, which ends its turn.
+    pub(crate) fn is_answer(&self) -> bool {
+        self.role == ChatRole::Assistant && !self.progress && !self.runtime
     }
 }
 
@@ -939,7 +986,7 @@ impl Serve {
                     *current = chosen.clone();
                     chosen
                 };
-                relaunch_ea(&context, &command)?;
+                relaunch_ea(&context, &command, false)?;
             }
             context.chat.lock().unwrap().needs_relaunch = false;
         }
@@ -1511,7 +1558,7 @@ impl Serve {
             stop_assistant(context)?;
         }
         context.chat.lock().expect("chat poisoned").owned = true;
-        let left = left_waiting(context);
+        let left = left_waiting(context, false);
         let (session, _) = crate::manager::ensure_manager_session(
             &client,
             &command,
@@ -1531,7 +1578,11 @@ impl Serve {
         )?;
         // `omar up` fails with the reason if the assistant dies at startup.
         // No client can connect yet, so holding the chat's locks costs none.
-        client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT)?;
+        if let Err(error) = client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT) {
+            // It took them up all the same, so the next launch will not know.
+            report_dropped(context, left.1);
+            return Err(error);
+        }
         {
             let mut chat = context.chat.lock().expect("chat poisoned");
             chat.needs_relaunch = false;
@@ -2420,7 +2471,7 @@ fn handle_client(
                 };
                 if context.chat.lock().expect("chat poisoned").needs_relaunch {
                     let command = context.command.lock().expect("command poisoned").clone();
-                    match relaunch_ea(&context, &command) {
+                    match relaunch_ea(&context, &command, false) {
                         Ok(_) => {
                             context.chat.lock().expect("chat poisoned").needs_relaunch = false;
                             recovery::revisit(&context);
@@ -3757,12 +3808,14 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
-    match relaunch_ea(context, &command) {
+    match relaunch_ea(context, &command, false) {
         Ok(session) => {
             *context.command.lock().expect("serve command poisoned") = command;
-            let mut chat = context.chat.lock().expect("serve chat poisoned");
-            chat.needs_context = true;
-            chat.needs_relaunch = false;
+            context
+                .chat
+                .lock()
+                .expect("serve chat poisoned")
+                .needs_relaunch = false;
             (200, json!({"backend": request.backend, "session": session}))
         }
         Err(error) => (502, json!({"error": format!("{error:#}")})),
@@ -3951,7 +4004,8 @@ fn stop_assistant(context: &Context_) -> Result<()> {
     ))
 }
 
-fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
+/// `interrupts`: the caller says that the turn in progress ended.
+fn relaunch_ea(context: &Arc<Context_>, command: &str, interrupts: bool) -> Result<String> {
     anyhow::ensure!(
         !context.shutdown.load(Ordering::SeqCst),
         "runtime is shutting down"
@@ -3972,7 +4026,7 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
         .map(|ea| ea.name)
         .unwrap_or_else(|| format!("ea-{}", context.ea_id));
     context.chat.lock().expect("chat poisoned").owned = true;
-    let left = left_waiting(context);
+    let left = left_waiting(context, interrupts);
     let (session, _) = crate::manager::ensure_manager_session(
         &client,
         command,
@@ -4002,24 +4056,61 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
     Ok(session)
 }
 
-/// What the assistant about to be launched will find in its inbox. Read while
-/// none runs: the next launch marks what it begins.
-fn left_waiting(context: &Context_) -> (bool, Vec<String>) {
+/// What the assistant's next launch would find in its inbox.
+fn peek_waiting(context: &Context_) -> Left {
     crate::backend::runner::left_waiting(&crate::manager::assistant_inbox(
         &context.omar_dir,
         context.ea_id,
     ))
 }
 
-/// The assistant launched in `session` has what the last one left: the chat
-/// waits on it if that includes the operator's messages, and is told of the
-/// events it will not get.
-fn took_up(context: &Arc<Context_>, session: &str, (asked, given_up): (bool, Vec<String>)) {
-    let runner = TmuxClient::new("")
+/// For the launch about to happen, asked while none runs, since it marks what
+/// it begins: whether the operator's messages wait for it, and what to tell the
+/// chat it will not run. `interrupts`: the caller says so of the turn in
+/// progress. Its conversation may lack the chat (another backend's does), so
+/// the first message waiting brings that, as a sent one would.
+fn left_waiting(context: &Context_, interrupts: bool) -> (bool, Vec<String>) {
+    let left = peek_waiting(context);
+    if let Some(waiting) = &left.waiting {
+        let history = {
+            let history = context.history.lock().expect("history poisoned");
+            let sent = history
+                .conversation(&context.conversation_id)
+                .delivered_as(waiting)
+                .map_or(u64::MAX, |message| message.sequence);
+            history.resume_before(&context.conversation_id, sent)
+        };
+        let inbox = crate::manager::assistant_inbox(&context.omar_dir, context.ea_id);
+        if let Err(error) =
+            history.and_then(|history| crate::backend::runner::give_history(&inbox, history))
+        {
+            eprintln!("Could not give a waiting message the saved chat: {error:#}");
+        }
+    }
+    let cut_short = context.unanswered(&left).filter(|_| !interrupts).map(|message| {
+        format!("**The assistant stopped while it was working on this message.** Send it again if you still need an answer:\n\n> {message}")
+    });
+    let given_up = left.given_up.iter().map(|event| {
+        format!("The assistant stopped each time it handled this event, so it will not be tried again:\n\n{event}")
+    });
+    let dropped = cut_short.into_iter().chain(given_up).collect();
+    (left.waiting.is_some(), dropped)
+}
+
+/// Whether the assistant in `session` runs under the protocol runner, and so
+/// has an inbox.
+fn runs_inbox(session: &str) -> bool {
+    TmuxClient::new("")
         .session_delivery(session)
-        .is_some_and(|stamp| crate::backend::managed::from_stamp(&stamp).is_some());
+        .is_some_and(|stamp| crate::backend::managed::from_stamp(&stamp).is_some())
+}
+
+/// The assistant launched in `session` has what the last one left: the chat
+/// waits on it if that includes the operator's messages, and is told of what it
+/// will not get.
+fn took_up(context: &Arc<Context_>, session: &str, (asked, dropped): (bool, Vec<String>)) {
     // The terminal fallback has no inbox: what waits stays for a runner.
-    if !runner {
+    if !runs_inbox(session) {
         context.chat.lock().expect("chat poisoned").busy = false;
         return;
     }
@@ -4029,12 +4120,13 @@ fn took_up(context: &Arc<Context_>, session: &str, (asked, given_up): (bool, Vec
             watch.spawn(context.clone());
         }
     }
-    for event in given_up {
-        let text = format!(
-            "The assistant stopped each time it handled this event, so it will not be tried again:\n\n{event}"
-        );
+    report_dropped(context, dropped);
+}
+
+fn report_dropped(context: &Context_, dropped: Vec<String>) {
+    for text in dropped {
         if let Err(error) = context.publish_notice(text, false) {
-            eprintln!("Could not report an event given up on: {error:#}");
+            eprintln!("Could not report what the assistant dropped: {error:#}");
         }
     }
 }
@@ -4098,7 +4190,7 @@ fn restart_assistant(context: &Arc<Context_>) -> (u16, Value) {
         let _assistant = context.assistant.wait();
         let command = context.command.lock().expect("command poisoned").clone();
         let interrupts = context.chat.lock().expect("chat poisoned").busy;
-        let relaunched = relaunch_ea(context, &command);
+        let relaunched = relaunch_ea(context, &command, interrupts);
         // A refused restart leaves the assistant, and its turn, running.
         if interrupts && (relaunched.is_ok() || matches!(assistant_live(context), Ok(false))) {
             // Messages that waited behind the turn are being answered now.
@@ -4737,7 +4829,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             // A turn it was on ended with it, whether or not it comes back.
             context.chat.lock().expect("chat poisoned").busy = false;
             let command = context.command.lock().expect("command poisoned").clone();
-            wait_relaunched(&relaunch_ea(context, &command)?)?;
+            wait_relaunched(&relaunch_ea(context, &command, false)?)?;
             context.chat.lock().expect("chat poisoned").needs_relaunch = false;
         }
         Ok(())
@@ -5225,7 +5317,9 @@ impl TurnWatch {
             // tmux answers for a session that is gone as for a running one.
             Ok(()) => Stopped::Reason("its terminal closed".into()),
         };
-        context.publish_stopped(&why).map(drop)
+        context
+            .publish_stopped(&why, &peek_waiting(context))
+            .map(drop)
     }
 
     /// Watches the pane until the turn ends, ending it if the assistant

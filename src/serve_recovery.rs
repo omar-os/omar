@@ -219,7 +219,7 @@ fn drain_with(
     let result = (|| -> Result<()> {
         if relaunch {
             let command = context.command.lock().expect("command poisoned").clone();
-            relaunch_ea(context, &command)?;
+            relaunch_ea(context, &command, false)?;
             context.chat.lock().expect("chat poisoned").needs_relaunch = false;
         }
         let history = if resume {

@@ -72,6 +72,41 @@ for line in sys.stdin:
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "done"})
 '''
 
+# One that queues what is sent mid-turn. HOLD waits to be let go; DIE is fatal.
+CURSOR = r'''#!/usr/bin/env python3
+import json, os, sys, time, urllib.request
+from pathlib import Path
+if "--version" in sys.argv:
+    sys.exit(print("2026.12.15"))
+if "status" in sys.argv:
+    sys.exit(print(json.dumps({"status": "authenticated", "isAuthenticated": True})))
+home = Path(os.environ["HOME"])
+if (home / "broken").exists():
+    sys.exit("cursor: the disk is full")
+serve = json.loads(Path(os.environ["OMAR_MCP_CONTEXT_FILE"]).read_text())["serve"]
+for line in sys.stdin:
+    request = json.loads(line)
+    result = {}
+    if request.get("method") == "session/new":
+        result = {"sessionId": "native"}
+    if request.get("method") == "session/prompt":
+        text = request["params"]["prompt"][0]["text"]
+        with (home / "cursor.jsonl").open("a") as out:
+            out.write(json.dumps({"message": text}) + "\n")
+        # The message's own line, not the saved transcript quoting it.
+        own = next(l for l in text.splitlines() if l.startswith(("HOLD ", "DIE ", "SAY ")))
+        if own.startswith("DIE "):
+            sys.exit("cursor: out of memory")
+        while own.startswith("HOLD ") and not (home / own).exists():
+            time.sleep(.05)
+        reply = {"token": serve["token"], "text": f"answer to {own}"}
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://{serve['endpoint']}/v1/agent/reply", data=json.dumps(reply).encode(), method="POST"), timeout=30)
+        result = {"stopReason": "end_turn"}
+    if "id" in request:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+'''
+
 
 def eventually(check, what, seconds=30):
     deadline = time.monotonic() + seconds
@@ -345,6 +380,156 @@ def main():
         print("PASS: Restart recovers a stuck, gone or broken assistant and touches nothing else", flush=True)
 
 
+def waiting():
+    """What waits behind a turn when the assistant dies is answered or
+    reported, each message once, and no notice asks for one twice."""
+    with scratch(PREFIX, BIN, "waits") as root:
+        home, shims = root / "home", root / "bin"
+        home.mkdir()
+        shims.mkdir()
+        for name, text in (("cursor-agent", CURSOR), ("claude", FAKE)):
+            (shims / name).write_text(text)
+            (shims / name).chmod(0o700)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OMAR_") and k not in ("TMUX", "TMUX_PANE")}
+        env.update(HOME=str(home), TMUX_TMPDIR=str(root / "tmux"), PATH=f"{shims}:/usr/bin:/bin")
+
+        def omar(*args):
+            return subprocess.run([str(BIN), *args], cwd=root, env=env, text=True, capture_output=True, timeout=120)
+
+        def up(*backend):
+            started = omar(*backend, "up", "-s", "waits", "--json")
+            assert started.returncode == 0, started.stderr
+            return json.loads(started.stdout)
+
+        session = up("-a", "cursor")
+
+        def call(path, body=None):
+            data = None if body is None else json.dumps(body).encode()
+            try:
+                with urllib.request.urlopen(urllib.request.Request(session["url"] + path, data=data), timeout=90) as answer:
+                    return json.loads(answer.read())
+            except urllib.error.HTTPError as error:
+                return json.loads(error.read())
+
+        def tmux(*args):
+            return subprocess.run(["tmux", "-L", session["tmux_server"], *args], env=env, text=True, capture_output=True).stdout
+
+        pane = next(name for name in tmux("list-sessions", "-F", "#S").split() if name.endswith("ea-0"))
+
+        def runs(text, log="cursor.jsonl"):
+            lines = (home / log).read_text().splitlines() if (home / log).exists() else []
+            return [m for m in (json.loads(line).get("message", "") for line in lines) if f"\n{text}\n" in m]
+
+        def notices():
+            return [m["text"] for m in call("/v1/chat")["messages"] if m.get("runtime")]
+
+        def told(count):
+            """The notices since the last look: `count` of them, and no more."""
+            nonlocal seen
+            eventually(lambda: len(notices()) >= seen + count, f"nothing was said: {notices()[seen:]}")
+            new, seen = notices()[seen:], len(notices())
+            assert len(new) == count, new
+            return new
+
+        def answered(text):
+            answers = lambda: [m["text"] for m in call("/v1/chat")["messages"]].count(f"answer to {text}")
+            eventually(answers, f"no answer to {text!r}: {call('/v1/chat')['messages'][-3:]}")
+            assert answers() == 1 and len(runs(text)) == 1, text
+
+        def send(text):
+            answer = call("/v1/chat", {"text": text})
+            assert "error" not in answer, answer
+
+        def event(text):
+            stamp = tmux("show-environment", "-t", f"={pane}", "OMAR_DELIVERY").strip()
+            with socket.socket(socket.AF_UNIX) as inbox:
+                inbox.connect(stamp.removeprefix("OMAR_DELIVERY=managed:"))
+                inbox.sendall(json.dumps({"text": f"\n{text}\n", "operator": False}).encode() + b"\n")
+                assert "accepted" in json.loads(inbox.makefile().readline())
+
+        def began(text):
+            eventually(lambda: runs(text), f"{text!r} did not start")
+
+        seen = len(notices())
+
+        # It dies on the message that waited, once the first is answered.
+        send("HOLD one")
+        began("HOLD one")
+        send("DIE two")
+        (home / "HOLD one").touch()
+        answered("HOLD one")
+        assert "send your message again" in told(1)[0]
+        assert not call("/v1/chats")["conversations"][0]["busy"]
+        call("/v1/agent/restart", {})
+        send("SAY three")
+        answered("SAY three")
+        assert told(0) == [] and len(runs("DIE two")) == 1
+
+        # It dies on the first: only that one is to be sent again.
+        send("HOLD four")
+        began("HOLD four")
+        send("SAY five")
+        tmux("kill-session", "-t", f"={pane}")
+        notice = told(1)[0]
+        assert "Send again only" in notice and notice.endswith("> HOLD four"), notice
+        call("/v1/agent/restart", {})
+        answered("SAY five")
+        assert told(0) == [] and len(runs("HOLD four")) == 1
+
+        # It dies on an event: nothing is.
+        event("HOLD six")
+        began("HOLD six")
+        send("SAY seven")
+        tmux("kill-session", "-t", f"={pane}")
+        assert "do not need to send anything" in told(1)[0]
+        (home / "HOLD six").touch()
+        call("/v1/agent/restart", {})
+        answered("SAY seven")
+        assert told(0) == [] and len(runs("HOLD six")) == 2
+
+        # The session goes down in the middle of a turn, with another waiting.
+        def again():
+            nonlocal session
+            down = omar("down", "-s", "waits")
+            assert down.returncode == 0, down.stderr
+            session = up()
+        send("HOLD eight")
+        began("HOLD eight")
+        send("SAY nine")
+        again()
+        notice = told(1)[0]
+        assert "stopped while it was working on this message" in notice and notice.endswith("> HOLD eight"), notice
+        answered("SAY nine")
+        again()
+        assert told(0) == [] and len(runs("HOLD eight")) == 1
+
+        # An event given up on by a launch that then fails.
+        event("DIE ten")
+        for tries in (1, 2, 3):
+            eventually(lambda: len(runs("DIE ten")) == tries, f"try {tries} of the event")
+            if tries < 3:
+                eventually(lambda: tmux("list-panes", "-t", f"={pane}:", "-F", "#{pane_dead}").strip() != "0", "it survived")
+                call("/v1/agent/restart", {})
+        assert omar("down", "-s", "waits").returncode == 0
+        (home / "broken").touch()
+        assert omar("up", "-s", "waits", "--json").returncode, "a broken assistant started"
+        (home / "broken").unlink()
+        session = up()
+        assert "will not be tried again" in told(1)[0]
+
+        # Another backend, whose conversation is new, gets the chat with it.
+        send("HOLD eleven")
+        began("HOLD eleven")
+        send("SAY twelve")
+        switched = call("/v1/agent/backend", {"backend": "claude"})
+        assert "error" not in switched, switched
+        eventually(lambda: runs("SAY twelve", "claude.jsonl"), "the waiting message was lost")
+        saved, own = runs("SAY twelve", "claude.jsonl")[0].split("</saved_conversation>")
+        assert "answer to SAY nine" in saved and "SAY twelve" not in saved, "it came without the chat"
+        assert told(1)[0].endswith("> HOLD eleven")
+        print("PASS: what waits when the assistant dies is answered or reported, once", flush=True)
+
+
 def one_launch():
     """A message sent while Restart waits on its launch does not launch another."""
     with scratch(PREFIX, BIN, "once") as root:
@@ -397,6 +582,7 @@ def without_assistant():
 
 def run():
     main()
+    waiting()
     one_launch()
     without_assistant()
     assert_none_left(PREFIX)

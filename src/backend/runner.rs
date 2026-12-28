@@ -253,6 +253,9 @@ struct Message {
     /// Turns begun on it; it leaves the inbox when one completes.
     #[serde(default)]
     tries: u32,
+    /// When the last of them began, in milliseconds like the chat's messages.
+    #[serde(default)]
+    began: u64,
 }
 
 /// How many launches try an event whose turn was cut short: one that brings
@@ -266,38 +269,62 @@ pub(super) struct Inbox {
     /// The config of the launch that last ran it, when launches share it.
     #[serde(default)]
     launch: Option<PathBuf>,
+    /// The saved chat, for the first of the operator's messages to be run
+    /// (`give_history`).
+    #[serde(default)]
+    history: Option<String>,
+}
+
+/// What a launch finds in the inbox it takes up.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Left {
+    /// The first of the operator's messages still waiting for a turn.
+    pub(crate) waiting: Option<String>,
+    /// The operator's message whose turn was cut short, and when it began.
+    pub(crate) cut_short: Option<(String, u64)>,
+    /// Events not tried again.
+    pub(crate) given_up: Vec<String>,
 }
 
 impl Inbox {
     /// Make a new launch's inbox of the last one's: what waited stays, in
     /// order. Of the message whose turn was cut short, the operator's is not
-    /// run again: they were told that turn ended, and it may have acted
-    /// already. An event is, saying so, since nobody was told and losing a
-    /// reminder is worse than checking twice. Returns the events given up on.
-    fn take_up(&mut self) -> Vec<String> {
-        let mut given_up = Vec::new();
+    /// run again: they are told that turn ended, and it may have acted
+    /// already. An event is, saying so, since losing a reminder is worse than
+    /// checking twice.
+    fn take_up(&mut self) -> Left {
+        let mut left = Left::default();
         self.pending.retain(|message| {
             let keep = message.tries == 0 || !message.operator && message.tries < EVENT_TRIES;
-            if !keep && !message.operator {
-                given_up.push(message.text.clone());
+            if !keep && message.operator {
+                left.cut_short = Some((message.text.clone(), message.began));
+            } else if !keep {
+                left.given_up.push(message.text.clone());
             }
             keep
         });
-        given_up
+        let waiting = self.pending.iter().find(|message| message.operator);
+        left.waiting = waiting.map(|message| message.text.clone());
+        left
     }
 }
 
-/// What an assistant's next launch will find in its inbox at `path`: whether
-/// the operator's messages wait there, and the events it gives up on.
-pub(crate) fn left_waiting(path: &Path) -> (bool, Vec<String>) {
-    let Some(mut inbox) = std::fs::read(path)
+/// What an assistant's next launch will find in its inbox at `path`.
+pub(crate) fn left_waiting(path: &Path) -> Left {
+    std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Inbox>(&bytes).ok())
-    else {
-        return Default::default();
-    };
-    let given_up = inbox.take_up();
-    (inbox.pending.iter().any(|m| m.operator), given_up)
+        .map(|mut inbox| inbox.take_up())
+        .unwrap_or_default()
+}
+
+/// Leave the saved chat in the inbox at `path` for the next launch, whose
+/// conversation may lack it.
+pub(crate) fn give_history(path: &Path, history: String) -> Result<()> {
+    let _lock = lock(path)?;
+    let mut inbox: Inbox = serde_json::from_slice(&std::fs::read(path)?)?;
+    inbox.history = Some(history);
+    save(path, &inbox)
 }
 pub(super) struct Queue {
     pub(super) path: PathBuf,
@@ -334,6 +361,7 @@ impl Queue {
             text,
             operator,
             tries: 0,
+            began: 0,
         });
         if let Err(error) = save(&self.path, &state) {
             state.pending.pop_back();
@@ -802,6 +830,25 @@ async fn dispatch(driver: &mut impl Driver, control: Control, io: &mut TurnIo) -
 /// How long a runner waits for the last one on its inbox to exit.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// An OS lock prevents two runners from replaying the same inbox/session.
+/// Held until the file returned is dropped.
+fn lock(inbox: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(inbox.with_extension("lock"))?;
+    // The runner this one replaces may still be exiting.
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    while let Err(error) = lock.try_lock() {
+        if std::time::Instant::now() >= deadline {
+            return Err(error).context("protocol session already running");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(lock)
+}
+
 pub async fn run(path: &Path) -> Result<()> {
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     anyhow::ensure!(
@@ -817,20 +864,7 @@ pub async fn run(path: &Path) -> Result<()> {
         .inbox
         .clone()
         .unwrap_or_else(|| path.with_extension("inbox.json"));
-    // An OS lock prevents two runners from replaying the same inbox/session.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(inbox_path.with_extension("lock"))?;
-    // The runner this one replaces may still be exiting.
-    let deadline = std::time::Instant::now() + LOCK_WAIT;
-    while let Err(error) = lock.try_lock() {
-        if std::time::Instant::now() >= deadline {
-            return Err(error).context("protocol session already running");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    let _lock = lock(&inbox_path)?;
     let mut inbox: Inbox = match std::fs::read(&inbox_path) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("invalid protocol inbox; preserved")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Inbox {
@@ -840,7 +874,7 @@ pub async fn run(path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     if config.inbox.is_some() && inbox.launch.as_deref() != Some(path) {
-        for event in inbox.take_up() {
+        for event in inbox.take_up().given_up {
             eprintln!("Gave up on an event after {EVENT_TRIES} tries: {event}");
         }
         // The last launch may have run another backend, or conversation.
@@ -993,15 +1027,20 @@ async fn serve(
     let result = async {
         loop {
             let notified = queue.changed.notified();
-            let message = {
+            let (message, history) = {
                 let mut state = queue.state.lock().await;
+                let mut history = None;
                 if let Some(message) = state.pending.front_mut() {
+                    message.tries += 1;
+                    message.began = crate::chat_history::now();
+                    if message.operator {
+                        history = state.history.take();
+                    }
                     // Saved before the backend sees it, so a launch that finds
                     // it here knows it may have been acted on.
-                    message.tries += 1;
                     save(&queue.path, &state)?;
                 }
-                state.pending.front().cloned()
+                (state.pending.front().cloned(), history.unwrap_or_default())
             };
             let Some(message) = message else {
                 tokio::select! {
@@ -1018,7 +1057,7 @@ async fn serve(
             // the state read immediately before this native turn.
             let preamble = if driver.instructions_at_launch() { String::new() } else { format!("{instructions}\n\n") };
             let again = if message.tries > 1 { CUT_SHORT } else { "" };
-            let prompt = format!("{preamble}[{origin}; message {}]\n{again}{}\n\n{live}", message.id, message.text);
+            let prompt = format!("{preamble}[{origin}; message {}]\n{again}{history}{}\n\n{live}", message.id, message.text);
             let directory = std::env::var_os("OMAR_TRACE_EVIDENCE_DIR").map(PathBuf::from);
             let mut trace = if context.topology.is_some() && !message.operator {
                 crate::trace::ProviderTurn::begin(directory.as_deref(), &message.text, &config.backend)
@@ -1291,6 +1330,7 @@ mod protocol_tests {
             text: text.into(),
             operator,
             tries,
+            began: 7,
         };
         let left = |running: Message| {
             let mut inbox = Inbox::default();
@@ -1298,17 +1338,21 @@ mod protocol_tests {
             for (text, operator) in [("event", false), ("question", true), ("event 2", false)] {
                 inbox.pending.push_back(message(text, operator, 0));
             }
-            let given_up = inbox.take_up();
+            let left = inbox.take_up();
+            assert_eq!(left.waiting.as_deref(), Some("question"));
             let texts: Vec<_> = inbox.pending.into_iter().map(|m| m.text).collect();
-            (texts.join(", "), given_up)
+            (texts.join(", "), left.cut_short, left.given_up)
         };
         let waiting = "event, question, event 2";
-        assert_eq!(left(message("asked", true, 1)), (waiting.into(), vec![]));
+        assert_eq!(
+            left(message("asked", true, 1)),
+            (waiting.into(), Some(("asked".into(), 7)), vec![])
+        );
         let kept = format!("reminder, {waiting}");
-        assert_eq!(left(message("reminder", false, 1)), (kept, vec![]));
+        assert_eq!(left(message("reminder", false, 1)), (kept, None, vec![]));
         assert_eq!(
             left(message("reminder", false, EVENT_TRIES)),
-            (waiting.into(), vec!["reminder".to_owned()])
+            (waiting.into(), None, vec!["reminder".to_owned()])
         );
     }
 
