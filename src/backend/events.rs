@@ -113,6 +113,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
     },
+    /// The `Usage` of the turn in progress so far, from a backend that tells
+    /// before the turn ends: the ledger counts it until the turn's own
+    /// `Usage` replaces it (`crate::usage::Running`). Never logged.
+    #[serde(skip)]
+    UsageSoFar(Box<Event>),
     /// An error the backend or the runner reported.
     Error { message: String },
 }
@@ -610,6 +615,42 @@ pub(crate) fn replay(
         .collect();
     assert!(unmapped.is_empty(), "unmapped types: {unmapped:?}");
     events
+}
+
+/// What a turn had used by its last report is what its end says it used.
+/// The cost is left out: Claude Code tells it only at the end.
+#[cfg(test)]
+pub(crate) fn assert_used_so_far(events: &[Event]) {
+    let free = |event: &Event| match event.clone() {
+        Event::Usage {
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            ..
+        } => (
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        ),
+        other => panic!("{other:?}"),
+    };
+    let mut so_far = None;
+    let mut turns = 0;
+    for event in events {
+        match event {
+            Event::UsageSoFar(usage) => so_far = Some(free(usage)),
+            Event::Usage { .. } => {
+                assert_eq!(so_far.take(), Some(free(event)));
+                turns += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(turns > 0);
 }
 
 /// Every message or thinking block that streamed deltas has its final.

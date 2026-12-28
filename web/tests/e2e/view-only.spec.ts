@@ -7,7 +7,7 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
 });
 
-type FakeServe = { url: string; viewUrl: string; viewMessages: number; close(): Promise<void> };
+type FakeServe = { url: string; viewUrl: string; viewMessages: number; setAgents(agents: object[]): void; setUsage(usage: object): void; close(): Promise<void> };
 
 let fake: FakeServe;
 
@@ -184,6 +184,51 @@ test("a credentialed view also shows backends, secrets and usage, with every cha
   expect([...methods]).toEqual(["GET"]);
   expect(errors).toEqual([]);
 });
+
+for (const credentialed of [false, true]) {
+  test(`${credentialed ? "a credentialed" : "the public"} view shows ${credentialed ? "" : "no "}usage in a terminal window`, async ({ page }) => {
+    await fake.close();
+    fake = (await startFakeServe({ stepMs: 1500, port: 0, viewPort: FAKE_SERVE_PORT, credentialed })) as FakeServe;
+    await post("/v1/chat", { text: "Prepare a product launch" });
+    const { active_id } = await (await fetch(`${fake.url}/v1/chats`)).json();
+    const totals = { turns: 1, input_tokens: 400_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.5, estimated_usd: 0, unpriced_turns: 0 };
+    fake.setUsage({
+      since: 0,
+      total: totals,
+      groups: {
+        conversation: [{ ea_id: 0, conversation_id: active_id, title: "Chat", ...totals }],
+        agent: [{ ea_id: 0, agent: "worker", team: null, main: false, ...totals }],
+        run: [],
+      },
+      prices: { as_of: "2026-11-03", note: "" },
+    });
+    fake.setAgents([{ name: "worker", backend: "claude", health: "running", prompt: null, status: "running", task: "Fix a test", project: null, parent: null, started: 0, last_output: "" }]);
+    const methods = new Set<string>();
+    page.on("request", (request) => {
+      if (request.url().startsWith(FAKE_SERVE_URL)) methods.add(request.method());
+    });
+
+    for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(viewport);
+      await page.goto("/");
+      await page.getByRole("button", { name: /^Agents/ }).click();
+      await page.getByRole("button", { name: "Attach to worker" }).click();
+      const terminal = page.getByRole("dialog", { name: "Terminal for worker" });
+      await expect(terminal.getByText("96×28 · attached", { exact: true })).toBeVisible();
+      await expect(terminal.getByText(/tokens · /)).toHaveText(credentialed ? ["400k tokens · $0.500"] : []);
+      await expect(page.locator(".usage-line")).toHaveCount(credentialed ? 1 : 0);
+      if (viewport.width > 760) {
+        // The usage row takes its height from the frame, which still fits it all.
+        const frame = terminal.locator(".terminal-frame");
+        await expect.poll(() => frame.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await terminal.getByRole("button", { name: "Close terminal" }).click();
+    }
+    expect([...methods]).toEqual(["GET"]);
+    expect(fake.viewMessages).toBe(0);
+  });
+}
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });

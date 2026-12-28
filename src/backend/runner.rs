@@ -100,6 +100,8 @@ pub(crate) struct TurnIo {
     pub(crate) asked: std::collections::BTreeMap<String, String>,
     /// Where each turn's usage goes in the home's ledger (`crate::usage`).
     pub(crate) usage: Option<crate::usage::Source>,
+    /// The turn's usage so far, once its backend reported any.
+    pub(crate) running: Option<crate::usage::Running>,
 }
 
 impl TurnIo {
@@ -117,45 +119,63 @@ impl TurnIo {
                 self.asked.remove(id);
                 self.mark_blocked();
             }
-            Event::Usage { .. } => {
-                if let Some(source) = &self.usage {
-                    let recorded = source
-                        .record(&event, crate::backend::spool::now_secs())
-                        .map(|record| crate::usage::append(&source.omar_dir, &record));
-                    if let Some(Err(error)) = recorded {
-                        eprintln!("omar: could not record usage: {error:#}");
-                    }
-                }
-            }
+            Event::Usage { .. } => self.record_usage(&event, true),
+            Event::UsageSoFar(usage) => return self.record_usage(usage, false),
             _ => {}
         }
         if let Ok(mut log) = self.events.lock() {
             log.push(event);
         }
     }
+    /// Count `usage` for the turn: its last word, or what it used so far.
+    fn record_usage(&mut self, usage: &crate::backend::events::Event, ended: bool) {
+        use crate::usage::Running;
+        let Some(source) = &self.usage else {
+            return;
+        };
+        let Some(record) = source.record(usage, crate::backend::spool::now_secs()) else {
+            return;
+        };
+        let recorded = match (self.running.take(), ended) {
+            (Some(running), true) => running.finish(&source.omar_dir, &record),
+            (None, true) => crate::usage::append(&source.omar_dir, &record),
+            (running, false) => running
+                .map_or_else(|| Running::start(&source.omar_dir), Ok)
+                .and_then(|running| self.running.insert(running).update(&record)),
+        };
+        if let Err(error) = recorded {
+            eprintln!("omar: could not record usage: {error:#}");
+        }
+    }
     fn mark_blocked(&self) {
+        let excerpt = self.asked.values().next().map(String::as_str);
+        // The first is what `PromptWatch` goes by: it clears a record of the
+        // second that nothing stands behind.
+        self.mark(crate::tmux::APPROVAL_VAR, excerpt);
+        self.mark(crate::tmux::BLOCKED_PROMPT_VAR, excerpt);
+    }
+    /// Tell every OMAR process whether a turn runs (`TmuxClient::in_turn`).
+    pub(crate) fn mark_turn(&self, running: bool) {
+        let pid = std::process::id().to_string();
+        self.mark(
+            crate::tmux::TURN_VAR,
+            Some(if running { &pid } else { "idle" }),
+        );
+    }
+    /// Set, or with no `value` clear, an option of the runner's tmux session.
+    fn mark(&self, option: &str, value: Option<&str>) {
         let Some(session) = &self.session else {
             return;
         };
-        let target = format!("={session}");
-        let mut command = crate::tmux::tmux_command();
-        match self.asked.values().next() {
-            Some(excerpt) => command.args([
-                "set-option",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-                excerpt,
-            ]),
-            None => command.args([
-                "set-option",
-                "-u",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-            ]),
-        };
-        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = crate::tmux::tmux_command()
+            .arg("set-option")
+            .args(value.is_none().then_some("-u"))
+            // With its colon: tmux 3.6 finds no session `=name` to set.
+            .args(["-t", &format!("={session}:"), option])
+            .args(value)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     /// Record every approval still waiting as cancelled: its turn ended or
     /// was interrupted, so nobody can answer it now.
@@ -199,6 +219,7 @@ impl TurnIo {
                 session: None,
                 asked: Default::default(),
                 usage: None,
+                running: None,
             },
             sender,
             dir,
@@ -297,7 +318,9 @@ pub(crate) fn spawn(
     config: &Config,
     context: &crate::manager::McpLaunchContext,
 ) -> Result<tokio::process::Child> {
-    Ok(tokio::process::Command::new("sh")
+    let mut shell = tokio::process::Command::new("sh");
+    crate::tmux::hide(shell.as_std_mut());
+    Ok(shell
         .args(["-c", &format!("exec env {command}")])
         .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
         .env("OMAR_EA_ID", context.ea_id.to_string())
@@ -326,7 +349,8 @@ pub(crate) enum Started<T> {
 /// Start a backend's server with `start`, and start it again when it exits
 /// before it answers, up to `START_TRIES` times: servers started together on
 /// a data directory no one has used yet race to set it up, and the losers
-/// exit at once (codex's state database, opencode's data dir). Any other
+/// exit at once (codex's state database, opencode's data dir). Codex has
+/// answered once it has looked its account up, which can time out. Any other
 /// error from `start` ends the launch.
 pub(crate) async fn start_server<T>(
     name: &str,
@@ -868,6 +892,7 @@ async fn serve(
         session,
         asked: Default::default(),
         usage: Some(crate::usage::Source::new(&config.backend, context)),
+        running: None,
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),
@@ -900,6 +925,7 @@ async fn serve(
         config.backend
     );
     io.emit(Event::status("idle", None));
+    io.mark_turn(false);
     let result = async {
         loop {
             let notified = queue.changed.notified();
@@ -929,6 +955,7 @@ async fn serve(
                 origin: if message.operator { "operator" } else { "omar" }.into(),
             });
             io.emit(Event::status("busy", None));
+            io.mark_turn(true);
             *inlet.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
             let outcome = turn(driver, &prompt, sessions, trace.as_mut(), &mut io).await;
             {
@@ -949,6 +976,11 @@ async fn serve(
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
             save(&queue.path, &state)?;
+            // Here, not while waiting: a turn the backend starts by itself
+            // then (`Driver::idle`) has marked its own.
+            if state.pending.is_empty() {
+                io.mark_turn(false);
+            }
         }
     }.await;
     accepting.abort();
@@ -1064,6 +1096,47 @@ mod protocol_tests {
             ),
             ("helper", 3, Some(0.01))
         );
+    }
+
+    /// Usage so far counts while the turn runs, is replaced by the turn's own
+    /// and starts over with the next turn; the event log never holds it.
+    #[test]
+    fn usage_so_far_counts_until_the_turns_own_replaces_it() {
+        use crate::backend::events::Event;
+        let (mut io, _control, dir) = TurnIo::test();
+        io.usage = Some(crate::usage::Source {
+            omar_dir: dir.path().to_path_buf(),
+            backend: "claude".into(),
+            agent: "helper".into(),
+            ea_id: 3,
+            run_id: None,
+            team: None,
+            instance: None,
+        });
+        let used = |tokens| Event::Usage {
+            model: None,
+            input_tokens: Some(tokens),
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: None,
+        };
+        let counted = || {
+            let ledger = crate::usage::load(dir.path(), 0);
+            ledger.iter().map(|r| r.input_tokens).collect::<Vec<_>>()
+        };
+        io.emit(Event::UsageSoFar(Box::new(used(10))));
+        io.emit(Event::UsageSoFar(Box::new(used(25))));
+        assert_eq!(counted(), [25]);
+        io.emit(used(40));
+        assert_eq!(counted(), [40]);
+        io.emit(Event::UsageSoFar(Box::new(used(5))));
+        assert_eq!(counted(), [40, 5]);
+        assert_eq!(io.recorded(), [used(40)]);
+        // The runner is killed mid-turn.
+        drop(io);
+        crate::usage::compact(dir.path(), crate::backend::spool::now_secs()).unwrap();
+        assert_eq!(counted(), [40, 5]);
     }
 
     #[tokio::test]

@@ -607,5 +607,16 @@ button:focus-visible, select:focus-visible { outline-offset: 3px; }
 .message-body a.chat-link { font-weight: 600; }
 
 /* A chat's tokens and cost beside its name; the name gives way first. */
-.conversation-crumb .usage-line { flex-shrink: 0; margin-left: 10px; color: var(--text-3); font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.conversation-header { position: relative; }
+.usage-menu { flex-shrink: 0; margin-left: 4px; }
+.usage-line { padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; color: var(--text-3); font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-line[aria-expanded="true"] { background: color-mix(in srgb, var(--text) 9%, transparent); }
+/* Right under the usage it explains, so the pointer reaches it, and kept inside the chat. */
+.usage-popover { --w: min(420px, 100% - 24px); position: absolute; z-index: 20; top: var(--y); left: clamp(12px, var(--x), 100% - 12px - var(--w)); display: flex; flex-direction: column; width: var(--w); max-height: min(60vh, 420px); border: 1px solid var(--line-2); border-radius: 9px; background: var(--panel-2); box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45); font-size: 0.8125rem; }
+.usage-popover ul { min-height: 0; margin: 0; padding: 6px 0; overflow-y: auto; list-style: none; }
+.usage-popover :is(li, .usage-sum) { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0; padding: 5px 12px; }
+.usage-popover .usage-value { flex-shrink: 0; }
+.usage-popover .usage-sum { padding-top: 8px; border-top: 1px solid var(--line); font-weight: 600; }
+.usage-popover .usage-note { margin: 0; padding: 0 12px 9px; white-space: pre-line; }
+@media (max-width: 760px), (max-height: 500px) { .usage-line { min-height: 44px; } }
 .run-stats .usage-stat { white-space: nowrap; }

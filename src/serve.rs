@@ -3626,17 +3626,8 @@ fn chat_agents(context: &Context_) -> Value {
                     .capture_pane_plain(&session.name, 50)
                     .unwrap_or_default(),
             );
-            // The window's, as `get_agent` reads it: a session's own activity
-            // moves only on input, so a busy agent would read as idle.
-            let activity = client
-                .get_pane_activity(&session.name)
-                .unwrap_or(session.activity);
-            let (health, prompt) = crate::mcp::agent_health(
-                &client,
-                &session.name,
-                activity,
-                context.health_idle_warning,
-            );
+            let (health, prompt) =
+                crate::mcp::agent_health(&client, &session.name, context.health_idle_warning);
             let project = projects
                 .get(&session.name)
                 .map(|id| json!({"id": id, "name": project_names.get(id)}));
@@ -9844,6 +9835,7 @@ mod tests {
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue.' + os.environ['TMUX_PANE'].lstrip('%'))
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
@@ -10034,6 +10026,7 @@ while True:
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue')
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
