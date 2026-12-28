@@ -31,6 +31,13 @@ pub struct McpLaunchContext {
     pub serve: Option<ServeMcpContext>,
 }
 
+impl McpLaunchContext {
+    /// Whether this is a Mission Control chat's assistant.
+    pub(crate) fn is_assistant(&self) -> bool {
+        self.serve.is_some() && self.agent_name.is_none() && self.topology.is_none()
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TopologyMcpContext {
     pub team: String,
@@ -423,6 +430,14 @@ pub(crate) fn short_protocol_dir() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// The inbox every launch of an OMAR agent's assistant shares.
+pub(crate) fn assistant_inbox(omar_dir: &Path, ea_id: EaId) -> PathBuf {
+    omar_dir
+        .join("mcp")
+        .join(format!("ea-{ea_id}"))
+        .join("assistant.inbox.json")
+}
+
 pub(crate) fn managed_agent_command(
     backend: &str,
     command: &str,
@@ -444,6 +459,9 @@ pub(crate) fn managed_agent_command(
         initial_session: initial_session
             .or_else(|| crate::backend::saved_conversation(context, backend)),
         events: None,
+        inbox: context
+            .is_assistant()
+            .then(|| assistant_inbox(&context.omar_dir, context.ea_id)),
     };
     let config_path = mcp_ea_dir(context)
         .context("missing OMAR agent context directory")?

@@ -13,8 +13,9 @@ export type DesignAgent = {
   send(text: string, selection?: string[]): Promise<void>;
   /** Stop waiting on a turn that will not finish. Absent offline. */
   stop?(): Promise<void>;
-  /** Start the assistant again in its saved conversation. Absent offline. */
-  restart?(): Promise<void>;
+  /** Start the assistant again in its saved conversation; `busy` when it goes
+   * on to messages that waited. Absent offline. */
+  restart?(): Promise<{ busy: boolean }>;
   subscribe(
     onMessage: (message: ChatMessage) => void,
     onConnectionChange: (connected: boolean) => void,

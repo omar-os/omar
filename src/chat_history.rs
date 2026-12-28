@@ -981,6 +981,7 @@ mod tests {
             runtime: false,
             ends_turn: false,
             interrupted: false,
+            restart: false,
             question: false,
             design: None,
             selection: vec!["flow.planner".into()],

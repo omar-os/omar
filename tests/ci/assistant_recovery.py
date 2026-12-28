@@ -11,7 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +26,7 @@ PREFIX = "omar-recover-"
 NAME = "recover"
 
 FAKE = r'''#!/usr/bin/env python3
-import json, os, sys, urllib.request
+import json, os, sys, time, urllib.request
 from pathlib import Path
 if "--version" in sys.argv:
     sys.exit(print("2.1.353 (Claude Code)"))
@@ -41,6 +43,10 @@ session = sys.argv[sys.argv.index("--resume" if resumed else "--session-id") + 1
 note(launch=session, resumed=resumed, pid=os.getpid())
 if (home / "broken").exists():
     sys.exit("claude: the disk is full")
+if (home / "late").exists():
+    # Up, and taking messages, before it finds out it cannot work.
+    time.sleep(2.5)
+    sys.exit("claude: the sign-in has expired")
 serve = json.loads(Path(os.environ["OMAR_MCP_CONTEXT_FILE"]).read_text())["serve"]
 transcript = home / ".claude/projects/scratch" / f"{session}.jsonl"
 transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +159,9 @@ def main():
         relaunched(2)
 
         # The whole tmux server is gone.
-        socket = tmux("display-message", "-p", "#{socket_path}").stdout.strip()
-        assert Path(socket).resolve().is_relative_to(root), socket
-        print(f"killing the scratch tmux server at {socket}", flush=True)
+        killed = tmux("display-message", "-p", "#{socket_path}").stdout.strip()
+        assert Path(killed).resolve().is_relative_to(root), killed
+        print(f"killing the scratch tmux server at {killed}", flush=True)
         tmux("kill-server")
         answered("after its tmux server was killed", 3)
         relaunched(3)
@@ -206,14 +212,129 @@ def main():
         assert call("POST", "/v1/chat", {"text": "PLEASE HANG"})[0] == 202
         tmux("kill-session", "-t", f"={pane}")
         (home / "broken").touch()
-        status, body = call("POST", "/v1/chat", {"text": "while broken"})
-        assert status == 502 and body["restart"] and "the disk is full" in body["error"], (status, body)
+        def refused(path, body=None):
+            """On a loaded machine the CLI may still be starting when it is
+            taken for up; it is then found gone, and the next try is told."""
+            for _ in range(5):
+                status, answer = call("POST", path, body)
+                if status == 502:
+                    return answer
+                eventually(lambda: tmux("has-session", "-t", f"={pane}", check=False).returncode, "the broken assistant stays up")
+            raise AssertionError((status, answer))
+
+        body = refused("/v1/chat", {"text": "while broken"})
+        assert body["restart"] and "claude: the disk is full (status 1)" in body["error"], body
         assert not call("GET", "/v1/chats")[1]["conversations"][0]["busy"]
-        status, body = call("POST", "/v1/agent/restart")
-        assert status == 502 and "the disk is full" in body["error"], (status, body)
+        assert refused("/v1/agent/restart")["error"] == "claude: the disk is full (status 1)"
         (home / "broken").unlink()
         assert call("POST", "/v1/agent/restart")[0] == 200
         answered("after a repair", len(entries("message")) + 1)
+
+        # The restart said the message that found it broken never arrived.
+        told = [m["text"] for m in messages() if m.get("runtime") and "did not get" in m["text"]]
+        assert len(told) == 1, told
+        assert not [entry for entry in entries("message") if "\nwhile broken\n" in entry["message"]]
+
+        already = len([m for m in messages() if m.get("restart")])
+
+        def stopped(count):
+            """The turn ended by the assistant's exit, `count` so far, offering Restart."""
+            ended = eventually(lambda: len(found := [m for m in messages() if m.get("restart")][already:]) >= count and found,
+                               f"the chat waits on a dead assistant: {messages()[-2:]}")
+            assert len(ended) == count and ended[-1]["ends_turn"] and ended[-1]["runtime"], ended
+            assert not call("GET", "/v1/chats")[1]["conversations"][0]["busy"]
+            return ended[-1]["text"]
+
+        # The CLI takes the message, then exits: the turn ends with its reason.
+        tmux("kill-session", "-t", f"={pane}")
+        (home / "late").touch()
+        status, body = call("POST", "/v1/chat", {"text": "to one that exits late"})
+        assert status == 202, (status, body)
+        assert stopped(1).split("\n")[0].count("the sign-in has expired") == 1, messages()[-1]
+        # The same while restarting: the next message is not lost in silence.
+        assert call("POST", "/v1/agent/restart")[0] == 200
+        assert call("POST", "/v1/chat", {"text": "to one that exits late again"})[0] == 202
+        stopped(2)
+        (home / "late").unlink()
+        assert call("POST", "/v1/agent/restart")[0] == 200
+        answered("once signed in", len(entries("message")) + 1)
+        # One that dies in the middle of a turn.
+        assert call("POST", "/v1/chat", {"text": "PLEASE HANG"})[0] == 202
+        eventually(lambda: "\nPLEASE HANG\n" in entries("message")[-1]["message"], "the turn did not start")
+        tmux("kill-session", "-t", f"={pane}")
+        stopped(3)
+        print("PASS: a turn whose assistant exits ends with the reason and offers Restart", flush=True)
+
+        # Events queued behind a turn outlive the assistant, in order, once.
+        def queue(text):
+            """As the scheduler delivers a reminder or a finished worker."""
+            stamp = tmux("show-environment", "-t", f"={pane}", "OMAR_DELIVERY").stdout.strip()
+            with socket.socket(socket.AF_UNIX) as inbox:
+                inbox.connect(stamp.removeprefix("OMAR_DELIVERY=managed:"))
+                inbox.sendall(json.dumps({"text": text, "operator": False}).encode() + b"\n")
+                assert "accepted" in json.loads(inbox.makefile().readline())
+
+        def handled(text):
+            return [entry["message"] for entry in entries("message") if f"\n{text}\n" in entry["message"]]
+
+        def hang():
+            count = len(handled("PLEASE HANG"))
+            assert call("POST", "/v1/chat", {"text": "PLEASE HANG"})[0] == 202
+            eventually(lambda: len(handled("PLEASE HANG")) > count, "the turn did not start")
+
+        def carried(how, lose):
+            hang()
+            hung = len(handled("PLEASE HANG"))
+            queue(f"first event {how}")
+            queue(f"second event {how}")
+            lose()
+            eventually(lambda: handled(f"second event {how}"), f"events queued before {how} were lost")
+            order = [n for entry in entries("message") for n in ("first", "second") if f"\n{n} event {how}\n" in entry["message"]]
+            assert order == ["first", "second"], order
+            assert len(handled("PLEASE HANG")) == hung, "the interrupted turn ran again"
+
+        def restarted():
+            assert call("POST", "/v1/agent/restart")[0] == 200
+
+        answered("before the events", len(entries("message")) + 1)
+        carried("a restart", restarted)
+
+        def lost():
+            tmux("kill-server")
+            assert call("POST", "/v1/chat", {"text": "anything to report?"})[0] == 202
+        carried("the server went", lost)
+        eventually(lambda: handled("anything to report?"), "the message was lost")
+
+        # An operator's message still waiting runs, and the chat waits on it.
+        inbox_file = next(home.rglob("assistant.inbox.json"))
+        eventually(lambda: not json.loads(inbox_file.read_text())["pending"], "the assistant did not settle")
+        runner = tmux("display-message", "-p", "-t", f"={pane}:", "#{pane_pid}").stdout.strip()
+        tmux("kill-session", "-t", f"={pane}")
+        eventually(lambda: subprocess.run(["ps", "-p", runner], capture_output=True).returncode, "its runner outlived it")
+        hung = len(handled("PLEASE HANG"))
+        inbox = json.loads(inbox_file.read_text())
+        inbox["pending"].append({"id": "waiting", "text": "\nPLEASE HANG\n", "operator": True})
+        inbox_file.write_text(json.dumps(inbox))
+        assert call("POST", "/v1/agent/restart")[1]["busy"], "the chat does not wait on a queued message"
+        eventually(lambda: len(handled("PLEASE HANG")) == hung + 1, "the queued message was lost")
+        assert call("POST", "/v1/agent/restart")[1]["busy"] is False
+        assert messages()[-1]["interrupted"], messages()[-1]
+
+        # An event being handled when it was restarted runs again, and says so.
+        queue("PLEASE HANG")
+        eventually(lambda: "coordination event" in handled("PLEASE HANG")[-1], "the event did not start")
+        hung = len(handled("PLEASE HANG"))
+        restarted()
+        eventually(lambda: len(handled("PLEASE HANG")) == hung + 1, "the interrupted event was lost")
+        assert "stopped while handling this message" in handled("PLEASE HANG")[-1]
+        # Not for ever, or one that kills it would do so at every launch.
+        restarted()
+        eventually(lambda: len(handled("PLEASE HANG")) == hung + 2, "the interrupted event was lost")
+        restarted()
+        eventually(lambda: any("PLEASE HANG" in m["text"] and m.get("runtime") for m in messages()), "a dropped event is not reported")
+        answered("after a bad event", len(entries("message")) + 1)
+        assert len(handled("PLEASE HANG")) == hung + 2
+        print("PASS: events queued in a lost or restarted assistant are handled once, in order", flush=True)
 
         # No CLI, no launch, and the message is not kept.
         tmux("kill-session", "-t", f"={pane}")
@@ -222,6 +343,35 @@ def main():
         assert status == 409 and "not installed" in body["error"], (status, body)
         assert "nobody home" not in json.dumps(messages())
         print("PASS: Restart recovers a stuck, gone or broken assistant and touches nothing else", flush=True)
+
+
+def one_launch():
+    """A message sent while Restart waits on its launch does not launch another."""
+    with scratch(PREFIX, BIN, "once") as root:
+        home, shims = root / "home", root / "bin"
+        home.mkdir()
+        shims.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OMAR_") and k not in ("TMUX", "TMUX_PANE")}
+        env.update(HOME=str(home), TMUX_TMPDIR=str(root / "tmux"), PATH=f"{shims}:/usr/bin:/bin")
+        # Not installed yet, so `up` leaves the launch to later.
+        up = subprocess.run([str(BIN), "-a", "claude", "up", "-s", "once", "--json"], cwd=root, env=env, text=True,
+                            capture_output=True, timeout=120)
+        assert up.returncode == 0, up.stderr
+        url = json.loads(up.stdout)["url"]
+        (shims / "claude").write_text(FAKE)
+        (shims / "claude").chmod(0o700)
+
+        def post(path, body=b""):
+            return urllib.request.urlopen(urllib.request.Request(url + path, data=body, method="POST"), timeout=90).status
+
+        launches = lambda: (home / "claude.jsonl").read_text().count('"launch"') if (home / "claude.jsonl").exists() else 0
+        restart = threading.Thread(target=post, args=("/v1/agent/restart",))
+        restart.start()
+        eventually(launches, "Restart launched nothing")
+        assert post("/v1/chat", b'{"text":"hello"}') == 202
+        restart.join()
+        assert launches() == 1, f"{launches()} launches"
+        print("PASS: a message during a restart does not launch a second assistant", flush=True)
 
 
 def without_assistant():
@@ -247,6 +397,7 @@ def without_assistant():
 
 def run():
     main()
+    one_launch()
     without_assistant()
     assert_none_left(PREFIX)
 

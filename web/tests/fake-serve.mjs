@@ -566,7 +566,10 @@ export async function startFakeServe({
       if (restartFailure) return json(response, 502, { error: restartFailure });
       restarts += 1;
       if (chat.busy) publishChat("assistant", "Interrupted · the assistant was restarted", null, false, [], chat, true, false, [], true, true);
-      return json(response, 200, { session: "omar-agent-ea-0" });
+      const answer = () => json(response, 200, { session: "omar-agent-ea-0", busy: chat.busy });
+      if (!holdRestart) return answer();
+      restartHeld = answer;
+      return;
     }
     if (request.method === "POST" && url.pathname === "/v1/agent/backend") {
       return readBody(request).then((body) => {
@@ -941,6 +944,9 @@ export async function startFakeServe({
   /** Times the assistant was restarted, and why the next restart fails. */
   let restarts = 0;
   let restartFailure = "";
+  /** A restart that takes until `releaseRestart`, and its answer. */
+  let holdRestart = false;
+  let restartHeld = null;
   /** Whether a run that says nothing runs in sandboxes (`[sandbox] enabled`). */
   const sandboxDefault = process.env.FAKE_SANDBOX_DEFAULT === "1";
   /** Each backend's key for sandboxes. */
@@ -998,7 +1004,7 @@ export async function startFakeServe({
     return last?.role === "assistant" && last.question === true;
   }
 
-  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false, interrupted = false) {
+  function publishChat(role, text, design, progress = false, selection = [], chat = activeChat, runtime = false, question = false, files = [], endsTurn = false, interrupted = false, restart = false) {
     chat.sequence += 1;
     const message = {
       sequence: chat.sequence,
@@ -1008,6 +1014,7 @@ export async function startFakeServe({
       ...(runtime ? { runtime: true } : {}),
       ...(endsTurn ? { ends_turn: true } : {}),
       ...(interrupted ? { interrupted: true } : {}),
+      ...(restart ? { restart: true } : {}),
       ...(question && !progress ? { question: true } : {}),
       design: design ?? null,
       selection,
@@ -1575,6 +1582,17 @@ export async function startFakeServe({
     /** The assistant's terminal went away mid-turn, as the daemon records it. */
     loseTurn() {
       activeChat.busy = false;
+    },
+    /** The assistant's process ended mid-turn, as the daemon reports it. */
+    stopAssistant() {
+      publishChat("assistant", "**The assistant stopped before it finished:** claude: the sign-in has expired (status 1)", null, false, [], activeChat, true, false, [], true, false, true);
+    },
+    slowRestart() {
+      holdRestart = true;
+    },
+    releaseRestart() {
+      holdRestart = false;
+      restartHeld();
     },
     failRestart(why) {
       restartFailure = why;

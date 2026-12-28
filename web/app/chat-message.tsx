@@ -65,13 +65,15 @@ export function chatLink(href: string | undefined): string | null {
  * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
  * place follows the text.
  */
-export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat, onRestart }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
   fileUrl?: (id: string, download: boolean) => string;
   /** Opens a chat a reply links to as `[name](?chat=<id>)`, in place. */
   onOpenChat?: (id: string) => void;
+  /** Restarts the assistant, offered under a notice that it stopped. */
+  onRestart?: () => void;
 }) {
   const t = useT();
   if (message.interrupted) {
@@ -125,6 +127,9 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpen
               >{part.text}</Markdown>
             </div>
           ))}
+        {onRestart ? (
+          <button type="button" className="restart-button" onClick={onRestart}>{t("backend.restartAssistant")}</button>
+        ) : null}
         {attachments.some((image) => image.url) ? (
           <div className="message-images">
             {attachments.map(({ path, url }) => url ? (

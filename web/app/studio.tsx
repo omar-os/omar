@@ -988,6 +988,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  // How many messages were sent, so a restart knows if one was meanwhile.
+  const sendsRef = useRef(0);
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const request = prompt.trim();
@@ -1005,6 +1007,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setQuotes([]);
     clearAttachments();
     const scope = scopeRef.current;
+    sendsRef.current += 1;
     setError("");
     // The selection belonged to the message just sent. Keeping it would
     // silently attach it to the next one too.
@@ -1063,16 +1066,19 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   async function restart() {
     const scope = scopeRef.current;
     const chat = conversationId;
+    const sends = sendsRef.current;
     setRestartAsked(null);
     setRestarting(chat);
     setError("");
     try {
       // A turn it interrupts ends with a line on the stream, as Esc's does.
-      await agent.restart?.();
-      if (scope !== scopeRef.current) return;
-      // One already lost with its terminal ends here, with no line to say so.
-      awaitingRef.current.awaiting = false;
-      setAssistantBusy(false);
+      const restarted = await agent.restart?.();
+      // A message sent meanwhile has a turn of its own to wait on.
+      if (scope !== scopeRef.current || sends !== sendsRef.current) return;
+      // A turn already lost with its terminal ends here, with no line to say
+      // so; messages that waited behind it may be running now.
+      awaitingRef.current.awaiting = !!restarted?.busy;
+      setAssistantBusy(!!restarted?.busy);
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
@@ -2392,6 +2398,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
                 onOpenChat={isDemo ? undefined : openChat}
+                // Only while it is the latest word: a later message found it running.
+                onRestart={canRestart && !restarting && !assistantBusy && entry.message.restart && entry.message === messages[messages.length - 1] ? () => void restart() : undefined}
               />
             ))}
             <MissingBackend
@@ -2420,8 +2428,9 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             <div className="restart-ask" role="alertdialog" aria-label={t("backend.restartAssistant")} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setRestartAsked(null); } }}>
               <p>{assistantWorking ? t("backend.restartInterrupts") : t("backend.restartAsk")}</p>
               <span>
-                <button type="button" className="restart-button" autoFocus onClick={() => void restart()}>{t("backend.restart")}</button>
-                <button type="button" className="restart-button" onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
+                <button type="button" className="restart-button" onClick={() => void restart()}>{t("backend.restart")}</button>
+                {/* Focused, so the Enter that opened the question cannot also answer it. */}
+                <button type="button" className="restart-button" autoFocus onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
               </span>
             </div>
           ) : restarting === conversationId && restarting ? (

@@ -314,12 +314,14 @@ export async function sendChat(
 }
 
 /** Restart the chat's assistant in its saved conversation, interrupting a
- * turn in progress. Answers once it is up, or fails with why it is not. */
-export async function restartAssistant(serveUrl: string): Promise<void> {
+ * turn in progress. Answers once it is up, with whether it is answering
+ * messages that waited behind that turn, or fails with why it is not. */
+export async function restartAssistant(serveUrl: string): Promise<{ busy: boolean }> {
   const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agent/restart`, { method: "POST" });
   if (!response.ok) {
     throw new Error(await readError(response));
   }
+  return { busy: (await response.json())?.busy === true };
 }
 
 /** Stop waiting on the assistant's turn. Its terminal is left as it is. */

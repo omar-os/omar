@@ -185,6 +185,25 @@ fn popup_attach_command_with_server(target: &str, tmux_server: Option<&str>) -> 
     command
 }
 
+/// A session whose process ended.
+#[derive(Debug, thiserror::Error)]
+pub(crate) struct Exited {
+    pub(crate) session: String,
+    /// The exit status and what the pane showed, when it was held open.
+    pub(crate) held: Option<(String, String)>,
+}
+
+impl std::fmt::Display for Exited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.held {
+            Some((status, output)) => {
+                write!(f, "{} exited (status {status}): {output}", self.session)
+            }
+            None => write!(f, "{} exited", self.session),
+        }
+    }
+}
+
 impl TmuxClient {
     pub fn new(prefix: impl Into<String>) -> Self {
         Self {
@@ -565,6 +584,15 @@ impl TmuxClient {
     /// itself resolves startup gates. A pane `launch_session` held because
     /// its process exited fails the wait with what the pane showed.
     pub fn wait_backend_ready(&self, session: &str, timeout: Duration) -> Result<()> {
+        self.wait_backend_ready_held(session, timeout)?;
+        // Launched: from here an exit closes the pane as usual.
+        self.hold_on_exit(session, false);
+        Ok(())
+    }
+
+    /// `wait_backend_ready`, for a caller who then watches the pane: it stays
+    /// held on exit until they let it go (`hold_on_exit`).
+    pub(crate) fn wait_backend_ready_held(&self, session: &str, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         let socket = self.session_delivery(session).and_then(|stamp| {
             crate::backend::codex::from_stamp(&stamp)
@@ -577,9 +605,6 @@ impl TmuxClient {
                 None => start.elapsed() >= LAUNCH_GRACE,
             };
             if ready {
-                // Launched: from here an exit closes the pane as usual.
-                let target = exact_pane_target(session);
-                let _ = self.run(&["set-option", "-wu", "-t", &target, "remain-on-exit"]);
                 return Ok(());
             }
             anyhow::ensure!(
@@ -590,10 +615,21 @@ impl TmuxClient {
         }
     }
 
+    /// Keep the session's pane when its process exits, so `check_launch_alive`
+    /// can read why; or, once nobody waits on it, let it close as usual.
+    pub(crate) fn hold_on_exit(&self, session: &str, hold: bool) {
+        let target = exact_pane_target(session);
+        let _ = if hold {
+            self.run(&["set-option", "-w", "-t", &target, "remain-on-exit", "on"])
+        } else {
+            self.run(&["set-option", "-wu", "-t", &target, "remain-on-exit"])
+        };
+    }
+
     /// Fail if the session's process has exited: gone, or a pane held by
     /// `launch_session` (until `wait_backend_ready` releases it). A held pane
     /// is read for its error, then closed.
-    fn check_launch_alive(&self, session: &str) -> Result<()> {
+    pub(crate) fn check_launch_alive(&self, session: &str) -> Result<()> {
         let target = exact_pane_target(session);
         let state = match self.run(&[
             "display-message",
@@ -604,7 +640,11 @@ impl TmuxClient {
         ]) {
             Ok(state) => state,
             Err(_) if !self.has_session(session)? => {
-                anyhow::bail!("{session} exited")
+                return Err(Exited {
+                    session: session.to_owned(),
+                    held: None,
+                }
+                .into())
             }
             Err(error) => return Err(error),
         };
@@ -620,7 +660,11 @@ impl TmuxClient {
             .filter(|line| !line.starts_with("Pane is dead"))
             .collect::<Vec<_>>()
             .join("\n");
-        anyhow::bail!("{session} exited (status {status}): {}", output.trim())
+        Err(Exited {
+            session: session.to_owned(),
+            held: Some((status.to_owned(), output.trim().to_owned())),
+        }
+        .into())
     }
 
     fn startup_state(&self, session: &str, option: &str) -> Option<String> {

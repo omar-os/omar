@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { startFakeServe, UNDELIVERABLE_MARKER } from "../fake-serve.mjs";
 
-type FakeServe = { restarts: number; failRestart(why: string): void; loseTurn(): void; say(role: string, text: string): void; close(): Promise<void> };
+type FakeServe = { restarts: number; failRestart(why: string): void; stopAssistant(): void; slowRestart(): void; releaseRestart(): void; loseTurn(): void; say(role: string, text: string): void; close(): Promise<void> };
 let fake: FakeServe;
 
 test.beforeEach(async () => {
@@ -73,6 +73,51 @@ for (const [name, viewport] of [
       await restart.click();
       await expect(error).toHaveCount(0);
       expect(fake.restarts).toBe(1);
+    });
+
+    test("a turn whose assistant exits says why and offers Restart", async ({ page }) => {
+      await page.goto("/");
+      await send(page, "Review the release plan");
+      await expect(page.locator(".messages .waiting")).toBeVisible();
+      fake.stopAssistant();
+      await expect(page.locator(".messages")).toContainText("the sign-in has expired");
+      await expect(page.locator(".messages .waiting")).toHaveCount(0);
+      const restart = page.locator(".messages").getByRole("button", { name: "Restart assistant" });
+      await expect(restart).toBeInViewport({ ratio: 1 });
+      if (viewport.width < 760) expect((await restart.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await restart.click();
+      await expect.poll(() => fake.restarts).toBe(1);
+      // Once something was sent since, it is not the way on any more.
+      await send(page, "Review the release plan again");
+      await expect(restart).toHaveCount(0);
+    });
+
+    test("a message sent while restarting is still waited on", async ({ page }) => {
+      await page.goto("/");
+      await send(page, "Review the release plan");
+      await askFromMenu(page);
+      fake.slowRestart();
+      await ask(page).getByRole("button", { name: "Restart", exact: true }).click();
+      await expect(page.locator(".turn-interrupted")).toBeVisible();
+      await expect(page.locator(".messages .waiting")).toHaveCount(0);
+      // Not recorded as busy yet when the restart answers.
+      await send(page, "And the budget");
+      await expect(page.locator(".messages .waiting")).toBeVisible();
+      fake.loseTurn();
+      fake.releaseRestart();
+      await expect(page.getByText("Restarting the assistant…")).toHaveCount(0);
+      await expect(page.locator(".messages .waiting")).toBeVisible();
+    });
+
+    test("the key that opens the question does not answer it", async ({ page }) => {
+      await page.goto("/");
+      await page.getByRole("button", { name: /Codex/ }).click();
+      await page.getByRole("menuitem", { name: "Restart assistant" }).focus();
+      await page.keyboard.press("Enter");
+      await expect(ask(page).getByRole("button", { name: "Cancel" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(ask(page)).toHaveCount(0);
+      expect(fake.restarts).toBe(0);
     });
 
     test("a turn lost with the terminal stops waiting once restarted", async ({ page }) => {
