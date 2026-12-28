@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { translate } from "../app/lib/i18n.ts";
-import { chatUsage, costLabel, formatCost, formatTokens, runUsage, usageDetail, usageLine, usageOverview } from "../app/lib/usage.ts";
+import { ASSISTANT } from "../app/lib/runtime-client.ts";
+import { agentUsage, chatBreakdown, chatUsage, costLabel, formatCost, formatTokens, runUsage, usageDetail, usageLine, usageOverview } from "../app/lib/usage.ts";
 
 const totals = (over = {}) => ({
   turns: 3,
@@ -100,6 +101,43 @@ test("a chat finds its usage by id, a run by run id", () => {
   assert.equal(runUsage(report, "run-42")?.team, "Summarize");
   assert.equal(runUsage(report, undefined), undefined);
   assert.equal(runUsage({ ...report, groups: {} }, "run-42"), undefined);
+});
+
+test("a chat breaks down into its assistant, each worker and each run, which add up", () => {
+  const chat = { ea_id: 0, conversation_id: "chat-1", title: "Release notes", ...totals({ input_tokens: 10_000, output_tokens: 0, cost_usd: 1, estimated_usd: 0.25 }) };
+  const part = (input_tokens, cost_usd, over = {}) => totals({ input_tokens, output_tokens: 0, cost_usd, ...over });
+  const split = {
+    ...report,
+    groups: {
+      conversation: [chat],
+      agent: [
+        { ea_id: 0, agent: "docs", team: null, main: false, ...part(2_000, 0.25, { estimated_usd: 0.25 }) },
+        { ea_id: 0, agent: "ea", team: null, main: true, ...part(5_000, 0.5) },
+        // Another chat's worker of the same name.
+        { ea_id: 7, agent: "docs", team: null, main: false, ...part(900_000, 9) },
+      ],
+      run: [
+        { run_id: "0123456789", team: "Review", ea_id: 0, ...part(3_000, 0.25) },
+        { run_id: "other", team: "Review", ea_id: 7, ...part(900_000, 9) },
+      ],
+    },
+  };
+  assert.deepEqual(
+    chatBreakdown(split, chat).map((row) => [row.label, row.line]),
+    [
+      ["Main agent", "5k tokens · $0.500"],
+      ["docs", "2k tokens · ~$0.250"],
+      ["Workflow Review · 01234567", "3k tokens · $0.250"],
+    ],
+  );
+  assert.equal(usageLine(chat), "10k tokens · ~$1.00");
+  // Each agent's window reads the same rows.
+  assert.equal(agentUsage(split, "chat-1", "docs")?.input_tokens, 2_000);
+  assert.equal(agentUsage(split, "chat-1", ASSISTANT)?.input_tokens, 5_000);
+  assert.equal(agentUsage(split, "chat-1", "ea"), undefined);
+  assert.equal(agentUsage(split, "chat-1", "gone"), undefined);
+  assert.equal(agentUsage(split, "chat-1", null), undefined);
+  assert.equal(agentUsage(null, "chat-1", "docs"), undefined);
 });
 
 test("the Usage page lists credentials, days newest first, chats and runs", () => {

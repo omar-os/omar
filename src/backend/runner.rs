@@ -100,6 +100,8 @@ pub(crate) struct TurnIo {
     pub(crate) asked: std::collections::BTreeMap<String, String>,
     /// Where each turn's usage goes in the home's ledger (`crate::usage`).
     pub(crate) usage: Option<crate::usage::Source>,
+    /// The turn's usage so far, once its backend reported any.
+    pub(crate) running: Option<crate::usage::Running>,
 }
 
 impl TurnIo {
@@ -117,20 +119,32 @@ impl TurnIo {
                 self.asked.remove(id);
                 self.mark_blocked();
             }
-            Event::Usage { .. } => {
-                if let Some(source) = &self.usage {
-                    let recorded = source
-                        .record(&event, crate::backend::spool::now_secs())
-                        .map(|record| crate::usage::append(&source.omar_dir, &record));
-                    if let Some(Err(error)) = recorded {
-                        eprintln!("omar: could not record usage: {error:#}");
-                    }
-                }
-            }
+            Event::Usage { .. } => self.record_usage(&event, true),
+            Event::UsageSoFar(usage) => return self.record_usage(usage, false),
             _ => {}
         }
         if let Ok(mut log) = self.events.lock() {
             log.push(event);
+        }
+    }
+    /// Count `usage` for the turn: its last word, or what it used so far.
+    fn record_usage(&mut self, usage: &crate::backend::events::Event, ended: bool) {
+        use crate::usage::Running;
+        let Some(source) = &self.usage else {
+            return;
+        };
+        let Some(record) = source.record(usage, crate::backend::spool::now_secs()) else {
+            return;
+        };
+        let recorded = match (self.running.take(), ended) {
+            (Some(running), true) => running.finish(&source.omar_dir, &record),
+            (None, true) => crate::usage::append(&source.omar_dir, &record),
+            (running, false) => running
+                .map_or_else(|| Running::start(&source.omar_dir), Ok)
+                .and_then(|running| self.running.insert(running).update(&record)),
+        };
+        if let Err(error) = recorded {
+            eprintln!("omar: could not record usage: {error:#}");
         }
     }
     fn mark_blocked(&self) {
@@ -199,6 +213,7 @@ impl TurnIo {
                 session: None,
                 asked: Default::default(),
                 usage: None,
+                running: None,
             },
             sender,
             dir,
@@ -868,6 +883,7 @@ async fn serve(
         session,
         asked: Default::default(),
         usage: Some(crate::usage::Source::new(&config.backend, context)),
+        running: None,
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),
@@ -1064,6 +1080,47 @@ mod protocol_tests {
             ),
             ("helper", 3, Some(0.01))
         );
+    }
+
+    /// Usage so far counts while the turn runs, is replaced by the turn's own
+    /// and starts over with the next turn; the event log never holds it.
+    #[test]
+    fn usage_so_far_counts_until_the_turns_own_replaces_it() {
+        use crate::backend::events::Event;
+        let (mut io, _control, dir) = TurnIo::test();
+        io.usage = Some(crate::usage::Source {
+            omar_dir: dir.path().to_path_buf(),
+            backend: "claude".into(),
+            agent: "helper".into(),
+            ea_id: 3,
+            run_id: None,
+            team: None,
+            instance: None,
+        });
+        let used = |tokens| Event::Usage {
+            model: None,
+            input_tokens: Some(tokens),
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: None,
+        };
+        let counted = || {
+            let ledger = crate::usage::load(dir.path(), 0);
+            ledger.iter().map(|r| r.input_tokens).collect::<Vec<_>>()
+        };
+        io.emit(Event::UsageSoFar(Box::new(used(10))));
+        io.emit(Event::UsageSoFar(Box::new(used(25))));
+        assert_eq!(counted(), [25]);
+        io.emit(used(40));
+        assert_eq!(counted(), [40]);
+        io.emit(Event::UsageSoFar(Box::new(used(5))));
+        assert_eq!(counted(), [40, 5]);
+        assert_eq!(io.recorded(), [used(40)]);
+        // The runner is killed mid-turn.
+        drop(io);
+        crate::usage::compact(dir.path(), crate::backend::spool::now_secs()).unwrap();
+        assert_eq!(counted(), [40, 5]);
     }
 
     #[tokio::test]

@@ -104,6 +104,7 @@ export async function startFakeServe({
   const dismissed = [];
   /** The chat's spawned worker agents, as `GET /v1/agents` lists them. */
   let chatAgents = [];
+  let usage = /** @type {object | null} */ (null);
   /** Images attached to messages, by the name the runtime serves them under. */
   const attachments = new Map();
   /** Files the assistant attached to replies, by id. */
@@ -501,6 +502,10 @@ export async function startFakeServe({
         dismissed.push(JSON.parse(body).agent);
         json(response, 200, {});
       });
+    }
+    // Token usage, as a test sets it with `setUsage`; without one, no such route.
+    if (request.method === "GET" && url.pathname === "/v1/usage" && usage) {
+      return json(response, 200, usage);
     }
     // The workers the chat's OMAR agent spawned; a test sets them with `setAgents`.
     if (request.method === "GET" && url.pathname === "/v1/agents") {
@@ -1533,6 +1538,10 @@ export async function startFakeServe({
     /** Mark the assistant or agents as waiting on a terminal prompt. */
     setBlocked(next) {
       blocked = { assistant: null, agents: [], ...next };
+    },
+    /** Answer `/v1/usage` with this report. */
+    setUsage(next) {
+      usage = next;
     },
     /** List worker agents as the chat's OMAR agent's spawned ones. */
     setAgents(next) {

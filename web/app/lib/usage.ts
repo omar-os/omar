@@ -1,5 +1,5 @@
 import { english, type Translate } from "./i18n.ts";
-import { normalizeRuntimeUrl } from "./runtime-client.ts";
+import { ASSISTANT, normalizeRuntimeUrl } from "./runtime-client.ts";
 
 /**
  * Token usage and cost from `GET /v1/usage` (src/serve_admin.rs), and how
@@ -25,6 +25,8 @@ export type UsageTotals = {
 export type CredentialUsage = UsageTotals & { credential: string; provided: boolean };
 /** An OMAR agent's chat, its workers included; `conversation_id` null once the chat is gone. */
 export type ChatUsage = UsageTotals & { ea_id: number; conversation_id: string | null; title: string | null };
+/** One of a chat's own agents, by its session's name: the assistant (`main`) or a worker. A run's agents are in the run. */
+export type ChatAgentUsage = UsageTotals & { ea_id: number; agent: string; team: string | null; main: boolean };
 export type RunUsage = UsageTotals & { run_id: string; team: string | null; ea_id: number };
 export type DayUsage = UsageTotals & { day: string };
 
@@ -34,6 +36,7 @@ export type UsageReport = {
   groups: {
     credential?: CredentialUsage[];
     conversation?: ChatUsage[];
+    agent?: ChatAgentUsage[];
     run?: RunUsage[];
     day?: DayUsage[];
   };
@@ -131,7 +134,39 @@ export function runUsage(report: UsageReport | null, runId: string | undefined):
   return report?.groups.run?.find((row) => row.run_id === runId);
 }
 
-/** A row of the Usage page: what it is for, and its line and hover text. */
+/** One agent's usage across its turns: a chat's worker by name, or its assistant (`ASSISTANT`). */
+export function agentUsage(report: UsageReport | null, conversationId: string, agent: string | null): ChatAgentUsage | undefined {
+  const chat = chatUsage(report, conversationId);
+  if (!chat || agent === null) return undefined;
+  return report?.groups.agent?.find((row) =>
+    row.ea_id === chat.ea_id && row.team === null && (agent === ASSISTANT ? row.main : !row.main && row.agent === agent));
+}
+
+/** What a chat's usage is made of: its assistant, each worker, and each workflow run started from it. */
+export function chatBreakdown(report: UsageReport, chat: ChatUsage, t: Translate = english): UsageRow[] {
+  const row = (key: string, label: string, totals: UsageTotals): UsageRow => ({
+    key,
+    label,
+    badge: null,
+    line: usageLine(totals, t) ?? t("usage.tokens", { n: "0" }),
+    detail: usageDetail(totals, report.prices.as_of, t),
+  });
+  const agents = (report.groups.agent ?? []).filter((agent) => agent.ea_id === chat.ea_id);
+  const runs = (report.groups.run ?? []).filter((run) => run.ea_id === chat.ea_id);
+  return [
+    ...agents.filter((agent) => agent.main).map((agent) => row("main", t("usage.mainAgent"), agent)),
+    ...agents.filter((agent) => !agent.main).map((agent) => row(`agent:${agent.team ?? ""}:${agent.agent}`, agent.agent, agent)),
+    ...runs.map((run) => row(`run:${run.run_id}`, t("usage.runRow", { name: runName(run) }), run)),
+  ];
+}
+
+/** A run id is a UUID: its first eight characters tell runs apart. */
+function runName(run: RunUsage): string {
+  const id = run.run_id.slice(0, 8);
+  return run.team ? `${run.team} · ${id}` : id;
+}
+
+/** A row of the Usage page and of a chat's breakdown: what it is for, and its line and hover text. */
 export type UsageRow = { key: string; label: string; badge: string | null; line: string; detail: string };
 
 export type UsageOverview = {
@@ -164,8 +199,7 @@ export function usageOverview(report: UsageReport, t: Translate = english): Usag
     // Newest day first.
     days: [...day].reverse().map((d) => row(d.day, d.day, d)),
     chats: conversation.map((c) => row(String(c.ea_id), c.title || t("usage.noChat", { id: c.ea_id }), c)),
-    // A run id is a UUID: its first eight characters tell runs apart here.
-    runs: run.map((r) => row(r.run_id, r.team ? `${r.team} · ${r.run_id.slice(0, 8)}` : r.run_id.slice(0, 8), r)),
+    runs: run.map((r) => row(r.run_id, runName(r), r)),
     pricesNote: t("usage.pricesNote", { date: asOf }),
   };
 }
