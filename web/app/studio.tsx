@@ -1909,10 +1909,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // How far behind its own schedule the run is. A sequence number counted
   // messages, which told an operator nothing they wanted to know.
   const lag = typeof snapshot?.lag === "number" ? formatDuration(snapshot.lag) : "—";
+  /** The agent whose window is open, its chat or its terminal. */
+  const shownAgent = chatAgent ?? terminalAgent;
   // Fetched again for another chat, a new message, a run's status change and an agent's window.
-  const usageReport = useUsage(serveUrl, ["conversation", "agent", "run"], daemon.state === "live" && !readOnly && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}|${chatAgent}`);
+  const usageReport = useUsage(serveUrl, ["conversation", "agent", "run"], daemon.state === "live" && !readOnly && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}|${shownAgent}`);
   const shownChatUsage = chatUsage(usageReport, conversationId);
-  const shownAgentUsage = agentUsage(usageReport, conversationId, chatAgent);
+  const shownAgentUsage = agentUsage(usageReport, conversationId, shownAgent);
+  const agentTotal = shownAgentUsage && usageReport ? { line: usageLine(shownAgentUsage, t) ?? "", detail: usageDetail(shownAgentUsage, usageReport.prices.as_of, t) } : undefined;
   const shownRunUsage = runUsage(usageReport, run?.run_id);
   const canRun = daemon.state === "live";
   // With no backend signed in there is nothing for the assistant to run on,
@@ -2862,12 +2865,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
         <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />
       ) : null}
       {chatAgent ? (
-        <AgentChat key={chatAgent} serveUrl={serveUrl} agent={chatAgent} total={shownAgentUsage && usageReport ? { line: usageLine(shownAgentUsage, t) ?? "", detail: usageDetail(shownAgentUsage, usageReport.prices.as_of, t) } : undefined} readOnly={readOnly} onClose={() => setChatAgent(null)} />
+        <AgentChat key={chatAgent} serveUrl={serveUrl} agent={chatAgent} total={agentTotal} readOnly={readOnly} onClose={() => setChatAgent(null)} />
       ) : null}
       {terminalAgent ? (
         <AgentTerminal
           serveUrl={serveUrl}
           agent={terminalAgent}
+          total={agentTotal}
           readOnly={readOnly}
           onClose={() => setTerminalAgent(null)}
         />

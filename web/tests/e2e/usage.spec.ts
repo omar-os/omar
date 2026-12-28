@@ -82,6 +82,26 @@ for (const phone of [false, true]) {
       await shot(page, `agent-window-${phone ? "phone" : "desktop"}`);
     });
 
+    test("with Show terminal on, a worker's window shows the same usage", async ({ page }) => {
+      await page.evaluate(() => localStorage.setItem("omar.showTerminal", "on"));
+      await page.reload();
+      await expect(line(page)).toBeVisible();
+      await page.getByRole("button", { name: /^Agents/ }).click();
+      await page.getByRole("button", { name: `Attach to ${WORKER}` }).click();
+      const terminal = page.getByRole("dialog", { name: `Terminal for ${WORKER}` });
+      const usage = terminal.getByText(/tokens · /);
+      await expect(usage).toHaveText("400k tokens · ~$0.500");
+      await expect(usage).toHaveAttribute("title", /^1 turns: 400k in/);
+      await setUsage({ [WORKER]: used(600_000, 0.75, 0.75) });
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(usage).toHaveText("600k tokens · ~$0.750");
+      await expect(terminal.getByText(/attached$/)).toBeVisible();
+      await expect(usage).toBeInViewport({ ratio: 1 });
+      await expect(terminal.getByRole("button", { name: "Close terminal" })).toBeInViewport({ ratio: 1 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+      await shot(page, `terminal-window-${phone ? "phone" : "desktop"}`);
+    });
+
     test("the breakdown lists every agent and run, and scrolls when there are many", async ({ page }) => {
       const many = Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`worker-with-quite-a-long-name-${n}`, used(10_000, 0.01)]));
       await setUsage(many);
