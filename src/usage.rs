@@ -317,12 +317,31 @@ pub fn append(omar_dir: &Path, record: &Record) -> Result<()> {
 }
 
 fn write_row(dir: &Path, record: &Record) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(dir.join(format!("{}.jsonl", month(record.at))))
         .context("open usage ledger")?;
-    writeln!(file, "{}", serde_json::to_string(record)?).context("append usage")?;
+    push_row(&file, record).context("append usage")
+}
+
+/// Append one whole row or, when the write fails partway (a full disk), none
+/// of it. A torn line a crash left at the end is closed first. The caller is
+/// the file's only writer.
+fn push_row(mut file: &std::fs::File, record: &Record) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata()?.len();
+    let mut last = *b"\n";
+    if len > 0 {
+        file.read_exact_at(&mut last, len - 1)?;
+    }
+    let close = if last == *b"\n" { "" } else { "\n" };
+    let row = format!("{close}{}\n", serde_json::to_string(record)?);
+    if let Err(error) = file.write_all(row.as_bytes()) {
+        file.set_len(len).context("undo a partial row")?;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -347,6 +366,7 @@ impl Running {
         let path = running_dir(&dir).join(format!("{}.jsonl", uuid::Uuid::new_v4()));
         let file = std::fs::OpenOptions::new()
             .create_new(true)
+            .read(true)
             .append(true)
             .open(&path)
             .context("open running usage")?;
@@ -356,10 +376,7 @@ impl Running {
 
     /// The turn has used `record` so far.
     pub fn update(&mut self, record: &Record) -> Result<()> {
-        let row = format!("{}\n", serde_json::to_string(record)?);
-        self.file
-            .write_all(row.as_bytes())
-            .context("write running usage")
+        push_row(&self.file, record).context("write running usage")
     }
 
     /// The turn ended with `record`, which takes the place of what it had
@@ -395,11 +412,21 @@ fn settle(dir: &Path, running: &Path, record: Option<&Record>) -> Result<()> {
 }
 
 fn read(path: &Path) -> Vec<Record> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    text(path).lines().filter_map(parse).collect()
+}
+
+/// The last row of a running turn's file: its usage so far.
+fn read_last(path: &Path) -> Option<Record> {
+    text(path).lines().rev().find_map(parse)
+}
+
+/// Lossy: a line torn inside a character must not hide the rest.
+fn text(path: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+}
+
+fn parse(line: &str) -> Option<Record> {
+    serde_json::from_str(line).ok()
 }
 
 /// Sum records per day and attribution, in a stable order.
@@ -459,7 +486,7 @@ pub fn compact(omar_dir: &Path, now: u64) -> Result<()> {
     for path in months(&running_dir(&dir)) {
         // Still locked: its runner lives.
         if std::fs::File::open(&path).is_ok_and(|file| file.try_lock().is_ok()) {
-            settle(&dir, &path, read(&path).last())?;
+            settle(&dir, &path, read_last(&path).as_ref())?;
         }
     }
     let current = format!("{}.jsonl", month(now));
@@ -514,7 +541,7 @@ pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
     months(&dir)
         .iter()
         .flat_map(|path| read(path))
-        .chain(running.iter().filter_map(|path| read(path).pop()))
+        .chain(running.iter().filter_map(|path| read_last(path)))
         .filter(|record| record.at >= since)
         .collect()
 }
@@ -904,6 +931,101 @@ mod tests {
             assert_eq!(load(dir.path(), 0), std::slice::from_ref(&record));
         }
         assert!(months(&running_dir(&ledger_dir(dir.path()))).is_empty());
+    }
+
+    /// A disk that fills partway through a row leaves no part of it: the turn
+    /// counts once while the disk is full, and once after. The file size limit
+    /// that stands in for the disk is the process's, so this runs in its own.
+    #[test]
+    fn a_half_written_row_loses_no_turn_and_counts_none_twice() {
+        const CHILD: &str = "OMAR_TEST_HALF_WRITTEN_ROW";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("usage::tests::a_half_written_row_loses_no_turn_and_counts_none_twice")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        // SAFETY: plain calls on this process, which runs only this test.
+        let limit = |bytes: Option<u64>| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = bytes.map_or(limit.rlim_max, |bytes| bytes as libc::rlim_t);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        };
+        let at = 1_766_000_000;
+        let turn = |dir: &Path, tokens| {
+            let mut record = Source::new("claude", &context(dir))
+                .record(&usage("claude-opus-5-5", None), at)
+                .unwrap();
+            record.input_tokens = tokens;
+            record
+        };
+        let counted = |dir: &Path| {
+            let mut tokens: Vec<_> = load(dir, 0).iter().map(|r| r.input_tokens).collect();
+            tokens.sort();
+            tokens
+        };
+        let row = serde_json::to_string(&turn(Path::new("/"), 200))
+            .unwrap()
+            .len() as u64;
+        // Half the row fits; then all of it but its newline.
+        for fits in [row / 2, row] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            append(dir, &turn(dir, 100)).unwrap();
+            let ledger = ledger_dir(dir).join(format!("{}.jsonl", month(at)));
+            let before = std::fs::metadata(&ledger).unwrap().len();
+            let mut running = Running::start(dir).unwrap();
+            running.update(&turn(dir, 200)).unwrap();
+            drop(running);
+
+            limit(Some(before + fits));
+            for _ in 0..2 {
+                assert!(compact(dir, at).is_err());
+                assert_eq!(counted(dir), [100, 200], "{fits} bytes fit");
+            }
+            limit(None);
+            compact(dir, at).unwrap();
+            assert_eq!(counted(dir), [100, 200], "{fits} bytes fit, then all");
+
+            // A running turn's own file, too.
+            let mut running = Running::start(dir).unwrap();
+            running.update(&turn(dir, 300)).unwrap();
+            limit(Some(row + 1 + fits));
+            assert!(running.update(&turn(dir, 400)).is_err());
+            limit(None);
+            running.update(&turn(dir, 500)).unwrap();
+            assert_eq!(counted(dir), [100, 200, 500]);
+        }
+    }
+
+    /// A crash can still end a file partway through a row, even through a
+    /// character: the rows around it are read, and the next starts its own line.
+    #[test]
+    fn a_torn_last_line_spoils_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = 1_766_000_000;
+        let record = Source::new("claude", &context(dir.path()))
+            .record(&usage("claude-opus-5-5", None), at)
+            .unwrap();
+        let ledger = ledger_dir(dir.path()).join(format!("{}.jsonl", month(at)));
+        append(dir.path(), &record).unwrap();
+        let mut torn = std::fs::read(&ledger).unwrap();
+        torn.extend_from_slice(b"{\"at\":1,\"agent\":\"\xe4\xbb");
+        std::fs::write(&ledger, torn).unwrap();
+        assert_eq!(load(dir.path(), 0), std::slice::from_ref(&record));
+        append(dir.path(), &record).unwrap();
+        assert_eq!(load(dir.path(), 0), [record.clone(), record]);
     }
 
     /// Neither a ledger that cannot be written nor a cleared running
