@@ -11,6 +11,3 @@ pub use client::{flatten_agent_name, tmux_command, DeliveryOptions, Granted, Tmu
 pub use health::{HealthChecker, HealthState};
 pub use private::{hide, restore};
 pub use session::Session;
-
-/// What a protocol runner says of its session.
-pub(crate) use client::{APPROVAL_VAR, TURN_VAR};

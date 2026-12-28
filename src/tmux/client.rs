@@ -61,9 +61,6 @@ const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
 const CREDENTIAL_VAR: &str = "@omar_credential";
 /// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
 pub(crate) const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
-/// What the session's protocol runner is doing: its pid during a turn, else
-/// `idle`. See `TmuxClient::in_turn`.
-pub(crate) const TURN_VAR: &str = "@omar_turn";
 /// When a launch began, in Unix seconds, until its backend confirms it has
 /// started; see `tmux::prompt`. Apart from `SESSION_STARTUP_VAR`, which a
 /// banner on screen clears.
@@ -71,10 +68,6 @@ const LAUNCH_SINCE_VAR: &str = "@omar_launch_since";
 /// What a started backend's own hook said it waits on its user for: the
 /// screen when it said so. See `tmux::prompt`.
 const WAITING_VAR: &str = "@omar_waiting";
-/// The approval a protocol runner's backend waits on. Apart from
-/// `WAITING_VAR`, which any hook of the backend clears, and seeing the
-/// terminal too: this one is answered in Mission Control.
-pub(crate) const APPROVAL_VAR: &str = "@omar_approval";
 /// Set while an operator's terminal, one that can type, is attached; its
 /// detach means the operator has seen the session.
 const ATTACHED_VAR: &str = "@omar_attached";
@@ -339,7 +332,7 @@ impl TmuxClient {
         let output = self.run(&[
             "list-sessions",
             "-F",
-            "#{session_name}|#{session_attached}|#{pane_pid}",
+            "#{session_name}|#{session_activity}|#{session_attached}|#{pane_pid}",
         ])?;
 
         if output.is_empty() {
@@ -351,13 +344,14 @@ impl TmuxClient {
             .filter(|line| self.prefix.is_empty() || line.starts_with(&self.prefix))
             .filter_map(|line| {
                 let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() != 3 {
+                if parts.len() != 4 {
                     return None;
                 }
                 Some(Session::new(
                     parts[0].to_string(),
-                    parts[1] == "1",
-                    parts[2].parse().ok()?,
+                    parts[1].parse().ok()?,
+                    parts[2] == "1",
+                    parts[3].parse().ok()?,
                 ))
             })
             .collect();
@@ -370,7 +364,7 @@ impl TmuxClient {
         let output = self.run(&[
             "list-sessions",
             "-F",
-            "#{session_name}|#{session_attached}|#{pane_pid}",
+            "#{session_name}|#{session_activity}|#{session_attached}|#{pane_pid}",
         ])?;
 
         if output.is_empty() {
@@ -381,13 +375,14 @@ impl TmuxClient {
             .lines()
             .filter_map(|line| {
                 let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() != 3 {
+                if parts.len() != 4 {
                     return None;
                 }
                 Some(Session::new(
                     parts[0].to_string(),
-                    parts[1] == "1",
-                    parts[2].parse().ok()?,
+                    parts[1].parse().ok()?,
+                    parts[2] == "1",
+                    parts[3].parse().ok()?,
                 ))
             })
             .collect();
@@ -670,25 +665,6 @@ impl TmuxClient {
         self.startup_state(session, BLOCKED_PROMPT_VAR)
     }
 
-    /// Whether the session's agent is in a turn, as its protocol runner says.
-    /// `None` when nobody can say, and only its terminal shows what it does:
-    /// it has no runner, the runner died in a turn, or it is blocked on a
-    /// prompt.
-    pub fn in_turn(&self, session: &str) -> Option<bool> {
-        let format = format!("#{{?{BLOCKED_PROMPT_VAR},,#{{{TURN_VAR}}}}} #{{pane_pid}}");
-        let target = exact_pane_target(session);
-        let state = self
-            .run(&["display-message", "-t", &target, "-p", &format])
-            .ok()?;
-        match state.trim().split_once(' ')? {
-            ("idle", _) => Some(false),
-            // Alive, and in this pane: not a later process with its pid.
-            (runner, pane) => (crate::process::session_of(runner.parse().ok()?)
-                == Some(pane.parse().ok()?))
-            .then_some(true),
-        }
-    }
-
     /// Said after an error, when the session waits on a prompt: the reason.
     fn waiting_on_prompt(&self, session: &str) -> String {
         self.blocked_on_prompt(session)
@@ -726,12 +702,10 @@ impl TmuxClient {
         .map(drop)
     }
 
-    /// The approval the session's runner waits on, or the screen a started
-    /// backend's hook said it waits on its user at; `None` while it waits on
-    /// nobody.
+    /// The screen a started backend's hook said it waits on its user at;
+    /// `None` while it waits on nobody.
     pub(crate) fn waiting_mark(&self, session: &str) -> Option<String> {
-        self.startup_state(session, APPROVAL_VAR)
-            .or_else(|| self.startup_state(session, WAITING_VAR))
+        self.startup_state(session, WAITING_VAR)
     }
 
     pub(crate) fn set_waiting_mark(&self, session: &str, excerpt: Option<&str>) -> Result<()> {
@@ -745,9 +719,8 @@ impl TmuxClient {
     }
 
     /// The operator has seen what the session waits on: it waits on nobody
-    /// OMAR should tell of, until its backend says so again. What the dismiss
-    /// in Mission Control does, and detaching from it (see `seen_hooks`), but
-    /// for a runner's approval.
+    /// OMAR should tell of, until its backend says so again. What detaching
+    /// from it does (see `seen_hooks`), and the dismiss in Mission Control.
     pub(crate) fn operator_saw(&self, session: &str) -> Result<()> {
         let target = exact_session_target(session);
         let target = target.trim_start_matches('=');
@@ -757,12 +730,6 @@ impl TmuxClient {
             "-t",
             target,
             WAITING_VAR,
-            ";",
-            "set-option",
-            "-u",
-            "-t",
-            target,
-            APPROVAL_VAR,
             ";",
             "set-option",
             "-u",

@@ -3,7 +3,7 @@ export type ChatAgent = {
   /** As its tmux session spells it: what its terminal is attached by. */
   name: string;
   backend: string | null;
-  /** From its turn, or its screen where OMAR does not run its turns: `running`, `idle` or `blocked_on_prompt`. */
+  /** From its screen: `running`, `idle` or `blocked_on_prompt`. */
   health: string;
   /** Its tracked task's status, absent for an untracked agent. */
   status: string | null;
