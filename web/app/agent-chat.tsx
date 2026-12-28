@@ -144,10 +144,13 @@ const STATE_LABELS: Record<string, MessageKey> = {
   error: "agentChat.state.error",
 };
 
-/** What the agent is doing, and what it has used. */
-export function AgentStatusLine({ status, usage }: { status: AgentStatus | null; usage: AgentUsage | null }) {
+/** An agent's usage across its turns, from the ledger the chat's usage is read from, and its hover text. */
+export type AgentTotal = { line: string; detail: string };
+
+/** What the agent is doing, and what it has used: in all (`total`) where that is known, else in its last turn. */
+export function AgentStatusLine({ status, usage, total }: { status: AgentStatus | null; usage: AgentUsage | null; total?: AgentTotal }) {
   const t = useT();
-  const usageText = usageLine(usage);
+  const usageText = total ? [usage?.model, total.line].filter(Boolean).join(" · ") : usageLine(usage);
   if (!status && !usageText) return null;
   return (
     <p className="agent-status" data-state={status?.state ?? "idle"} role="status">
@@ -158,7 +161,7 @@ export function AgentStatusLine({ status, usage }: { status: AgentStatus | null;
           {status.detail ? <span className="agent-status-detail">{status.detail}</span> : null}
         </>
       ) : null}
-      {usageText ? <span className="agent-usage">{usageText}</span> : null}
+      {usageText ? <span className="agent-usage" title={total?.detail}>{usageText}</span> : null}
     </p>
   );
 }
@@ -375,11 +378,13 @@ const FOLLOW_SLACK = 80;
 export function AgentChat({
   serveUrl,
   agent,
+  total,
   readOnly = false,
   onClose,
 }: {
   serveUrl: string;
   agent: string;
+  total?: AgentTotal;
   readOnly?: boolean;
   onClose: () => void;
 }) {
@@ -499,7 +504,7 @@ export function AgentChat({
             ×
           </button>
         </header>
-        <AgentStatusLine status={status} usage={usage} />
+        <AgentStatusLine status={status} usage={usage} total={total} />
         <div className="agent-chat-thread" ref={threadRef} onScroll={onScroll}>
           {more ? <p className="agent-note history-note">{loadingOlder ? t("agentChat.loadingOlder") : t("agentChat.scrollUp")}</p> : null}
           {available === false ? (

@@ -139,10 +139,11 @@ impl Mapper {
                 vec![Event::status("busy", Some(plan.trim_end().to_owned()))]
             }
             "usage_update" => {
-                if let Some(turn) = update["_meta"]["antigravity"].get("turnUsage") {
-                    self.usage = Some(turn.clone());
-                }
-                Vec::new()
+                let Some(turn) = update["_meta"]["antigravity"].get("turnUsage") else {
+                    return Vec::new();
+                };
+                self.usage = Some(turn.clone());
+                vec![Event::UsageSoFar(Box::new(usage_of(turn)))]
             }
             _ => Vec::new(),
         }
@@ -266,19 +267,23 @@ impl Mapper {
         };
         self.usage = None;
         if let Some(usage) = usage {
-            events.push(Event::Usage {
-                model: None,
-                input_tokens: Some(tokens(
-                    &usage,
-                    &["inputTokens", "cachedReadTokens", "cachedWriteTokens"],
-                )),
-                output_tokens: usage["outputTokens"].as_u64(),
-                cache_read_tokens: usage["cachedReadTokens"].as_u64(),
-                cache_write_tokens: usage["cachedWriteTokens"].as_u64(),
-                cost_usd: None,
-            });
+            events.push(usage_of(&usage));
         }
         events
+    }
+}
+
+fn usage_of(usage: &Value) -> Event {
+    Event::Usage {
+        model: None,
+        input_tokens: Some(tokens(
+            usage,
+            &["inputTokens", "cachedReadTokens", "cachedWriteTokens"],
+        )),
+        output_tokens: usage["outputTokens"].as_u64(),
+        cache_read_tokens: usage["cachedReadTokens"].as_u64(),
+        cache_write_tokens: usage["cachedWriteTokens"].as_u64(),
+        cost_usd: None,
     }
 }
 
@@ -404,6 +409,7 @@ mod tests {
         );
         crate::backend::driver::assert_stream(&crate::backend::acp::AGY, &events);
         crate::backend::events::assert_finals(&events);
+        crate::backend::events::assert_used_so_far(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::ToolCall { name, input, .. } if name == "run_command" && input["CommandLine"] == "echo hi")));
         assert!(events.iter().any(|e| matches!(e,

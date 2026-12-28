@@ -6,6 +6,11 @@
 //! to a chat), the workflow run and team instance when it is a run's agent,
 //! and the credential it ran on, by a label that is never the key itself.
 //!
+//! A turn still running, on a backend that reports as it goes, is counted from
+//! its own file under `usage/running/` ([`Running`]) until its final figure
+//! goes to the ledger in its place. A runner that dies mid-turn leaves the
+//! file, and [`compact`] moves what it had used to the ledger.
+//!
 //! Bounded by compaction: once a month is over, its file is rewritten (in one
 //! rename) with its turns summed per day and attribution, so the ledger grows
 //! by days and agents, not by turns. Totals stay exact, except that `since`
@@ -308,6 +313,10 @@ fn lock(dir: &Path) -> Result<std::fs::File> {
 pub fn append(omar_dir: &Path, record: &Record) -> Result<()> {
     let dir = ledger_dir(omar_dir);
     let _held = lock(&dir)?;
+    write_row(&dir, record)
+}
+
+fn write_row(dir: &Path, record: &Record) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -315,6 +324,74 @@ pub fn append(omar_dir: &Path, record: &Record) -> Result<()> {
         .context("open usage ledger")?;
     writeln!(file, "{}", serde_json::to_string(record)?).context("append usage")?;
     Ok(())
+}
+
+fn running_dir(dir: &Path) -> PathBuf {
+    dir.join("running")
+}
+
+/// A turn in progress: its usage so far, one row per report, the last one
+/// standing. The runner holds the file's lock for as long as it lives, so an
+/// unlocked file is a turn that will never report its end.
+pub struct Running {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Running {
+    pub fn start(omar_dir: &Path) -> Result<Self> {
+        let dir = ledger_dir(omar_dir);
+        // Held until the file is locked, so `compact` never sees it between.
+        let _held = lock(&dir)?;
+        std::fs::create_dir_all(running_dir(&dir)).context("create running usage directory")?;
+        let path = running_dir(&dir).join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .context("open running usage")?;
+        file.try_lock().context("lock running usage")?;
+        Ok(Running { path, file })
+    }
+
+    /// The turn has used `record` so far.
+    pub fn update(&mut self, record: &Record) -> Result<()> {
+        let row = format!("{}\n", serde_json::to_string(record)?);
+        self.file
+            .write_all(row.as_bytes())
+            .context("write running usage")
+    }
+
+    /// The turn ended with `record`, which takes the place of what it had
+    /// used so far.
+    pub fn finish(self, omar_dir: &Path, record: &Record) -> Result<()> {
+        let dir = ledger_dir(omar_dir);
+        let _held = lock(&dir)?;
+        settle(&dir, &self.path, Some(record))
+    }
+}
+
+/// Move a turn from its running file to the ledger, under the ledger's lock.
+/// The file is set aside first: a crash before the end loses the turn rather
+/// than counting it twice, and a ledger that cannot be written (a full disk)
+/// leaves the file for a later [`compact`].
+fn settle(dir: &Path, running: &Path, record: Option<&Record>) -> Result<()> {
+    let aside = running.with_extension("settling");
+    let held = match std::fs::rename(running, &aside) {
+        Ok(()) => true,
+        // Someone cleared the directory: the turn still ended.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("set running usage aside"),
+    };
+    let written = record.map_or(Ok(()), |record| write_row(dir, record));
+    if held {
+        match &written {
+            Ok(()) => std::fs::remove_file(&aside),
+            Err(_) => std::fs::rename(&aside, running),
+        }
+        .context("settle running usage")?;
+    }
+    written
 }
 
 fn read(path: &Path) -> Vec<Record> {
@@ -367,7 +444,9 @@ fn add(sum: &mut Record, record: &Record) {
     sum.estimated_usd = plus(sum.estimated_usd, record.estimated_usd);
 }
 
-/// Fold every month before `now`'s into per-day sums, in place. A month
+/// Move turns whose runner died to the ledger.
+///
+/// Then fold every month before `now`'s into per-day sums, in place. A month
 /// already folded is left alone; a turn appended to it late is folded in
 /// next time. The new file replaces the old in one rename, so a reader or a
 /// crash sees one or the other, never both.
@@ -377,6 +456,12 @@ pub fn compact(omar_dir: &Path, now: u64) -> Result<()> {
         return Ok(());
     }
     let _held = lock(&dir)?;
+    for path in months(&running_dir(&dir)) {
+        // Still locked: its runner lives.
+        if std::fs::File::open(&path).is_ok_and(|file| file.try_lock().is_ok()) {
+            settle(&dir, &path, read(&path).last())?;
+        }
+    }
     let current = format!("{}.jsonl", month(now));
     for path in months(&dir) {
         if path.file_name().is_some_and(|name| *name == *current) {
@@ -399,7 +484,7 @@ pub fn compact(omar_dir: &Path, now: u64) -> Result<()> {
     Ok(())
 }
 
-/// The month files, oldest first.
+/// The `.jsonl` files in `dir`, by name: a ledger's months, oldest first.
 fn months(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
@@ -417,12 +502,19 @@ fn months(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Every record at or after `since` (unix seconds). In a compacted month a
-/// day's sum counts when its day starts at or after `since`.
+/// Every record at or after `since` (unix seconds), turns in progress
+/// included. In a compacted month a day's sum counts when its day starts at
+/// or after `since`.
 pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
-    months(&ledger_dir(omar_dir))
+    let dir = ledger_dir(omar_dir);
+    // Locked, so a turn that ends meanwhile is in one place, not both. A home
+    // that cannot be locked (read-only) is still read.
+    let _held = dir.exists().then(|| lock(&dir));
+    let running = months(&running_dir(&dir));
+    months(&dir)
         .iter()
         .flat_map(|path| read(path))
+        .chain(running.iter().filter_map(|path| read(path).pop()))
         .filter(|record| record.at >= since)
         .collect()
 }
@@ -431,6 +523,7 @@ pub fn load(omar_dir: &Path, since: u64) -> Vec<Record> {
 pub const GROUPS: &[&str] = &[
     "credential",
     "conversation",
+    "agent",
     "run",
     "day",
     "backend",
@@ -519,6 +612,21 @@ fn key(
             (
                 record.ea_id.to_string(),
                 json!({"ea_id": record.ea_id, "conversation_id": id, "title": title}),
+            )
+        }
+        // A chat's own agents: its assistant (`main`) and its workers. A
+        // run's agents are the run's, so the two groups add up to the chat.
+        "agent" if record.run_id.is_none() => {
+            // As its session, and so Mission Control, names it.
+            let agent = crate::tmux::flatten_agent_name(&record.agent);
+            (
+                format!("{}/{:?}/{agent}", record.ea_id, record.team),
+                json!({
+                    "ea_id": record.ea_id,
+                    "agent": agent,
+                    "team": record.team,
+                    "main": record.team.is_none() && record.agent == "ea",
+                }),
             )
         }
         "run" => (
@@ -662,6 +770,168 @@ mod tests {
         assert_eq!(runs[0]["run_id"], "run-1");
         assert_eq!(runs[0]["turns"], 1);
         assert_eq!(runs[0]["cost_usd"], 1.0);
+    }
+
+    /// A chat's agents and its runs, one row each, add up to the chat.
+    #[test]
+    fn a_chats_agents_and_runs_add_up_to_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |agent: Option<&str>, run: Option<&str>, cost| {
+            let mut context = context(dir.path());
+            context.agent_name = agent.map(str::to_owned);
+            context.topology = run.map(|run| crate::manager::TopologyMcpContext {
+                team: "Review".into(),
+                agent: "coder".into(),
+                endpoint: "127.0.0.1:1".into(),
+                token: "t".into(),
+                attempt: None,
+                run: Some(run.into()),
+                effect_schemas: Default::default(),
+            });
+            let source = Source::new("claude", &context);
+            append(
+                dir.path(),
+                &source
+                    .record(&usage("claude-opus-5-5", cost), 1_766_000_000)
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        of(None, None, Some(0.5));
+        of(Some("fix.tests"), None, Some(0.25));
+        of(Some("fix.tests"), None, None);
+        of(Some("docs"), None, Some(0.125));
+        of(None, Some("run-1"), Some(1.0));
+        of(None, Some("run-1"), Some(1.0));
+        let summary = summary(
+            &load(dir.path(), 0),
+            &["conversation", "agent", "run"],
+            &|_| None,
+            None,
+        );
+        let agents = summary["groups"]["agent"].as_array().unwrap();
+        let row = |name: &str| agents.iter().find(|row| row["agent"] == name).unwrap();
+        assert_eq!(agents.len(), 3);
+        assert_eq!(
+            (&row("ea")["main"], &row("docs")["main"]),
+            (&json!(true), &json!(false))
+        );
+        // Named as its session is.
+        assert_eq!(row("fix_tests")["turns"], 2);
+        let runs = summary["groups"]["run"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        let chat = &summary["groups"]["conversation"][0];
+        for field in [
+            "turns",
+            "input_tokens",
+            "output_tokens",
+            "cost_usd",
+            "estimated_usd",
+        ] {
+            let sum: f64 = agents
+                .iter()
+                .chain(runs)
+                .map(|r| r[field].as_f64().unwrap())
+                .sum();
+            assert!(
+                (sum - chat[field].as_f64().unwrap()).abs() < 1e-9,
+                "{field}"
+            );
+        }
+    }
+
+    /// A turn in progress counts what it used so far, and its final figure
+    /// takes that figure's place.
+    #[test]
+    fn a_turn_in_progress_counts_once_and_its_end_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new("claude", &context(dir.path()));
+        let used = |input| {
+            let Event::Usage { model, .. } = usage("claude-opus-5-5", None) else {
+                unreachable!()
+            };
+            source
+                .record(
+                    &Event::Usage {
+                        model,
+                        input_tokens: Some(input),
+                        output_tokens: Some(1),
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        cost_usd: None,
+                    },
+                    1_766_000_000,
+                )
+                .unwrap()
+        };
+        let counted = || {
+            load(dir.path(), 0)
+                .iter()
+                .map(|r| r.input_tokens)
+                .collect::<Vec<_>>()
+        };
+        let mut running = Running::start(dir.path()).unwrap();
+        assert!(counted().is_empty());
+        running.update(&used(10)).unwrap();
+        running.update(&used(30)).unwrap();
+        assert_eq!(counted(), [30]);
+        // Its runner lives, so a compaction leaves it be.
+        compact(dir.path(), 1_766_000_000).unwrap();
+        assert_eq!(counted(), [30]);
+        running.finish(dir.path(), &used(50)).unwrap();
+        assert_eq!(counted(), [50]);
+        compact(dir.path(), 1_766_000_000).unwrap();
+        assert_eq!(counted(), [50]);
+    }
+
+    /// A killed runner never says how its turn ended: what it had used stays
+    /// counted, once, whoever compacts and however often.
+    #[test]
+    fn a_killed_turn_keeps_what_it_had_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new("claude", &context(dir.path()));
+        let record = source
+            .record(&usage("claude-opus-5-5", None), 1_766_000_000)
+            .unwrap();
+        let mut running = Running::start(dir.path()).unwrap();
+        running.update(&record).unwrap();
+        // Another died before it reported anything.
+        drop(Running::start(dir.path()).unwrap());
+        drop(running);
+        assert_eq!(load(dir.path(), 0), std::slice::from_ref(&record));
+        for _ in 0..2 {
+            compact(dir.path(), 1_766_000_000).unwrap();
+            assert_eq!(load(dir.path(), 0), std::slice::from_ref(&record));
+        }
+        assert!(months(&running_dir(&ledger_dir(dir.path()))).is_empty());
+    }
+
+    /// Neither a ledger that cannot be written nor a cleared running
+    /// directory loses a turn.
+    #[test]
+    fn a_turn_survives_a_failed_write_and_a_cleared_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = 1_766_000_000;
+        let record = Source::new("claude", &context(dir.path()))
+            .record(&usage("claude-opus-5-5", None), at)
+            .unwrap();
+        let ledger = ledger_dir(dir.path());
+        // A directory in the month file's place fails every write to it.
+        let blocked = ledger.join(format!("{}.jsonl", month(at)));
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut running = Running::start(dir.path()).unwrap();
+        running.update(&record).unwrap();
+        drop(running);
+        assert!(compact(dir.path(), at).is_err());
+        assert_eq!(load(dir.path(), 0).len(), 1);
+        std::fs::remove_dir(&blocked).unwrap();
+        compact(dir.path(), at).unwrap();
+        assert_eq!(read(&blocked).len(), 1);
+
+        let running = Running::start(dir.path()).unwrap();
+        std::fs::remove_dir_all(&ledger).unwrap();
+        running.finish(dir.path(), &record).unwrap();
+        assert_eq!(load(dir.path(), 0), [record]);
     }
 
     #[test]

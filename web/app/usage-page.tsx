@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { fetchUsage, USAGE_REFRESH_MS, USAGE_SETTLE_MS, usageOverview, type UsageGroup, type UsageReport, type UsageRow } from "./lib/usage";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { chatBreakdown, fetchUsage, USAGE_REFRESH_MS, USAGE_SETTLE_MS, usageDetail, usageLine, usageOverview, type ChatUsage, type UsageGroup, type UsageReport, type UsageRow } from "./lib/usage";
 import { describeError } from "./lib/runtime-client";
 import { useT } from "./lib/i18n";
 
@@ -38,6 +38,100 @@ export function useUsage(serveUrl: string, groups: UsageGroup[], enabled: boolea
     };
   }, [serveUrl, groupList, enabled, refreshKey]);
   return enabled && shown?.source === source ? shown.report : null;
+}
+
+/**
+ * A chat's usage beside its title. Under the pointer, on keyboard focus or
+ * on a tap it opens what the total is made of: the assistant, each worker
+ * and each run. A click keeps it open once the pointer leaves.
+ */
+export function ChatUsageMenu({ report, chat }: { report: UsageReport; chat: ChatUsage }) {
+  const t = useT();
+  const [open, setOpen] = useState<"hover" | "kept" | null>(null);
+  /** The button's place in the header, which the breakdown hangs off. */
+  const [place, setPlace] = useState({ x: 0, y: 0 });
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    // Pointer, not mouse: iOS sends no mousedown for a tap on plain text.
+    const dismiss = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      // Focus on the button opens it, so closing comes after.
+      if (rootRef.current?.contains(document.activeElement)) buttonRef.current?.focus();
+      setOpen(null);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    // Capture: this Esc is not the assistant's interrupt.
+    window.addEventListener("keydown", escape, true);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", escape, true);
+    };
+  }, [open]);
+
+  function show(how: "hover" | "kept") {
+    const button = buttonRef.current;
+    const header = button?.offsetParent;
+    if (button && header) {
+      const [at, from] = [button.getBoundingClientRect(), header.getBoundingClientRect()];
+      setPlace({ x: at.left - from.left, y: at.bottom - from.top });
+    }
+    setOpen(how);
+  }
+
+  const line = usageLine(chat, t);
+  return (
+    <div
+      className="usage-menu"
+      ref={rootRef}
+      onPointerEnter={(event) => {
+        if (event.pointerType === "mouse" && !open) show("hover");
+      }}
+      onPointerLeave={() => setOpen((how) => (how === "hover" ? null : how))}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(null);
+      }}
+    >
+      <button
+        type="button"
+        ref={buttonRef}
+        className="usage-line"
+        aria-haspopup="dialog"
+        aria-expanded={open !== null}
+        aria-label={`${t("usage.chatLabel")}: ${line}`}
+        onFocus={(event) => {
+          if (event.currentTarget.matches(":focus-visible")) show("kept");
+        }}
+        onClick={() => (open === "kept" ? setOpen(null) : show("kept"))}
+      >
+        {line}
+      </button>
+      {open ? (
+        <div className="usage-popover" role="dialog" aria-label={t("usage.breakdown")} style={{ "--x": `${place.x}px`, "--y": `${place.y}px` } as CSSProperties}>
+          {/* Focusable, so the keyboard can scroll a long list. */}
+          <ul aria-label={t("usage.breakdown")} tabIndex={0}>
+            {chatBreakdown(report, chat, t).map((row) => (
+              <li key={row.key} title={`${row.label}\n${row.detail}`}>
+                <span className="usage-label">{row.label}</span>
+                <span className="usage-value">{row.line}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="usage-sum">
+            <span className="usage-label">{t("usage.total")}</span>
+            <span className="usage-value">{line}</span>
+          </p>
+          <p className="usage-note">{usageDetail(chat, report.prices.as_of, t)}</p>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /** Tokens and cost: in total, per credential, per day, per chat and per run. */
