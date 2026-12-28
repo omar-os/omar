@@ -7,6 +7,7 @@ import "@xterm/xterm/css/xterm.css";
 import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
 import { copyText, isCopyChord, isMac, osc52Text } from "./lib/terminal-clipboard";
 import { tr, useT } from "./lib/i18n";
+import type { AgentTotal } from "./agent-chat";
 
 /**
  * How long a width change waits for the drag to stop.
@@ -25,6 +26,7 @@ export function AgentTerminal({
   url: socketUrl,
   title,
   note,
+  total,
   onEnded,
   onClose,
 }: {
@@ -36,6 +38,8 @@ export function AgentTerminal({
   title?: string;
   /** What the footer says in place of the agent's, when `url` is given. */
   note?: ReactNode;
+  /** The agent's usage across its turns, where it is known. */
+  total?: AgentTotal;
   /** A view port drops keystrokes, so none are sent; it still fits the screen. */
   readOnly?: boolean;
   /** Its session ended, as a sign-in's does when its command finishes. */
@@ -259,6 +263,7 @@ export function AgentTerminal({
             {t("common.close")}
           </button>
         </header>
+        {total?.line ? <p className="terminal-usage" title={total.detail}>{total.line}</p> : null}
         <div className="terminal-frame" ref={frameRef}>
           <div className="terminal-screen" ref={screenRef} />
         </div>
