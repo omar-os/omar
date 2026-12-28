@@ -312,7 +312,9 @@ pub(crate) fn spawn(
     config: &Config,
     context: &crate::manager::McpLaunchContext,
 ) -> Result<tokio::process::Child> {
-    Ok(tokio::process::Command::new("sh")
+    let mut shell = tokio::process::Command::new("sh");
+    crate::tmux::hide(shell.as_std_mut());
+    Ok(shell
         .args(["-c", &format!("exec env {command}")])
         .env("OMAR_MCP_CONTEXT_FILE", &config.context_file)
         .env("OMAR_EA_ID", context.ea_id.to_string())

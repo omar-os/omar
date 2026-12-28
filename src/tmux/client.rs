@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use super::Session;
+use super::{private, Session};
 
 /// Bound how long a newly launched backend may take to publish its channel.
 #[derive(Debug, Clone)]
@@ -221,6 +221,26 @@ impl TmuxClient {
             Some(server) => tmux_command_for_server(server.as_deref()),
             None => tmux_command(),
         }
+    }
+
+    /// What tells the server `command` reaches from others.
+    fn server_name(&self) -> String {
+        match (&self.socket, &self.server) {
+            (Some(name), _) | (None, Some(Some(name))) => name.clone(),
+            (None, Some(None)) => String::new(),
+            (None, None) => std::env::var("OMAR_TMUX_SERVER").unwrap_or_default(),
+        }
+    }
+
+    /// The tmux directory of the agent in session `name` (`private`).
+    fn private_dir(&self, name: &str) -> std::path::PathBuf {
+        private::directory(&self.server_name(), name.trim_start_matches('='))
+    }
+
+    /// End the tmux servers that this server's agents started themselves,
+    /// once the server itself has ended.
+    pub fn end_private_servers(&self) {
+        private::remove_all(&self.server_name());
     }
 
     pub fn prefix(&self) -> &str {
@@ -1128,7 +1148,19 @@ impl TmuxClient {
         // Execute the provided command through a shell so the full string is
         // interpreted consistently (including quoted args and shell metacharacters)
         // instead of relying on tmux's shell-command parser heuristics.
-        args.extend(["sh", "-lc", &setup.command]);
+        let private_dir = self.private_dir(name);
+        if !self.has_session(name).unwrap_or(true) {
+            // Left by an agent of this name that exited by itself.
+            private::end_servers(&private_dir);
+        }
+        private::create(&private_dir).with_context(|| {
+            format!(
+                "cannot make the agent's tmux directory {}",
+                private_dir.display()
+            )
+        })?;
+        let hidden = private::hide_from(&setup.command, &private_dir);
+        args.extend(["sh", "-lc", &hidden]);
         let palette = setup.window_style.as_ref().map(|style| {
             format!(
                 "set-option -w -t {} window-style '{style}'",
@@ -1302,8 +1334,11 @@ impl TmuxClient {
     /// Kill a session
     pub fn kill_session(&self, name: &str) -> Result<()> {
         let target = exact_session_target(name);
-        self.run(&["kill-session", "-t", &target])?;
-        Ok(())
+        let killed = self.run(&["kill-session", "-t", &target]);
+        if killed.is_ok() || !self.has_session(name).unwrap_or(true) {
+            private::remove(&self.private_dir(name));
+        }
+        killed.map(drop)
     }
 
     /// Stop the assistant and its sidecars, including background children

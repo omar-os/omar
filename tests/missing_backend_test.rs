@@ -9,6 +9,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 /// `omar` with a `PATH` that has no `claude`: an empty directory before the
 /// system's own, which the test checks hold none.
 fn omar(home: &Path, bin: &Path) -> Command {

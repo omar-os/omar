@@ -9643,6 +9643,7 @@ mod tests {
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue.' + os.environ['TMUX_PANE'].lstrip('%'))
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
@@ -9833,6 +9834,7 @@ while True:
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue')
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
