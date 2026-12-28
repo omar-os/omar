@@ -1489,6 +1489,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 
 /* Above the composer, lined up with it as an error is. */
 .restart-ask { margin: 10px; }
+.restart-ask span { display: flex; gap: 8px; }
 .restart-button { border-color: currentColor; white-space: nowrap; }
 
 /* The chat's stream is reopening: small, since it clears by itself. */

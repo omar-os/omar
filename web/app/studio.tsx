@@ -2418,8 +2418,10 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // Esc puts the question away; it does not also interrupt the turn.
             <div className="restart-ask" role="alertdialog" aria-label={t("backend.restartAssistant")} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setRestartAsked(null); } }}>
               <p>{assistantWorking ? t("backend.restartInterrupts") : t("backend.restartAsk")}</p>
-              <button type="button" className="restart-button" autoFocus onClick={() => void restart()}>{t("backend.restart")}</button>
-              <button type="button" className="restart-button" onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
+              <span>
+                <button type="button" className="restart-button" autoFocus onClick={() => void restart()}>{t("backend.restart")}</button>
+                <button type="button" className="restart-button" onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
+              </span>
             </div>
           ) : restarting === conversationId && restarting ? (
             <div className="restart-ask" role="status"><p>{t("backend.restarting")}</p></div>
