@@ -154,7 +154,7 @@ test("a proposal outlives an interrupted follow-up", async ({ page }) => {
 test("a proposal outlives a follow-up that could not be sent", async ({ page }) => {
   await propose(page);
   await send(page, "Why three steps? !!undeliverable!!");
-  await expect(page.locator(".connection-error")).toContainText("the assistant is not running");
+  await expect(page.locator(".connection-error")).toContainText("could not resume assistant");
   await expectOffered(page);
   await discard(page).click();
   await expectClosed(page);

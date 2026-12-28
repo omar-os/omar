@@ -79,11 +79,11 @@ def main():
                 assert proc.poll() is None, (log.seek(0), log.read())
                 return proc
 
-            def send(text):
+            def send(text, operator=False):
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(3)
                     client.connect(str(sock))
-                    client.sendall(json.dumps({'text': text}).encode() + b'\n')
+                    client.sendall(json.dumps({'text': text, 'operator': operator}).encode() + b'\n')
                     return json.loads(client.makefile('rb').readline())['accepted']
 
             def requests():
@@ -135,6 +135,36 @@ def main():
                 (root / 'cancel').unlink()
                 proc = start()
                 wait(lambda: not json.loads(inbox.read_text())['pending'], 'cancelled message was not recovered')
+                # An assistant's launches each have a config, and share an inbox:
+                # the next takes up what waited, not the operator's running turn.
+                def launch(name):
+                    path = root / f'{name}.json'
+                    path.write_text(json.dumps(json.loads((root / 'runner.json').read_text()) | {'inbox': str(root / 'shared.json')}))
+                    return path
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+                sock.unlink(missing_ok=True)
+                config = launch('one')
+                (root / 'hold').touch()
+                proc = start()
+                count = len(prompts())
+                send('running', operator=True)
+                wait(lambda: len(prompts()) == count + 1, 'the running turn did not start')
+                for text, operator in [('waiting event', False), ('waiting question', True), ('last event', False)]:
+                    send(text, operator=operator)
+                # Launched before the last one is gone: it waits, then takes over.
+                old, config = proc, launch('two')
+                proc = subprocess.Popen([str(BIN), 'backend-runner', '--backend', backend, '--config-file', str(config)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                processes.append(proc)
+                time.sleep(.5)
+                assert proc.poll() is None and len(prompts()) == count + 1
+                os.killpg(old.pid, signal.SIGKILL)
+                old.wait(timeout=5)
+                (root / 'hold').unlink()
+                wait(lambda: not json.loads((root / 'shared.json').read_text())['pending'], 'what waited was not run')
+                taken = [p['params']['prompt'][0]['text'] for p in prompts()[count + 1:]]
+                assert [next(t for t in ('running', 'waiting event', 'waiting question', 'last event') if f']\n{t}\n' in p) for p in taken] == ['waiting event', 'waiting question', 'last event'], taken
                 print(f'PASS: {backend} native protocol idle wake, serial turns, durable acceptance/restart, fresh ownership, and cancellation recovery', flush=True)
             finally:
                 for proc in processes:

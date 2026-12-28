@@ -96,6 +96,7 @@ import {
   fetchBackendStatus,
   checkProperties,
   openProofEditor,
+  AssistantUnreachable,
   describeError,
   isUnreachable,
   reconnectNow,
@@ -987,6 +988,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  // How many messages were sent, so a restart knows if one was meanwhile.
+  const sendsRef = useRef(0);
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const request = prompt.trim();
@@ -1004,6 +1007,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setQuotes([]);
     clearAttachments();
     const scope = scopeRef.current;
+    sendsRef.current += 1;
     setError("");
     // The selection belonged to the message just sent. Keeping it would
     // silently attach it to the next one too.
@@ -1015,6 +1019,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
+      if (cause instanceof AssistantUnreachable) setRestartable(describeError(cause));
       // It never reached the runtime: the words go back in the box, unless
       // something new was typed there meanwhile.
       if (isUnreachable(cause)) {
@@ -1049,6 +1054,38 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (scope === scopeRef.current) setError(describeError(cause));
     } finally {
       interruptingRef.current = false;
+    }
+  }
+
+  // The chat asked about, so a question never outlives a switch to another;
+  // and the error a restart may fix, which offers it only while it shows.
+  const [restartAsked, setRestartAsked] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState<string | null>(null);
+  const [restartable, setRestartable] = useState("");
+  const canRestart = !readOnly && !!agent.restart && daemon.state === "live";
+  const assistantWorking = assistantBusy || assistantEvents.status?.state === "busy";
+  async function restart() {
+    const scope = scopeRef.current;
+    const chat = conversationId;
+    const sends = sendsRef.current;
+    setRestartAsked(null);
+    setRestarting(chat);
+    setError("");
+    try {
+      // A turn it interrupts ends with a line on the stream, as Esc's does.
+      const restarted = await agent.restart?.();
+      // A message sent meanwhile has a turn of its own to wait on.
+      if (scope !== scopeRef.current || sends !== sendsRef.current) return;
+      // A turn already lost with its terminal ends here, with no line to say
+      // so; messages that waited behind it may be running now.
+      awaitingRef.current.awaiting = !!restarted?.busy;
+      setAssistantBusy(!!restarted?.busy);
+    } catch (cause) {
+      if (scope !== scopeRef.current) return;
+      setError(describeError(cause));
+      setRestartable(describeError(cause));
+    } finally {
+      setRestarting((current) => (current === chat ? null : current));
     }
   }
   const canInterrupt = assistantBusy && !readOnly && !!agent.stop;
@@ -2369,6 +2406,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
                 onOpenChat={isDemo ? undefined : openChat}
+                // Only while it is the latest word: a later message found it running.
+                onRestart={canRestart && !restarting && !assistantBusy && entry.message.restart && entry.message === messages[messages.length - 1] ? () => void restart() : undefined}
               />
             ))}
             <MissingBackend
@@ -2392,9 +2431,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
+          {canRestart && restartAsked === conversationId ? (
+            // Esc puts the question away; it does not also interrupt the turn.
+            <div className="restart-ask" role="alertdialog" aria-label={t("backend.restartAssistant")} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setRestartAsked(null); } }}>
+              <p>{assistantWorking ? t("backend.restartInterrupts") : t("backend.restartAsk")}</p>
+              <span>
+                <button type="button" className="restart-button" onClick={() => void restart()}>{t("backend.restart")}</button>
+                {/* Focused, so the Enter that opened the question cannot also answer it. */}
+                <button type="button" className="restart-button" autoFocus onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
+              </span>
+            </div>
+          ) : restarting === conversationId && restarting ? (
+            <div className="restart-ask" role="status"><p>{t("backend.restarting")}</p></div>
+          ) : null}
+
           {error ? (
             <div className="connection-error" role="alert">
               <span>{error}</span>
+              {canRestart && error === restartable ? (
+                <button type="button" className="restart-button" onClick={() => (assistantWorking ? setRestartAsked(conversationId) : void restart())}>{t("backend.restartAssistant")}</button>
+              ) : null}
               <button type="button" className="error-dismiss" aria-label={t("studio.dismissError")} onClick={() => setError("")}>×</button>
             </div>
           ) : null}
@@ -2484,6 +2540,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     live={daemon.state === "live"}
                     onConnectMore={readOnly ? undefined : () => setBackendsOpen(true)}
                     onSwitched={() => setBackendAsked((n) => n + 1)}
+                    onRestart={canRestart && !restarting ? () => setRestartAsked(conversationId) : undefined}
                   />
                 )}
                 {!isDemo ? assistantTerminal : null}
