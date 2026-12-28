@@ -204,6 +204,9 @@ class DeterministicResponses(BaseHTTPRequestHandler):
 server = ThreadingHTTPServer(("127.0.0.1", 0), DeterministicResponses)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 child_env["PI_E2E_BASE_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
+# Agents start from the session's environment, not their parent's.
+subprocess.run([sys.executable, os.environ["AGENT_TMUX"], os.environ["OMAR_TMUX_SERVER"], "set-environment", "-g",
+                "PI_E2E_BASE_URL", child_env["PI_E2E_BASE_URL"]], check=True)
 provider = os.environ.get("PI_E2E_PROVIDER", "openai") if os.environ.get("PI_E2E_LIVE") == "1" else "omar-pi-e2e"
 model = os.environ.get("PI_E2E_MODEL", "gpt-5-mini") if os.environ.get("PI_E2E_LIVE") == "1" else "tree"
 cmd = ["pi", "--mode", "rpc", "--no-session", "--approve", "--provider", provider, "--model", model, "-e", os.environ["PI_EXTENSION"]]

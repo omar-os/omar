@@ -241,17 +241,28 @@ fn seen_hooks() -> [String; 2] {
     ]
 }
 
-fn exact_session_target(target: &str) -> String {
-    if target.starts_with('=') || target.contains(':') || target.contains('.') {
+/// `target` as tmux stores it: a dot is part of a name until a colon ends it.
+fn stored_name(target: &str) -> String {
+    if target.contains(':') {
         target.to_string()
+    } else {
+        flatten_agent_name(target)
+    }
+}
+
+fn exact_session_target(target: &str) -> String {
+    let target = stored_name(target);
+    if target.starts_with('=') || target.contains(':') {
+        target
     } else {
         format!("={target}")
     }
 }
 
 fn exact_pane_target(target: &str) -> String {
-    if target.contains(':') || target.contains('.') {
-        target.to_string()
+    let target = stored_name(target);
+    if target.contains(':') {
+        target
     } else if target.starts_with('=') {
         format!("{target}:")
     } else {
@@ -407,9 +418,10 @@ impl TmuxClient {
 
     /// The environment the server passes on; `None` when it is not running.
     fn environment(&self) -> Option<Zeroizing<String>> {
+        // `-u`: without a UTF-8 locale, tmux prints `_` for what is not ASCII.
         let output = self
             .command()
-            .args(["show-environment", "-gs"])
+            .args(["-u", "show-environment", "-gs"])
             .output()
             .ok()?;
         let printed = Zeroizing::new(output.stdout);
@@ -420,16 +432,17 @@ impl TmuxClient {
     }
 
     /// Start this agent's server, if none is running, from the environment
-    /// of the `session`'s: a parent's own variables, its credentials among
-    /// them, are not its worker's. The user's tmux.conf may make sessions,
-    /// which would keep the server from ending with its agent.
-    fn start(&self, session: &Self) -> Result<()> {
+    /// the `session`'s servers hold: a parent's own variables, its
+    /// credentials among them, are not its worker's.
+    fn start(&self, session: &Self, agent: &str) -> Result<()> {
         self.await_exit()?;
         if UnixStream::connect(self.socket_path()).is_ok() {
             return Ok(());
         }
         let mut command = self.command();
-        if let Some(environment) = session.environment() {
+        // The session's own first; should that be gone, any agent's.
+        let servers = session.servers();
+        if let Some(environment) = servers.iter().find_map(Self::environment) {
             command.env_clear().envs(parse_environment(&environment));
             command.env_remove("OMAR_TMUX_SERVER");
             if let Some(directory) = std::env::var_os("TMUX_TMPDIR") {
@@ -445,8 +458,13 @@ impl TmuxClient {
             "tmux error: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // The user's tmux.conf may make sessions, which would keep the server
+        // from ending with its agent. Not the agent's: another process may be
+        // launching it too.
         for made in self.on_this_server()? {
-            self.kill_session(&made.name)?;
+            if made.name != agent {
+                let _ = self.kill_session(&made.name);
+            }
         }
         Ok(())
     }
@@ -1312,6 +1330,7 @@ impl TmuxClient {
         granted: &Granted,
         hold_on_exit: bool,
     ) -> Result<()> {
+        let name = &flatten_agent_name(name);
         let (cols, rows) = agent_dimensions(crossterm::terminal::size().ok());
         let cols = cols.to_string();
         let rows = rows.to_string();
@@ -1452,15 +1471,20 @@ impl TmuxClient {
         let server = if self.exact {
             self.clone()
         } else {
-            let server = self.agent_server(name);
-            server.start(&self.exactly(&self.socket_path()))?;
-            server
+            self.agent_server(name)
         };
-        let launched = if granted_env.is_empty() {
-            server.run(&args).map(drop)
+        let started = if self.exact {
+            Ok(())
         } else {
-            server.run_on_stdin(&args)
+            server.start(self, name)
         };
+        let launched = started.and_then(|()| {
+            if granted_env.is_empty() {
+                server.run(&args).map(drop)
+            } else {
+                server.run_on_stdin(&args)
+            }
+        });
         if launched.is_err() && server.on_this_server().is_ok_and(|all| all.is_empty()) {
             server.end_server();
         }
@@ -2105,14 +2129,19 @@ mod tests {
             return;
         }
         let tmux = Isolated::new();
-        tmux.0.hold_session_server().unwrap();
+        // The terminal dashboard, say, is open.
+        tmux.0
+            .exactly(&tmux.0.socket_path())
+            .run(&["new-session", "-d", "-s", "other", "sleep 60"])
+            .unwrap();
         tmux.0.new_session("v1.2", "exec sleep 60", None).unwrap();
-        assert_eq!(tmux.names(), ["v1_2"]);
+        assert_eq!(tmux.names(), ["other", "v1_2"]);
+        assert!(tmux.0.has_session("v1.2").unwrap());
         assert!(tmux.0.session_has_live_pane("v1_2").unwrap());
         assert!(tmux.0.new_session("v1.2", "exec sleep 60", None).is_err());
-        tmux.0.kill_session("v1_2").unwrap();
+        tmux.0.kill_session("v1.2").unwrap();
         assert!(tmux.0.new_session("fix:bug", "sleep 60", None).is_err());
-        assert!(tmux.names().is_empty());
+        assert_eq!(tmux.names(), ["other"]);
         assert!(tmux.0.agent_sockets().is_empty());
     }
 
@@ -2132,7 +2161,7 @@ mod tests {
         tmux.0.hold_session_server().unwrap();
         // One it has and this process, the launcher, has not; and the reverse.
         shared
-            .run(&["set-environment", "-g", "OMAR_TEST_HELD", "a \"b\" $c"])
+            .run(&["set-environment", "-g", "OMAR_TEST_HELD", "é \"b\" $c"])
             .unwrap();
         shared
             .run(&["set-environment", "-gu", "CARGO_MANIFEST_DIR"])
@@ -2146,8 +2175,14 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, v)| v.as_str())
         };
-        assert_eq!(value("OMAR_TEST_HELD"), Some("a \"b\" $c"));
+        assert_eq!(value("OMAR_TEST_HELD"), Some("é \"b\" $c"));
         assert_eq!(value("CARGO_MANIFEST_DIR"), None);
+
+        // Nor from the launcher's once the session's server is gone.
+        shared.run(&["kill-server"]).unwrap();
+        tmux.0.new_session("two", "exec sleep 60", None).unwrap();
+        let held = tmux.0.on("two").environment().unwrap();
+        assert!(held.contains("OMAR_TEST_HELD") && !held.contains("CARGO_MANIFEST_DIR"));
     }
 
     #[test]

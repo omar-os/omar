@@ -873,6 +873,21 @@ fn inside_tmux_server(named: impl Fn(&str) -> bool) -> bool {
         .unwrap_or(false)
 }
 
+/// The terminal last used on this pane's tmux server, never one that only
+/// watches: it would become one that can type.
+fn typing_client() -> Option<String> {
+    let format = "#{client_readonly} #{client_activity} #{client_tty}";
+    let listed = Command::new("tmux")
+        .args(["list-clients", "-F", format])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("0 ")?.split_once(' '))
+        .max_by_key(|(active, _)| active.parse::<u64>().unwrap_or(0))
+        .map(|(_, tty)| tty.to_string())
+}
+
 /// Relaunch inside the session's own tmux server.
 /// A dashboard that is already running there is joined (with a launch handoff
 /// when an OMAR agent was named); otherwise a fresh one is started. From a pane of
@@ -937,6 +952,7 @@ fn relaunch_dashboard(
         // Switch this client to the dashboard; a pane without a client of its
         // own (a script, say) attaches nested instead.
         let mut switch = Command::new("tmux");
+        let mut can_switch = true;
         if inside_tmux_server(|name| name == session.tmux_server) {
             switch.args([
                 "-L",
@@ -945,18 +961,23 @@ fn relaunch_dashboard(
                 "-t",
                 &dashboard,
             ]);
-        } else {
+        } else if let Some(client) = typing_client() {
             // A client cannot move to another server: it becomes a new one.
-            switch.args(["detach-client", "-E"]).arg(format!(
-                "exec env -u TMUX tmux -L {} -2 attach-session -t '{dashboard}'",
-                session.tmux_server
-            ));
+            switch
+                .args(["detach-client", "-t", &client, "-E"])
+                .arg(format!(
+                    "exec env -u TMUX tmux -L {} -2 attach-session -t '{dashboard}'",
+                    session.tmux_server
+                ));
+        } else {
+            can_switch = false;
         }
-        let switched = switch
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let switched = can_switch
+            && switch
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
         if switched
             || tmux()
                 .args(["attach-session", "-t", &dashboard])
@@ -1751,7 +1772,9 @@ async fn daemon(directory: &Path) -> Result<()> {
     crate::daemon_run::write_pid(directory, session.pid)?;
     let pid_file = crate::daemon_run::PidFile::new(directory);
     let mut cleanup = RuntimeCleanup(Some(session.clone()));
-    crate::tmux::TmuxClient::new("").hold_session_server()?;
+    if let Err(error) = crate::tmux::TmuxClient::new("").hold_session_server() {
+        eprintln!("Warning: {error:#}");
+    }
     let config = Config::load(directory.join("config.toml").to_str())?;
     crate::metrics::configure(config.metrics.spawn_metrics_enabled);
     ea::ensure_default_ea(directory)?;
