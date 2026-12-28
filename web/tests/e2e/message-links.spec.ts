@@ -6,7 +6,7 @@ const WORKER = "release-notes";
 const PAGE = "https://example.com/pull/7";
 // A footnote is a link within the thread; a `file:` link in an agent's window
 // has no target a browser may open.
-const TEXT = `Opened [the pull request](${PAGE}), see also ${PAGE}?tab=files for the changes.[^1]\n\n[^1]: Reviewed yesterday.`;
+const TEXT = `Opened [the pull request](${PAGE}), see also ${PAGE}?tab=files for the changes, or ask alice@example.com.[^1]\n\n[^1]: Reviewed yesterday.`;
 const FILE_LINK = "\n\nNotes are in [the notes](file:///srv/notes.md).";
 
 let fake: Awaited<ReturnType<typeof startFakeServe>>;
@@ -32,12 +32,13 @@ for (const [width, height, label] of [[1280, 860, "desktop"], [390, 844, "phone"
     });
     test.afterEach(async () => { await fake.close(); });
 
-    test("a web link in the chat opens a new tab; a footnote stays in the page", async ({ page }) => {
+    test("a web link in the chat opens a new tab; a footnote and an address do not", async ({ page }) => {
       fake = await startFakeServe({ port: FAKE_SERVE_PORT, chatMessages: [{ role: "operator", text: "Open it" }, { role: "assistant", text: TEXT }] });
       await page.goto("/");
       const reply = page.locator(".message.assistant");
       await opensNewTab(page, reply.getByRole("link", { name: "the pull request" }), PAGE);
       await opensNewTab(page, reply.getByRole("link", { name: `${PAGE}?tab=files` }), `${PAGE}?tab=files`);
+      await expect(reply.getByRole("link", { name: "alice@example.com" })).not.toHaveAttribute("target");
       await reply.getByRole("link", { name: "1", exact: true }).click();
       await expect(page).toHaveURL(/#user-content-fn-1$/);
       expect(page.context().pages()).toHaveLength(1);

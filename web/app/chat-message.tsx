@@ -48,15 +48,16 @@ export function chatLink(href: string | undefined): string | null {
 
 /**
  * A link in a message. The web opens in a new tab, so Mission Control stays;
- * a chat opens in place, and a footnote (`#…`) scrolls. A link whose target
- * `react-markdown` refused, such as `file:`, opens nothing, so it is its text.
+ * a chat opens in place, a footnote (`#…`) scrolls, and an address opens its
+ * app. A link whose target `react-markdown` refused, such as `file:`, opens
+ * nothing, so it is its text.
  */
 export function MessageLink({ node, onOpenChat, ...link }: ComponentProps<"a"> & { node?: unknown; onOpenChat?: (id: string) => void }) {
   void node; // react-markdown's, not an attribute
   if (!link.href) return <>{link.children}</>;
   const chat = chatLink(link.href);
   if (chat) return <a {...link} className="chat-link" onClick={onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined} />;
-  return <a {...link} {...(link.href.startsWith("#") ? {} : { target: "_blank", rel: "noopener noreferrer" })} />;
+  return <a {...link} {...(/^(#|mailto:|ircs?:|xmpp:)/i.test(link.href) ? {} : { target: "_blank", rel: "noopener noreferrer" })} />;
 }
 
 /**
