@@ -47,6 +47,19 @@ export function chatLink(href: string | undefined): string | null {
 }
 
 /**
+ * A link in a message. The web opens in a new tab, so Mission Control stays;
+ * a chat opens in place, and a footnote (`#…`) scrolls. A link whose target
+ * `react-markdown` refused, such as `file:`, opens nothing, so it is its text.
+ */
+export function MessageLink({ node, onOpenChat, ...link }: ComponentProps<"a"> & { node?: unknown; onOpenChat?: (id: string) => void }) {
+  void node; // react-markdown's, not an attribute
+  if (!link.href) return <>{link.children}</>;
+  const chat = chatLink(link.href);
+  if (chat) return <a {...link} className="chat-link" onClick={onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined} />;
+  return <a {...link} {...(link.href.startsWith("#") ? {} : { target: "_blank", rel: "noopener noreferrer" })} />;
+}
+
+/**
  * Chat messages are markdown — participants write bold, inline code, fenced
  * diagrams and lists, and reads as noise unrendered.
  *
@@ -118,10 +131,7 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpen
                 components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
                   const file = files.find((f) => f.id === node?.properties?.dataFileId);
                   return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
-                }, a: ({ href, title, children }: ComponentProps<"a">) => {
-                  const chat = chatLink(href);
-                  return <a href={href} title={title} className={chat ? "chat-link" : undefined} onClick={chat && onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined}>{children}</a>;
-                } } as Components}
+                }, a: (props: ComponentProps<"a">) => <MessageLink {...props} onOpenChat={onOpenChat} /> } as Components}
               >{part.text}</Markdown>
             </div>
           ))}
