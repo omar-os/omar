@@ -28,6 +28,7 @@ import {
 } from "./lib/runtime-client";
 import { whileVisible } from "./lib/while-visible";
 import { enterSends, TOUCH_TYPING } from "./lib/composer";
+import { MessageLink } from "./chat-message";
 import { useMediaQuery } from "./chat-history";
 import { tr, useT, type MessageKey } from "./lib/i18n";
 
@@ -334,7 +335,7 @@ export function AgentItems({
           case "message":
             return (
               <div key={key} className="agent-message message-body" data-streaming={item.streaming || undefined}>
-                <Markdown remarkPlugins={[remarkGfm]}>{item.text}</Markdown>
+                <Markdown remarkPlugins={[remarkGfm]} components={{ a: MessageLink }}>{item.text}</Markdown>
               </div>
             );
           case "thinking":
