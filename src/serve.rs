@@ -698,8 +698,8 @@ impl Context_ {
             (Some(_), None) => {
                 "Restart it, and it answers what is still waiting. You do not need to send anything again.".into()
             }
-            (Some(_), Some(message)) => format!(
-                "Restart it, and it answers what is still waiting. Send again only the message it was working on, if you still need an answer:\n\n> {message}"
+            (Some(_), Some(messages)) => format!(
+                "Restart it, and it answers what is still waiting. Send again only what it was working on, if you still need an answer:\n\n{messages}"
             ),
         };
         let mut notice = status_message(format!("{why}\n\n{next}"), true, false);
@@ -707,27 +707,29 @@ impl Context_ {
         self.publish_message(notice)
     }
 
-    /// The start of the operator's message whose turn was cut short, unless the
-    /// chat has its answer, or was told that the turn ended.
+    /// The start of each of the operator's messages whose turn was cut short,
+    /// but those the chat has an answer to, or was told are over.
     fn unanswered(&self, left: &Left) -> Option<String> {
-        let (delivered, began) = left.cut_short.as_ref()?;
         let history = self.history.lock().expect("history poisoned");
         let chat = history.conversation(&self.conversation_id);
-        if chat.turn_ended_since(*began) {
-            return None;
-        }
-        let Some(message) = chat.delivered_as(delivered) else {
-            return Some("(a follow-up OMAR sent, or a message typed in the terminal)".into());
+        let quote = |(delivered, _): &(String, u64)| {
+            let Some(message) = chat.delivered_as(delivered) else {
+                return "> (a follow-up OMAR sent, or a message typed in the terminal)".into();
+            };
+            let words: Vec<_> = message.text.split_whitespace().collect();
+            let words = words.join(" ");
+            match words.char_indices().nth(QUOTED_CHARS) {
+                Some((end, _)) => format!("> {}…", &words[..end]),
+                None => format!("> {words}"),
+            }
         };
-        let words = message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(match words.char_indices().nth(QUOTED_CHARS) {
-            Some((end, _)) => format!("{}…", &words[..end]),
-            None => words,
-        })
+        let quotes: Vec<String> = left
+            .cut_short
+            .iter()
+            .filter(|(_, since)| !chat.turn_ended_since(*since))
+            .map(quote)
+            .collect();
+        (!quotes.is_empty()).then(|| quotes.join("\n>\n"))
     }
 
     fn publish_status(
@@ -4087,8 +4089,8 @@ fn left_waiting(context: &Context_, interrupts: bool) -> (bool, Vec<String>) {
             eprintln!("Could not give a waiting message the saved chat: {error:#}");
         }
     }
-    let cut_short = context.unanswered(&left).filter(|_| !interrupts).map(|message| {
-        format!("**The assistant stopped while it was working on this message.** Send it again if you still need an answer:\n\n> {message}")
+    let cut_short = context.unanswered(&left).filter(|_| !interrupts).map(|messages| {
+        format!("**The assistant stopped while it was working on this.** Send it again if you still need an answer:\n\n{messages}")
     });
     let given_up = left.given_up.iter().map(|event| {
         format!("The assistant stopped each time it handled this event, so it will not be tried again:\n\n{event}")

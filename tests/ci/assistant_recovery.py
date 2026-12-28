@@ -498,7 +498,7 @@ def waiting():
         send("SAY nine")
         again()
         notice = told(1)[0]
-        assert "stopped while it was working on this message" in notice and notice.endswith("> HOLD eight"), notice
+        assert "stopped while it was working on this." in notice and notice.endswith("> HOLD eight"), notice
         answered("SAY nine")
         again()
         assert told(0) == [] and len(runs("HOLD eight")) == 1
@@ -527,6 +527,15 @@ def waiting():
         saved, own = runs("SAY twelve", "claude.jsonl")[0].split("</saved_conversation>")
         assert "answer to SAY nine" in saved and "SAY twelve" not in saved, "it came without the chat"
         assert told(1)[0].endswith("> HOLD eleven")
+
+        # Claude takes a message into the running turn: both are lost with it.
+        eventually(lambda: not call("/v1/chats")["conversations"][0]["busy"], "no answer from the new backend")
+        send("PLEASE HANG")
+        eventually(lambda: runs("PLEASE HANG", "claude.jsonl"), "the turn did not start")
+        send("and this")
+        again()
+        notice = told(1)[0]
+        assert notice.endswith("\n\n> PLEASE HANG\n>\n> and this"), notice
         print("PASS: what waits when the assistant dies is answered or reported, once", flush=True)
 
 

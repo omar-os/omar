@@ -256,6 +256,9 @@ struct Message {
     /// When the last of them began, in milliseconds like the chat's messages.
     #[serde(default)]
     began: u64,
+    /// The operator's messages its turn took in midway, and when.
+    #[serde(default)]
+    joined: Vec<(String, u64)>,
 }
 
 /// How many launches try an event whose turn was cut short: one that brings
@@ -280,8 +283,9 @@ pub(super) struct Inbox {
 pub(crate) struct Left {
     /// The first of the operator's messages still waiting for a turn.
     pub(crate) waiting: Option<String>,
-    /// The operator's message whose turn was cut short, and when it began.
-    pub(crate) cut_short: Option<(String, u64)>,
+    /// The operator's messages whose turn was cut short, and when it took
+    /// each.
+    pub(crate) cut_short: Vec<(String, u64)>,
     /// Events not tried again.
     pub(crate) given_up: Vec<String>,
 }
@@ -294,13 +298,14 @@ impl Inbox {
     /// checking twice.
     fn take_up(&mut self) -> Left {
         let mut left = Left::default();
-        self.pending.retain(|message| {
+        self.pending.retain_mut(|message| {
             let keep = message.tries == 0 || !message.operator && message.tries < EVENT_TRIES;
             if !keep && message.operator {
-                left.cut_short = Some((message.text.clone(), message.began));
+                left.cut_short.push((message.text.clone(), message.began));
             } else if !keep {
                 left.given_up.push(message.text.clone());
             }
+            left.cut_short.append(&mut message.joined);
             keep
         });
         let waiting = self.pending.iter().find(|message| message.operator);
@@ -362,6 +367,7 @@ impl Queue {
             operator,
             tries: 0,
             began: 0,
+            joined: Vec::new(),
         });
         if let Err(error) = save(&self.path, &state) {
             state.pending.pop_back();
@@ -369,6 +375,17 @@ impl Queue {
         }
         self.changed.notify_one();
         Ok(id)
+    }
+
+    /// The turn on message `running` took in the operator's `text`, and is
+    /// lost with it. A turn that ended meanwhile had it.
+    async fn join(&self, running: &str, text: &str, since: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let Some(message) = state.pending.iter_mut().find(|m| m.id == running) else {
+            return Ok(());
+        };
+        message.joined.push((text.to_owned(), since));
+        save(&self.path, &state)
     }
 }
 
@@ -631,8 +648,19 @@ impl Inlet {
                 text: text.to_owned(),
                 reply,
             };
+            let front = |state: &Inbox| state.pending.front().map(|m| m.id.clone());
+            let running = front(&*self.queue.state.lock().await);
+            let since = crate::chat_history::now();
             match self.to_turn(control).await? {
-                Some(Ok(())) => return Ok(json!({"accepted": id, "steered": true})),
+                Some(Ok(())) => {
+                    if let Some(running) = running {
+                        // The turn has it, so this is no refusal.
+                        if let Err(error) = self.queue.join(&running, text, since).await {
+                            eprintln!("Cannot save operator message: {error:#}");
+                        }
+                    }
+                    return Ok(json!({"accepted": id, "steered": true}));
+                }
                 Some(Err(why)) => unsupported = Some(why),
                 None => {}
             }
@@ -1331,6 +1359,7 @@ mod protocol_tests {
             operator,
             tries,
             began: 7,
+            joined: Vec::new(),
         };
         let left = |running: Message| {
             let mut inbox = Inbox::default();
@@ -1346,13 +1375,17 @@ mod protocol_tests {
         let waiting = "event, question, event 2";
         assert_eq!(
             left(message("asked", true, 1)),
-            (waiting.into(), Some(("asked".into(), 7)), vec![])
+            (waiting.into(), vec![("asked".into(), 7)], vec![])
         );
         let kept = format!("reminder, {waiting}");
-        assert_eq!(left(message("reminder", false, 1)), (kept, None, vec![]));
+        // What the operator added to an event's turn does not run with it again.
+        let mut reminder = message("reminder", false, 1);
+        reminder.joined.push(("and this".into(), 8));
+        let added = vec![("and this".into(), 8)];
+        assert_eq!(left(reminder), (kept, added, vec![]));
         assert_eq!(
             left(message("reminder", false, EVENT_TRIES)),
-            (waiting.into(), None, vec!["reminder".to_owned()])
+            (waiting.into(), vec![], vec!["reminder".to_owned()])
         );
     }
 

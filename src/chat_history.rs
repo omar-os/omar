@@ -204,7 +204,7 @@ impl Conversation {
             .max_by_key(|m| m.text.len())
     }
 
-    /// Whether a turn that began at `began` was answered, or said to be over.
+    /// Whether a turn was answered, or said to be over, since `began`.
     pub fn turn_ended_since(&self, began: u64) -> bool {
         self.messages
             .iter()
