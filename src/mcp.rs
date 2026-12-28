@@ -389,18 +389,24 @@ fn health_from_activity(activity: i64, idle_warning: i64) -> &'static str {
     }
 }
 
-/// An agent waiting on a prompt only a person can answer reports that, and
-/// the prompt's screen, in place of running or idle.
+/// What an agent is doing. Waiting on a prompt only a person can answer comes
+/// first, with the prompt's screen; then its turn, where its runner tells
+/// (`TmuxClient::in_turn`); else its terminal's last output says.
 pub(crate) fn agent_health(
     client: &TmuxClient,
     session: &str,
-    activity: i64,
     idle_warning: i64,
 ) -> (&'static str, Option<String>) {
-    match client.blocked_on_prompt(session) {
-        Some(excerpt) => ("blocked_on_prompt", Some(excerpt)),
-        None => (health_from_activity(activity, idle_warning), None),
+    if let Some(excerpt) = client.blocked_on_prompt(session) {
+        return ("blocked_on_prompt", Some(excerpt));
     }
+    let health = match client.in_turn(session) {
+        Some(true) => "running",
+        Some(false) => "idle",
+        // The window's activity: a session's own moves only on input.
+        None => health_from_activity(client.get_pane_activity(session).unwrap_or(0), idle_warning),
+    };
+    (health, None)
 }
 
 fn lock_path_for_state_dir(state_dir: &Path) -> PathBuf {
@@ -1097,12 +1103,10 @@ impl OmarMcpServer {
         for session in sessions {
             let info = AgentInfo {
                 session: session.clone(),
-                health: if health_from_activity(session.activity, self.context.health_idle_warning)
-                    == "idle"
+                health: match agent_health(&client, &session.name, self.context.health_idle_warning)
                 {
-                    HealthState::Idle
-                } else {
-                    HealthState::Running
+                    ("running", _) => HealthState::Running,
+                    _ => HealthState::Idle,
                 },
                 is_unresolved: false,
             };
@@ -1310,12 +1314,8 @@ impl OmarMcpServer {
             .map(|s| {
                 let output =
                     clean_human_output(&client.capture_pane_plain(&s.name, 50).unwrap_or_default());
-                let (health, prompt) = agent_health(
-                    &client,
-                    &s.name,
-                    s.activity,
-                    self.context.health_idle_warning,
-                );
+                let (health, prompt) =
+                    agent_health(&client, &s.name, self.context.health_idle_warning);
                 json!({
                     "id": self.display_name(&s.name),
                     "health": health,
@@ -1339,13 +1339,8 @@ impl OmarMcpServer {
             .capture_pane_plain(&session_name, 200)
             .map_err(|_| anyhow!("Agent '{}' not found", args.name))?;
         let output_tail = clean_human_output(&output_tail);
-        let activity = client.get_pane_activity(&session_name).unwrap_or_default();
-        let (health, prompt) = agent_health(
-            &client,
-            &session_name,
-            activity,
-            self.context.health_idle_warning,
-        );
+        let (health, prompt) =
+            agent_health(&client, &session_name, self.context.health_idle_warning);
         Ok(json!({
             "id": self.display_name(&session_name),
             "health": health,
@@ -1385,13 +1380,8 @@ impl OmarMcpServer {
                 }
             })
             .collect();
-        let activity = client.get_pane_activity(&session_name).unwrap_or(0);
-        let (health, prompt) = agent_health(
-            &client,
-            &session_name,
-            activity,
-            self.context.health_idle_warning,
-        );
+        let (health, prompt) =
+            agent_health(&client, &session_name, self.context.health_idle_warning);
         Ok(json!({
             "id": short_name,
             "health": health,
@@ -3236,15 +3226,11 @@ mod tests {
         let client = TmuxClient::new("");
         let session = format!("omar-test-mcp-prompt-{}", std::process::id());
         client.new_session(&session, "sleep 30", None).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert_eq!(agent_health(&client, &session, now, 60), ("running", None));
+        assert_eq!(agent_health(&client, &session, 60), ("running", None));
         client
             .set_blocked_on_prompt(&session, Some("Continue? (y/n)"))
             .unwrap();
-        let (health, prompt) = agent_health(&client, &session, now, 60);
+        let (health, prompt) = agent_health(&client, &session, 60);
         let _ = client.kill_session(&session);
         assert_eq!(health, "blocked_on_prompt");
         assert_eq!(prompt.as_deref(), Some("Continue? (y/n)"));

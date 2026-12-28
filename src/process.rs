@@ -139,7 +139,8 @@ pub(crate) fn sessions(tree: &[(u32, String)]) -> BTreeSet<u32> {
         .collect()
 }
 
-fn session_of(pid: u32) -> Option<u32> {
+/// The session id of a live process.
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
     let pid = libc::pid_t::try_from(pid).ok()?;
     let sid = unsafe { libc::getsid(pid) };
     u32::try_from(sid).ok().filter(|sid| *sid > 1)

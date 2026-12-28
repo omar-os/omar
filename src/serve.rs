@@ -3595,17 +3595,8 @@ fn chat_agents(context: &Context_) -> Value {
                     .capture_pane_plain(&session.name, 50)
                     .unwrap_or_default(),
             );
-            // The window's, as `get_agent` reads it: a session's own activity
-            // moves only on input, so a busy agent would read as idle.
-            let activity = client
-                .get_pane_activity(&session.name)
-                .unwrap_or(session.activity);
-            let (health, prompt) = crate::mcp::agent_health(
-                &client,
-                &session.name,
-                activity,
-                context.health_idle_warning,
-            );
+            let (health, prompt) =
+                crate::mcp::agent_health(&client, &session.name, context.health_idle_warning);
             let project = projects
                 .get(&session.name)
                 .map(|id| json!({"id": id, "name": project_names.get(id)}));

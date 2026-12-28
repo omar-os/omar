@@ -153,28 +153,34 @@ impl TurnIo {
         }
     }
     fn mark_blocked(&self) {
+        let excerpt = self.asked.values().next().map(String::as_str);
+        // The first is what `PromptWatch` goes by: it clears a record of the
+        // second that nothing stands behind.
+        self.mark(crate::tmux::APPROVAL_VAR, excerpt);
+        self.mark(crate::tmux::BLOCKED_PROMPT_VAR, excerpt);
+    }
+    /// Tell every OMAR process whether a turn runs (`TmuxClient::in_turn`).
+    pub(crate) fn mark_turn(&self, running: bool) {
+        let pid = std::process::id().to_string();
+        self.mark(
+            crate::tmux::TURN_VAR,
+            Some(if running { &pid } else { "idle" }),
+        );
+    }
+    /// Set, or with no `value` clear, an option of the runner's tmux session.
+    fn mark(&self, option: &str, value: Option<&str>) {
         let Some(session) = &self.session else {
             return;
         };
-        let target = format!("={session}");
-        let mut command = crate::tmux::tmux_command();
-        match self.asked.values().next() {
-            Some(excerpt) => command.args([
-                "set-option",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-                excerpt,
-            ]),
-            None => command.args([
-                "set-option",
-                "-u",
-                "-t",
-                &target,
-                crate::tmux::BLOCKED_PROMPT_VAR,
-            ]),
-        };
-        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = crate::tmux::tmux_command()
+            .arg("set-option")
+            .args(value.is_none().then_some("-u"))
+            // With its colon: tmux 3.6 finds no session `=name` to set.
+            .args(["-t", &format!("={session}:"), option])
+            .args(value)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     /// Record every approval still waiting as cancelled: its turn ended or
     /// was interrupted, so nobody can answer it now.
@@ -1055,6 +1061,7 @@ async fn serve(
         config.backend
     );
     io.emit(Event::status("idle", None));
+    io.mark_turn(false);
     let result = async {
         loop {
             let notified = queue.changed.notified();
@@ -1099,6 +1106,7 @@ async fn serve(
                 origin: if message.operator { "operator" } else { "omar" }.into(),
             });
             io.emit(Event::status("busy", None));
+            io.mark_turn(true);
             *inlet.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
             let outcome = turn(driver, &prompt, sessions, trace.as_mut(), &mut io).await;
             {
@@ -1119,6 +1127,11 @@ async fn serve(
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
             save(&queue.path, &state)?;
+            // Here, not while waiting: a turn the backend starts by itself
+            // then (`Driver::idle`) has marked its own.
+            if state.pending.is_empty() {
+                io.mark_turn(false);
+            }
         }
     }.await;
     accepting.abort();
