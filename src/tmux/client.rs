@@ -1333,12 +1333,12 @@ impl TmuxClient {
 
     /// Kill a session
     pub fn kill_session(&self, name: &str) -> Result<()> {
-        let target = exact_session_target(name);
-        let killed = self.run(&["kill-session", "-t", &target]);
-        if killed.is_ok() || !self.has_session(name).unwrap_or(true) {
-            private::remove(&self.private_dir(name));
-        }
-        killed.map(drop)
+        let private_dir = self.private_dir(name);
+        // First: the caller may be the agent itself, and end with its pane.
+        private::end_servers(&private_dir);
+        self.run(&["kill-session", "-t", &exact_session_target(name)])?;
+        private::remove(&private_dir);
+        Ok(())
     }
 
     /// Stop the assistant and its sidecars, including background children
@@ -1346,13 +1346,18 @@ impl TmuxClient {
     pub fn kill_session_tree(&self, name: &str) -> Result<()> {
         self.has_session(name)?;
         let tree = crate::process::process_tree(self.get_pane_pid(name)?);
+        let private_dir = self.private_dir(name);
+        private::end_servers(&private_dir);
         // Capture ownership before closing tmux. Always signal the captured
         // descendants, including when kill-session itself fails.
-        let teardown = self.kill_session(name);
+        let teardown = self.run(&["kill-session", "-t", &exact_session_target(name)]);
         crate::process::signal_tree(&tree, "-TERM");
         thread::sleep(Duration::from_millis(500));
         crate::process::signal_tree(&tree, "-KILL");
-        teardown
+        teardown?;
+        // Last: without it, tmux in what is left would use `/tmp`.
+        private::remove(&private_dir);
+        Ok(())
     }
 
     /// Capture every pane in every window, including descendant processes.

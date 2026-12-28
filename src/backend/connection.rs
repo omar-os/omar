@@ -84,7 +84,7 @@ fn without_provided(command: &mut Command) {
     }
 }
 
-fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
+pub(crate) fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -9,6 +9,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -113,8 +114,10 @@ pub(super) fn end_servers(dir: &Path) {
         let tmux = |args: &[&str]| {
             let mut command = Command::new("tmux");
             command.arg("-S").arg(socket.path()).args(args);
-            let output = command.env_remove("TMUX").output();
-            output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            command.env_remove("TMUX");
+            // A stopped server never answers.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            crate::backend::connection::run_command(command, deadline).map(|out| out.stdout)
         };
         let pids = tmux(&["list-sessions", "-F", "#{pid}"]).unwrap_or_default();
         if let Some(Ok(server)) = pids.lines().next().map(str::parse) {
@@ -124,7 +127,7 @@ pub(super) fn end_servers(dir: &Path) {
     }
     if !tree.is_empty() {
         crate::process::signal_tree(&tree, "-TERM");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
         crate::process::signal_tree(&tree, "-KILL");
     }
 }
@@ -186,5 +189,24 @@ mod tests {
         }
         client.kill_session("other").unwrap();
         assert!(!directory("omar-test-link", "other").exists());
+    }
+
+    #[test]
+    fn a_stopped_server_does_not_hold_up_cleanup() {
+        let dir = directory("omar-test-stopped", "agent");
+        create(&dir).unwrap();
+        let tmux = |args: &[&str]| {
+            let mut command = Command::new("tmux");
+            command.args(args).env("TMUX_TMPDIR", &dir);
+            String::from_utf8(command.output().unwrap().stdout).unwrap()
+        };
+        tmux(&["new-session", "-d", "sleep 30"]);
+        let server: i32 = tmux(&["display", "-p", "#{pid}"]).trim().parse().unwrap();
+        unsafe { libc::kill(server, libc::SIGSTOP) };
+        let start = Instant::now();
+        remove(&dir);
+        unsafe { libc::kill(server, libc::SIGKILL) };
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(!dir.exists());
     }
 }

@@ -12,8 +12,10 @@ root = Path(__file__).resolve().parent
 role = sys.argv[1]
 assert role in ['left', 'right']
 # Attribute execution to a real pane instead of accepting a model's self-report.
-panes = subprocess.check_output(['tmux', '-L', os.environ['OMAR_TMUX_SERVER'],
-    'list-panes', '-a', '-F', '#{pane_pid} #{session_name}'], text=True)
+# Its agent is not told of the server; the agent's tmux directory has it saved.
+_, _, server, tmpdir = Path(os.environ['TMUX_TMPDIR'], 'omar-env').read_text().splitlines()
+panes = subprocess.check_output(['tmux', '-L', server,
+    'list-panes', '-a', '-F', '#{pane_pid} #{session_name}'], text=True, env=dict(os.environ, TMUX_TMPDIR=tmpdir))
 parents = dict(line.split(' ', 1) for line in panes.splitlines())
 pid, actor = os.getpid(), None
 for _ in range(24):
