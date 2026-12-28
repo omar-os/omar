@@ -151,7 +151,7 @@ impl TurnIo {
         let excerpt = self.asked.values().next().map(String::as_str);
         // The first is what `PromptWatch` goes by: it clears a record of the
         // second that nothing stands behind.
-        self.mark(crate::tmux::WAITING_VAR, excerpt);
+        self.mark(crate::tmux::APPROVAL_VAR, excerpt);
         self.mark(crate::tmux::BLOCKED_PROMPT_VAR, excerpt);
     }
     /// Tell every OMAR process whether a turn runs (`TmuxClient::in_turn`).
@@ -922,12 +922,12 @@ async fn serve(
         config.backend
     );
     io.emit(Event::status("idle", None));
+    io.mark_turn(false);
     let result = async {
         loop {
             let notified = queue.changed.notified();
             let message = queue.state.lock().await.pending.front().cloned();
             let Some(message) = message else {
-                io.mark_turn(false);
                 tokio::select! {
                     _ = notified => {},
                     status = driver.idle(&mut io) => { bail!("backend exited while idle: {:?}", status?); }
@@ -973,6 +973,11 @@ async fn serve(
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
             save(&queue.path, &state)?;
+            // Here, not while waiting: a turn the backend starts by itself
+            // then (`Driver::idle`) has marked its own.
+            if state.pending.is_empty() {
+                io.mark_turn(false);
+            }
         }
     }.await;
     accepting.abort();

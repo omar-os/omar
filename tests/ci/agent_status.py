@@ -103,12 +103,22 @@ def main():
             spawn('background', task='BACKGROUND', backend='claude')
             spawn('quiet-window', task='sleep', command='sleep 600')
             spawn('busy-window', task='print', command='while :; do date; sleep .3; done')
+            call('send_input', name='silent', text='again')  # waits behind the turn
             time.sleep(IDLE * 2 + 1)
 
             expect('silent', 'running')
             print('ok: silent in a turn: running')
             expect('asking', 'blocked_on_prompt', memory='idle')
+            # A hook of another tool call, or detaching from its terminal.
+            tmux('set-option', '-u', '-t', 'omar-agent-0-asking', '@omar_waiting')
+            time.sleep(1.5)
+            expect('asking', 'blocked_on_prompt', memory='idle')
             print('ok: waiting for an approval: blocked')
+            answer = urllib.request.Request(session['url'] + '/v1/agents/asking/approval', method='POST',
+                data=b'{"id": "r1", "decision": "allow"}', headers={'Content-Type': 'application/json'})
+            urllib.request.urlopen(answer, timeout=10).close()
+            expect('asking', 'running', within=3)
+            print('ok: approved, and silent since: running')
             expect('background', 'idle')
             print('ok: its turn over, a command still running: idle')
             expect('quiet-window', 'idle')
@@ -129,6 +139,7 @@ def main():
             print('ok: a turn the backend starts by itself: running')
             (root / 'finish').touch()
             expect('silent', 'idle', within=IDLE * 3)
+            expect('asking', 'idle', within=IDLE * 3)
             expect('background', 'idle', within=IDLE * 3)
             print('ok: turns over: idle')
             server.stdin.close()

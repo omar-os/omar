@@ -11,4 +11,4 @@ pub use health::{HealthChecker, HealthState};
 pub use session::Session;
 
 /// What a protocol runner says of its session.
-pub(crate) use client::{TURN_VAR, WAITING_VAR};
+pub(crate) use client::{APPROVAL_VAR, TURN_VAR};
