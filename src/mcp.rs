@@ -30,8 +30,9 @@ use crate::tmux::{DeliveryOptions, HealthState, TmuxClient};
 const JSONRPC_VERSION: &str = "2.0";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const INITIAL_PROMPT_DELIVERY_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Backstop only: a codex launch script gives up on its app-server after 20 s.
-const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Backstop only: codex's runner gives its app-server three tries, of 15 s each
+/// when OpenAI cannot be reached.
+const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVER_INSTRUCTIONS: &str = concat!(
     "OMAR provides orchestration tools for OMAR agent and worker sessions. ",
     "Use these tools for agent delegation, project tracking, scheduled wake-ups, ",
