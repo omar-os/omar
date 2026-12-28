@@ -250,7 +250,7 @@ def main():
         (home / "late").touch()
         status, body = call("POST", "/v1/chat", {"text": "to one that exits late"})
         assert status == 202, (status, body)
-        assert stopped(1).split("\n")[0].count("the sign-in has expired") == 1, messages()[-1]
+        assert "\nclaude: the sign-in has expired (status 1)\n" in stopped(1), messages()[-1]
         # The same while restarting: the next message is not lost in silence.
         assert call("POST", "/v1/agent/restart")[0] == 200
         assert call("POST", "/v1/chat", {"text": "to one that exits late again"})[0] == 202

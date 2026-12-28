@@ -678,10 +678,17 @@ impl Context_ {
     }
 
     /// The assistant's process is gone, and the turn it was on with it.
-    fn publish_stopped(&self, why: &str) -> Result<ChatMessage> {
+    fn publish_stopped(&self, why: &Stopped) -> Result<ChatMessage> {
+        let why = match why {
+            Stopped::Reason(reason) => format!("**The assistant stopped before it finished:** {reason}"),
+            // Quoted: among them may be lines of the reply it was writing.
+            Stopped::Exited(lines) => format!(
+                "**The assistant stopped before it finished.** Its terminal last showed:\n\n```\n{}\n```",
+                lines.replace("```", "'''")
+            ),
+        };
         let text = format!(
-            "**The assistant stopped before it finished:** {why}\n\n\
-             Restart it, then send your message again if you still need an answer."
+            "{why}\n\nRestart it, then send your message again if you still need an answer."
         );
         let mut notice = status_message(text, true, false);
         notice.restart = true;
@@ -5214,9 +5221,9 @@ impl TurnWatch {
             return Ok(());
         }
         let why = match self.client.check_launch_alive(&self.session) {
-            Err(error) => launch_failure(&error),
+            Err(error) => stopped(&error),
             // tmux answers for a session that is gone as for a running one.
-            Ok(()) => TERMINAL_CLOSED.into(),
+            Ok(()) => Stopped::Reason("its terminal closed".into()),
         };
         context.publish_stopped(&why).map(drop)
     }
@@ -5259,39 +5266,68 @@ impl TurnWatch {
     }
 }
 
-const TERMINAL_CLOSED: &str = "its terminal closed";
 /// Lines of a stopped assistant's terminal shown as why it stopped.
 const FAILURE_LINES: usize = 5;
 
-/// Why the assistant is not running, cause first: the last its terminal
-/// showed, less the protocol runner's own lines, which bury what the CLI said.
-fn launch_failure(error: &anyhow::Error) -> String {
+/// Why an assistant is not running.
+enum Stopped {
+    /// What it reported, or how it could not be launched.
+    Reason(String),
+    /// Its CLI exited, saying at most this, which its terminal last showed.
+    Exited(String),
+}
+
+/// Why the assistant is not running. A turn or launch that failed ends the
+/// protocol runner with the reason; when that is only that the CLI exited, the
+/// CLI's own last lines say more.
+fn stopped(error: &anyhow::Error) -> Stopped {
     let Some(exited) = error.downcast_ref::<crate::tmux::Exited>() else {
-        return format!("{error:#}");
+        return Stopped::Reason(format!("{error:#}"));
     };
     let Some((status, output)) = &exited.held else {
-        return TERMINAL_CLOSED.into();
+        return Stopped::Reason("its terminal closed".into());
     };
-    // The runner ends with its own account of the exit, twice.
-    let ended = output
+    const ENDED: &str = " protocol session ended: ";
+    let lines: Vec<_> = output
         .lines()
-        .position(|line| line.starts_with("OMAR ") && line.contains(" protocol session ended: "));
-    let said: Vec<_> = output
-        .lines()
-        .take(ended.unwrap_or(usize::MAX))
-        .filter(|line| {
-            !line.trim().is_empty()
-                && !line.starts_with("[OMAR turn complete")
-                && !(line.starts_with("OMAR ") && line.contains(" protocol session ready"))
-        })
+        .filter(|line| !line.trim().is_empty())
         .collect();
-    if said.is_empty() {
-        // The CLI said nothing: the runner's last word is all there is.
-        let last = output.lines().last().unwrap_or("no reason given");
-        return format!("{} (status {status})", last.trim_start_matches("Error: "));
+    let ended = lines
+        .iter()
+        .position(|line| line.starts_with("OMAR ") && line.contains(ENDED));
+    let reason = ended
+        .and_then(|at| lines[at].split_once(ENDED))
+        .map(|e| e.1);
+    let exited = |reason: &str| reason.contains(" exited") || reason.contains("stream closed");
+    // Since the last turn that ended well. The CLI may speak before the
+    // runner says it is ready.
+    let said = &lines[..ended.unwrap_or(lines.len())];
+    let turns = said
+        .iter()
+        .rposition(|line| line.starts_with("[OMAR turn complete"));
+    let said: Vec<_> = said[turns.map_or(0, |at| at + 1)..]
+        .iter()
+        .copied()
+        .filter(|line| !(line.starts_with("OMAR ") && line.contains(" protocol session ready")))
+        .collect();
+    match reason {
+        Some(reason) if said.is_empty() || !exited(reason) => {
+            return Stopped::Reason(reason.into())
+        }
+        None if said.is_empty() => {
+            return Stopped::Reason(format!("it exited (status {status}) without a word"))
+        }
+        _ => {}
     }
     let last = said[said.len().saturating_sub(FAILURE_LINES)..].join("\n");
-    format!("{last} (status {status})")
+    Stopped::Exited(format!("{last} (status {status})"))
+}
+
+/// `stopped` as one text, cause first.
+fn launch_failure(error: &anyhow::Error) -> String {
+    match stopped(error) {
+        Stopped::Reason(text) | Stopped::Exited(text) => text,
+    }
 }
 
 /// What the operator is told when the assistant's sign-in is lost mid-turn.
@@ -11415,13 +11451,27 @@ while True:
         assert_eq!(
             failure(
                 "s",
-                Some(("1", &format!("{ready}\nError: signed out\n{ended}")))
+                Some(("1", &format!("Error: signed out\n{ready}\n{ended}")))
             ),
             "Error: signed out (status 1)"
         );
         assert_eq!(
-            failure("s", Some(("1", &format!("{ready}\n{ended}")))),
-            "backend protocol exited (status 1)"
+            failure(
+                "s",
+                Some((
+                    "1",
+                    &format!("{ready}\nold\n[OMAR turn complete: 1]\n{ended}")
+                ))
+            ),
+            "backend protocol exited"
+        );
+        let failed = "OMAR opencode protocol session ended: OpenCode turn failed: no credit";
+        assert_eq!(
+            failure(
+                "s",
+                Some(("1", &format!("{ready}\nHere is\n{failed}\nError: x")))
+            ),
+            "OpenCode turn failed: no credit"
         );
         assert_eq!(failure("s", None), "its terminal closed");
     }
