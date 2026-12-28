@@ -1029,7 +1029,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       // Undelivered, so nothing is running for the next message to queue behind.
       awaitingRef.current.awaiting = false;
       setAssistantBusy(false);
-      setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
+      // The proposal may have been run or replaced while this was on its way.
+      setPhase((current) => (current === "drafting" ? "idle" : current));
     }
   }
 
@@ -1580,7 +1581,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   }, [agent, restoreConversation, observe, serveUrl, historyUrl, onSelect, draftStore]);
 
   async function confirmDesign(options: DeployOptions) {
-    if (!design || !["review", "finished", "failed"].includes(phase)) return;
+    if (!design || !canConfirm) return;
     setConfirming(false);
     setPhase("spawning");
     const scope = scopeRef.current;
@@ -1930,7 +1931,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     };
   }, [canRun, readOnly, isDemo, serveUrl]);
   const retrying = run !== null && isRunFinished(run.status);
-  const canConfirm = !readOnly && design !== null && ["review", "finished", "failed"].includes(phase);
+  // A follow-up message moves the phase to drafting, then idle, but the
+  // proposal on screen is still the operator's to run or discard. A paused run
+  // keeps its own controls instead.
+  const canConfirm = !readOnly && design !== null &&
+    (["review", "finished", "failed"].includes(phase) || (["drafting", "idle"].includes(phase) && run?.status !== "paused"));
   const failedRun = run?.status === "failed";
   const failureDetails = failedRun ? (run.error || error || t("studio.runFailed")) : "";
   const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? [], t) : null;
