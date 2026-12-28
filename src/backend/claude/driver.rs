@@ -381,6 +381,7 @@ impl Driver for Claude {
             {
                 busy = true;
                 io.emit(Event::status("busy", Some("continuing on its own".into())));
+                io.mark_turn(true);
             }
             for mapped in self.mapper.map(&event) {
                 io.emit(mapped);
@@ -394,6 +395,7 @@ impl Driver for Claude {
             if event["type"] == "result" {
                 busy = false;
                 io.emit(Event::status("idle", None));
+                io.mark_turn(false);
             }
         }
     }
