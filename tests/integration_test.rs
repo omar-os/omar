@@ -15,6 +15,10 @@ use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 const TEST_PREFIX: &str = "omar-test-";
 static FALLBACK_TMUX_SERVER: OnceLock<String> = OnceLock::new();
 

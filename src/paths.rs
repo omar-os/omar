@@ -88,7 +88,7 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
 
 /// Ensure `dir` exists at mode 0700. An existing dir is tightened back to 0700,
 /// which also errors if we don't own it.
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::fs::{DirBuilder, Permissions};

@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 const TEAM: &str = "Pulse";
 
 /// Bytecode the fake compiler passes through. A 300ms timer keeps the run
@@ -503,4 +507,15 @@ fn a_dead_runtime_is_reported_and_never_signalled_blindly() {
     assert!(!down.status.success());
     harness.kill_server();
     assert!(agent_sessions(&harness).is_empty(), "orphan agent session");
+}
+
+#[test]
+fn an_agent_that_ends_its_tmux_server_ends_nobody_else() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ci/agent_isolation.py");
+    let status = Command::new("python3")
+        .arg(script)
+        .env("OMAR_BIN", env!("CARGO_BIN_EXE_omar"))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
