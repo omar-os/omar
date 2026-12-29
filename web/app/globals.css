@@ -3205,11 +3205,30 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   inset: 0;
 }
 
+/* A viewer's keeps the agent's own size, and scrolls where that is too big
+   for the panel even in the smallest text. */
+.terminal-frame.watched {
+  overflow: auto;
+}
+
+.terminal-frame.watched .terminal-screen {
+  inset: 0 auto auto 0;
+  /* xterm keeps a hidden layer at its first, largest text size. */
+  overflow: hidden;
+}
+
 .terminal-note {
   padding: 8px 14px;
   border-top: 1px solid #26242d;
   color: #6f6b78;
   font-size: 0.78125rem;
+}
+
+/* No keys or Shift-drag on a touch screen: leave the room to the rest. */
+@media (hover: none) and (pointer: coarse) {
+  .terminal-keys {
+    display: none;
+  }
 }
 
 /* Which assistant is answering. It sits at the bottom of the composer, so the
@@ -3469,6 +3488,12 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border-color: transparent;
   background: var(--purple);
   color: white;
+}
+
+.backends-panel button:disabled,
+.backends-panel li button.link-button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .backends-panel li .backend-actions {

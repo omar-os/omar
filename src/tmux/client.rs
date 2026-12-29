@@ -57,6 +57,8 @@ const SESSION_BACKEND_VERSION_VAR: &str = "OMAR_BACKEND_VERSION";
 /// Session-environment key describing the backend's side channel, if it has one.
 const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
+/// Which credential the session was launched with; never a value.
+const CREDENTIAL_VAR: &str = "@omar_credential";
 /// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
 pub(crate) const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
 /// What the session's protocol runner is doing: its pid during a turn, else
@@ -1154,6 +1156,7 @@ impl TmuxClient {
         // The credential its backend's agents run on, as the user chose
         // (`crate::credential`): set, or unset so its CLI uses its own login.
         let plan = backend.map(crate::credential::plan).unwrap_or_default();
+        let credential = plan.launched.stamp();
         let own_vars = backend.map_or(&[][..], |backend| backend.credential_vars());
         // Which variables the keys provided where this OMAR runs are in
         // (`crate::provided`), for what the pane starts in turn; not its
@@ -1275,6 +1278,7 @@ impl TmuxClient {
         // for any npm-installed backend, and banner text scrolls away.
         if let Some(backend) = backend {
             let _ = self.set_session_backend(name, backend.kind().name());
+            let _ = self.set_session_credential(name, &credential);
             let target = exact_session_target(name);
             let target = target.trim_start_matches('=');
             let [attached, detached] = seen_hooks();
@@ -1354,6 +1358,26 @@ impl TmuxClient {
             backend,
         ])?;
         Ok(())
+    }
+
+    /// Stamp the credential the session was launched with
+    /// (`crate::credential::Launched`).
+    fn set_session_credential(&self, name: &str, stamp: &str) -> Result<()> {
+        // tmux ends a command at an argument's last `;`, which a key may end in.
+        let stamp = match stamp.strip_suffix(';') {
+            Some(start) => format!("{start}\\;"),
+            None => stamp.to_string(),
+        };
+        let target = exact_session_target(name);
+        let target = target.trim_start_matches('=');
+        self.run(&["set-option", "-t", target, CREDENTIAL_VAR, &stamp])
+            .map(drop)
+    }
+
+    /// The credential the session was launched with; `None` for one that an
+    /// older build launched.
+    pub fn session_credential(&self, name: &str) -> Option<crate::credential::Launched> {
+        crate::credential::Launched::parse(&self.startup_state(name, CREDENTIAL_VAR)?)
     }
 
     /// Read one variable out of a session's own environment.
@@ -2278,8 +2302,8 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         assert_eq!(client.blocked_on_prompt(&session), None);
     }
 
-    /// A tmux client of the test server's `session`, read-only or not,
-    /// from `tmux attach` or Mission Control's terminal, until dropped.
+    /// A tmux client of the test server's `session`: `tmux attach`, read-only
+    /// or not, or Mission Control's terminal, until dropped.
     struct Attached {
         client: Option<Box<dyn std::any::Any>>,
         session: String,
@@ -2302,11 +2326,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     impl Attached {
         fn new(session: &str, read_only: bool, mission_control: bool) -> Self {
             let client: Box<dyn std::any::Any> = if mission_control {
-                Box::new(if read_only {
-                    crate::terminal::Attachment::open_session_read_only(session, None).unwrap()
-                } else {
-                    crate::terminal::Attachment::open_session(session).unwrap()
-                })
+                Box::new(crate::terminal::Attachment::open_session(session).unwrap())
             } else {
                 let pty = portable_pty::native_pty_system()
                     .openpty(portable_pty::PtySize::default())
@@ -2382,7 +2402,12 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             assert_eq!(client.blocked_on_prompt(&session), Some(excerpt.clone()));
             let mission_control = path == "Mission Control";
             let attach = |read_only| Attached::new(&session, read_only, mission_control);
-            drop(attach(true));
+            // Mission Control's viewers only read the screen.
+            if mission_control {
+                crate::terminal::screen(&session).unwrap();
+            } else {
+                drop(attach(true));
+            }
             assert_eq!(
                 client.waiting_mark(&session),
                 Some(excerpt.clone()),
