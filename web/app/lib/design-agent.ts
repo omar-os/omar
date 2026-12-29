@@ -1,6 +1,6 @@
 import { reviewProgram, reviewWorkflow } from "./fixtures";
 import type { ChatMessage, ConversationSummary } from "./protocol";
-import { fetchChatPage, sendChat, stopChat, subscribeToChat, type ChatPage } from "./runtime-client";
+import { fetchChatPage, restartAssistant, sendChat, stopChat, subscribeToChat, type ChatPage } from "./runtime-client";
 
 /**
  * The workflow builder the operator talks to.
@@ -13,6 +13,9 @@ export type DesignAgent = {
   send(text: string, selection?: string[]): Promise<void>;
   /** Stop waiting on a turn that will not finish. Absent offline. */
   stop?(): Promise<void>;
+  /** Start the assistant again in its saved conversation; `busy` when it goes
+   * on to messages that waited. Absent offline. */
+  restart?(): Promise<{ busy: boolean }>;
   subscribe(
     onMessage: (message: ChatMessage) => void,
     onConnectionChange: (connected: boolean) => void,
@@ -33,6 +36,7 @@ export function eaDesignAgent(serveUrl: string): DesignAgent {
   return {
     send: (text, selection) => sendChat(serveUrl, text, selection ?? [], undefined, conversationId),
     stop: () => stopChat(serveUrl),
+    restart: () => restartAssistant(serveUrl),
     subscribe: (onMessage, onConnectionChange, onConversation, onState, onProposal, resumeAfter) =>
       subscribeToChat(serveUrl, onMessage, onConnectionChange, (conversation) => {
         conversationId = conversation.id;

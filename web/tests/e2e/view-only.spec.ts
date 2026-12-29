@@ -7,7 +7,7 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
 });
 
-type FakeServe = { url: string; viewUrl: string; viewMessages: number; setAgents(agents: object[]): void; setUsage(usage: object): void; close(): Promise<void> };
+type FakeServe = { url: string; viewUrl: string; viewMessages: number; restarts: number; setAgents(agents: object[]): void; setUsage(usage: object): void; stopAssistant(): void; close(): Promise<void> };
 
 let fake: FakeServe;
 
@@ -54,6 +54,7 @@ test("a view port watches conversations and runs without offering a write", asyn
   await expect(page.getByRole("button", { name: "New workflow" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Files & versions" })).toHaveCount(0);
   await expect(page.locator(".backend-menu")).toHaveCount(0);
+  await expect(page.getByText("Restart assistant")).toHaveCount(0);
   // Nor what the public port keeps to itself.
   await expect(page.locator(".usage-line")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings" }).click();
@@ -186,7 +187,7 @@ test("a credentialed view also shows backends, secrets and usage, with every cha
 });
 
 for (const credentialed of [false, true]) {
-  test(`${credentialed ? "a credentialed" : "the public"} view shows ${credentialed ? "" : "no "}usage in a terminal window`, async ({ page }) => {
+  test(`${credentialed ? "a credentialed" : "the public"} view offers no restart and shows ${credentialed ? "" : "no "}usage in a terminal window`, async ({ page }) => {
     await fake.close();
     fake = (await startFakeServe({ stepMs: 1500, port: 0, viewPort: FAKE_SERVE_PORT, credentialed })) as FakeServe;
     await post("/v1/chat", { text: "Prepare a product launch" });
@@ -203,6 +204,8 @@ for (const credentialed of [false, true]) {
       prices: { as_of: "2026-11-03", note: "" },
     });
     fake.setAgents([{ name: "worker", backend: "claude", health: "running", prompt: null, status: "running", task: "Fix a test", project: null, parent: null, started: 0, last_output: "" }]);
+    // The turn's end offers the operator a restart under its message.
+    fake.stopAssistant();
     const methods = new Set<string>();
     page.on("request", (request) => {
       if (request.url().startsWith(FAKE_SERVE_URL)) methods.add(request.method());
@@ -211,6 +214,9 @@ for (const credentialed of [false, true]) {
     for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);
       await page.goto("/");
+      await expect(page.locator(".messages")).toContainText("the sign-in has expired");
+      await expect(page.getByText("Restart assistant")).toHaveCount(0);
+
       await page.getByRole("button", { name: /^Agents/ }).click();
       await page.getByRole("button", { name: "Attach to worker" }).click();
       const terminal = page.getByRole("dialog", { name: "Terminal for worker" });
@@ -226,7 +232,7 @@ for (const credentialed of [false, true]) {
       await terminal.getByRole("button", { name: "Close terminal" }).click();
     }
     expect([...methods]).toEqual(["GET"]);
-    expect(fake.viewMessages).toBe(0);
+    expect([fake.restarts, fake.viewMessages]).toEqual([0, 0]);
   });
 }
 

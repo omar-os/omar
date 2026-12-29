@@ -1680,6 +1680,7 @@ test("the composer says which assistant is answering, and can change it", async 
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Claude CodeClaude Max",
     "CodexChatGPT✓",
+    "Restart assistant",
     "Connect more backends…",
   ]);
 
@@ -1712,7 +1713,7 @@ test("no backend can be chosen before its status is known", async ({ page }) => 
   const menu = page.getByRole("menu");
   // Still asking: only the current one, so a signed-out one cannot slip
   // through and nothing is listed only to vanish.
-  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/]);
+  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/, "Restart assistant"]);
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   answer();
@@ -1746,6 +1747,7 @@ test("the backend menu opens on the status asked at load, and a new ask changes 
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Claude CodeClaude Max",
     "CodexChatGPT✓",
+    "Restart assistant",
     "Connect more backends…",
   ]);
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();

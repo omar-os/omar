@@ -63,6 +63,7 @@ export function BackendMenu({
   live,
   onConnectMore,
   onSwitched,
+  onRestart,
 }: {
   serveUrl: string;
   live: boolean;
@@ -70,11 +71,15 @@ export function BackendMenu({
   onConnectMore?: () => void;
   /** Called once the assistant has moved to another backend. */
   onSwitched?: () => void;
+  /** Asks to restart the assistant on the backend it has. */
+  onRestart?: () => void;
 }) {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
   const [available, setAvailable] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
+  // The room above the button, which the menu opens into.
+  const [room, setRoom] = useState(0);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [statuses, setStatuses] = useState<Record<string, BackendStatus>>({});
@@ -175,14 +180,19 @@ export function BackendMenu({
         aria-expanded={open}
         aria-label={t("backend.assistantLabel", { name: current ? backendLabel(current) : t("backend.unknown") })}
         title={current ? backendLabel(current) : t("backend.assistant")}
-        onClick={() => setOpen(!open)}
+        onClick={(event) => {
+          // From what the menu hangs off, as the agents popover's is measured.
+          const anchor = event.currentTarget.offsetParent ?? event.currentTarget;
+          setRoom(anchor.getBoundingClientRect().top - 16);
+          setOpen(!open);
+        }}
       >
         <WorkflowIcon name="robot" size={18} />
         <span aria-hidden="true">{open ? "▾" : "▴"}</span>
       </button>
 
       {open ? (
-        <div className="backend-options" role="menu">
+        <div className="backend-options" role="menu" style={{ maxHeight: room }}>
           {pending ? (
             <div className="backend-confirm">
               {/* Worth saying plainly: the running assistant is discarded. */}
@@ -257,6 +267,19 @@ export function BackendMenu({
                     </button>
                   );
                 })}
+              {onRestart ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="backend-action"
+                  onClick={() => {
+                    setOpen(false);
+                    onRestart();
+                  }}
+                >
+                  {t("backend.restartAssistant")}
+                </button>
+              ) : null}
               {onConnectMore &&
               statusState === "ready" &&
               available.some(
@@ -265,7 +288,7 @@ export function BackendMenu({
                 <button
                   type="button"
                   role="menuitem"
-                  className="backend-connect-more"
+                  className="backend-action"
                   onClick={() => {
                     setOpen(false);
                     onConnectMore();

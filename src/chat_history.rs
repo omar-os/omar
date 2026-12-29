@@ -106,7 +106,7 @@ pub struct History {
     deleted_ids: Vec<String>,
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -187,6 +187,28 @@ impl Conversation {
 
     pub fn has_saved_context(&self) -> bool {
         !self.messages.is_empty() || self.workspace.draft.is_some() || self.workspace.name.is_some()
+    }
+
+    /// The operator's message that `delivered`, as an assistant was handed it,
+    /// carries at its end. `None` for one that never was in the chat.
+    pub fn delivered_as(&self, delivered: &str) -> Option<&ChatMessage> {
+        self.messages
+            .iter()
+            .filter(|m| m.role == ChatRole::Operator)
+            .filter(|m| {
+                delivered
+                    .strip_suffix(m.text.as_str())
+                    .is_some_and(|before| before.ends_with("\n\n"))
+            })
+            // One message may end with another; of equals, the last sent.
+            .max_by_key(|m| m.text.len())
+    }
+
+    /// Whether a turn was answered, or said to be over, since `began`.
+    pub fn turn_ended_since(&self, began: u64) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.at.is_some_and(|at| at > began) && (m.ends_turn || m.is_answer()))
     }
 
     /// Supply the transcript and current saved edits when any assistant resumes.
@@ -742,6 +764,17 @@ impl History {
             .expect("chat exists")
     }
 
+    /// What a resumed assistant is told of chat `id` with the message numbered
+    /// `sequence`, which it gets by itself; empty when nothing came before.
+    pub fn resume_before(&self, id: &str, sequence: u64) -> Result<String> {
+        let mut chat = self.conversation(id).clone();
+        chat.messages.retain(|message| message.sequence < sequence);
+        if !chat.has_saved_context() {
+            return Ok(String::new());
+        }
+        chat.resume_context()
+    }
+
     #[cfg(test)]
     pub fn append(&mut self, message: ChatMessage) -> Result<ChatMessage> {
         self.append_to(&self.active_id.clone(), message)
@@ -970,6 +1003,7 @@ mod tests {
             runtime: false,
             ends_turn: false,
             interrupted: false,
+            restart: false,
             question: false,
             design: None,
             selection: vec!["flow.planner".into()],

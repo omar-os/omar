@@ -230,6 +230,12 @@ ends_turn?: boolean,
  */
 interrupted?: boolean,
 /**
+ * The assistant's process ended with the turn, so restarting it is the
+ * way on: Mission Control offers that under the message. Optional, like
+ * `runtime`.
+ */
+restart?: boolean,
+/**
  * The assistant asked the operator something and waits on the answer.
  * Optional, like `runtime`, so older saved chats still load.
  */
