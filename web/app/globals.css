@@ -2359,6 +2359,22 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-weight: 600;
 }
 
+/* Placed by script, which keeps them on the screen and clear of the keyboard. */
+.quote-selection.by-touch,
+.quote-comment.by-touch {
+  transform: none;
+}
+
+.quote-selection.by-touch {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+/* iOS zooms into fields set under 16px. */
+.quote-comment.by-touch textarea {
+  font-size: 1rem;
+}
+
 ::highlight(quote-pending) {
   background-color: var(--purple-soft);
 }
