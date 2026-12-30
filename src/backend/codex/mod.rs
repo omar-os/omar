@@ -470,9 +470,10 @@ fn is_attempt(context: &McpLaunchContext) -> bool {
 const NO_MEMORIES: &str =
     " -c features.memories=false -c memories.use_memories=false -c memories.generate_memories=false";
 
-/// Work is handed on through OMAR, as on the other backends
+/// A workflow agent hands its work on through OMAR, as on the other backends
 /// (`BACKEND_NATIVE_AGENT_TOOLS`). Codex's own team also has every model call
 /// carry its tools and a role as its lead: 1,568 tokens with codex-cli 0.162.
+/// The assistant keeps it: without it, plain questions take it a third more calls.
 /// Codex knows the key since 0.147; before, it does not start with it.
 const NO_SUBAGENTS: &str = "agents.enabled=false";
 
@@ -597,12 +598,12 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     // Under `approval_policy="never"` (every OMAR launch) Codex fails an MCP
     // call that would need approval ("MCP tool call requires approval",
     // codex-cli 0.163) unless the server's tools are approved up front.
-    let goals = match context.topology {
-        Some(_) => format!(" -c {NO_GOALS}"),
+    let unused = match context.topology {
+        Some(_) => format!(" -c {NO_SUBAGENTS} -c {NO_GOALS}"),
         None => String::new(),
     };
     Some(format!(
-        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {} -c {NO_SUBAGENTS}{goals}",
+        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {}{unused}",
         shell_single_quote(&command_arg),
         shell_single_quote(&args_arg),
         MCP_TOOL_TIMEOUT_SEC,
@@ -1254,14 +1255,11 @@ mod tests {
     /// once passed here did nothing on old versions and broke new ones.
     /// tests/ci/codex_event_wake.py has a real codex take the ones passed now.
     #[test]
-    fn no_codex_agent_has_a_team_of_its_own_and_no_workflow_agent_a_goal() {
+    fn a_workflow_agent_starts_without_a_team_and_a_goal_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let mut context = test_mcp_context(dir.path());
         let overrides = codex_mcp_overrides(&context).unwrap();
-        assert!(
-            overrides.ends_with(" -c agents.enabled=false"),
-            "{overrides}"
-        );
+        assert!(!overrides.contains("agents.enabled"), "{overrides}");
         assert!(!overrides.contains("features."), "{overrides}");
         context.topology = Some(crate::manager::TopologyMcpContext {
             run: None,
