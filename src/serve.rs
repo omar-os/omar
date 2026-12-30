@@ -14258,6 +14258,48 @@ while True:
         assert_eq!(get(&with_cookie), 401);
     }
 
+    /// Two browsers saving one new name: one is told it exists, so neither
+    /// shows a value that was replaced.
+    #[test]
+    fn of_two_first_saves_at_once_one_is_refused() {
+        let server = test_server();
+        server.vault().create("pw").unwrap();
+        let address = server.workspaces.address();
+        let barrier = std::sync::Barrier::new(2);
+        let save = |name: &str, value: &str| {
+            let form = json!({"name": name, "value": value}).to_string();
+            barrier.wait();
+            let reply = crate::vault::web::handle(
+                &server.workspaces.login,
+                "POST",
+                "",
+                form.as_bytes(),
+                Vec::new,
+                &address,
+                |_, _| panic!("no backend's key here"),
+            );
+            match reply {
+                crate::vault::web::Reply::Json(status, _) => status,
+                _ => panic!("no sign-in here"),
+            }
+        };
+        for round in 0..10 {
+            for name in [format!("webhooks/hook-{round}"), format!("app/key-{round}")] {
+                let codes = thread::scope(|scope| {
+                    let one = scope.spawn(|| save(&name, "one"));
+                    let two = scope.spawn(|| save(&name, "two"));
+                    [one.join().unwrap(), two.join().unwrap()]
+                });
+                let kept = server.vault().read(&[&name]).unwrap().remove(0).unwrap();
+                match codes {
+                    [200, 409] => assert_eq!(&kept[..], b"one", "{name}"),
+                    [409, 200] => assert_eq!(&kept[..], b"two", "{name}"),
+                    codes => panic!("{name}: {codes:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_secrets_api_takes_values_in_and_never_gives_them_back() {
         let server = test_server();

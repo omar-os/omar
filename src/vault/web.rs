@@ -249,22 +249,20 @@ fn set_password(login: &Login, password: &str) -> Reply {
 }
 
 fn save(login: &Login, name: &str, value: &str, replace: bool) -> Result<Value> {
-    let vault = login.vault();
     super::check_name(name)?;
     ensure_editable(name)?;
     ensure_value(value)?;
-    let exists = vault.names()?.iter().any(|stored| stored == name);
-    if exists && !replace {
-        return Err(Refused(
-            409,
-            format!("{name} already exists; rotate it to replace its value"),
-        )
-        .into());
-    }
-    if !exists && replace {
-        return Err(Refused(404, format!("no secret named {name}")).into());
-    }
-    vault.set(name, value.as_bytes())?;
+    login
+        .vault()
+        .set_if(name, value.as_bytes(), |exists| match (exists, replace) {
+            (true, false) => Err(Refused(
+                409,
+                format!("{name} already exists; rotate it to replace its value"),
+            )
+            .into()),
+            (false, true) => Err(Refused(404, format!("no secret named {name}")).into()),
+            _ => Ok(()),
+        })?;
     Ok(json!({"saved": name}))
 }
 
