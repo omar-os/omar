@@ -68,6 +68,8 @@ export async function startFakeServe({
   liveChatReplayDelayMs = 0,
   host = "127.0.0.1",
   port = 0,
+  /** What `GET /v1/runs/<id>/triggers` lists as every run's physical actions. */
+  triggers = /** @type {object[]} */ ([]),
   /** Which captured topology to replay; see tests/fixtures. */
   snapshot: snapshotFile = "diagram-snapshot.v1.json",
   /** Display metadata for exercising new snapshots beside the legacy fixture. */
@@ -100,6 +102,8 @@ export async function startFakeServe({
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
+  /** Trigger buttons the page pressed: `{action, value}`. */
+  const pressed = [];
   /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
   let blocked = { assistant: null, agents: [] };
   /** Who the page dismissed, by `POST /v1/agents/blocked/dismiss`: null for the assistant. */
@@ -392,6 +396,19 @@ export async function startFakeServe({
           });
         });
       }
+    }
+    const trigger = url.pathname.match(/^\/v1\/runs\/([^/]+)\/(?:triggers|actions\/([^/]+)\/button)$/);
+    if (trigger) {
+      const entry = chat.runs.get(trigger[1]);
+      if (!entry) return json(response, 404, { error: "unknown run" });
+      if (!trigger[2]) {
+        return json(response, 200, { run_id: trigger[1], team: entry.snapshot.team, public_url: null, local_url: "http://127.0.0.1:7340", actions: triggers });
+      }
+      return readBody(request).then((body) => {
+        if (entry.record.status !== "running") return json(response, 409, { error: "not accepting events" });
+        pressed.push({ action: decodeURIComponent(trigger[2]), value: JSON.parse(body).value });
+        return json(response, 202, { tag: { timestamp: 5, microstep: 0 } });
+      });
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/runs/") && url.pathname.endsWith("/workspaces")) {
       const entry = chat.runs.get(url.pathname.slice("/v1/runs/".length, -"/workspaces".length));
@@ -1655,6 +1672,10 @@ export async function startFakeServe({
     },
     failRestart(why) {
       restartFailure = why;
+    },
+    /** Trigger buttons the page pressed. */
+    get pressed() {
+      return [...pressed];
     },
     /** What the page posted to agents' controls. */
     get agentControls() {

@@ -4873,3 +4873,115 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   color: var(--text-3);
   font-size: 0.82rem;
 }
+
+/* What can trigger a run's physical actions, above the topology they are in. */
+.run-triggers {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+.run-triggers > button {
+  height: auto;
+  min-height: 34px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.run-triggers > button small {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
+.run-triggers > p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.run-triggers > p.failed,
+.trigger-warning {
+  color: var(--danger, #d05a5a);
+}
+
+.port-field select,
+.port-field input:not([type="checkbox"]) {
+  width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.trigger-setup + .trigger-setup {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.trigger-setup h3,
+.trigger-setup h4 {
+  margin: 0 0 6px;
+  overflow-wrap: anywhere;
+}
+
+.trigger-setup h3 small {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.trigger-setup h4 {
+  margin-top: 14px;
+  font-size: 0.875rem;
+}
+
+.trigger-setup p,
+.trigger-setup dl {
+  margin: 0 0 8px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.trigger-setup dl > div {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  padding: 4px 0;
+}
+
+.trigger-setup dt {
+  color: var(--muted);
+}
+
+.trigger-setup dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+}
+
+.trigger-setup code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .run-triggers { padding: 10px 12px; }
+  .run-triggers > button,
+  .trigger-setup button,
+  .port-panel-close,
+  .port-response-footer > button { min-height: 44px; }
+  .trigger-setup dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
