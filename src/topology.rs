@@ -6447,9 +6447,11 @@ struct InboxState {
     open: Option<OpenInbox>,
     /// Accepted and tagged, not yet in the loop's queue.
     pending: Vec<(Tag, String, Value)>,
-    /// The latest tag started or assigned. Kept across a pause, so a resumed
-    /// run cannot hand out a tag the paused one already used.
-    floor: Option<Tag>,
+    /// The latest tag started: every event lands after it.
+    started: Option<Tag>,
+    /// The latest tag assigned on each action. The next event on the same
+    /// action lands after it; one on another action need not.
+    last: BTreeMap<String, Tag>,
 }
 
 struct OpenInbox {
@@ -6472,9 +6474,11 @@ pub enum Refusal {
 }
 
 impl Inbox {
-    /// Tag an event at its arrival, `(now + delay, 0)`, or the microstep after
-    /// the latest tag started or assigned when that is not later. Returns the
-    /// tag as `(timestamp, microstep)`.
+    /// Tag an event as Lingua Franca does: at its arrival plus the action's
+    /// delay, `(now + delay, 0)`. Only if that is not later than the latest tag
+    /// started, or than the last event on this same action, does it take the
+    /// microstep after that instead. An event pending on another action does
+    /// not hold it back. Returns the tag as `(timestamp, microstep)`.
     pub fn accept(&self, port: &str, value: Value) -> std::result::Result<(u64, u64), Refusal> {
         let mut inner = self.inner.lock().expect("inbox poisoned");
         let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
@@ -6485,13 +6489,14 @@ impl Inbox {
             timestamp: now.saturating_add(*delay),
             microstep: 0,
         };
-        if let Some(floor) = inner.floor.filter(|floor| tag <= *floor) {
+        let floor = inner.started.max(inner.last.get(port).copied());
+        if let Some(floor) = floor.filter(|floor| tag <= *floor) {
             tag = Tag {
                 timestamp: floor.timestamp,
                 microstep: floor.microstep.saturating_add(1),
             };
         }
-        inner.floor = Some(tag);
+        inner.last.insert(port.to_string(), tag);
         inner.pending.push((tag, port.to_string(), value));
         drop(inner);
         self.arrived.notify_all();
@@ -6511,15 +6516,31 @@ impl Inbox {
         self.accept(port, value)
     }
 
-    fn open(&self, state: &VmState, origin: Instant, base: Duration, completed: Option<Tag>) {
-        let ports = state
+    /// Start accepting. `completed` and `queue` are where the run stands: a
+    /// resumed one may hold events accepted before its pause, and the next
+    /// event on the same action lands after them.
+    fn open(
+        &self,
+        state: &VmState,
+        origin: Instant,
+        base: Duration,
+        completed: Option<Tag>,
+        queue: &BTreeMap<Tag, BTreeMap<String, Value>>,
+    ) {
+        let ports: BTreeMap<_, _> = state
             .ports
             .iter()
             .filter(|(_, port)| port.physical)
             .map(|(name, port)| (name.clone(), (port.ty.clone(), port.delay.unwrap_or(0))))
             .collect();
         let mut inner = self.inner.lock().expect("inbox poisoned");
-        inner.floor = inner.floor.max(completed);
+        inner.started = inner.started.max(completed);
+        for (tag, events) in queue {
+            for port in events.keys().filter(|port| ports.contains_key(*port)) {
+                let last = inner.last.entry(port.clone()).or_insert(*tag);
+                *last = (*last).max(*tag);
+            }
+        }
         inner.open = Some(OpenInbox {
             ports,
             origin,
@@ -6527,19 +6548,29 @@ impl Inbox {
         });
     }
 
-    /// Stop accepting, keeping the clock so accepting can resume.
-    fn set_accepting(&self, accepting: bool, state: &VmState, origin: Instant, base: Duration) {
-        if accepting {
-            if self.inner.lock().expect("inbox poisoned").open.is_none() {
-                self.open(state, origin, base, None);
-            }
-        } else {
-            self.close();
+    /// Accept again after a pause that was decided and did not happen.
+    fn reopen(
+        &self,
+        state: &VmState,
+        origin: Instant,
+        base: Duration,
+        queue: &BTreeMap<Tag, BTreeMap<String, Value>>,
+    ) {
+        if self.inner.lock().expect("inbox poisoned").open.is_none() {
+            self.open(state, origin, base, None, queue);
         }
     }
 
     fn close(&self) {
         self.inner.lock().expect("inbox poisoned").open = None;
+    }
+
+    /// The program asked to stop: refuse events, and drop those accepted and
+    /// not yet run, as the rest of the queue is.
+    fn discard(&self) {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        inner.open = None;
+        inner.pending.clear();
     }
 
     /// Move what was accepted into the queue. True if anything moved.
@@ -6562,7 +6593,7 @@ impl Inbox {
         if queue.first_key_value().map(|(first, _)| *first) != Some(tag) {
             return false;
         }
-        inner.floor = inner.floor.max(Some(tag));
+        inner.started = inner.started.max(Some(tag));
         true
     }
 
@@ -7273,6 +7304,7 @@ fn run_event_loop_with_inbox<E: ReactionExecutor>(
                 timestamp,
                 microstep,
             }),
+            &queue,
         );
     }
     // Only a run that can hear from outside waits on an empty queue.
@@ -7353,7 +7385,7 @@ fn run_event_loop_with_inbox<E: ReactionExecutor>(
                 // A pause that did not happen (its capture failed, then a
                 // retry was asked for) leaves the run accepting again.
                 if let Some(inbox) = inbox.filter(|_| !shutting_down) {
-                    inbox.set_accepting(true, state, origin, base_elapsed);
+                    inbox.reopen(state, origin, base_elapsed, &queue);
                 }
             }
             Boundary::Stop => {
@@ -7668,6 +7700,9 @@ fn run_event_loop_with_inbox<E: ReactionExecutor>(
         // one more microstep for `shutdown`.
         if stop_requested {
             queue.clear();
+            if let Some(inbox) = inbox {
+                inbox.discard();
+            }
             if !arm_shutdown(state, &mut queue, completed)? {
                 break;
             }
@@ -8640,6 +8675,7 @@ mod tests {
                 timestamp: ten,
                 microstep: 0,
             }),
+            &BTreeMap::new(),
         );
         assert_eq!(inbox.accept("w.ping", json!(1)), Ok((ten, 1)));
         assert_eq!(inbox.accept("w.ping", json!(2)), Ok((ten, 2)));
@@ -8658,16 +8694,139 @@ mod tests {
         let queued = inbox.queued(&BTreeMap::new());
         assert_eq!(queued.len(), 3);
         assert_eq!(queued[2].events["w.ping"], json!(3));
-        // Closed for a pause, and reopened: the floor stays, so no tag repeats.
+        // Closed for a pause, and reopened: no tag repeats.
         inbox.close();
         assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
-        inbox.set_accepting(true, &state, Instant::now(), Duration::ZERO);
+        inbox.reopen(&state, Instant::now(), Duration::ZERO, &BTreeMap::new());
         assert_eq!(inbox.accept("w.ping", json!(4)), Ok((ten, 4)));
-        // Past the floor, an event takes its own arrival time.
+        // Past those, an event takes its own arrival time.
         inbox.close();
-        inbox.open(&state, Instant::now(), Duration::from_secs(20), None);
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::from_secs(20),
+            None,
+            &BTreeMap::new(),
+        );
         let (timestamp, microstep) = inbox.accept("w.ping", json!(5)).unwrap();
         assert!(timestamp >= 20_000_000_000 && microstep == 0);
+    }
+
+    /// `request_stop()` ends a run with a physical action: what is queued never
+    /// happens, and nothing more is accepted.
+    #[test]
+    fn a_requested_stop_ends_a_run_with_a_physical_action() {
+        type Accepted = std::result::Result<(u64, u64), Refusal>;
+        struct Stops<'a>(&'a Inbox, Mutex<Vec<Accepted>>);
+        impl ReactionExecutor for Stops<'_> {
+            fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+                let during = self.0.accept("w.ping", json!(2));
+                self.1.lock().unwrap().push(during);
+                Ok(BTreeMap::from([(
+                    crate::reaction::STOP.to_string(),
+                    Value::Null,
+                )]))
+            }
+        }
+        // A `shutdown` reaction, so the run passes through one more tag, which
+        // the event accepted above would otherwise share.
+        let mut bytecode = physical_bytecode(
+            r#"{"op":"declare_timer","instance":"w","name":"w.shutdown","offset":0,"period":0,"shutdown":true},"#,
+        );
+        for instruction in &mut bytecode.instructions {
+            if let Instruction::InstallReaction { triggers, .. } = instruction {
+                triggers.push("w.shutdown".into());
+            }
+        }
+        let state = verify(&bytecode).unwrap();
+        let inbox = Inbox::default();
+        let stops = Stops(&inbox, Mutex::default());
+        thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_event_loop_with_inbox(
+                    &state,
+                    LoopStart::Fresh(BTreeMap::new()),
+                    &stops,
+                    &NoopTopologyObserver,
+                    Pace::RealTime,
+                    None,
+                    None,
+                    Some(&inbox),
+                )
+            });
+            while inbox.accept("w.ping", json!(1)) == Err(Refusal::NotRunning) {
+                assert!(!run.is_finished(), "the run ended before accepting");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(matches!(
+                run.join().unwrap().unwrap(),
+                LoopEnd::Completed(_)
+            ));
+        });
+        // The tag that stopped the run, then `shutdown`, already closed.
+        let during = stops.1.into_inner().unwrap();
+        assert_eq!(during.len(), 2, "{during:?}");
+        assert!(during[0].is_ok() && during[1] == Err(Refusal::NotRunning));
+    }
+
+    /// Lingua Franca's rule: tag = arrival + min delay, whatever is pending on
+    /// other actions. A delayed event must not push an undelayed one after it.
+    #[test]
+    fn a_pending_event_on_a_delayed_action_does_not_hold_back_another_action() {
+        let state = verify(&physical_bytecode(
+            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.slow","type":"int","physical":true,"delay":5000000000},"#,
+        ))
+        .unwrap();
+        let five = 5_000_000_000;
+        let inbox = Inbox::default();
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
+        let slow = inbox.accept("w.slow", json!(1)).unwrap();
+        assert!(slow.0 >= five && slow.1 == 0, "{slow:?}");
+        let quick = inbox.accept("w.ping", json!(2)).unwrap();
+        assert!(
+            quick.0 < five && quick.1 == 0,
+            "{quick:?} waited for {slow:?}"
+        );
+        // On one action, events keep their order.
+        assert!(inbox.accept("w.slow", json!(3)).unwrap() > slow);
+
+        // Resumed from a checkpoint with a slow event still queued: only the
+        // next slow event is held after it, and none repeats its tag.
+        let mut queue = BTreeMap::new();
+        inbox.drain(&mut queue);
+        let resumed = Inbox::default();
+        let last = *queue.keys().last().unwrap();
+        let slower = Tag {
+            timestamp: last.timestamp + five,
+            microstep: 0,
+        };
+        let events = queue.remove(&last).unwrap();
+        queue.insert(slower, events);
+        resumed.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        assert!(resumed.accept("w.ping", json!(4)).unwrap().0 < five);
+        assert_eq!(
+            resumed.accept("w.slow", json!(5)),
+            Ok((slower.timestamp, 1))
+        );
+        // Nothing lands on or before a tag already started.
+        let mut queue = BTreeMap::from([(slower, BTreeMap::from([("w.x".into(), json!(0))]))]);
+        let started = Inbox::default();
+        started.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        assert!(started.start(&mut queue, slower));
+        assert_eq!(
+            started.accept("w.ping", json!(6)),
+            Ok((slower.timestamp, 1))
+        );
+        assert_eq!(
+            started.accept("w.slow", json!(7)),
+            Ok((slower.timestamp, 1))
+        );
     }
 
     #[test]

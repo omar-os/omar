@@ -934,11 +934,13 @@ sees every event, in tag order, with its state across them.
   was tagged one way.
 - **Its tag is its arrival.** An event accepted at `P`, the run's logical clock
   then (nanoseconds since the run began, paused time excluded), gets tag
-  `(P + D, 0)`, `D` being its `delay` (default 0). If that is not later than
-  every tag the runtime has started or assigned, it gets the next microstep
-  after the latest one instead. Tags therefore follow arrival order, and an
-  event never lands on or before a tag already started. An event due before
-  a tag the runtime is waiting for runs first.
+  `(P + D, 0)`, `D` being its `delay` (default 0), as in Lingua Franca. If
+  that is not later than the latest tag started, or than the last event on the
+  same action, it gets the next microstep after that one instead. So an event
+  never lands on or before a tag already started, and events on one action
+  keep their arrival order. Events on different actions follow their tags: one
+  that arrives later on an action with a shorter delay may come first. An event
+  due before a tag the runtime is waiting for runs first.
 - **Ways in.** `POST /v1/runs/<run_id>/actions/<port>` with `{"value": ...}`;
   `omar schedule RUN PORT [VALUE]`, which reads `VALUE` by the port's type as
   `--input` does; and `omar github-webhook` (below). Each value is checked
@@ -949,11 +951,11 @@ sees every event, in tag order, with its state across them.
   its queue empties; it waits for the outside until `omar stop`.
 - **An accepted event is run state.** It is in the queue a checkpoint captures,
   so pause, resume and rollback keep it, and a resumed run tags after every tag
-  the paused one used. A pause or stop refuses events from the moment it is
+  the paused one started and after the events still queued on the same action. A pause or stop refuses events from the moment it is
   decided, so none is accepted after the checkpoint it takes. A crash loses
   events accepted since the last checkpoint, as it loses any progress since.
 - **`--fast`** keeps the same rule. Logical time runs ahead of the wall clock
-  there, so most events take the microstep after the latest tag.
+  there, so most events take the microstep after the latest tag started.
 - **Not modelled yet.** The Lean model (§8) has no event from outside, so it
   would prove too much about a physical action; `omarc` refuses to model or
   check properties of a program that has one.
