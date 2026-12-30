@@ -5,6 +5,13 @@ import { startFakeServe } from "../fake-serve.mjs";
 test("side by side, a picked trace event lights its reaction and arrows step through firings", async ({ page }) => {
   const fake = await startFakeServe({ port: FAKE_SERVE_PORT });
   try {
+    await page.route("**/trace/invocations/s0/*", route => {
+      const id = route.request().url().split("/").at(-1);
+      const tool = { id: "shared", name: id === "1" ? "lookup" : "compile", status: "completed" };
+      return route.fulfill({ json: { receipt: null, calls: [], turns: [
+        { id, backend: "Codex", status: "completed", tools: id === "3" ? [] : [tool] },
+      ] } });
+    });
     const errors: string[] = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.setViewportSize({ width: 1512, height: 900 });
@@ -27,12 +34,17 @@ test("side by side, a picked trace event lights its reaction and arrows step thr
     await expect(page.locator(".omar-reaction.at-tag")).toHaveCount(0);
 
     await events.getByRole("button", { name: /reaction\.0/ }).click();
+    const activity = page.getByRole("region", { name: "Tool activity" });
+    await expect(activity).toContainText("lookup");
+    await expect(activity).toContainText("completed");
     await expect(reactions.nth(0)).toHaveClass(/at-tag/);
     await expect(reactions.nth(1)).toHaveClass(/off-tag/);
     // Its trigger edge is lit with it.
     await expect(page.locator('g.at-tag > [data-id="trigger::flow.request::flow.reaction.0"]')).toHaveCount(1);
 
     await page.keyboard.press("ArrowDown");
+    await expect(activity).toContainText("compile");
+    await expect(activity).not.toContainText("lookup");
     await expect(reactions.nth(1)).toHaveClass(/at-tag/);
     await expect(reactions.nth(0)).toHaveClass(/off-tag/);
     await expect(events.getByRole("button", { name: /reaction\.1/ })).toHaveAttribute("aria-pressed", "true");

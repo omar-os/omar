@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { type DiagramEvent, type PendingInvocation, type RunRecord } from "./lib/protocol";
 import { buildSpans, elapsedLabel, extendFutureLimit, FUTURE_PAGE, futureEvents, stepSelection, tagLabel, type FutureEvent, type TraceRow, type TraceSpan } from "./lib/run-trace";
 import { WorkflowIcon } from "./workflow-icon";
-import { useEvidence, InvocationCalls, ReceiptDetails } from "./invocation-evidence";
+import { useEvidence, ToolActivity, InvocationCalls, ReceiptDetails } from "./invocation-evidence";
 import "./trace-explorer.css";
 import { tr, useT } from "./lib/i18n";
 
@@ -47,6 +47,7 @@ function Details({ span, active, onBack, onRespond, url }: { onRespond?: () => v
     </div>
     {onRespond && <button type="button" className="primary-button trace-respond" onClick={onRespond}>{t("trace.openResponse")}</button>}
     {error && <p role="status">{error}</p>}
+    {data && !error && tab === "Overview" && <ToolActivity data={data} active={active && !span.end && !failure}/>}
     {failure && data?.receipt?.error && <p role="alert" className="trace-failure">{data.receipt.error}</p>}
     {tab === "Overview" ? <><Values title={t("trace.inputs")} empty={t("trace.noInputs")} values={span.start?.event.payload.inputs} />
       {span.end ? <Values title={t("trace.outputs")} empty={t("trace.noOutputs")} values={span.end.event.payload.writes} /> : <p>{active ? t("trace.waitingOutput") : t("trace.noCompletionEvent")}</p>}

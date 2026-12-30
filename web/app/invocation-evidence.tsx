@@ -7,7 +7,7 @@ type Call = { tool: string; port?: string; status: string };
 type Turn = {
   id: string; backend: string; status: string; model?: string; elapsed_ms?: number;
   input_tokens?: number; cached_input_tokens?: number; output_tokens?: number; cost_usd?: number;
-  tools_truncated?: boolean; tools: { id: string; name: string; status: string }[];
+  tools_truncated?: boolean; tools: { id: string; name: string; status: string; last_seen_ms?: number }[];
 };
 type Receipt = {
   status: string; elapsed_ms: number; error?: string;
@@ -42,6 +42,25 @@ export function useEvidence(url: string, live: boolean) {
     return () => { abort.abort(); clearTimeout(timer); };
   }, [url, live]);
   return { data, error };
+}
+
+/** Show outstanding tools first, even if a sibling tool has already finished.
+ * The trace endpoint is scoped to this run, segment and invocation. */
+export function ToolActivity({ data, active }: { data: Evidence; active: boolean }) {
+  const tools = data.turns.flatMap(turn => turn.tools.map(tool => ({ turn, tool })));
+  if (!tools.length) return null;
+  const pending = active ? tools.filter(({ turn, tool }) => turn.status === "running" &&
+    ["running", "in_progress"].includes(tool.status)) : [];
+  const latest = tools.reduce((last, entry) => entry.turn !== last.turn ||
+    (entry.tool.last_seen_ms ?? 0) >= (last.tool.last_seen_ms ?? 0) ? entry : last);
+  const visible = pending.length ? pending : [latest];
+  return <section className="trace-activity" aria-label="Tool activity" aria-live="polite">
+    <strong>{pending.length ? "Running now" : "Last recorded tool"}</strong>
+    {visible.map(({ turn, tool }) => <div key={turn.id + "/" + tool.id}>
+      <code>{tool.name}</code>
+      <span>{!pending.length && ["running", "in_progress"].includes(tool.status) ? "No result recorded" : tool.status.replaceAll("_", " ")}</span>
+    </div>)}
+  </section>;
 }
 
 export function InvocationCalls({ data }: { data: Evidence }) {
