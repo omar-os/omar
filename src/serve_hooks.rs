@@ -1,31 +1,27 @@
-//! Webhook deliveries to physical actions declared `from webhook(...)`
-//! (spec §4.4): `POST /hooks/<omar agent>/<team>/<action>`.
+//! Webhook deliveries to physical actions, by their `from` sources (spec
+//! §4.4): `POST /hooks/<source>` (`crate::webhooks`).
 //!
-//! The URL names the workflow, not a run, so it stays valid when the workflow
-//! runs again; the active run of that team gets the event. It is on the
-//! daemon's own ports, `omar up --url` included, and open without a sign-in,
-//! so a delivery proves it knows the action's secret before anything else.
-//! Until then every refusal is the same 401: it does not say which workflows
-//! exist, run, or have a webhook.
+//! The route is on the daemon's own ports, `omar up --url` included, and open
+//! without a sign-in, so a delivery proves it holds its source's token before
+//! anything else. Until then every refusal is the same 401: it does not say
+//! which sources exist. The token is read from the vault for each delivery,
+//! so a new one counts at once.
 
 use std::io::Read;
 
 use super::*;
-use crate::topology::{TriggerSource, Via, WebhookSender};
+use crate::webhooks::Hook;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-
-pub(super) const PREFIX: &str = "/hooks/";
 
 /// The most a delivery may carry: what any unauthenticated request may
 /// already make the daemon read. GitHub sends at most 25 MB; its
 /// pull-request events are tens of kilobytes.
 pub(super) const MAX_BODY: usize = MAX_ATTACHMENT_BYTES;
 
-/// Said to every delivery that does not prove it knows the secret, and to
-/// every one no running workflow is there to check.
-const UNPROVEN: &str = "not accepted: no running workflow takes webhooks at this URL, or the \
-    delivery does not carry its secret";
+/// Said to every delivery that does not carry its source's token.
+const UNPROVEN: &str = "not accepted: there is no webhook at this URL, or the delivery does not \
+    carry its token";
 
 /// The headers a delivery is judged by. One sent twice counts as not sent.
 #[derive(Default)]
@@ -46,12 +42,6 @@ impl Headers {
             _ => "",
         }
     }
-}
-
-/// The path of a physical action's webhook on this daemon. An OMAR agent's
-/// id, a team and an action are all identifiers, so none needs escaping.
-pub(super) fn path(ea: EaId, team: &str, action: &str) -> String {
-    format!("{PREFIX}{ea}/{team}/{action}")
 }
 
 /// HMAC-SHA256 (RFC 2104), which GitHub signs each delivery with.
@@ -123,62 +113,53 @@ pub fn summary(event: &str, delivery: &str, payload: &Value) -> Value {
     )
 }
 
-/// The run and action a delivery is for, and how to check it.
-struct Target {
-    context: Arc<Context_>,
-    run_id: String,
-    action: String,
-    sender: WebhookSender,
-    secret: Zeroizing<String>,
-}
-
-/// What a delivery to `route` (what follows [`PREFIX`]) is for: the active run
-/// of that team, if it has that webhook.
-fn target(workspaces: &Workspaces, route: &str) -> Option<Target> {
-    let mut parts = route.split('/');
-    let (ea, team, action) = (
-        parts.next()?.parse::<EaId>().ok()?,
-        parts.next()?,
-        parts.next()?,
-    );
-    if parts.next().is_some() {
-        return None;
-    }
+/// Every physical action, in every live run on this daemon, that admits
+/// `hook`: the one place that says where a delivery goes.
+fn targets(workspaces: &Workspaces, hook: &Hook) -> Vec<(Arc<Context_>, String, String)> {
     // Only loaded contexts have a live run.
     let contexts: Vec<_> = workspaces
         .contexts
         .lock()
         .expect("workspaces poisoned")
         .values()
-        .filter(|context| context.ea_id == ea)
         .cloned()
         .collect();
-    contexts.into_iter().find_map(|context| {
-        let (run_id, sender, secret) = context
-            .live
-            .lock()
-            .expect("serve live runs poisoned")
-            .iter()
-            .filter(|(_, live)| live.team == team)
-            .find_map(|(run_id, live)| {
-                live.sources
-                    .get(action)?
-                    .iter()
-                    .find_map(|source| match source {
-                        TriggerSource::Webhook { sender, secret } => {
-                            Some((run_id.clone(), *sender, live.secrets.value(secret)?))
-                        }
-                        _ => None,
-                    })
-            })?;
-        Some(Target {
-            context,
-            run_id,
-            action: action.to_string(),
-            sender,
-            secret,
-        })
-    })
+    let mut found = Vec::new();
+    for context in contexts {
+        let live = context.live.lock().expect("serve live runs poisoned");
+        for (run, live) in live.iter() {
+            for (action, hooks) in &live.hooks {
+                if hooks.contains(hook) {
+                    found.push((context.clone(), run.clone(), action.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What the vault says of a delivery's token.
+enum Token {
+    Stored(Zeroizing<Vec<u8>>),
+    /// No such source: checked against a value nobody has, so that it takes
+    /// as long as a wrong token.
+    None,
+    /// The vault is locked or cannot be read, whatever the source.
+    Unavailable,
+}
+
+fn token(vault: &crate::vault::Holder, hook: Option<&Hook>) -> Token {
+    if !vault.has_password() {
+        return Token::None;
+    }
+    let entry = hook.map(Hook::entry);
+    match vault.read(&entry.iter().map(String::as_str).collect::<Vec<_>>()) {
+        Ok(read) => match read.into_iter().next().flatten() {
+            Some(token) => Token::Stored(token),
+            None => Token::None,
+        },
+        Err(_) => Token::Unavailable,
+    }
 }
 
 /// Answer one delivery. `length` is its Content-Length, `None` without one.
@@ -200,36 +181,41 @@ pub(super) fn deliver(
         return Ok((413, json!({"error": "delivery too large"})));
     }
     let mut body = body.take(length as u64);
-    let route = path
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches(PREFIX);
-    let found = target(workspaces, route).filter(|target| match target.sender {
-        // Checked against the body, below.
-        WebhookSender::Github => !headers.get("x-hub-signature-256").is_empty(),
-        WebhookSender::Bearer => {
-            let (scheme, token) = headers
-                .get("authorization")
-                .split_once(' ')
-                .unwrap_or_default();
-            scheme.eq_ignore_ascii_case("bearer")
-                && crate::login::same(token.trim().as_bytes(), target.secret.as_bytes())
-        }
-    });
-    let Some(Target {
-        context,
-        run_id,
-        action,
-        sender,
-        secret,
-    }) = found
-    else {
-        // Read, not kept: closing on unread bytes would reset the connection
-        // before the sender sees the answer.
-        std::io::copy(&mut body, &mut std::io::sink())?;
-        return Ok((401, json!({"error": UNPROVEN})));
+    // Read, not kept: closing on unread bytes would reset the connection
+    // before the sender sees the answer.
+    let refuse = |body: &mut dyn Read, status: u16, error: &str| {
+        std::io::copy(body, &mut std::io::sink())?;
+        Ok((status, json!({ "error": error })))
     };
+    let hook = Hook::from_path(path.split('?').next().unwrap_or(""));
+    let (token, known) = match token(workspaces.login.vault(), hook.as_ref()) {
+        Token::Stored(token) => (token, true),
+        Token::None => (Zeroizing::new(vec![0; 32]), false),
+        Token::Unavailable => {
+            return refuse(
+                &mut body,
+                503,
+                "OMAR cannot check deliveries now: its vault is locked. Send it again later",
+            )
+        }
+    };
+    let signature = headers.get("x-hub-signature-256");
+    if !matches!(hook, Some(Hook::GitHub(_))) {
+        let (scheme, sent) = headers
+            .get("authorization")
+            .split_once(' ')
+            .unwrap_or_default();
+        // Digests, so that the time taken says nothing of the token's length.
+        let same = crate::login::same(
+            &Sha256::digest(sent.trim().as_bytes()),
+            &Sha256::digest(token.as_slice()),
+        );
+        if !(same && known && scheme.eq_ignore_ascii_case("bearer")) {
+            return refuse(&mut body, 401, UNPROVEN);
+        }
+    } else if signature.is_empty() {
+        return refuse(&mut body, 401, UNPROVEN);
+    }
     // Grows as bytes arrive, so a claimed length reserves nothing.
     let mut bytes = Vec::new();
     body.read_to_end(&mut bytes)?;
@@ -239,197 +225,85 @@ pub(super) fn deliver(
             json!({"error": "the body is shorter than its Content-Length"}),
         ));
     }
-    if sender == WebhookSender::Github
-        && !signed(
-            secret.as_bytes(),
-            &bytes,
-            headers.get("x-hub-signature-256"),
-        )
-    {
-        return Ok((401, json!({"error": UNPROVEN})));
-    }
-    let event = match sender {
-        WebhookSender::Github => {
-            let event = headers.get("x-github-event");
-            // Sent once when the hook is created: proof the secret matches,
-            // nothing a program should hear.
-            if event == "ping" {
-                return Ok((200, json!({"ok": "pong"})));
+    let event = match &hook {
+        Some(Hook::GitHub(repo)) => {
+            let signed = signed(&token, &bytes, signature);
+            if !(signed && known) {
+                return Ok((401, json!({"error": UNPROVEN})));
             }
-            let payload: Value = match serde_json::from_slice(&bytes) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return Ok((
-                        400,
-                        json!({"error": "the payload is not JSON; set the hook's content type to application/json"}),
-                    ))
-                }
-            };
-            summary(event, headers.get("x-github-delivery"), &payload).to_string()
+            match github_event(repo, headers, &bytes) {
+                Ok(Some(event)) => event,
+                Ok(None) => return Ok((200, json!({"ok": "pong"}))),
+                Err((status, error)) => return Ok((status, json!({ "error": error }))),
+            }
         }
-        WebhookSender::Bearer => match String::from_utf8(bytes) {
+        _ => match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => return Ok((400, json!({"error": "the body is not UTF-8 text"}))),
         },
     };
-    let Ok(_admission) = context.admit() else {
-        return Ok((
-            503,
-            json!({"error": "the workflow is not accepting events now"}),
+    let hook = hook.expect("only a known source gets here");
+    Ok(schedule(targets(workspaces, &hook), &event))
+}
+
+/// What a signed GitHub delivery tells the program, or `None` for a `ping`:
+/// sent once when the hook is created, proof that the secret matches and
+/// nothing a program should hear.
+fn github_event(
+    repo: &str,
+    headers: &Headers,
+    body: &[u8],
+) -> std::result::Result<Option<String>, (u16, String)> {
+    let payload: Value = serde_json::from_slice(body).map_err(|_| {
+        let why = "the payload is not JSON; set the hook's content type to application/json";
+        (400, why.to_string())
+    })?;
+    let event = headers.get("x-github-event");
+    let from = payload["repository"]["full_name"].as_str();
+    // An organization's hook pings without a repository.
+    if !(event == "ping" && from.is_none())
+        && !from.is_some_and(|from| from.eq_ignore_ascii_case(repo))
+    {
+        return Err((
+            403,
+            format!(
+                "this URL takes deliveries from {repo}, not {}",
+                from.unwrap_or("one that names no repository")
+            ),
         ));
-    };
-    let (status, answer) = schedule_event(
-        &context,
-        &run_id,
-        &action,
-        Via::Webhook,
-        Scheduled::Text(event),
-    );
-    Ok(match status {
-        202 => (202, json!({"tag": answer["tag"]})),
-        400 => (400, answer),
-        // Starting, stopping or gone since: the sender may retry.
-        _ => (
-            503,
-            json!({"error": "the workflow is not accepting events now"}),
-        ),
-    })
-}
-
-/// A physical action of a run, and how to trigger it.
-#[derive(Debug, Serialize, Deserialize, TS)]
-pub struct TriggerAction {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub ty: String,
-    pub delay: Option<u64>,
-    pub sources: Vec<TriggerSource>,
-    /// Its webhook's path on this daemon, when it has one. The same for every
-    /// run of the workflow.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub webhook_path: Option<String>,
-}
-
-/// `GET /v1/runs/<id>/triggers`: what can trigger a run's physical actions.
-#[derive(Debug, Serialize, Deserialize, TS)]
-pub struct RunTriggers {
-    pub run_id: String,
-    pub team: String,
-    /// `omar up --url`, when it is HTTPS: where a sender on the internet
-    /// reaches `webhook_path`.
-    pub public_url: Option<String>,
-    /// This machine's own address for it, for local senders.
-    pub local_url: String,
-    pub actions: Vec<TriggerAction>,
-}
-
-/// The triggers of run `id`, from the program it runs (or ran).
-pub(super) fn triggers(context: &Context_, public_url: Option<&str>, id: &str) -> (u16, Value) {
-    let team = match context.runs.lock().expect("serve runs poisoned").get(id) {
-        Some(record) => record.team.clone(),
-        None => return (404, json!({"error": "unknown run"})),
-    };
-    let program = run_record_path(context, id).with_file_name("program.json");
-    let state = fs::read(&program)
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
-        .and_then(|bytecode| topology::verify(&bytecode));
-    let state = match state {
-        Ok(state) => state,
-        Err(_) => return (404, json!({"error": "the run's program is no longer kept"})),
-    };
-    let actions = state
-        .ports
-        .into_iter()
-        .filter(|(_, port)| port.physical())
-        .map(|(name, port)| TriggerAction {
-            webhook_path: port
-                .sources
-                .iter()
-                .any(|source| source.via() == Via::Webhook)
-                .then(|| path(context.ea_id, &team, &name)),
-            name,
-            ty: port.ty,
-            delay: port.delay,
-            sources: port.sources,
-        })
-        .collect();
-    (
-        200,
-        json!(RunTriggers {
-            run_id: id.to_string(),
-            team,
-            public_url: public_url.map(str::to_string),
-            local_url: format!("http://{}", context.address),
-            actions,
-        }),
-    )
-}
-
-/// `omar triggers`: the same, as steps to follow.
-pub fn instructions(triggers: &Value) -> Result<String> {
-    use std::fmt::Write;
-    let triggers: RunTriggers = serde_json::from_value(triggers.clone())?;
-    let mut out = String::new();
-    if triggers.actions.is_empty() {
-        writeln!(
-            out,
-            "{} has no physical action: nothing outside can trigger it.",
-            triggers.team
-        )?;
     }
-    for action in &triggers.actions {
-        writeln!(out, "{} : {}", action.name, action.ty)?;
-        for source in &action.sources {
-            match source {
-                TriggerSource::Webhook { sender, secret } => {
-                    let path = action.webhook_path.as_deref().unwrap_or_default();
-                    let base = triggers.public_url.as_deref().unwrap_or(&triggers.local_url);
-                    let url = format!("{base}{path}");
-                    match sender {
-                        WebhookSender::Github => writeln!(
-                            out,
-                            "  webhook from GitHub. On the repository: Settings > Webhooks > Add webhook\n    \
-                             Payload URL   {url}\n    \
-                             Content type  application/json\n    \
-                             Secret        the value stored as {secret} (omar secret set {secret})\n    \
-                             Events        the ones this action should hear, e.g. Pull requests"
-                        )?,
-                        WebhookSender::Bearer => writeln!(
-                            out,
-                            "  webhook from any sender: POST the value as the body\n    \
-                             URL     {url}\n    \
-                             Header  Authorization: Bearer <the value stored as {secret}>"
-                        )?,
-                    }
-                    if triggers.public_url.is_none() {
-                        writeln!(
-                            out,
-                            "    This address is this machine's only. For senders elsewhere: \
-                             omar up --url https://YOUR-DOMAIN,\n    or, behind your own proxy, \
-                             https://YOUR-DOMAIN{path}"
-                        )?;
-                    }
-                }
-                TriggerSource::Button { label } => writeln!(
-                    out,
-                    "  button \"{label}\" on the running workflow in Mission Control"
-                )?,
-                TriggerSource::Api {} => writeln!(
-                    out,
-                    "  api\n    omar schedule {} {}{}\n    POST {}/v1/runs/{}/actions/{} {{\"value\": ...}}",
-                    triggers.run_id,
-                    action.name,
-                    if action.ty == "signal" { "" } else { " VALUE" },
-                    triggers.local_url,
-                    triggers.run_id,
-                    action.name
-                )?,
-            }
+    let delivery = headers.get("x-github-delivery");
+    Ok((event != "ping").then(|| summary(event, delivery, &payload).to_string()))
+}
+
+/// Give `event` to each target. Accepted if any took it, so that a sender
+/// does not repeat it to those; the answer says which did not, and why.
+fn schedule(targets: Vec<(Arc<Context_>, String, String)>, event: &str) -> (u16, Value) {
+    let (mut events, mut refused) = (Vec::new(), Vec::new());
+    for (context, run_id, action) in targets {
+        let Ok(_admission) = context.admit() else {
+            continue;
+        };
+        let event = Scheduled::Text(event.to_string());
+        match schedule_event(&context, &run_id, &action, event) {
+            (202, answer) => events.push(json!({"action": action, "tag": answer["tag"]})),
+            (400, answer) => refused.push(json!({"action": action, "error": answer["error"]})),
+            // Starting, stopping or gone since: as if it were not there.
+            _ => {}
         }
     }
-    Ok(out)
+    match (events.is_empty(), refused.is_empty()) {
+        (true, true) => (
+            503,
+            json!({"error": "no running workflow is taking events from this source now"}),
+        ),
+        (true, false) => (
+            400,
+            json!({"error": "the value does not fit", "refused": refused}),
+        ),
+        (false, true) => (202, json!({ "events": events })),
+        (false, false) => (202, json!({"events": events, "refused": refused})),
+    }
 }
 
 #[cfg(test)]
@@ -490,47 +364,5 @@ mod tests {
         assert_eq!(headers.get("authorization"), "Bearer a");
         headers.push("authorization: Bearer b\r\n");
         assert_eq!(headers.get("authorization"), "");
-    }
-
-    /// The operator is told exactly what to enter, never the secret itself.
-    #[test]
-    fn instructions_name_the_url_the_entry_and_the_commands() {
-        let mut triggers = json!(RunTriggers {
-            run_id: "r1".into(),
-            team: "PrIntake".into(),
-            public_url: Some("https://omar.example.com".into()),
-            local_url: "http://127.0.0.1:1".into(),
-            actions: vec![TriggerAction {
-                name: "intake.go".into(),
-                ty: "string".into(),
-                delay: None,
-                sources: vec![
-                    TriggerSource::Webhook {
-                        sender: WebhookSender::Github,
-                        secret: "hooks/github".into(),
-                    },
-                    TriggerSource::Button {
-                        label: "Review now".into()
-                    },
-                    TriggerSource::Api {},
-                ],
-                webhook_path: Some(path(0, "PrIntake", "intake.go")),
-            }],
-        });
-        let text = instructions(&triggers).unwrap();
-        for expected in [
-            "Payload URL   https://omar.example.com/hooks/0/PrIntake/intake.go",
-            "Content type  application/json",
-            "omar secret set hooks/github",
-            "button \"Review now\"",
-            "omar schedule r1 intake.go VALUE",
-        ] {
-            assert!(text.contains(expected), "{expected} not in\n{text}");
-        }
-        assert!(!text.contains("this machine's only"));
-        triggers["public_url"] = Value::Null;
-        let text = instructions(&triggers).unwrap();
-        assert!(text.contains("http://127.0.0.1:1/hooks/0/PrIntake/intake.go"));
-        assert!(text.contains("omar up --url"), "{text}");
     }
 }

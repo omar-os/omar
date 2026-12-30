@@ -36,11 +36,10 @@ input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
 action      = "action", identifier, [ fixed-delay ], [ ":", type ]
             | "physical", "action", identifier, [ fixed-delay ], [ ":", type ],
-              "from", source, { ",", source } ;
+              [ "from", source, { ",", source } ] ;
 fixed-delay = "(", "delay", "=", delay, ")" ;
-source      = "webhook", "(", ( "github" | "bearer" ), ",", "secret", "=", string, ")"
-            | "button", "(", string, ")"
-            | "api" ;
+source      = identifier, "(", [ source-arg, { ",", source-arg } ], ")" ;
+source-arg  = string | identifier ;
 timer       = "timer", identifier, "(", delay, ",", delay, ")" ;
 state       = "state", identifier, ":", type, "=", literal ;
 context     = "context", identifier, "(", identifier, { ",", identifier }, ")",
@@ -355,9 +354,9 @@ not accepted in `main`.
 - An action without a type is a signal carrying no value.
 - `action a(delay=2ms) : int` gives `a` a fixed logical delay of two
   milliseconds.
-- `physical action a : string from button("Go"), api` is an action only the
-  outside writes, through the sources it lists, tagged when its event arrives
-  (§4.4).
+- `physical action a : string` is an action only the outside writes, tagged when
+  its event arrives. `from Webhook("review-button")` after it also admits
+  callers without access to OMAR (§4.4).
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
@@ -388,7 +387,8 @@ not accepted in `main`.
   invoked once with both values.
 
 A contiguous block of line comments immediately above a task or reaction may
-contain `// @title <text>` and `// @desc <text>`. Each is independently
+contain `// @title <text>` and `// @desc <text>`; above a physical action,
+`// @title` only, which Mission Control calls it by. Each is independently
 optional, including in assistant proposals. Subsequent comment lines continue
 a description until another tag or the end of the block. Values are literal,
 trimmed, nonempty, and limited to 80 and 1200 characters respectively.
@@ -513,7 +513,7 @@ invocation, its interpolation expands to `<absent>`.
   `SHELLOPTS`, `BASHOPTS`, `PS4`, `NODE_OPTIONS`, `NODE_PATH`, `SSH_AUTH_SOCK`,
   or a name starting `LD_`, `DYLD_`, `OMAR_`, `TMUX`, `BASH_FUNC_` or `XDG_`.
   A vault name is one the vault takes, and not OMAR's own: `omar/…`,
-  `slack/…` and `backends/…` are never granted. A literal that starts like a
+  `slack/…`, `backends/…` and `webhooks/…` (§4.4) are never granted. A literal that starts like a
   well-known credential (`sk_live_`, `sk-ant-`, `ghp_`, `github_pat_`,
   `xoxb-`, `AKIA`, …) compiles with a warning to keep it in the vault: a
   literal is part of the source, which anyone who reads the program sees.
@@ -947,12 +947,15 @@ sees every event, in tag order, with its state across them.
   keep their arrival order. Events on different actions follow their tags: one
   that arrives later on an action with a shorter delay may come first. An event
   due before a tag the runtime is waiting for runs first.
-- **`from` lists what may trigger it**, each kind at most once: `webhook(...)`,
-  `button("Label")`, `api` (below). A physical action without `from` does not
-  compile, and the runtime refuses an event through a source the action does
-  not declare. Each value is checked against the action's type. An accepted
-  event answers with its tag. A run not executing (starting, paused, stopping,
-  over) accepts none.
+- **OMAR's API schedules every one**, with or without `from`:
+  `omar schedule RUN PORT [VALUE]`, which reads `VALUE` by the action's type as
+  `--input` does, and `POST /v1/runs/<run_id>/actions/<port>` with
+  `{"value": ...}`, which Mission Control uses. Each value is checked against
+  the action's type, and an accepted event answers with its tag. A run not
+  executing (starting, paused, stopping, over) accepts none.
+- **`from` admits callers without access to OMAR** (below). It does not keep
+  the API out: an event on an action `from GitHub(...)` need not have come from
+  GitHub, so a program must not take `from` as proof of origin.
 - **It keeps the run alive.** A run with a physical action does not end when
   its queue empties; it waits for the outside until `omar stop`.
 - **An accepted event is run state.** It is in the queue a checkpoint captures,
@@ -967,34 +970,43 @@ sees every event, in tag order, with its state across them.
   would prove too much about a physical action; `omarc` refuses to model or
   check properties of a program that has one.
 
-Sources:
+`from` takes one or more sources, separated by commas, the same kind as often
+as needed. A source is an identifier with arguments, each a string or a team
+parameter of type `string`. As with an agent's backend, the runtime resolves
+the identifier, in any letter case, not the compiler; an unknown source or an
+argument it does not take refuses the program before the run starts.
 
-- **`webhook(github, secret = "hooks/github")`**, on a `string` action. GitHub
-  signs each delivery with the secret (`X-Hub-Signature-256`). The value is a
-  JSON summary: `event`, `delivery`, `action`, `repo`, `pr`, `sha`, `sender`,
-  each present when the payload has it. A `ping` is answered, not scheduled.
-- **`webhook(bearer, secret = "hooks/ci")`**, for any other sender: it sends
-  `Authorization: Bearer <secret>`, and the request body is the value: text as
-  is for `string`, ignored for a signal, otherwise JSON of the action's type.
-- **`button("Review now")`** is a button on the running workflow in Mission
-  Control, with a field for the value unless the action is a signal. The label
-  is one line of at most 60 characters. A view-only page cannot press it.
-- **`api`** is `omar schedule RUN PORT [VALUE]`, which reads `VALUE` by the
-  action's type as `--input` does, and `POST /v1/runs/<run_id>/actions/<port>`
-  with `{"value": ...}`.
+- **`Webhook("review-button")`**: any caller that sends the token as
+  `Authorization: Bearer <token>`. The request body is the value: text as is
+  for `string`, ignored for a signal, otherwise JSON of the action's type. The
+  name is one the vault takes, and does not start with `github/`.
+- **`GitHub("omar-os/omar")`**, on a `string` action: that repository's
+  webhook, its name in any letter case. GitHub signs each delivery with the
+  token (`X-Hub-Signature-256`). The value is a JSON summary: `event`,
+  `delivery`, `action`, `repo`, `pr`, `sha`, `sender`, each present when the
+  payload has it. A `ping` is answered, not scheduled. Another repository's
+  delivery is refused.
 
-`secret` names a vault entry (`omar secret set`), never the secret itself. It
-is read when the run starts or resumes; a run whose vault is locked or lacks
-the entry does not start. No agent or sandbox gets it.
+A source's token is a vault entry, `webhooks/review-button` or
+`webhooks/github/omar-os/omar` (lower case). `omar secret generate NAME` makes
+one and prints it once with the delivery URL; Mission Control's Secrets page
+does the same. A run whose vault is locked or lacks the entry does not start.
+No program, agent or sandbox gets the token: `env` cannot name a `webhooks/`
+entry. The token is read at each delivery, so a new one counts at once.
 
-A webhook's URL is `/hooks/<omar agent>/<team>/<action>` on the session's own
-address, which `omar up --url https://...` makes reachable from outside. It
-names the workflow, not the run, so the sender is set up once; the team's
-active run gets the event. `omar triggers RUN` and Mission Control print the
-exact URL and what to enter at the sender: OMAR does not create the webhook
-there. A delivery answers `202` with its tag; `401` when it does not carry the
-secret or no such webhook is running, without saying which; `400` when its
-value does not fit the type; `503` when the run is not accepting events.
+A source delivers with `POST /hooks/review-button` or
+`/hooks/github/omar-os/omar` on the session's address, which
+`omar up --url https://...` makes reachable from outside. The URL names the
+source, not a workflow or a run, so it is known when the token is made and
+stays the same. A delivery goes to every physical action, in every run of the
+session executing now, that names the source.
+
+- `202`: `{"events": [{"action": A, "tag": T}, ...]}`; an action whose type
+  the value does not fit is listed in `refused` instead.
+- `400`: the value fits no such action. `403`: signed, but another repository.
+- `401`: no such source, or not its token, without saying which.
+- `503`: nothing is taking events from the source now, or the vault is locked.
+  The sender may try again; GitHub does so only by hand (Redeliver).
 
 Example: reviewing every PR in one run. GitHub sends each webhook once, lost
 if nothing is listening, so a timer re-reads the open PRs and catches up on
@@ -1004,8 +1016,9 @@ other write.
 ```text
 team Intake[poller : Codex] {
     // {"event": "pull_request", "pr": 42, "sha": "...", ...}
-    physical action pr_event : string from webhook(github, secret = "hooks/github")
-    physical action recheck from button("Check open PRs now"), api
+    physical action pr_event : string from GitHub("omar-os/omar")
+    // @title Check open PRs now
+    physical action recheck
     timer reconcile(5min, 5min)
     action open_prs : string
     output review : string
@@ -1160,15 +1173,14 @@ JSON instruction fields are emitted in deterministic order with `op` first.
 Port and connection fields are ordered:
 
 ```text
-op, kind, name, type, delay, sources
+op, kind, name, type, delay, physical, sources, title
 op, source, target, delay
 ```
 
-The port `delay` field is omitted when no fixed delay is declared. `sources`
-lists what may trigger a physical action, in declaration order, each
-`{"kind": "webhook", "sender": "github" | "bearer", "secret": ID}`,
-`{"kind": "button", "label": L}` or `{"kind": "api"}`; it is omitted for every
-other port. An agent's
+The port `delay` field is omitted when no fixed delay is declared. `physical`
+is `true` for a physical action and omitted for every other port, as are its
+`sources`, in declaration order, each `{"args": [ARG, ...], "name": NAME}` as
+the program spells it with team parameters replaced, and its `title`. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
 `model` when none is named. `env` lists what the agent's team grants it, in
@@ -1176,7 +1188,8 @@ declaration order, each `{"name": N, "vault": ID}` or `{"name": N, "value": V}`,
 and is omitted when it has none.
 
 A program with a physical action is bytecode version 5: an older runtime
-would let nothing trigger it, and end the run instead of waiting for events. Otherwise, a program with an `env` grant is bytecode version 4: an older runtime would
+would accept no event, and end the run instead of waiting for one. Otherwise,
+a program with an `env` grant is bytecode version 4: an older runtime would
 start its agents without what the program grants them. Otherwise, a program
 with a deadline handler is bytecode version 3, for the same reason as below: an older runtime would drop the handler and fail or skip a tag the
 program said to handle. Otherwise, a program with an agent lifetime is

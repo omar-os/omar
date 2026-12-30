@@ -219,39 +219,47 @@ its own. Prefer `period 0` unless the operator asked for something that repeats.
 A timer is what lets a program start with no input, which is otherwise
 impossible — every other trigger needs something upstream to write to it.
 
-A `physical action` lets events from outside into a run already going: a
-webhook, a button, a command. It must say after `from` what may trigger it:
+A `physical action` lets events from outside into a run already going:
 
 ```
-team Intake[reviewer : Codex]
+team Intake(repo : string)[reviewer : Codex]
 {
-    physical action pr_event : string from webhook(github, secret = "hooks/github")
-    physical action recheck : string from button("Review a PR now"), api
+    physical action pr_event : string from GitHub(repo)
+    // @title Review a PR
+    physical action request : string from Webhook("review-button")
     output review : string
 
-    task reviewer(pr_event, recheck) -> review
-    "Review the pull request in this event: $(pr_event) $(recheck)"
+    task reviewer(pr_event, request) -> review
+    "Review the pull request in this event: $(pr_event) $(request)"
 }
 
-main Intake { intake = Intake() }
+main PrReview { intake = Intake("omar-os/omar") }
 ```
 
-- `webhook(github, secret = "NAME")` takes GitHub's signed deliveries, as a JSON
-  summary (`event`, `delivery`, `action`, `repo`, `pr`, `sha`, `sender`), so its
-  action is a `string`. `webhook(bearer, secret = "NAME")` takes any sender that
-  sends `Authorization: Bearer <secret>`. `NAME` is a vault entry the operator
-  stores with `omar secret set NAME`; never put the secret itself in a program
-  or ask for it in chat. The run does not start without it.
-- `button("Label")` is a button on the running workflow in Mission Control.
-- `api` is `omar schedule RUN intake.recheck VALUE`, or the same over HTTP.
+The operator can send an event to any physical action: Mission Control shows a
+button for each on the running workflow, named by its `// @title`, and
+`omar schedule RUN intake.request VALUE` does the same. So a button in Mission
+Control needs no `from`. Add `from` only for a caller that has no access to
+OMAR, with as many sources as needed, separated by commas:
+
+- `GitHub("OWNER/REPO")`: that repository's webhook. The value is a JSON summary
+  (`event`, `delivery`, `action`, `repo`, `pr`, `sha`, `sender`), so its action
+  is a `string`.
+- `Webhook("NAME")`: any caller sending `Authorization: Bearer <token>`, such as
+  another website's button. The request body is the value.
+
+`from` does not prove origin: the operator's own events reach the action too.
+Each source needs a token in the vault, or the run does not start. Have the
+operator run `omar secret generate webhooks/NAME` or
+`omar secret generate webhooks/github/OWNER/REPO` (in lower case), or press
+Generate under Webhook tokens on the Secrets page: it shows the token once, with
+the URL and what to enter at the sender. Never ask for a token in chat or put
+one in a program. OMAR does not create the webhook on GitHub. A sender on the
+internet reaches OMAR only when it runs with `omar up --url https://...`.
 
 Each event starts a new tag, in arrival order; a trigger that had no event at
 that tag reads `<absent>`. The run waits for events until the operator stops it.
-Declare only the sources the operator asked for. No reaction or connection may
-write a physical action. OMAR does not create the webhook at the sender: once
-the run is going, have the operator run `omar triggers RUN`, or open "How to
-trigger" above the workflow, for the exact URL and what to enter. A sender on
-the internet reaches it only when OMAR runs with `omar up --url https://...`.
+No reaction or connection may write a physical action.
 
 A team can also instantiate another team, so teams nest:
 

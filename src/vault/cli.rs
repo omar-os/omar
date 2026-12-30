@@ -24,6 +24,15 @@ pub enum SecretAction {
         /// e.g. stripe/api_key: letters, digits, '.', '_', '-', segments split by '/'
         name: String,
     },
+    /// Store a new strong random value and print it, once. Replaces the value of a secret that exists
+    ///
+    /// For webhooks/NAME and webhooks/github/OWNER/REPO, the tokens of
+    /// `physical action ... from Webhook("NAME")` and `from GitHub("OWNER/REPO")`,
+    /// it also prints the delivery URL and what to enter at the sender.
+    Generate {
+        /// e.g. webhooks/review-button
+        name: String,
+    },
     /// List the secrets: names, and the last 4 characters of values of 8 or more
     Ls,
     /// Remove a secret
@@ -216,6 +225,50 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                     },
                 ),
                 None => println!("Saved secret {name}."),
+            }
+        }
+        SecretAction::Generate { name } => {
+            harden_process();
+            super::check_name(name)?;
+            let hook = crate::webhooks::Hook::from_entry(name)?;
+            if hook.is_none() {
+                if let Some(theirs) = crate::topology::VAULT_RESERVED
+                    .iter()
+                    .find(|prefix| name.starts_with(*prefix))
+                {
+                    bail!("{name}: a random value is no use there; {theirs}* names are OMAR's own");
+                }
+            }
+            if let Some(password) = create_if_missing()? {
+                unlock_session(session, &password)?;
+            }
+            let value = crate::webhooks::generate();
+            rpc(
+                session,
+                VaultOp {
+                    op: "secret_set",
+                    name: Some(name),
+                    value: Some(&base64(value.as_bytes())),
+                    ..VaultOp::default()
+                },
+                Duration::from_secs(30),
+            )?;
+            let address = crate::webhooks::Address {
+                public: session.https_url.clone(),
+                local: session.url.clone(),
+            };
+            if json_output {
+                let mut out = json!({"name": name, "value": *value});
+                if let Some(hook) = hook {
+                    out["url"] = json!(format!("{}{}", address.base(), hook.path()));
+                    out["reachable"] = json!(address.reachable());
+                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            println!("Saved {name}. Its value, shown only now:\n\n  {}\n", *value);
+            if let Some(hook) = hook {
+                print!("{}", hook.setup(&address).replace("TOKEN", &value));
             }
         }
         SecretAction::Rm { name } => {

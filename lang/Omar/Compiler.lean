@@ -240,9 +240,9 @@ private partial def lexChars : List Char -> Except String (List Token)
       let tokens ← lexChars tail
       if title.isNone && description.isNone then return tokens
       let (keyword, _) := takeWhile isWordRest tail
-      if ["task", "reaction"].contains (String.ofList keyword) then
+      if ["task", "reaction", "physical"].contains (String.ofList keyword) then
         return Token.annotation title description :: tokens
-      dbg_trace "warning: documentation annotation is not followed by a task or reaction"
+      dbg_trace "warning: documentation annotation is not followed by a task, reaction or physical action"
       return tokens
   | '/' :: '*' :: rest => do
       lexChars (← skipBlockComment 1 rest)
@@ -350,23 +350,19 @@ inductive PortKind where
   | input | output | action
   deriving Repr, BEq
 
-/-- Who may deliver to a `webhook(...)`, which says how a delivery proves it
-    knows the secret: `github` signs the body (`X-Hub-Signature-256`), `bearer`
-    sends it as `Authorization: Bearer <secret>`. -/
-inductive WebhookSender where
-  | github | bearer
+/-- An argument of a physical action's source: a string, or, until the team is
+    instantiated, the name of the team parameter that holds one. -/
+inductive SourceArg where
+  | text (value : String)
+  | param (name : String)
   deriving Repr, BEq
 
-/-- One way an event may reach a physical action, as its `from` names it. The
-    runtime refuses an event that arrives any other way. -/
-inductive TriggerSource where
-  /-- A delivery to the session's hook URL. `secret` is a vault entry's name,
-      never its value. -/
-  | webhook (sender : WebhookSender) (secret : String)
-  /-- A button in Mission Control, by its label. -/
-  | button (label : String)
-  /-- `omar schedule` and `POST /v1/runs/<id>/actions/<port>`. -/
-  | api
+/-- One source a physical action is `from`: `GitHub("omar-os/omar")`. Which
+    names exist and what they take is the runtime's to say, as it is for an
+    agent's backend, so a new source is no change to the language. -/
+structure EventSource where
+  name : String
+  args : Array SourceArg
   deriving Repr, BEq
 
 structure Port where
@@ -379,13 +375,14 @@ structure Port where
       `list<Decision>` where `type` is the expanded refinement. The VM checks
       `type`; this is how the agent is told the name the program used. -/
   declared : Option String := none
-  /-- What a `physical action` is `from`: scheduled only from outside the run,
-      through one of these, and tagged at its arrival (spec §4.4). Empty for
-      every other port. -/
-  sources : Array TriggerSource := #[]
+  /-- A `physical action`: scheduled only from outside the run, and tagged at
+      its arrival (spec §4.4). -/
+  physical : Bool := false
+  /-- Who may deliver to a physical action without access to OMAR. -/
+  sources : Array EventSource := #[]
+  /-- `// @title` above a physical action: what a client calls it. -/
+  title : Option String := none
   deriving Repr
-
-def Port.physical (port : Port) : Bool := !port.sources.isEmpty
 
 /-- `timer t(offset, period)`.
 
@@ -932,9 +929,10 @@ def validVaultId (id : String) : Bool :=
 
 /-- Vault entries that are OMAR's, never a program's to hand out: its own
     records (`omar/`, the browser logins), the messaging tokens (`slack/`),
-    and backend API keys (`backends/`), which each agent gets only for its
-    own backend, implicitly. -/
-def vaultReserved : Array String := #["omar/", "slack/", "backends/"]
+    backend API keys (`backends/`), which each agent gets only for its own
+    backend, implicitly, and the tokens webhook deliveries are checked against
+    (`webhooks/`), which a program names by its `from`. -/
+def vaultReserved : Array String := #["omar/", "slack/", "backends/", "webhooks/"]
 
 /-- Prefixes of well-known credentials. A literal starting with one is most
     likely a secret written into the source, where anyone who reads the
@@ -943,64 +941,37 @@ def credentialPrefixes : Array String := #[
   "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "ghp_", "gho_", "ghs_", "github_pat_",
   "xoxb-", "xoxp-", "xoxa-", "AKIA"]
 
-private def sourceChoices : String :=
-  "webhook(github, secret = \"VAULT_ENTRY\"), webhook(bearer, secret = \"VAULT_ENTRY\"), \
-    button(\"LABEL\") or api"
-
-private def TriggerSource.kind : TriggerSource -> String
-  | .webhook .. => "webhook"
-  | .button .. => "button"
-  | .api => "api"
-
-/-- One source of physical action `name`. `type` is the action's, which has to
-    be able to hold what the source sends. -/
-private def parseSource (name type : String) : Parser TriggerSource
-  | Token.word "api" :: rest => pure (.api, rest)
-  | Token.word "button" :: Token.sym "(" :: Token.text label :: Token.sym ")" :: rest => do
-      if label.trimAscii.toString.isEmpty || label.length > 60 || label.toList.any fun c => c.toNat < 32 then
-        throw s!"physical action '{name}': a button's label is one line of 1 to 60 characters"
-      pure (.button label, rest)
-  | Token.word "button" :: _ =>
-      throw s!"physical action '{name}': write button(\"LABEL\"), the text on the button"
-  | Token.word "webhook" :: Token.sym "(" :: Token.word sender :: Token.sym "," ::
-      Token.word "secret" :: Token.sym "=" :: Token.text secret :: Token.sym ")" :: rest => do
-      let what := s!"physical action '{name}': secret = \"{secret}\""
-      let sender ← match sender with
-        | "github" => pure WebhookSender.github
-        | "bearer" => pure WebhookSender.bearer
-        | other => throw s!"physical action '{name}': no webhook sender '{other}'; use github (a \
-            signed GitHub delivery) or bearer (any sender that can send `Authorization: Bearer SECRET`)"
-      if !validVaultId secret then
-        throw s!"{what} is not a vault entry name: use letters, digits, \
-          '.', '_' and '-', in segments split by '/'"
-      if let some reserved := vaultReserved.find? fun p => secret.startsWith p then
-        throw s!"{what} is OMAR's own ({reserved}*), not a program's to use"
-      if sender == .github && type != "string" then
-        throw s!"physical action '{name}': a GitHub delivery arrives as a string (JSON text), so \
-          declare it `physical action {name} : string from ...`"
-      pure (.webhook sender secret, rest)
-  | Token.word "webhook" :: _ =>
-      throw s!"physical action '{name}': write webhook(github, secret = \"VAULT_ENTRY\") or \
-        webhook(bearer, secret = \"VAULT_ENTRY\"), naming the vault entry that holds the secret"
-  | _ => throw s!"physical action '{name}': after `from`, name {sourceChoices}"
-
-/-- `from S, S...`: what may trigger physical action `name`. Required: an
-    action nobody said how to trigger could only wait. One of each kind, since
-    a hook's URL and a button are the action's. -/
-private partial def parseSources (name type : String) (acc : Array TriggerSource) :
-    Parser (Array TriggerSource) := fun tokens => do
-  let (source, rest) ← parseSource name type tokens
-  if acc.any (·.kind == source.kind) then
-    throw s!"physical action '{name}' names {source.kind} twice; it takes one of each, so \
-      declare a second physical action"
+private partial def parseSourceArgs (what : String) (acc : Array SourceArg) :
+    Parser (Array SourceArg) := fun tokens => do
+  let expected := s!"{what} takes strings or team parameters, separated by commas"
+  let (arg, rest) ← match tokens with
+    | Token.text value :: rest => pure (SourceArg.text value, rest)
+    | Token.word name :: rest => pure (SourceArg.param name, rest)
+    | _ => throw expected
   match rest with
-  | Token.sym "," :: rest => parseSources name type (acc.push source) rest
-  | rest => pure (acc.push source, rest)
+  | Token.sym "," :: rest => parseSourceArgs what (acc.push arg) rest
+  | Token.sym ")" :: rest => pure (acc.push arg, rest)
+  | _ => throw expected
 
-private def parseFrom (name type : String) : Parser (Array TriggerSource)
-  | Token.word "from" :: rest => parseSources name type #[] rest
-  | _ => throw s!"physical action '{name}' does not say what can trigger it; end its declaration \
-      with `from` and one or more of {sourceChoices}, separated by commas"
+private partial def parseSources (what : String) (acc : Array EventSource) :
+    Parser (Array EventSource) := fun tokens => do
+  let (name, args, rest) ← match tokens with
+    | Token.word name :: Token.sym "(" :: Token.sym ")" :: rest => pure (name, #[], rest)
+    | Token.word name :: Token.sym "(" :: rest => do
+        let (args, rest) ← parseSourceArgs s!"{what}: {name}(…)" #[] rest
+        pure (name, args, rest)
+    | Token.word name :: _ => throw s!"{what}: a source takes its arguments in parentheses, \
+        e.g. from {name}(\"NAME\")"
+    | _ => throw s!"{what}: after `from`, name a source, e.g. from Webhook(\"NAME\")"
+  match rest with
+  | Token.sym "," :: rest => parseSources what (acc.push { name, args }) rest
+  | rest => pure (acc.push { name, args }, rest)
+
+/-- `from S(...), S(...)` after a physical action, if it is there. A port may
+    itself be named `from`, so the word counts only before another. -/
+private def parseFrom (what : String) : Parser (Array EventSource)
+  | Token.word "from" :: Token.word name :: rest => parseSources what #[] (Token.word name :: rest)
+  | rest => pure (#[], rest)
 
 private partial def parseDeclarations
     (aliases : Array (String × String))
@@ -1041,20 +1012,18 @@ private partial def parseDeclarations
         timers connections reactions instances states setup envs rest
   | Token.word "physical" :: Token.word "action" :: rest => do
       let (name, rest) ← word rest
+      let what := s!"physical action '{name}'"
+      if description.isSome then
+        throw s!"{what} takes // @title only; say the rest in a plain comment"
       let (delay, rest) ← parseActionDelay rest
-      match rest with
-      | Token.sym ":" :: tail =>
-          let ((type, spelled), tail) ← parseType aliases tail
-          let (sources, tail) ← parseFrom name type tail
-          parseDeclarations aliases reactionIndex
-            (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled,
-                          sources })
-            timers connections reactions instances states setup envs tail
-      | _ =>
-          let (sources, rest) ← parseFrom name "signal" rest
-          parseDeclarations aliases reactionIndex
-            (ports.push { name, kind := .action, type := "signal", delay, sources })
-            timers connections reactions instances states setup envs rest
+      let ((type, spelled), rest) ← match rest with
+        | Token.sym ":" :: tail => parseType aliases tail
+        | _ => pure (("signal", "signal"), rest)
+      let (sources, rest) ← parseFrom what rest
+      parseDeclarations aliases reactionIndex
+        (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled,
+                      physical := true, sources, title })
+        timers connections reactions instances states setup envs rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
@@ -1062,7 +1031,7 @@ private partial def parseDeclarations
         | Token.sym ":" :: tail => (·.2) <$> parseType aliases tail
         | _ => pure rest
       if let Token.word "from" :: Token.word _ :: _ := bare then
-        throw s!"action '{name}' has a `from`; only a physical action is triggered from outside, \
+        throw s!"action '{name}' has a `from`; only a physical action hears from outside, \
           so declare it `physical action {name}`"
       match rest with
       | Token.sym ":" :: tail =>
@@ -1602,6 +1571,21 @@ private def boundParams (decl : TeamDecl) (inst : Instance) (path : String) :
     { name := qualify path param.name, type := param.type, value := arg,
       instance_ := path }
 
+/-- A physical action's source with the team parameters it names replaced by
+    what `inst` supplies for them. -/
+private def bindSource (decl : TeamDecl) (inst : Instance) (port : String) (source : EventSource) :
+    Except String EventSource := do
+  let args ← source.args.mapM fun
+    | .text value => pure (.text value)
+    | .param name =>
+        match (decl.params.zip inst.args).find? (·.1.name == name) with
+        | some (_, .str value) => pure (.text value)
+        | some (param, _) => throw s!"physical action '{port}': {source.name}({name}) takes a \
+            string, but parameter '{name}' is {param.type}"
+        | none => throw s!"physical action '{port}': {source.name}({name}) names '{name}', which \
+            is not a parameter of team '{decl.name}'; quote it if it is the value itself"
+  pure { source with args }
+
 /-- Everything one instantiation contributes, its nested instantiations
     included. -/
 structure Elaborated where
@@ -1649,8 +1633,9 @@ private partial def elaborateInstance
   ensureUnique "instance" (decl.instances.map (·.name))
   let agents := decl.agents.map fun agent =>
     { agent with name := qualify path agent.name, instance_ := path }
-  let ports := decl.ports.map fun port =>
-    { port with name := qualify path port.name, instance_ := path }
+  let ports ← decl.ports.mapM fun port => do
+    let sources ← port.sources.mapM (bindSource decl inst port.name)
+    pure { port with name := qualify path port.name, instance_ := path, sources }
   let timers := decl.timers.map fun timer =>
     { timer with name := qualify path timer.name, instance_ := path }
   let states := decl.states.map fun var =>
@@ -1798,14 +1783,14 @@ def instructionTexts (program : Program) : Array String :=
       | none => []) ++ match port.delay with
       | some delay => [("delay", toJson delay)]
       | none => []
-    instruction "define_port" (fields ++ if port.sources.isEmpty then [] else
-      [("sources", Json.arr (port.sources.map fun source => Json.mkObj (("kind", toJson source.kind) ::
-        match source with
-        | .webhook sender secret =>
-            [("sender", toJson (if sender == .github then "github" else "bearer")),
-             ("secret", toJson secret)]
-        | .button label => [("label", toJson label)]
-        | .api => [])))])
+    instruction "define_port" (fields ++
+      (if port.physical then [("physical", toJson true)] else []) ++
+      (if port.sources.isEmpty then [] else
+        [("sources", Json.arr (port.sources.map fun source => Json.mkObj [
+          ("name", toJson source.name),
+          -- Elaboration replaced every parameter by its value.
+          ("args", jsonStringArray (source.args.map fun | .text value | .param value => value))]))]) ++
+      port.title.toList.map (fun title => ("title", toJson title)))
   let timers := program.timers.map fun timer =>
     instruction "declare_timer" ([
       ("instance", toJson timer.instance_),
@@ -1870,8 +1855,7 @@ def instructionTexts (program : Program) : Array String :=
     dropped one would fail or skip a tag the program said to handle. Version 4
     adds agents' `env`: a runtime that dropped it would start agents without
     what the program grants them. Version 5 adds physical actions: a runtime
-    that dropped a port's `sources` would let nothing trigger it, and end the
-    run at once. -/
+    that dropped `physical` would accept no event, and end the run at once. -/
 def bytecodeVersion (program : Program) : Nat :=
   if program.ports.any (·.physical) then 5
   else if program.agents.any (!·.env.isEmpty) then 4

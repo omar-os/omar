@@ -175,6 +175,14 @@ pub struct DiagramPort {
     pub value: Option<Value>,
     pub last_tag: Option<DiagramTag>,
     pub instance: String,
+    /// A physical action: a client may send it events while the run executes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub physical: bool,
+    /// What the program calls a physical action (`// @title`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
 }
 
 /// A trigger the runtime fires from its own clock.
@@ -331,6 +339,8 @@ impl DiagramSnapshot {
                 value: None,
                 last_tag: None,
                 instance: port.instance.clone(),
+                physical: port.physical,
+                title: port.title.clone(),
             })
             .collect();
         let timers = state
@@ -1170,7 +1180,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
                         sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -1181,7 +1193,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
                         sources: Vec::new(),
+                        title: None,
                     },
                 ),
             ]),
@@ -1219,7 +1233,9 @@ mod tests {
             declared: None,
             delay: None,
             instance: instance.to_string(),
+            physical: false,
             sources: Vec::new(),
+            title: None,
         };
         VmState {
             version: 1,

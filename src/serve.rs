@@ -33,7 +33,7 @@ use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 #[path = "serve_admin.rs"]
 mod admin;
 #[path = "serve_hooks.rs"]
-pub mod hooks;
+mod hooks;
 #[path = "serve_recovery.rs"]
 mod recovery;
 use recovery::WorkflowFollowup;
@@ -271,12 +271,9 @@ type Panels = Arc<Mutex<BTreeMap<String, topology::PanelAccess>>>;
 
 /// A run in progress, as events from outside reach it.
 struct Live {
-    team: String,
     inbox: Arc<topology::Inbox>,
-    /// Each physical action's declared sources.
-    sources: BTreeMap<String, Vec<topology::TriggerSource>>,
-    /// Holds its webhooks' secrets.
-    secrets: Arc<crate::grants::Secrets>,
+    /// The sources each physical action admits.
+    hooks: BTreeMap<String, Vec<crate::webhooks::Hook>>,
 }
 
 type LiveRuns = Arc<Mutex<BTreeMap<String, Live>>>;
@@ -1064,20 +1061,7 @@ impl Serve {
     ) -> Result<Value> {
         let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
         let event = text.map_or(Scheduled::Value(Value::Null), Scheduled::Text);
-        let (status, value) = schedule_event(&context, &id, port, topology::Via::Api, event);
-        anyhow::ensure!(
-            status < 400,
-            "{}",
-            value["error"].as_str().unwrap_or("refused")
-        );
-        Ok(value)
-    }
-
-    /// `omar triggers`: what can trigger a run's physical actions.
-    pub(crate) fn session_triggers(&self, ea: EaId, selector: &str) -> Result<Value> {
-        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
-        let public = self.workspaces.public_url.get().map(String::as_str);
-        let (status, value) = hooks::triggers(&context, public, &id);
+        let (status, value) = schedule_event(&context, &id, port, event);
         anyhow::ensure!(
             status < 400,
             "{}",
@@ -2017,7 +2001,7 @@ fn handle_client(
     // predates it finds no credential rather than full access.
     let mut view_token = None;
     let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
-    let hook = access == Access::Full && path.starts_with(hooks::PREFIX);
+    let hook = access == Access::Full && path.starts_with(crate::webhooks::PATH);
     let mut hook_headers = hooks::Headers::default();
     let mut hook_length = None;
     loop {
@@ -2207,6 +2191,7 @@ fn handle_client(
                 rest,
                 &body,
                 || saved_workflows(&workspaces),
+                &workspaces.address(),
                 check,
             ) {
                 crate::vault::web::Reply::Json(status, value) => {
@@ -2245,6 +2230,7 @@ fn handle_client(
                 "",
                 &[],
                 || saved_workflows(&workspaces),
+                &workspaces.address(),
                 check,
             ) else {
                 unreachable!("listing signs nobody in");
@@ -3167,34 +3153,18 @@ fn handle_client(
                 stop_run(&context, &id)
             }
         }
-        ("GET", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/triggers") => {
-            let id = rest
-                .trim_start_matches("/v1/runs/")
-                .trim_end_matches("/triggers");
-            hooks::triggers(
-                &context,
-                workspaces.public_url.get().map(String::as_str),
-                id,
-            )
-        }
-        // `/actions/<port>` is `from api`; Mission Control's button posts to
-        // `/actions/<port>/button`, so the run knows which way it came.
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.contains("/actions/") => {
             let (id, port) = rest
                 .trim_start_matches("/v1/runs/")
                 .split_once("/actions/")
                 .expect("route has /actions/");
-            let (port, via) = match port.strip_suffix("/button") {
-                Some(port) => (port, topology::Via::Button),
-                None => (port, topology::Via::Api),
-            };
-            // A page the operator visits must not press a button for them.
+            // A page the operator visits must not send events for them.
             if !same_origin {
                 (403, json!({"error": "origin rejected"}))
             } else if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "event too large"}))
             } else {
-                schedule_physical(&context, id, port, via, &read_body(content_length)?)
+                schedule_physical(&context, id, port, &read_body(content_length)?)
             }
         }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/panel") => {
@@ -3440,6 +3410,16 @@ fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
         "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
         crate::login::LOGIN_SECONDS
     ))
+}
+
+impl Workspaces {
+    /// Where webhook deliveries reach this daemon.
+    fn address(&self) -> crate::webhooks::Address {
+        crate::webhooks::Address {
+            public: self.public_url.get().cloned(),
+            local: format!("http://{}", self.settings.address),
+        }
+    }
 }
 
 /// Every saved workflow's program, for the Secrets page: each chat's own
@@ -6602,7 +6582,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 
     context.chat.lock().expect("chat poisoned").latest_run = Some(run_id.clone());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    let inbox = register_live(context, &run_id, &state, &secrets);
+    let inbox = register_live(context, &run_id, &state);
     spawn_run_thread(
         context,
         &run_id,
@@ -7824,7 +7804,7 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    let inbox = register_live(context, id, &state, &secrets);
+    let inbox = register_live(context, id, &state);
     spawn_resume_thread(
         context,
         id,
@@ -8124,23 +8104,16 @@ fn run_program(context: &Arc<Context_>, id: &str) -> (u16, Value) {
 
 /// Make a run that is about to start or resume reachable from outside. Its
 /// loop opens the inbox once its clock starts; until then events are refused.
-fn register_live(
-    context: &Arc<Context_>,
-    run_id: &str,
-    state: &VmState,
-    secrets: &Arc<crate::grants::Secrets>,
-) -> Arc<topology::Inbox> {
+fn register_live(context: &Arc<Context_>, run_id: &str, state: &VmState) -> Arc<topology::Inbox> {
     let inbox = Arc::new(topology::Inbox::default());
     let live = Live {
-        team: state.team.clone(),
         inbox: inbox.clone(),
-        sources: state
+        hooks: state
             .ports
             .iter()
-            .filter(|(_, port)| port.physical())
-            .map(|(name, port)| (name.clone(), port.sources.clone()))
+            .filter(|(_, port)| !port.sources.is_empty())
+            .map(|(name, port)| (name.clone(), port.hooks().collect()))
             .collect(),
-        secrets: secrets.clone(),
     };
     context
         .live
@@ -8156,7 +8129,6 @@ fn schedule_physical(
     context: &Arc<Context_>,
     run_id: &str,
     port: &str,
-    via: topology::Via,
     body: &[u8],
 ) -> (u16, Value) {
     #[derive(Deserialize)]
@@ -8169,7 +8141,7 @@ fn schedule_physical(
         Ok(event) => event,
         Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
     };
-    schedule_event(context, run_id, port, via, Scheduled::Value(event.value))
+    schedule_event(context, run_id, port, Scheduled::Value(event.value))
 }
 
 /// What an event carries: a JSON value (HTTP), or text read by the port's
@@ -8183,7 +8155,6 @@ fn schedule_event(
     context: &Arc<Context_>,
     run_id: &str,
     port: &str,
-    via: topology::Via,
     event: Scheduled,
 ) -> (u16, Value) {
     let inbox = context
@@ -8204,8 +8175,8 @@ fn schedule_event(
         };
     };
     let accepted = match event {
-        Scheduled::Value(value) => inbox.accept(port, via, value),
-        Scheduled::Text(text) => inbox.accept_text(port, via, &text),
+        Scheduled::Value(value) => inbox.accept(port, value),
+        Scheduled::Text(text) => inbox.accept_text(port, &text),
     };
     match accepted {
         Ok((timestamp, microstep)) => (
@@ -8218,17 +8189,6 @@ fn schedule_event(
         Err(topology::Refusal::UnknownPort) => (
             404,
             json!({"error": format!("'{port}' is not a physical action of this run")}),
-        ),
-        Err(topology::Refusal::Undeclared(declared)) => (
-            403,
-            json!({"error": format!(
-                "'{port}' does not take events from {}; it is declared from {declared}",
-                match via {
-                    topology::Via::Webhook => "a webhook",
-                    topology::Via::Button => "a button",
-                    topology::Via::Api => "api (omar schedule or POST /actions)",
-                }
-            )}),
         ),
         Err(topology::Refusal::Invalid(error)) => (400, json!({"error": error})),
     }
@@ -9092,7 +9052,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
                         sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -9103,7 +9065,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
                         sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -9114,7 +9078,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
                         sources: Vec::new(),
+                        title: None,
                     },
                 ),
             ]),
@@ -12777,171 +12743,233 @@ while True:
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
     }
 
-    /// A run of `W` in progress on `server`, with `w.pr` (GitHub, button),
-    /// `w.ci` (bearer) and `w.go` (api), holding their secrets.
-    fn live_run(server: &Serve) -> Arc<topology::Inbox> {
+    /// A run `id` of `W` in progress on `server`, accepting events.
+    fn live_run(server: &Serve, id: &str) -> Arc<topology::Inbox> {
+        let action = |name: &str, ty: &str, sources: Value| {
+            json!({"op":"define_port","instance":"w","kind":"action","name":name,"type":ty,
+                   "physical":true,"sources":sources})
+        };
         let state = topology::verify(
             &serde_json::from_value(json!({"version":5,"team":"W","instructions":[
                 {"op":"begin_plan","team":"W"},
                 {"op":"declare_instance","name":"w","parent":"","team":"W"},
-                {"op":"define_port","instance":"w","kind":"action","name":"w.pr","type":"string",
-                 "sources":[{"kind":"webhook","sender":"github","secret":"hooks/github"},
-                            {"kind":"button","label":"Review now"}]},
-                {"op":"define_port","instance":"w","kind":"action","name":"w.ci","type":"int",
-                 "sources":[{"kind":"webhook","sender":"bearer","secret":"hooks/ci"}]},
-                {"op":"define_port","instance":"w","kind":"action","name":"w.go","type":"signal",
-                 "sources":[{"kind":"api"}]},
+                action("w.pr", "string", json!([{"name":"github","args":["Omar-OS/omar"]}])),
+                action("w.go", "string", json!([{"name":"Webhook","args":["button"]},
+                                                {"name":"Webhook","args":["app"]}])),
+                action("w.count", "int", json!([{"name":"Webhook","args":["button"]}])),
+                action("w.app", "signal", json!([{"name":"Webhook","args":["app"]}])),
+                action("w.inside", "signal", json!([])),
                 {"op":"commit_plan"}]}))
             .unwrap(),
         )
         .unwrap();
         let context = &server.context;
         let mut run = record("W", RunStatus::Running);
-        run.run_id = "r".into();
-        context.runs.lock().unwrap().insert("r".into(), run);
-        let secrets = Arc::new(crate::grants::Secrets::from_values(
-            &state,
-            BTreeMap::from([
-                ("hooks/github".to_string(), "s3cret-github".to_string()),
-                ("hooks/ci".to_string(), "s3cret-ci".to_string()),
-            ]),
-        ));
-        register_live(context, "r", &state, &secrets);
+        run.run_id = id.into();
+        context.runs.lock().unwrap().insert(id.into(), run);
+        register_live(context, id, &state);
         let inbox = Arc::new(topology::Inbox::accepting(&state));
-        context.live.lock().unwrap().get_mut("r").unwrap().inbox = inbox.clone();
+        context.live.lock().unwrap().get_mut(id).unwrap().inbox = inbox.clone();
         inbox
     }
 
-    #[test]
-    fn a_delivery_is_let_in_only_by_its_secret_and_learns_nothing_else() {
+    fn github_headers(key: &str, event: &str, body: &str) -> String {
+        let signature: String = hooks::hmac_sha256(key.as_bytes(), body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("X-GitHub-Event: {event}\r\nX-GitHub-Delivery: d-1\r\nX-Hub-Signature-256: sha256={signature}\r\n")
+    }
+
+    /// `POST` as a webhook sender: status and body.
+    fn deliver(address: SocketAddr, path: &str, headers: &str, body: &str) -> (u16, Value) {
+        let response = request_with(address, "POST", path, headers, body);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        (status(&response), serde_json::from_str(body).unwrap())
+    }
+
+    const PR: &str = "/hooks/github/omar-os/omar";
+    const BUTTON: &str = "Authorization: Bearer t0ken-button\r\n";
+
+    /// A server whose vault holds tokens for `W`'s sources, and one no run uses.
+    fn hook_server() -> Serve {
         let server = test_server();
-        let ea = server.context.ea_id;
-        // Mission Control needs a sign-in; a hook URL does not.
-        server.workspaces.login.set_public();
-        let address = server.address();
-        let post = |path: &str, headers: &str, body: &str| {
-            let response = request_with(address, "POST", path, headers, body);
-            (
-                status(&response),
-                response.split("\r\n\r\n").nth(1).unwrap().to_string(),
-            )
-        };
-        let (pr, ci) = (hooks::path(ea, "W", "w.pr"), hooks::path(ea, "W", "w.ci"));
-        let body = r#"{"action":"opened","pull_request":{"number":1,"head":{"sha":"a"}}}"#;
-        let sign = |key: &str, event: &str| {
-            let signature: String = hooks::hmac_sha256(key.as_bytes(), body.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            format!("X-GitHub-Event: {event}\r\nX-GitHub-Delivery: d-1\r\nX-Hub-Signature-256: sha256={signature}\r\n")
-        };
-        let good = sign("s3cret-github", "pull_request");
-        // Nothing is running: what every stranger is told, whatever they send.
-        let unproven = post(&pr, &good, body);
-        assert_eq!(unproven.0, 401);
-
-        let inbox = live_run(&server);
-        for (path, headers) in [
-            (&pr, ""),
-            (&pr, sign("wrong", "pull_request").as_str()),
-            (&pr, "Authorization: Bearer s3cret-github\r\n"),
-            (&pr, format!("{good}{good}").as_str()),
-            (&ci, ""),
-            (&ci, "Authorization: Bearer wrong\r\n"),
-            (&ci, "Authorization: s3cret-ci\r\n"),
-            // No webhook on that action, no such action, team or agent.
-            (&hooks::path(ea, "W", "w.go"), good.as_str()),
-            (&hooks::path(ea, "W", "w.none"), good.as_str()),
-            (&hooks::path(ea, "Other", "w.pr"), good.as_str()),
-            (&hooks::path(ea + 1, "W", "w.pr"), good.as_str()),
-            (&"/hooks/".to_string(), good.as_str()),
+        server.vault().create("pw").unwrap();
+        for (name, token) in [
+            ("webhooks/github/omar-os/omar", "t0ken-github"),
+            ("webhooks/button", "t0ken-button"),
+            ("webhooks/app", "t0ken-app"),
+            ("webhooks/idle", "t0ken-idle"),
         ] {
-            assert_eq!(post(path, headers, body), unproven, "{path} {headers}");
+            server.vault().set(name, token.as_bytes()).unwrap();
         }
-        assert!(inbox.accepted().is_empty());
-
-        // Proven: a ping is answered, not forwarded; an event is scheduled.
-        assert_eq!(post(&pr, &sign("s3cret-github", "ping"), body).0, 200);
-        assert!(inbox.accepted().is_empty());
-        let (code, answer) = post(&pr, &good, body);
-        assert_eq!(code, 202, "{answer}");
-        let bearer = "Authorization: Bearer s3cret-ci\r\n";
-        assert_eq!(post(&ci, bearer, "7").0, 202);
-        assert_eq!(post(&ci, bearer, "seven").0, 400);
-        let accepted = inbox.accepted();
-        assert_eq!(accepted.len(), 2);
-        let summary: Value = serde_json::from_str(accepted[0].1.as_str().unwrap()).unwrap();
-        assert_eq!(
-            summary,
-            json!({"event":"pull_request","delivery":"d-1","action":"opened","pr":1,"sha":"a"})
-        );
-        assert_eq!(accepted[1], ("w.ci".to_string(), json!(7)));
-
-        // Bounded, a POST with a length, and nothing on the view port.
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "POST {pr} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            hooks::MAX_BODY + 1
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert_eq!(status(&response), 413);
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "POST {pr} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert_eq!(status(&response), 411);
-        assert_eq!(status(&request(address, "GET", &pr, None)), 405);
-        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
-        assert_eq!(status(&request_with(view, "POST", &pr, &good, body)), 403);
-
-        // The run is over: strangers and senders alike hear the first answer.
-        server.context.live.lock().unwrap().clear();
-        assert_eq!(post(&pr, &good, body), unproven);
+        server
     }
 
     #[test]
-    fn a_button_and_the_api_reach_only_actions_that_declare_them() {
-        let server = test_server();
-        let inbox = live_run(&server);
+    fn a_delivery_is_let_in_only_by_its_sources_token_and_learns_nothing_else() {
+        let server = hook_server();
         let address = server.address();
-        let post = |path: &str, headers: &str| {
-            let body = r#"{"value":null}"#;
-            request_with(address, "POST", path, headers, body)
-        };
-        let text = r#"{"value":"now"}"#;
-        let pressed = request(
-            address,
-            "POST",
-            "/v1/runs/r/actions/w.pr/button",
-            Some(text),
+        let body = r#"{"action":"opened","repository":{"full_name":"Omar-OS/omar"},"pull_request":{"number":1,"head":{"sha":"a"}}}"#;
+        let good = github_headers("t0ken-github", "pull_request", body);
+        let inbox = live_run(&server, "r");
+        // What every stranger is told, whether or not the source exists.
+        let unproven = deliver(address, "/hooks/none", BUTTON, body);
+        assert_eq!(unproven.0, 401);
+        for (path, headers) in [
+            (PR, ""),
+            (PR, github_headers("wrong", "pull_request", body).as_str()),
+            (
+                PR,
+                github_headers("t0ken-github", "pull_request", "other").as_str(),
+            ),
+            (PR, "Authorization: Bearer t0ken-github\r\n"),
+            (PR, format!("{good}{good}").as_str()),
+            ("/hooks/github/omar-os/other", good.as_str()),
+            ("/hooks/button", ""),
+            ("/hooks/button", "Authorization: Bearer wrong\r\n"),
+            // Another name's token.
+            ("/hooks/button", "Authorization: Bearer t0ken-app\r\n"),
+            ("/hooks/button", "Authorization: t0ken-button\r\n"),
+            ("/hooks/button", good.as_str()),
+            // The dummy an unknown source is checked against is no token.
+            ("/hooks/none", "Authorization: Bearer \0\r\n"),
+            ("/hooks/", BUTTON),
+            ("/hooks/../v1/secrets", BUTTON),
+            ("/hooks/github/x", good.as_str()),
+        ] {
+            assert_eq!(
+                deliver(address, path, headers, body),
+                unproven,
+                "{path} {headers}"
+            );
+        }
+        // The token opens nothing else.
+        let inside = request_with(address, "GET", "/v1/secrets", BUTTON, "");
+        assert_eq!(status(&inside), 401);
+        // Signed, but another repository's; its ping says so too.
+        for event in ["pull_request", "ping"] {
+            let other = body.replace("Omar-OS/omar", "omar-os/web");
+            let headers = github_headers("t0ken-github", event, &other);
+            let (code, answer) = deliver(address, PR, &headers, &other);
+            assert_eq!(code, 403);
+            assert!(
+                answer["error"].as_str().unwrap().contains("omar-os/omar"),
+                "{answer}"
+            );
+        }
+        let form = github_headers("t0ken-github", "push", "payload=%7B%7D");
+        assert_eq!(deliver(address, PR, &form, "payload=%7B%7D").0, 400);
+        // A ping is answered, not scheduled.
+        for ping in [body, r#"{"zen":"hi"}"#] {
+            let headers = github_headers("t0ken-github", "ping", ping);
+            assert_eq!(deliver(address, PR, &headers, ping).0, 200);
+        }
+        assert!(inbox.accepted().is_empty());
+
+        // Proven, by any spelling of the repository.
+        let (code, answer) = deliver(address, "/hooks/github/Omar-OS/Omar", &good, body);
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"][0]["action"], "w.pr");
+        let accepted = inbox.accepted();
+        assert_eq!(accepted.len(), 1);
+        let summary: Value = serde_json::from_str(accepted[0].1.as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary,
+            json!({"event":"pull_request","delivery":"d-1","action":"opened","repo":"Omar-OS/omar","pr":1,"sha":"a"})
         );
-        assert_eq!(status(&pressed), 202, "{pressed}");
-        assert_eq!(status(&post("/v1/runs/r/actions/w.go", "")), 202);
-        // The other way round, neither declares it, and says what it does.
-        let refused = request(address, "POST", "/v1/runs/r/actions/w.pr", Some(text));
-        assert_eq!(status(&refused), 403);
-        assert!(refused.contains("button(\\\"Review now\\\")"), "{refused}");
-        let refused = post("/v1/runs/r/actions/w.go/button", "");
-        assert_eq!(status(&refused), 403);
-        assert_eq!(status(&post("/v1/runs/r/actions/w.none", "")), 404);
-        assert_eq!(status(&post("/v1/runs/none/actions/w.go", "")), 404);
-        // Another site's page cannot press it, nor can a viewer.
-        let evil = "Origin: https://evil.example\r\n";
-        assert_eq!(status(&post("/v1/runs/r/actions/w.go", evil)), 403);
+
+        // Bounded, a POST with a length, and nothing on the view port.
+        for (header, expected) in [
+            (format!("Content-Length: {}", hooks::MAX_BODY + 1), 413),
+            ("Transfer-Encoding: chunked".to_string(), 411),
+        ] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "POST {PR} HTTP/1.1\r\n{header}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert_eq!(status(&response), expected);
+        }
+        assert_eq!(status(&request(address, "GET", PR, None)), 405);
         let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
-        let viewed = request(view, "POST", "/v1/runs/r/actions/w.pr/button", Some(text));
+        assert_eq!(status(&request_with(view, "POST", PR, &good, body)), 403);
+    }
+
+    #[test]
+    fn a_delivery_reaches_every_action_that_admits_its_source_in_every_live_run() {
+        let server = hook_server();
+        let address = server.address();
+        let accepted = |inbox: &topology::Inbox| {
+            let names = inbox.accepted().into_iter().map(|(name, _)| name);
+            names.collect::<Vec<_>>()
+        };
+        // Known, but nobody to hear it: the sender may try again.
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 503);
+        let one = live_run(&server, "one");
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "7");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert!(answer["events"][1]["tag"]["timestamp"].is_u64(), "{answer}");
+        assert_eq!(accepted(&one), ["w.count", "w.go"]);
+        assert_eq!(one.accepted()[0].1, json!(7));
+        assert_eq!(one.accepted()[1].1, json!("7"));
+        // A second source of the same action, at the same URL for both runs.
+        let two = live_run(&server, "two");
+        let app = "Authorization: Bearer t0ken-app\r\n";
+        let (code, answer) = deliver(address, "/hooks/app", app, "");
+        assert_eq!((code, answer["events"].as_array().unwrap().len()), (202, 4));
+        assert_eq!(accepted(&two), ["w.app", "w.go"]);
+        // One value may fit one action and not another: the answer says so.
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "seven");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2);
+        assert_eq!(answer["refused"][0]["action"], "w.count");
+        let idle = "Authorization: Bearer t0ken-idle\r\n";
+        assert_eq!(deliver(address, "/hooks/idle", idle, "").0, 503);
+
+        // A new token counts at once, and the old one no more.
+        server.vault().set("webhooks/button", b"t0ken-new").unwrap();
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 401);
+        let new = "Authorization: Bearer t0ken-new\r\n";
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 202);
+        // Stopped.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 503);
+        // Locked, as after `omar passwd`: later, whoever asks and for whatever.
+        crate::vault::Vault::at(&vault_home(&server.context.omar_dir))
+            .change_password("root", "pw", "pw2")
+            .unwrap();
+        let locked = deliver(address, "/hooks/button", new, "7");
+        assert_eq!(locked.0, 503);
+        assert!(locked.1["error"].as_str().unwrap().contains("locked"));
+        assert_eq!(deliver(address, "/hooks/none", "", "7"), locked);
+    }
+
+    #[test]
+    fn the_api_schedules_every_physical_action_whatever_its_sources() {
+        let server = test_server();
+        let inbox = live_run(&server, "r");
+        let address = server.address();
+        let post = |action: &str, headers: &str, body: &str| {
+            let path = format!("/v1/runs/{action}");
+            status(&request_with(address, "POST", &path, headers, body))
+        };
+        assert_eq!(post("r/actions/w.pr", "", r#"{"value":"now"}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":3}"#), 202);
+        assert_eq!(post("r/actions/w.inside", "", r#"{"value":null}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":"x"}"#), 400);
+        assert_eq!(post("r/actions/w.none", "", "{}"), 404);
+        assert_eq!(post("none/actions/w.inside", "", "{}"), 404);
+        // Another site's page cannot, nor can a viewer.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(post("r/actions/w.inside", evil, "{}"), 403);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let viewed = request(view, "POST", "/v1/runs/r/actions/w.inside", Some("{}"));
         assert!(viewed.contains("read-only view"), "{viewed}");
-        assert_eq!(inbox.accepted().len(), 2);
+        assert_eq!(inbox.accepted().len(), 3);
         // Over: refused, as not running.
         server.context.live.lock().unwrap().clear();
-        assert_eq!(status(&post("/v1/runs/r/actions/w.go", "")), 409);
+        assert_eq!(post("r/actions/w.inside", "", "{}"), 409);
     }
 
     #[test]

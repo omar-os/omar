@@ -40,10 +40,6 @@ export type DiagramEventKind = (typeof DIAGRAM_EVENT_KINDS)[number];
 export const CHAT_ROLES = ["operator", "assistant"] as const;
 export type ChatRole = (typeof CHAT_ROLES)[number];
 
-/** How a webhook delivery proves it knows the secret. */
-export const WEBHOOK_SENDERS = ["github", "bearer"] as const;
-export type WebhookSender = (typeof WEBHOOK_SENDERS)[number];
-
 export type DiagramTag = { timestamp: number, microstep: number, };
 
 export type DiagramInstance = { id: string, name: string,
@@ -97,7 +93,15 @@ env: Array<EnvVar>,
  */
 attempts: Record<string, unknown>[], };
 
-export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string, };
+export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string,
+/**
+ * A physical action: a client may send it events while the run executes.
+ */
+physical?: boolean,
+/**
+ * What the program calls a physical action (`// @title`).
+ */
+title?: string, };
 
 export type DiagramTimer = { id: string, name: string, offset: number,
 /**
@@ -330,23 +334,3 @@ state?: Record<string, unknown>,
  * The last mutation asked of the run, and how it went.
  */
 mutation?: MutationRecord, };
-
-export type TriggerSource = { "kind": "webhook", sender: WebhookSender, secret: string, } | { "kind": "button", label: string, } | { "kind": "api", };
-
-export type TriggerAction = { name: string, type: string, delay: number | null, sources: Array<TriggerSource>,
-/**
- * Its webhook's path on this daemon, when it has one. The same for every
- * run of the workflow.
- */
-webhook_path?: string, };
-
-export type RunTriggers = { run_id: string, team: string,
-/**
- * `omar up --url`, when it is HTTPS: where a sender on the internet
- * reaches `webhook_path`.
- */
-public_url: string | null,
-/**
- * This machine's own address for it, for local senders.
- */
-local_url: string, actions: Array<TriggerAction>, };

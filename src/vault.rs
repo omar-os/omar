@@ -1108,6 +1108,8 @@ impl Holder {
             !name.starts_with(RESERVED),
             "{RESERVED}* names are OMAR's own"
         );
+        // A webhook token under a name no source reads would never be used.
+        crate::webhooks::Hook::from_entry(name)?;
         self.with_key(|vault, key| vault.set_many(key, &[(name, value)]))
     }
 

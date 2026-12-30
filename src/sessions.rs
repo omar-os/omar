@@ -1619,10 +1619,6 @@ fn handle_operation(
                 .context("physical action required")?,
             operation["text"].as_str().map(String::from),
         ),
-        "triggers" => server.session_triggers(
-            target.id,
-            operation["run"].as_str().context("run id required")?,
-        ),
         "resume" => server.session_resume(
             target.id,
             operation["run"].as_str().context("run id required")?,
@@ -2490,9 +2486,6 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             // Read by the action's type, as `--input` is; omitted is a signal.
             rpc(&s, json!({"op":"schedule","ea":ea_selector(cli),"run":deployment,"action":action,"text":value}), Duration::from_secs(5))
         }).and_then(print_value),
-        Some(Commands::Triggers { deployment }) => target(cli)
-            .and_then(|s| rpc(&s, json!({"op":"triggers","ea":ea_selector(cli),"run":deployment}), Duration::from_secs(5)))
-            .and_then(|triggers| if cli.json { print_value(triggers) } else { print!("{}", crate::serve::hooks::instructions(&triggers)?); Ok(()) }),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;
