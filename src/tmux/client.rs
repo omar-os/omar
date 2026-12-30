@@ -1452,9 +1452,7 @@ impl TmuxClient {
         // Capture ownership before closing tmux. Always signal the captured
         // descendants, including when kill-session itself fails.
         let teardown = self.run(&["kill-session", "-t", &exact_session_target(name)]);
-        crate::process::signal_tree(&tree, "-TERM");
-        thread::sleep(Duration::from_millis(500));
-        crate::process::signal_tree(&tree, "-KILL");
+        crate::process::end_tree(&tree);
         teardown?;
         // Last: without it, tmux in what is left would use `/tmp`.
         private::remove(&private_dir);
