@@ -225,22 +225,24 @@ A `physical action` lets events from outside into a run already going:
 team Intake(repo : string)[reviewer : Codex]
 {
     physical action pr_event : string from GitHub(repo)
+    physical action app : string from Webhook("mobile-app")
     // @title Review a PR
-    physical action request : string from Webhook("review-button")
+    physical action request : string
     output review : string
 
-    task reviewer(pr_event, request) -> review
-    "Review the pull request in this event: $(pr_event) $(request)"
+    task reviewer(pr_event, app, request) -> review
+    "Review the pull request in this event: $(pr_event) $(app) $(request)"
 }
 
 main PrReview { intake = Intake("omar-os/omar") }
 ```
 
-The operator can send an event to any physical action: Mission Control shows a
-button for each on the running workflow, named by its `// @title`, and
-`omar schedule RUN intake.request VALUE` does the same. So a button in Mission
-Control needs no `from`. Add `from` only for a caller that has no access to
-OMAR, with as many sources as needed, separated by commas:
+Without `from`, a physical action is the operator's: Mission Control shows a
+button for it on the running workflow, named by its `// @title`. So a button in
+Mission Control needs no `from`. Add `from` only for a caller that has no access
+to OMAR, with as many sources as needed, separated by commas; Mission Control
+then shows the sources and their URLs instead of a button. `omar schedule RUN
+intake.request VALUE` sends an event to either kind.
 
 - `GitHub("OWNER/REPO")`: that repository's webhook. The value is a JSON summary
   (`event`, `delivery`, `action`, `repo`, `pr`, `sha`, `sender`), so its action

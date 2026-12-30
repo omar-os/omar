@@ -101,7 +101,21 @@ physical?: boolean,
 /**
  * What the program calls a physical action (`// @title`).
  */
-title?: string, };
+title?: string,
+/**
+ * Who else may send it events: a physical action's `from`.
+ */
+sources?: Array<DiagramSource>, };
+
+export type DiagramSource = {
+/**
+ * As the program spells it, team parameters replaced.
+ */
+name: string,
+/**
+ * Where it delivers, on this daemon's address.
+ */
+path: string, };
 
 export type DiagramTimer = { id: string, name: string, offset: number,
 /**

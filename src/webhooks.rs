@@ -36,6 +36,14 @@ pub struct Source {
     pub args: Vec<String>,
 }
 
+/// As the program spells it.
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let args: Vec<_> = self.args.iter().map(|arg| format!("\"{arg}\"")).collect();
+        write!(f, "{}({})", self.name, args.join(", "))
+    }
+}
+
 /// A resolved [`Source`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hook {

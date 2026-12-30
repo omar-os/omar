@@ -17,7 +17,7 @@ import {
   type Secret,
   type Secrets,
 } from "./lib/secrets-client";
-import { copyText } from "./lib/terminal-clipboard";
+import { Copyable, Unreachable } from "./copyable";
 import { tr, useT } from "./lib/i18n";
 
 /** Why the page cannot show the vault, from a refusal's status. */
@@ -390,21 +390,7 @@ function HookSetup({ hook, url, reachable }: { hook: NonNullable<Secret["hook"]>
           </>
         ) : <div><dt>Header</dt><dd><code>Authorization: Bearer</code> {t("hooks.tokenHere")}</dd></div>}
       </dl>
-      {reachable ? null : <small className="hook-warning">{t("hooks.unreachable")} <code>omar up --url https://…</code></small>}
+      {reachable ? null : <Unreachable />}
     </>
-  );
-}
-
-function Copyable({ label, value }: { label: string; value: string }) {
-  const t = useT();
-  const [copied, setCopied] = useState(false);
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd><code>{value}</code></dd>
-      <button type="button" className="secondary-button" aria-label={t("hooks.copyWhat", { what: label })} onClick={() => void copyText(value).then(setCopied)}>
-        {copied ? t("hooks.copied") : t("hooks.copy")}
-      </button>
-    </div>
   );
 }

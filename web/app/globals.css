@@ -4922,6 +4922,16 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   font: inherit;
 }
 
+.run-sources {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.run-sources small {
+  margin-left: 6px;
+  color: var(--muted);
+}
+
 /* What to enter at a webhook token's caller, in its row on the Secrets page. */
 .hook-setup {
   margin: 6px 0 0;
@@ -4974,6 +4984,7 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 @media (max-width: 760px) {
   .run-actions { padding: 10px 12px; }
   .run-actions > button,
+  .run-sources button,
   .port-panel-close,
   .port-response-footer > button,
   .secrets-panel button { min-height: 44px; }

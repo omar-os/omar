@@ -2,13 +2,18 @@ import { expect, test, type Page } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { startFakeServe } from "../fake-serve.mjs";
 
-/** A running workflow's physical actions: a control for each. */
+/** A running workflow's physical actions: a button for each without `from`,
+ * and the sources of each with it. */
 type FakeServe = { url: string; scheduled: Array<{ action: string; value: unknown }>; close(): Promise<void> };
 
 const ACTIONS = [
   { name: "intake.recheck", type: "signal", title: "Check open PRs now" },
   { name: "intake.review", type: "int" },
   { name: "intake.depth", type: 'string in ["quick","full"]', title: "Set review depth" },
+  { name: "intake.pr_event", type: "string", title: "PR event", sources: [
+    { name: 'GitHub("omar-os/omar")', path: "/hooks/github/omar-os/omar" },
+    { name: 'Webhook("mobile-app")', path: "/hooks/mobile-app" },
+  ] },
 ];
 
 let fake: FakeServe;
@@ -30,7 +35,7 @@ async function openRun(page: Page) {
   await expect(page.locator(".messages")).toContainText("Review the release plan");
   const panes = page.getByRole("navigation", { name: "Panes" });
   if (await panes.isVisible()) await panes.getByRole("button", { name: /^Workflow/ }).click();
-  return { bar: page.getByRole("region", { name: "Send an event" }), stop: () => post(`/chats/${chat}/v1/runs/${run.run_id}/stop`, {}) };
+  return { bar: page.getByRole("region", { name: "Outside events" }), stop: () => post(`/chats/${chat}/v1/runs/${run.run_id}/stop`, {}) };
 }
 
 test("each physical action takes a value of its type, until the run is over", async ({ page }) => {
@@ -64,6 +69,19 @@ test("each physical action takes a value of its type, until the run is over", as
   await stop();
   await expect(bar.getByRole("button", { name: "Check open PRs now" })).toBeDisabled({ timeout: 15_000 });
   await expect(bar.getByRole("status")).toContainText("The run is over");
+});
+
+test("an action with sources shows them and their URLs, and has no button", async ({ page }) => {
+  await start({ port: FAKE_SERVE_PORT });
+  const { bar } = await openRun(page);
+  await expect(bar.getByRole("button", { name: "Check open PRs now" })).toBeVisible();
+  const event = bar.getByRole("group", { name: "PR event" });
+  await expect(event).toContainText('GitHub("omar-os/omar")');
+  await expect(event).toContainText("http://127.0.0.1:7340/hooks/github/omar-os/omar");
+  await expect(event).toContainText("http://127.0.0.1:7340/hooks/mobile-app");
+  await expect(bar).toContainText("Not reachable from the internet");
+  await expect(bar.getByRole("button", { name: "PR event" })).toHaveCount(0);
+  await expect(event.getByRole("button")).toHaveText(["Copy", "Copy"]);
 });
 
 test("a view-only page has no such controls", async ({ page }) => {

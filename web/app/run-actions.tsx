@@ -4,11 +4,14 @@ import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } fr
 import { type DiagramPort, type DiagramSnapshot, parseInputValue, type RunStatus } from "./lib/protocol";
 import { actionBlock, enumValues } from "./lib/run-actions";
 import { scheduleAction } from "./lib/runtime-client";
+import { fetchSecrets, hookUrl, type HookAddress } from "./lib/secrets-client";
+import { Copyable, Unreachable } from "./copyable";
 import { useT } from "./lib/i18n";
 
 /**
- * A control for each physical action of a run (spec §4.4), calling the API
- * that schedules any of them. Nothing for a program without one.
+ * A run's physical actions (spec §4.4). One without `from` has a button that
+ * calls the API; one with it is another caller's to press, so it shows its
+ * sources and where they deliver. Nothing for a program without one.
  */
 export function RunActions({ serveUrl, runId, status, snapshot, offline }: {
   serveUrl: string; runId: string; status: RunStatus; snapshot: DiagramSnapshot | null; offline: boolean;
@@ -17,13 +20,23 @@ export function RunActions({ serveUrl, runId, status, snapshot, offline }: {
   const [open, setOpen] = useState<DiagramPort | null>(null);
   const [note, setNote] = useState<{ text: string; failed: boolean } | null>(null);
   const [sending, setSending] = useState(false);
-  const actions = snapshot?.ports.filter((port) => port.physical) ?? [];
-  if (!actions.length) return null;
+  const [address, setAddress] = useState<HookAddress | null>(null);
+  const physical = snapshot?.ports.filter((port) => port.physical) ?? [];
+  const actions = physical.filter((port) => !port.sources?.length);
+  const sourced = physical.filter((port) => port.sources?.length);
+  const needsAddress = sourced.length > 0;
+  useEffect(() => {
+    if (!needsAddress) return;
+    let cancelled = false;
+    fetchSecrets(serveUrl).then((secrets) => { if (!cancelled) setAddress(secrets.address); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [serveUrl, needsAddress]);
+  if (!physical.length) return null;
 
   const block = actionBlock(status, offline);
   const reason = block ? t(`actions.${block}`, { status }) : undefined;
   // Two instances of one team show the same title, so each says whose it is.
-  const shared = (label: string) => actions.filter((action) => labelOf(action) === label).length > 1;
+  const shared = (label: string) => physical.filter((action) => labelOf(action) === label).length > 1;
 
   async function send(action: DiagramPort, value: unknown) {
     setSending(true);
@@ -48,7 +61,18 @@ export function RunActions({ serveUrl, runId, status, snapshot, offline }: {
           {labelOf(action)}{shared(labelOf(action)) && action.title ? <small>{action.name}</small> : null}
         </button>
       ))}
-      <p role="status" className={note?.failed ? "failed" : undefined}>{reason ?? note?.text}</p>
+      {actions.length ? <p role="status" className={note?.failed ? "failed" : undefined}>{reason ?? note?.text}</p> : null}
+      {sourced.map((action) => (
+        <div key={action.name} className="run-sources" role="group" aria-label={labelOf(action)}>
+          <strong>{labelOf(action)}</strong>{shared(labelOf(action)) && action.title ? <small>{action.name}</small> : null}
+          <dl className="hook-setup">
+            {action.sources?.map((source) => (
+              <Copyable key={source.name} label={source.name} value={address ? hookUrl(address, serveUrl, source.path).url : source.path} />
+            ))}
+          </dl>
+        </div>
+      ))}
+      {address && sourced.length && !hookUrl(address, serveUrl, "").reachable ? <Unreachable /> : null}
       {open ? (
         <Modal title={labelOf(open)} eyebrow={open.name} onClose={() => setOpen(null)}>
           <EventForm action={open} sending={sending} blocked={reason}

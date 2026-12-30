@@ -68,7 +68,7 @@ export async function startFakeServe({
   liveChatReplayDelayMs = 0,
   host = "127.0.0.1",
   port = 0,
-  /** Physical actions added to every run's ports: `{name, type, title}`. */
+  /** Physical actions added to every run's ports: `{name, type, title, sources}`. */
   actions = /** @type {object[]} */ ([]),
   /** Which captured topology to replay; see tests/fixtures. */
   snapshot: snapshotFile = "diagram-snapshot.v1.json",
@@ -98,8 +98,8 @@ export async function startFakeServe({
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
   );
-  for (const { name, type, title } of actions) {
-    golden.ports.push({ id: `port:${name}`, name, kind: "action", type, delay: null, value: null, last_tag: null, instance: "", physical: true, title });
+  for (const { name, type, title, sources } of actions) {
+    golden.ports.push({ id: `port:${name}`, name, kind: "action", type, delay: null, value: null, last_tag: null, instance: "", physical: true, title, sources });
   }
   golden.reactions.forEach((reaction, index) => Object.assign(reaction, taskMetadata[index] ?? {}));
 
@@ -550,6 +550,9 @@ export async function startFakeServe({
           sandbox: { ...sandboxStatus[name], login: `omar connect ${name} --sandbox` },
         })),
       });
+    }
+    if (!credentialed && !publicView && request.method === "GET" && url.pathname === "/v1/secrets") {
+      return json(response, 200, { password: false, unlocked: false, user: null, secrets: [], backends: [], address: { publicUrl: null, localUrl: "http://127.0.0.1:7340", reachable: false } });
     }
     if (credentialed && request.method === "GET" && url.pathname === "/v1/secrets") {
       return json(response, 200, {
