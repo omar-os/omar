@@ -179,8 +179,8 @@ impl Hook {
         }
     }
 
-    /// What to enter at the sender, once its token is stored.
-    pub fn setup(&self, address: &Address) -> String {
+    /// What to enter at the sender, once `token` is stored.
+    pub fn setup(&self, address: &Address, token: &str) -> String {
         let url = format!("{}{}", address.base(), self.path());
         let mut out = String::new();
         match self {
@@ -189,7 +189,7 @@ impl Hook {
                     out,
                     "Have the caller POST the action's value as the request body:\n\
                      \x20 URL     {url}\n\
-                     \x20 Header  Authorization: Bearer TOKEN"
+                     \x20 Header  Authorization: Bearer {token}"
                 );
             }
             Self::GitHub(repo) => {
@@ -198,7 +198,7 @@ impl Hook {
                     "Add it at https://github.com/{repo}/settings/hooks/new:\n\
                      \x20 Payload URL   {url}\n\
                      \x20 Content type  application/json\n\
-                     \x20 Secret        TOKEN\n\
+                     \x20 Secret        {token}\n\
                      \x20 Events        the ones the workflow should hear, e.g. Pull requests"
                 );
             }
@@ -567,7 +567,7 @@ mod tests {
             local: "http://127.0.0.1:7340".into(),
         };
         let hook = Hook::GitHub("omar-os/omar".into());
-        let setup = hook.setup(&local);
+        let setup = hook.setup(&local, "t0ken");
         for expected in [
             "https://github.com/omar-os/omar/settings/hooks/new",
             "http://127.0.0.1:7340/hooks/github/omar-os/omar",
@@ -580,12 +580,43 @@ mod tests {
             public: Some("https://omar.example.com".into()),
             ..local
         };
-        let setup = Hook::Webhook("review-button".into()).setup(&public);
+        let setup = Hook::Webhook("review-button".into()).setup(&public, "t0ken");
         assert!(
             setup.contains("https://omar.example.com/hooks/review-button"),
             "{setup}"
         );
         assert!(!setup.contains("not reachable"), "{setup}");
+    }
+
+    #[test]
+    fn the_token_is_printed_only_where_it_is_entered_whatever_the_hooks_name() {
+        let address = Address {
+            public: Some("https://omar.example.com".into()),
+            local: "http://127.0.0.1:7340".into(),
+        };
+        for (hook, field, credential) in [
+            (
+                Hook::Webhook("BUILD_TOKEN".into()),
+                "URL",
+                "Header  Authorization: Bearer s3cret",
+            ),
+            (
+                Hook::GitHub("TOKEN/TOKEN".into()),
+                "Payload URL",
+                "Secret        s3cret",
+            ),
+        ] {
+            let setup = hook.setup(&address, "s3cret");
+            let lines: Vec<_> = setup.lines().map(str::trim).collect();
+            let url = lines.iter().find_map(|line| line.strip_prefix(field));
+            assert_eq!(
+                url.map(str::trim),
+                Some(format!("{}{}", address.base(), hook.path()).as_str()),
+                "{setup}"
+            );
+            assert!(lines.contains(&credential), "{setup}");
+            assert_eq!(setup.matches("s3cret").count(), 1, "{setup}");
+        }
     }
 
     #[test]

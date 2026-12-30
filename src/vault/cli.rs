@@ -274,7 +274,7 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                 return Ok(());
             }
             println!("The token of {hook}, shown only now:\n\n  {}\n", *value);
-            print!("{}", hook.setup(&address).replace("TOKEN", &value));
+            print!("{}", hook.setup(&address, &value));
         }
         SecretAction::Rm { name } => {
             let removed = call(json!({"op": "secret_rm", "name": name}))?;
