@@ -126,9 +126,7 @@ pub(super) fn end_servers(dir: &Path) {
         let _ = tmux(&["kill-server"]);
     }
     if !tree.is_empty() {
-        crate::process::signal_tree(&tree, "-TERM");
-        std::thread::sleep(Duration::from_millis(500));
-        crate::process::signal_tree(&tree, "-KILL");
+        crate::process::end_tree(&tree);
     }
 }
 
