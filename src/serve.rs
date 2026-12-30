@@ -8652,6 +8652,58 @@ mod tests {
     }
 
     #[test]
+    fn remote_instruction_files_are_compiled_and_required() {
+        if !Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("lang/.lake/build/bin/omarc")
+            .exists()
+        {
+            eprintln!("skipping: omarc has not been built");
+            return;
+        }
+        let program = r#"
+            instructions Shared from "rules/shared.md"
+            instructions Review from "rules/review.md"
+            team Work[writer : Claude instructions(Shared),
+                      reviewer : Codex instructions(Shared, Review)] {
+                input go : string
+                output result : string
+                task reviewer(go) -> result "Review."
+            }
+            main { work = Work() }
+        "#;
+        let files = BTreeMap::from([
+            ("rules/shared.md".into(), "Keep changes small.".into()),
+            ("rules/review.md".into(), "Check edge cases.".into()),
+        ]);
+        let state = compile_preview(program, &files).unwrap();
+        assert_eq!(
+            state.agents["work.writer"].instructions,
+            "Keep changes small."
+        );
+        assert_eq!(
+            state.agents["work.reviewer"].instructions,
+            "Keep changes small.\n\nCheck edge cases."
+        );
+        let saved = serde_json::to_vec(&state).unwrap();
+        let restored: VmState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            restored.agents["work.reviewer"].instructions,
+            state.agents["work.reviewer"].instructions
+        );
+        let error = compile_preview(program, &BTreeMap::new()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rules/shared.md"),
+            "{error:#}"
+        );
+        let traversal = program.replace("rules/shared.md", "../shared.md");
+        assert!(compile_preview(&traversal, &files).is_err());
+        let body = json!({"program": program, "files": files});
+        let (status, checked) = check_program(body.to_string().as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(checked["ok"], true, "{checked}");
+    }
+
+    #[test]
     fn a_checked_program_brings_the_schemas_it_imports() {
         if !Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("lang/.lake/build/bin/omarc")
@@ -8828,6 +8880,7 @@ mod tests {
                     instance: String::new(),
                     lifetime: None,
                     model: None,
+                    instructions: String::new(),
                     env: Vec::new(),
                 },
             )]),

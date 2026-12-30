@@ -30,14 +30,14 @@ def readProgram (localImports : Bool) (input : String) :
     | .error message => throw (IO.userError s!"{input}: {message}")
   let schemas ← imports.mapM fun (name, path) => do
     if localImports && !isLocalImport path then
-      throw (IO.userError s!"schema type '{name}' from '{path}': \
+      throw (IO.userError s!"import '{name}' from '{path}': \
         an import must be a relative path inside the program's directory")
     let schemaPath := (System.FilePath.mk input).parent.getD (System.FilePath.mk ".") /
       System.FilePath.mk path
     try
       pure (path, ← IO.FS.readFile schemaPath)
     catch error =>
-      throw (IO.userError s!"schema type '{name}' from '{schemaPath}': {error}")
+      throw (IO.userError s!"import '{name}' from '{schemaPath}': {error}")
   pure (programName, source, schemas)
 
 def writeModel (localImports : Bool) (input output : String) : IO UInt32 := do

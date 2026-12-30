@@ -1114,6 +1114,37 @@ and timers, and uses no axiom beyond `propext`, `Classical.choice` and
 `Quot.sound`. `sorry`, `axiom`, `native_decide` and `set_option` are refused
 before Lean runs.
 
+## External instruction files
+
+Instruction files can also be declared before teams and selected per agent:
+
+~~~omar
+instructions Shared from "rules/shared.md"
+instructions Review from "rules/review.md"
+
+team Work[
+  writer : Claude instructions(Shared) per task,
+  reviewer : Codex instructions(Shared, Review)
+] {
+  input go : string
+  output result : string
+  task reviewer(go) -> result "Review the request."
+}
+main { work = Work() }
+~~~
+
+The compiler reads UTF-8 instruction files relative to the source file, like
+schema imports. Selected contents are joined in declaration-list order with a
+blank line, embedded in the agent's bytecode, and appended to OMAR's worker
+instructions at launch. Unknown names, duplicate selections, missing files and
+empty selected files are errors. These are model instructions, not runtime policy.
+Project-level instruction files are not overwritten. New sessions and retries
+receive the same compiled text. Checkpoints retain both that text and the imported
+source files; editing the original files does not change a resumed checkpoint.
+Remote submissions include these files in the same relative-path files map as
+schemas. Instructions require bytecode version 5; programs without them keep their
+existing version. This does not configure the EA.
+
 ## External JSON Schema types
 
 Declare schema imports before teams:

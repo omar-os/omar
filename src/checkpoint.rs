@@ -875,15 +875,20 @@ mod tests {
         fs::create_dir_all(program_dir.join("schemas")).unwrap();
         fs::write(
             program_dir.join("flow.omar"),
-            "type Report from \"schemas/report.json\"\nmain Flow {}\n",
+            "instructions Rules from \"rules.md\"\ntype Report from \"schemas/report.json\"\nmain Flow {}\n",
         )
         .unwrap();
         fs::write(program_dir.join("schemas/report.json"), b"{}").unwrap();
+        fs::write(program_dir.join("rules.md"), b"Original rules").unwrap();
         fs::write(program_dir.join("unrelated.txt"), b"not imported").unwrap();
         let source = Source::read(&program_dir.join("flow.omar")).unwrap();
         assert_eq!(
             source.0.keys().collect::<Vec<_>>(),
-            [Path::new("flow.omar"), Path::new("schemas/report.json")]
+            [
+                Path::new("flow.omar"),
+                Path::new("rules.md"),
+                Path::new("schemas/report.json")
+            ]
         );
         let store = Store::new(&dir.path().join("checkpoints"));
         let program = json!({"version": 1});
@@ -895,7 +900,12 @@ mod tests {
         store.publish(&second, &state(2), &program, None).unwrap();
         let kept = store.source(&first.id).unwrap().unwrap();
         assert!(kept.ends_with("source/flow.omar"), "{}", kept.display());
+        fs::write(program_dir.join("rules.md"), b"Changed rules").unwrap();
         assert_eq!(Source::read(&kept).unwrap(), source);
+        assert_eq!(
+            fs::read(kept.parent().unwrap().join("rules.md")).unwrap(),
+            b"Original rules"
+        );
         assert!(store.source(&second.id).unwrap().is_none());
     }
 
