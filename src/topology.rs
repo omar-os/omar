@@ -6598,19 +6598,6 @@ impl Inbox {
         });
     }
 
-    /// Accept again after a pause that was decided and did not happen.
-    fn reopen(
-        &self,
-        state: &VmState,
-        origin: Instant,
-        base: Duration,
-        queue: &BTreeMap<Tag, BTreeMap<String, Value>>,
-    ) {
-        if self.inner.lock().expect("inbox poisoned").open.is_none() {
-            self.open(state, origin, base, None, queue);
-        }
-    }
-
     /// Accepting events for `state`, as while its run executes.
     #[cfg(test)]
     pub(crate) fn accepting(state: &VmState) -> Self {
@@ -7455,13 +7442,7 @@ fn run_event_loop_with_inbox<E: ReactionExecutor>(
             }
         };
         match settled {
-            Boundary::Continue => {
-                // A pause that did not happen (its capture failed, then a
-                // retry was asked for) leaves the run accepting again.
-                if let Some(inbox) = inbox.filter(|_| !shutting_down) {
-                    inbox.reopen(state, origin, base_elapsed, &queue);
-                }
-            }
+            Boundary::Continue => {}
             Boundary::Stop => {
                 return Ok(LoopEnd::Stopped(Settled {
                     outputs,
@@ -8768,10 +8749,16 @@ mod tests {
         let queued = inbox.queued(&BTreeMap::new());
         assert_eq!(queued.len(), 3);
         assert_eq!(queued[2].events["w.ping"], json!(3));
-        // Closed for a pause, and reopened: no tag repeats.
+        // Closed and opened again: no tag repeats.
         inbox.close();
         assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
-        inbox.reopen(&state, Instant::now(), Duration::ZERO, &BTreeMap::new());
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(inbox.accept("w.ping", json!(4)), Ok((ten, 4)));
         // Past those, an event takes its own arrival time.
         inbox.close();
