@@ -517,7 +517,7 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
         return command.to_owned();
     }
     if context.topology.is_some() {
-        return with_completion_hook(command);
+        return with_completion_hook(command, context);
     }
     let Some(context_file) = materialize_mcp_context_file(context) else {
         return command.to_owned();
@@ -537,12 +537,16 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
     let signal = serde_json::json!({"hooks":[{"type":"command","command":format!("{hook} --prompt-only"),"timeout":5}]});
     // Thinking summaries make Claude Code put its thinking's text in the
     // stream (and the TUI), where Mission Control shows it collapsed.
-    let settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
+    let mut settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
         "SessionStart":handler,"UserPromptSubmit":handler,"Stop":handler,
         "PreToolUse":[signal,{"matcher":"Workflow","hooks":[{"type":"command","command":guard,"timeout":5}]}],
         "Notification":[signal],"PostToolUse":[signal],"PostToolUseFailure":[signal],
         "SubagentStop":[signal],"SessionEnd":[signal]
     }});
+    // Only an OMAR agent under `serve` has an operator to answer.
+    if context.serve.is_some() {
+        settings["hooks"]["PostToolBatch"] = handler;
+    }
     format!(
         "{command} --settings {}",
         shell_single_quote(&settings.to_string())
@@ -553,17 +557,23 @@ pub(crate) fn with_coordination_hooks(command: &str, context: &McpLaunchContext)
 /// turn ends there. Left to run on, the model is called once more, to write a
 /// closing line nobody reads. Claude Code runs PostToolUse only after a call
 /// that succeeded: a refused completion leaves the turn open to correct it.
-fn with_completion_hook(command: &str) -> String {
+/// A turn that ends with the task still open is another matter, which Stop
+/// tells OMAR of (`supervision::hook_response`).
+fn with_completion_hook(command: &str, context: &McpLaunchContext) -> String {
     let Some(exe) = omar_server_exe() else {
         return command.to_owned();
     };
-    let end = format!(
-        "{} claude-hook task-complete",
-        shell_single_quote(&exe.display().to_string())
-    );
-    let settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
-        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":[{"type":"command","command":end,"timeout":5}]}]
+    let exe = shell_single_quote(&exe.display().to_string());
+    let run =
+        |command: String| serde_json::json!([{"type":"command","command":command,"timeout":5}]);
+    let mut settings = serde_json::json!({"crossSessionInbound":"accept","showThinkingSummaries":true,"hooks":{
+        "PostToolUse":[{"matcher":"mcp__omar__omar_complete","hooks":run(format!("{exe} claude-hook task-complete"))}]
     }});
+    if let Some(file) = materialize_mcp_context_file(context) {
+        let file = shell_single_quote(&file.display().to_string());
+        settings["hooks"]["Stop"] =
+            serde_json::json!([{"hooks":run(format!("{exe} agent-hook --context-file {file}"))}]);
+    }
     format!(
         "{command} --settings {}",
         shell_single_quote(&settings.to_string())
@@ -1253,10 +1263,12 @@ mod tests {
         });
         assert_eq!(with_coordination_hooks(custom, &topology), custom);
         let task = with_coordination_hooks("claude", &topology);
-        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        for event in ["SessionStart", "UserPromptSubmit"] {
             assert!(!task.contains(event), "{task}");
         }
-        // What a topology agent gets instead ends its turn at an accepted completion.
+        // What a topology agent gets instead ends its turn at an accepted
+        // completion, and tells OMAR of one that ends without.
+        assert!(task.contains(r#""Stop":[{"#), "{task}");
         assert!(task.contains(r#""crossSessionInbound":"accept""#), "{task}");
         assert!(task.contains(r#""PostToolUse":[{"#), "{task}");
         assert!(
@@ -1272,7 +1284,14 @@ mod tests {
     #[test]
     fn claude_tells_omar_of_its_dialogs_through_its_coordination_hook() {
         let dir = tempfile::tempdir().unwrap();
-        let hooked = with_coordination_hooks("claude", &test_mcp_context(dir.path()));
+        let mut context = test_mcp_context(dir.path());
+        assert!(!with_coordination_hooks("claude", &context).contains("PostToolBatch"));
+        context.serve = Some(crate::manager::ServeMcpContext {
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            main: false,
+        });
+        let hooked = with_coordination_hooks("claude", &context);
         let words = shlex::split(&hooked).unwrap();
         let settings: serde_json::Value = serde_json::from_str(&words[2]).unwrap();
         assert_eq!(words[..2], ["claude", "--settings"]);
@@ -1300,7 +1319,7 @@ mod tests {
         // No matcher: it must see every tool, and every notification type.
         assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
         assert!(commands("PreToolUse")[1].contains("workflow-guard"));
-        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        for event in ["SessionStart", "UserPromptSubmit", "Stop", "PostToolBatch"] {
             assert!(!commands(event)[0].contains("--prompt-only"));
         }
     }
