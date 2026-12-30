@@ -195,7 +195,7 @@ pub(super) fn deliver(
             return refuse(
                 &mut body,
                 503,
-                "OMAR cannot check deliveries now: its vault is locked. Send it again later",
+                "OMAR cannot check deliveries now: its vault is locked or unreadable. Send it again later",
             )
         }
     };

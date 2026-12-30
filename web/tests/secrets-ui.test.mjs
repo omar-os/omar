@@ -250,6 +250,14 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     assert.equal(await deliver("wrong"), 401);
     if (VIDEO) await page.waitForTimeout(2000);
 
+    // A name in use is refused, and the page still says why once it reloaded.
+    await form.getByLabel("Token name").fill("review-button");
+    await form.getByRole("button", { name: "Generate" }).click();
+    await dialog.getByRole("alert").filter({ hasText: "already exists" }).waitFor();
+    await page.waitForTimeout(500);
+    assert.ok(await dialog.getByRole("alert").filter({ hasText: "already exists" }).isVisible());
+    assert.equal(await deliver(first), 503);
+
     // A new token replaces it at once.
     await row.getByRole("button", { name: "Rotate webhooks/review-button" }).click();
     await row.getByRole("button", { name: "Generate a new token for webhooks/review-button" }).click();

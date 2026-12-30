@@ -150,15 +150,17 @@ export function SecretsPage({
     setError("");
     setNotice("");
     setMade(null);
+    let refused = "";
     try {
       await run();
       setNotice(done);
     } catch (cause) {
-      setError(explain(cause));
-    } finally {
-      setBusy(false);
-      await refresh();
+      refused = explain(cause);
     }
+    setBusy(false);
+    await refresh();
+    // After the reload, which clears the page's error.
+    if (refused) setError(refused);
   }
 
   async function add(event: FormEvent) {
