@@ -59,7 +59,7 @@ impl Backend for Codex {
     fn tested(&self) -> Option<super::version::Tested> {
         Some(super::version::Tested {
             min: "0.154.0",
-            max: "0.164.0",
+            max: "0.171.0",
         })
     }
     fn default_command(&self) -> &'static str {
