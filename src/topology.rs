@@ -6477,6 +6477,30 @@ impl Tag {
     }
 }
 
+/// The most events from outside a run may hold accepted and not yet run, in
+/// its inbox and its queue together (spec §4.4).
+pub const MAX_HELD_EVENTS: usize = 1_000;
+/// The most their values may add up to, as JSON. Over what the largest
+/// delivery's can be once escaped, so a run that holds nothing takes any.
+pub const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long `value` is as JSON, without writing it anywhere.
+fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("counting does not fail");
+    count.0
+}
+
 /// Where events for a run's physical actions arrive from outside (spec §4.4).
 ///
 /// Shared by the run loop and whoever accepts events (the session daemon). A tag is
@@ -6503,6 +6527,9 @@ struct InboxState {
     /// The latest tag assigned on each action. The next event on the same
     /// action lands after it; one on another action need not.
     last: BTreeMap<String, Tag>,
+    /// Every event accepted and not yet run, here or in the loop's queue, by
+    /// tag and action, with its value's size.
+    held: BTreeMap<(Tag, String), usize>,
 }
 
 struct OpenInbox {
@@ -6522,6 +6549,8 @@ pub enum Refusal {
     UnknownPort,
     /// The value does not have the port's type.
     Invalid(String),
+    /// The run holds as many accepted events as it may: later there is room.
+    Full,
 }
 
 impl Inbox {
@@ -6529,13 +6558,20 @@ impl Inbox {
     /// delay, `(now + delay, 0)`. Only if that is not later than the latest tag
     /// started, or than the last event on this same action, does it take the
     /// microstep after that instead. An event pending on another action does
-    /// not hold it back. Returns the tag as `(timestamp, microstep)`.
+    /// not hold it back. Returns the tag as `(timestamp, microstep)`. Refused
+    /// while the run holds `MAX_HELD_EVENTS` or would pass `MAX_HELD_BYTES`.
     pub fn accept(&self, port: &str, value: Value) -> std::result::Result<(u64, u64), Refusal> {
+        let bytes = json_len(&value);
         let mut inner = self.inner.lock().expect("inbox poisoned");
         let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
         let action = open.ports.get(port).ok_or(Refusal::UnknownPort)?;
         validate_value(&action.ty, &value)
             .map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
+        if inner.held.len() >= MAX_HELD_EVENTS
+            || inner.held.values().sum::<usize>() + bytes > MAX_HELD_BYTES
+        {
+            return Err(Refusal::Full);
+        }
         let now = (open.origin.elapsed() + open.base).as_nanos() as u64;
         let mut tag = Tag {
             timestamp: now.saturating_add(action.delay.unwrap_or(0)),
@@ -6549,6 +6585,7 @@ impl Inbox {
             };
         }
         inner.last.insert(port.to_string(), tag);
+        inner.held.insert((tag, port.to_string()), bytes);
         inner.pending.push((tag, port.to_string(), value));
         drop(inner);
         self.arrived.notify_all();
@@ -6570,7 +6607,8 @@ impl Inbox {
 
     /// Start accepting. `completed` and `queue` are where the run stands: a
     /// resumed one may hold events accepted before its pause, and the next
-    /// event on the same action lands after them.
+    /// event on the same action lands after them. Those count towards the
+    /// limits, and stay even if they are over them.
     fn open(
         &self,
         state: &VmState,
@@ -6588,7 +6626,8 @@ impl Inbox {
         let mut inner = self.inner.lock().expect("inbox poisoned");
         inner.started = inner.started.max(completed);
         for (tag, events) in queue {
-            for port in events.keys().filter(|port| ports.contains_key(*port)) {
+            for (port, value) in events.iter().filter(|(port, _)| ports.contains_key(*port)) {
+                inner.held.insert((*tag, port.clone()), json_len(value));
                 let last = inner.last.entry(port.clone()).or_insert(*tag);
                 *last = (*last).max(*tag);
             }
@@ -6648,6 +6687,7 @@ impl Inbox {
         let mut inner = self.inner.lock().expect("inbox poisoned");
         inner.open = None;
         inner.pending.clear();
+        inner.held.clear();
     }
 
     /// Move what was accepted into the queue. True if anything moved.
@@ -6671,6 +6711,7 @@ impl Inbox {
             return false;
         }
         inner.started = inner.started.max(Some(tag));
+        inner.held.retain(|(held, _), _| *held > tag);
         true
     }
 
@@ -8794,6 +8835,72 @@ mod tests {
         );
         let (timestamp, microstep) = inbox.accept("w.ping", json!(5)).unwrap();
         assert!(timestamp >= 20_000_000_000 && microstep == 0);
+    }
+
+    /// Events count from their arrival until their tag starts, wherever they
+    /// wait, and those a checkpoint restored count but are never dropped.
+    #[test]
+    fn a_run_holds_a_bounded_number_and_size_of_events_it_has_not_run() {
+        let state = verify(&physical_bytecode(
+            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.text","type":"string","physical":true},"#,
+        ))
+        .unwrap();
+        let fill = |inbox: &Inbox, events: usize| {
+            for n in 0..events {
+                inbox.accept("w.ping", json!(n)).unwrap();
+            }
+        };
+        let inbox = Inbox::default();
+        inbox.begin(&state);
+        fill(&inbox, MAX_HELD_EVENTS / 2);
+        // In the loop's queue they still count.
+        let mut queue = BTreeMap::new();
+        inbox.drain(&mut queue);
+        fill(&inbox, MAX_HELD_EVENTS - MAX_HELD_EVENTS / 2);
+        assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+        assert_eq!(inbox.accept("w.text", json!("")), Err(Refusal::Full));
+        // What a wrong request is told does not depend on room.
+        assert!(matches!(
+            inbox.accept("w.ping", json!("x")),
+            Err(Refusal::Invalid(_))
+        ));
+        // One started: room for one.
+        inbox.drain(&mut queue);
+        let first = *queue.keys().next().unwrap();
+        assert!(inbox.start(&mut queue, first));
+        queue.remove(&first);
+        fill(&inbox, 1);
+        assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+
+        // By size: whatever fits in the rest, and no more.
+        let inbox = Inbox::default();
+        inbox.begin(&state);
+        let half = json!("x".repeat(MAX_HELD_BYTES / 2));
+        inbox.accept("w.text", half.clone()).unwrap();
+        assert_eq!(inbox.accept("w.text", half), Err(Refusal::Full));
+        fill(&inbox, 1);
+
+        // Resumed with more than the limit: all kept, no more taken until
+        // enough of them ran.
+        let mut queue: BTreeMap<_, _> = (0..MAX_HELD_EVENTS + 1)
+            .map(|n| {
+                let tag = Tag {
+                    timestamp: n as u64,
+                    microstep: 0,
+                };
+                (tag, BTreeMap::from([("w.ping".to_string(), json!(n))]))
+            })
+            .collect();
+        let inbox = Inbox::default();
+        inbox.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        for left in [MAX_HELD_EVENTS + 1, MAX_HELD_EVENTS] {
+            assert_eq!(inbox.queued(&queue).len(), left);
+            assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+            let next = *queue.keys().next().unwrap();
+            assert!(inbox.start(&mut queue, next));
+            queue.remove(&next);
+        }
+        fill(&inbox, 1);
     }
 
     /// A stop acknowledged before the loop starts, while a run starts or

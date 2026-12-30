@@ -280,6 +280,7 @@ fn github_event(
 /// does not repeat it to those; the answer says which did not, and why.
 fn schedule(targets: Vec<(Arc<Context_>, String, String)>, event: &str) -> (u16, Value) {
     let (mut events, mut refused) = (Vec::new(), Vec::new());
+    let mut full = None;
     for (context, run_id, action) in targets {
         let Ok(_admission) = context.admit() else {
             continue;
@@ -288,6 +289,10 @@ fn schedule(targets: Vec<(Arc<Context_>, String, String)>, event: &str) -> (u16,
         match schedule_event(&context, &run_id, &action, event) {
             (202, answer) => events.push(json!({"action": action, "tag": answer["tag"]})),
             (400, answer) => refused.push(json!({"action": action, "error": answer["error"]})),
+            (429, answer) => {
+                refused.push(json!({"action": action, "error": answer["error"]}));
+                full = Some(answer["error"].clone());
+            }
             // Starting, stopping or gone since: as if it were not there.
             _ => {}
         }
@@ -297,10 +302,13 @@ fn schedule(targets: Vec<(Arc<Context_>, String, String)>, event: &str) -> (u16,
             503,
             json!({"error": "no running workflow is taking events from this source now"}),
         ),
-        (true, false) => (
-            400,
-            json!({"error": "the value does not fit", "refused": refused}),
-        ),
+        (true, false) => match full {
+            Some(error) => (429, json!({"error": error, "refused": refused})),
+            None => (
+                400,
+                json!({"error": "the value does not fit", "refused": refused}),
+            ),
+        },
         (false, true) => (202, json!({ "events": events })),
         (false, false) => (202, json!({"events": events, "refused": refused})),
     }

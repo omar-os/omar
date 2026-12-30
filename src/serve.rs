@@ -8222,6 +8222,15 @@ fn schedule_event(
             json!({"error": format!("'{port}' is not a physical action of this run")}),
         ),
         Err(topology::Refusal::Invalid(error)) => (400, json!({"error": error})),
+        Err(topology::Refusal::Full) => (
+            429,
+            json!({"error": format!(
+                "the run holds as many accepted events as it may before running them ({} events, \
+                 or {} MiB); send this one again later",
+                topology::MAX_HELD_EVENTS,
+                topology::MAX_HELD_BYTES >> 20
+            )}),
+        ),
     }
 }
 
@@ -13042,6 +13051,38 @@ while True:
             );
             runs().clear();
         }
+    }
+
+    #[test]
+    fn a_full_run_refuses_for_now_and_the_others_still_get_the_delivery() {
+        let server = hook_server();
+        let full = live_run(&server, "full");
+        for _ in 0..topology::MAX_HELD_EVENTS {
+            full.accept("w.inside", Value::Null).unwrap();
+        }
+        let send = |body| deliver(server.address(), "/hooks/button", BUTTON, body);
+        let (code, answer) = send("7");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("again later"),
+            "{answer}"
+        );
+        // Also when the value would never fit one of the actions.
+        assert_eq!(send("seven").0, 429);
+        let (code, answer) = schedule_physical(&server.context, "full", "w.inside", b"{}");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("1000 events"),
+            "{answer}"
+        );
+
+        let free = live_run(&server, "roomy");
+        let (code, answer) = send("7");
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(answer["refused"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(free.accepted().len(), 2);
+        assert_eq!(full.accepted().len(), topology::MAX_HELD_EVENTS);
     }
 
     #[test]

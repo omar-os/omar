@@ -961,9 +961,15 @@ sees every event, in tag order, with its state across them.
 - **An accepted event is run state.** It is in the queue a checkpoint captures,
   so pause, resume and rollback keep it, and a resumed run tags after every tag
   the paused one started and after the events still queued on the same action.
-  A pause or stop refuses events from the moment it is decided, so none is
-  accepted after the checkpoint it takes. A crash loses events accepted since
-  the last checkpoint, as it loses any progress since.
+  A paused run refuses events from the checkpoint the pause takes, which has
+  every event accepted before it. A stop refuses them once it is acknowledged;
+  accepted ones that have not run by then are dropped, with the rest of the
+  queue. A crash loses events accepted since the last checkpoint, as it loses
+  any progress since.
+- **What a run holds is bounded.** A run may hold 1,000 accepted events it has
+  not run yet, and 64 MiB of their values as JSON. Past either, an event is
+  refused with `429`, to be sent again later. Events a checkpoint restored
+  count, but are kept even over the limits.
 - **`--fast`** keeps the same rule. Logical time runs ahead of the wall clock
   there, so most events take the microstep after the latest tag started.
 - **Not modelled yet.** The Lean model (§8) has no event from outside, so it
@@ -1003,9 +1009,10 @@ stays the same. A delivery goes to every physical action, in every run of the
 session executing now, that names the source.
 
 - `202`: `{"events": [{"action": A, "tag": T}, ...]}`; an action whose type
-  the value does not fit is listed in `refused` instead.
+  the value does not fit, or whose run is full, is listed in `refused` instead.
 - `400`: the value fits no such action. `403`: signed, but another repository.
 - `401`: no such source, or not its token, without saying which.
+- `429`: no run took it, and one that hears the source is full (above).
 - `503`: nothing is taking events from the source now, or the vault is locked.
   The sender may try again; GitHub does so only by hand (Redeliver).
 
