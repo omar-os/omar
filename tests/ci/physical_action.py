@@ -6,8 +6,9 @@ schedule`, HTTP) schedules every physical action; a webhook delivery, let in by
 its source's token alone, reaches each action that names the source, in every
 run. A program whose source is unknown, or whose token the vault cannot give,
 does not start, nor does one that hands a webhook token to an agent. Forged and
-misdirected deliveries, a stopped run and a locked vault refuse. The URL and
-token serve the next run unchanged, and the token is in no file, log or trace.
+misdirected deliveries, a stopping, stopped or full run and a locked vault
+refuse. The URL and token serve the next run unchanged, and the token is in no
+file, log or trace.
 """
 import hashlib
 import hmac
@@ -49,6 +50,21 @@ main PrIntake {
 }
 """
 
+# `later` waits an hour in the queue; `busy` holds its tag open for a while.
+SLOW = """\
+team Slow {
+    physical action later(delay=1h) : int from Webhook("BUILD_TOKEN")
+    physical action busy : bool
+    output done : string
+    reaction(busy, later) -> done {=
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        done = Some("done".into());
+    =}
+}
+
+main Slow { s = Slow() }
+"""
+
 
 def http(method, url, body=None, headers=None, raw=None, timeout=10):
     data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
@@ -75,6 +91,7 @@ def main():
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
         (source / "PrIntake.omar").write_text(PROGRAM)
+        (source / "Slow.omar").write_text(SLOW)
 
         def omar(*args, check=True, stdin=""):
             result = subprocess.run([str(BIN), *args], cwd=source, env=env, text=True,
@@ -116,6 +133,8 @@ def main():
             omar("-s", "phys", "unlock", stdin="pw\n")
             refused("unrecognized subcommand 'generate'", "secret", "generate", "webhooks/ci")
             refused("use omar secret webhook --github omar-os/omar", "secret", "webhook", "github/Omar-OS/omar")
+            for name in ("webhooks/ci", "WebHooks/ci"):
+                refused("write it without the prefix, 'ci'", "secret", "webhook", name)
             github, github_url = webhook("webhooks/github/omar-os/omar", "--github", "Omar-OS/omar")
             button, button_url = webhook("webhooks/review-button", "review-button")
             ci, ci_url = webhook("webhooks/ci", "ci")
@@ -125,6 +144,13 @@ def main():
             shown = omar("-s", "phys", "secret", "webhook", "mobile-app").stdout
             for expected in (f"{full}/hooks/mobile-app", "Authorization: Bearer ", "not reachable from the internet"):
                 assert expected in shown, shown
+            # A name that looks like the place of the token is still a name.
+            _, slow_url = webhook("webhooks/BUILD_TOKEN", "BUILD_TOKEN")
+            shown = omar("-s", "phys", "secret", "webhook", "--replace", "BUILD_TOKEN").stdout.split("\n")
+            slow = shown[2].strip()
+            tokens["webhooks/BUILD_TOKEN"].append(slow)
+            assert f"  URL     {slow_url}" in shown and slow_url.endswith("/hooks/BUILD_TOKEN"), "wrong URL shown"
+            assert f"  Header  Authorization: Bearer {slow}" in shown, "wrong header shown"
             listed = omar("-s", "phys", "secret", "ls").stdout
             assert "webhooks/ci" in listed and ci not in listed, listed
 
@@ -137,11 +163,12 @@ def main():
             def api(method, path, body=None):
                 return http(method, f"{full}{path}", body, local)
 
-            def start():
+            def start(program="PrIntake.omar", *event):
                 """A new run, once it accepts events; its first is a recheck."""
-                run_id = json.loads(omar("-s", "phys", "run", "PrIntake.omar").stdout)["run_id"]
+                run_id = json.loads(omar("-s", "phys", "run", program).stdout)["run_id"]
+                event = event or ("intake.recheck", "true")
                 end = time.monotonic() + 240
-                while (sent := omar("-s", "phys", "schedule", run_id, "intake.recheck", "true", check=False)).returncode:
+                while (sent := omar("-s", "phys", "schedule", run_id, *event, check=False)).returncode:
                     assert "not accepting" in sent.stderr or "not running" in sent.stderr, sent.stderr
                     record = api("GET", f"/v1/runs/{run_id}")[1]
                     assert record["status"] in ("starting", "running"), record
@@ -222,6 +249,21 @@ def main():
             refused("not running", "schedule", run_id, "intake.recheck", "true")
             assert deliver("pull_request")[0] == 503
 
+            # A run holds 1,000 events it has not run, and refuses more for now;
+            # one asked to stop refuses all, though its tag has yet to close.
+            held, _ = start("Slow.omar", "s.busy", "true")
+            for number in range(1000):
+                status, answer = send(slow_url, slow, str(number).encode())
+                assert status == 202, (number, answer)
+            later = f"/v1/runs/{held}/actions/s.later"
+            for status, answer in (send(slow_url, slow, b"1"), api("POST", later, {"value": 1})):
+                assert status == 429 and "send this one again later" in answer["error"], answer
+            assert api("POST", f"/v1/runs/{held}/actions/s.busy", {"value": True})[0] == 429
+            omar("-s", "phys", "stop", held)
+            assert api("GET", f"/v1/runs/{held}")[1]["status"] == "stopping", "its tag is still open"
+            assert send(slow_url, slow, b"1")[0] == 503 and api("POST", later, {"value": 1})[0] == 409
+            stop(held)
+
             # The sender was set up once: the same URL and token serve the next run.
             again, _ = start()
             assert again != run_id
@@ -236,12 +278,14 @@ def main():
             assert send(ci_url, ci, b"1")[0] == 401 and send(ci_url, new, b"1")[0] == 202
             # `omar passwd` locks running sessions: later, not never.
             omar("-s", "phys", "passwd", stdin="pw\npw2\n")
-            status, answer = send(ci_url, new, b"2")
-            assert status == 503 and "locked" in answer["error"], answer
-            # (`omar run` would ask for the password.)
+            # A program that needs only a token does not start on the old key,
+            # before anything else has tried it. (`omar run` would ask for the
+            # password.)
             locked = (source / program("Locked", 'physical action go : int from Webhook("ci")')).read_text()
             status, answer = api("POST", "/v1/runs", {"program": locked, "filename": "Locked.omar", "inputs": {}})
             assert status == 409 and "the vault is locked" in answer["error"], answer
+            status, answer = send(ci_url, new, b"2")
+            assert status == 503 and "locked" in answer["error"], answer
             omar("-s", "phys", "unlock", stdin="pw2\n")
             assert send(ci_url, new, b"2")[0] == 202
             stop(again)
@@ -257,8 +301,8 @@ def main():
                     assert not any(token in data for token in secret), f"a webhook token is in {path}"
             assert read > 10 and list(home.rglob("program.json")), read
             print("PASS: webhooks, HTTP and `omar schedule` feed one run in arrival order; one delivery reaches two "
-                  "actions; unknown sources, missing tokens and forged or misdirected deliveries are refused; URL and "
-                  "token serve the next run; no token is on disk")
+                  "actions; unknown sources, missing tokens and forged or misdirected deliveries are refused, "
+                  "as are events for a stopping or full run; URL and token serve the next run; no token is on disk")
         finally:
             omar("rm", "-s", "phys", check=False)
 
