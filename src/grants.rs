@@ -554,6 +554,7 @@ team Payments[coder : Claude, reviewer : Claude] {
             instance: "t".into(),
             lifetime: None,
             model: None,
+            instructions: String::new(),
             env,
         }
     }

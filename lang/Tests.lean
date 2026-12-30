@@ -903,6 +903,44 @@ def testNamedMain : IO Unit :=
   | .error message => throw (IO.userError s!"named main: {message}")
 
 
+def testInstructionImports : IO Unit := do
+  let source := "instructions Shared from \"rules/shared.md\"\n" ++
+    "type Label from \"label.json\"\n" ++
+    "instructions Review from \"rules/review.md\"\n" ++
+    "team Work[writer : Claude instructions(Shared) per task, " ++
+    "reviewer : Codex instructions(Shared, Review)] { input go : string " ++
+    "output result : Label task reviewer(go) -> result \"Review\" } " ++
+    "main { work = Work() }"
+  let files := #[("rules/shared.md", "Keep changes small."),
+    ("rules/review.md", "Check edge cases."),
+    ("label.json", "{\"type\":\"string\",\"enum\":[\"pass\",\"fail\"]}")]
+  let program ← match elaborateSourceWithSchemas "Instructions" source files with
+    | .ok program => pure program
+    | .error error => throw (IO.userError error)
+  assertEqual "writer instructions" (program.agents.map (·.instructions))[0]! "Keep changes small."
+  assertEqual "reviewer instructions" (program.agents.map (·.instructions))[1]!
+    "Keep changes small.\n\nCheck edge cases."
+  assertEqual "instruction version" (bytecodeVersion program) 5
+  match schemaImports source with
+  | .ok imports => assertEqual "all imports" imports.size 3
+  | .error error => throw (IO.userError error)
+  for (bad, supplied, expected) in [
+      (source, #[], "no contents supplied"),
+      (source, files.set! 0 ("rules/shared.md", "  "), "is empty"),
+      ("instructions Shared from \"x.md\"\n" ++
+        "team T[a : Claude instructions(Missing)] {} main { t = T() }",
+        #[("x.md", "rules")], "unknown instructions"),
+      ("instructions X from \"a.md\"\ninstructions X from \"b.md\"\nmain {}",
+        #[], "duplicate instructions"),
+      ("instructions X from \"a.md\"\n" ++
+        "team T[a : Claude instructions(X, X)] {} main { t = T() }",
+        #[("a.md", "rules")], "duplicate instruction")] do
+    match compileSourceWithSchemas "Bad" bad supplied with
+    | .ok _ => throw (IO.userError s!"accepted invalid instructions: {bad}")
+    | .error error =>
+        unless (error.splitOn expected).length > 1 do
+          throw (IO.userError s!"expected {expected}, got {error}")
+
 def testExternalSchemas : IO Unit := do
   let schema := "{\"type\":\"string\",\"enum\":[\"approved\",\"needs_revision\"]}"
   let source := "type Decision from \"schemas/decision.json\"\n" ++
@@ -1577,6 +1615,7 @@ def main : IO UInt32 := do
     testSetup
     testCodeTags
     testCodeTerminator
+    testInstructionImports
     testExternalSchemas
     testSchemaTypeResolution
 

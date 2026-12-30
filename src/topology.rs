@@ -60,6 +60,9 @@ pub enum Instruction {
         /// `Claude(model = "...")`; absent for the CLI's own default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Text compiled from the program's named instruction imports.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         /// What its team's `env` lines grant it; absent for none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env: Vec<EnvVar>,
@@ -282,6 +285,8 @@ pub const HANDLER_BYTECODE: u32 = 3;
 /// The bytecode version a program with an `env` grant carries: an older
 /// runtime would start its agents without what the program grants them.
 pub const ENV_BYTECODE: u32 = 4;
+/// Older runtimes must not silently ignore imported instructions.
+pub const INSTRUCTION_BYTECODE: u32 = 5;
 
 /// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
 /// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
@@ -381,6 +386,8 @@ pub struct AgentState {
     pub lifetime: Option<Lifetime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
     /// What its team's `env` lines grant it, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
@@ -560,35 +567,100 @@ fn load_program_with(path: &Path, compiler: Option<&Path>) -> Result<Bytecode> {
     compile_source(path, compiler)
 }
 
-/// The schema types a program imports: each `type Name from "path"`, with
-/// the path as the program spells it.
+/// Schema and instruction imports, with paths as the program spells them.
 ///
 /// A client reads these from beside the program to send them with it. The
 /// compiler is the authority on the syntax; a declaration this scan misses
 /// is reported by the runtime as an import it was not sent.
 pub fn imports_of(source: &str) -> Vec<(String, String)> {
-    let mut imports = Vec::new();
-    for line in source.lines() {
-        let line = line.split("//").next().unwrap_or_default().trim();
-        let Some(rest) = line.strip_prefix("type") else {
-            continue;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
+    // Only the leading declarations count, never import-like text in a task
+    // prompt or Rust body. Match the compiler's whitespace and comments.
+    fn skip(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+        loop {
+            while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ';') {
+                chars.next();
+            }
+            let mut look = chars.clone();
+            if look.next() != Some('/') {
+                return Some(());
+            }
+            match look.next() {
+                Some('/') => {
+                    *chars = look;
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    *chars = look;
+                    let mut depth = 1;
+                    while depth > 0 {
+                        let c = chars.next()?;
+                        match (c, chars.peek()) {
+                            ('/', Some('*')) => {
+                                chars.next();
+                                depth += 1;
+                            }
+                            ('*', Some('/')) => {
+                                chars.next();
+                                depth -= 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return Some(()),
+            }
         }
-        let rest = rest.trim_start();
-        let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let (name, rest) = rest.split_at(name_end);
-        let Some(rest) = rest.trim_start().strip_prefix("from") else {
-            continue;
+    }
+    fn word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+        skip(chars)?;
+        if !chars.peek().is_some_and(|c| c.is_alphabetic() || *c == '_') {
+            return None;
+        }
+        let mut value = String::new();
+        while chars
+            .peek()
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+        {
+            value.push(chars.next()?);
+        }
+        Some(value)
+    }
+    let mut chars = source.chars().peekable();
+    let mut imports = Vec::new();
+    while let Some(kind) = word(&mut chars) {
+        if kind != "type" && kind != "instructions" {
+            break;
+        }
+        let Some(name) = word(&mut chars) else {
+            break;
         };
-        let Some(rest) = rest.trim_start().strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        imports.push((name.to_string(), rest[..end].to_string()));
+        if word(&mut chars).as_deref() != Some("from") {
+            break;
+        }
+        if skip(&mut chars).is_none() || chars.next() != Some('"') {
+            break;
+        }
+        let mut path = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                closed = true;
+                break;
+            }
+            if c == '\\' && chars.peek().is_some_and(|c| *c == '"' || *c == '\\') {
+                path.push(chars.next().unwrap());
+            } else {
+                path.push(c);
+            }
+        }
+        if !closed {
+            break;
+        }
+        imports.push((name, path));
     }
     imports
 }
@@ -625,7 +697,7 @@ pub fn imported_files(program: &Path, source: &str) -> Result<BTreeMap<String, S
         }
         let text = fs::read_to_string(directory.join(&import)).with_context(|| {
             format!(
-                "schema type '{name}' imports '{import}', which is not beside {}",
+                "import '{name}' reads '{import}', which is not beside {}",
                 program.display()
             )
         })?;
@@ -833,7 +905,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
+    if !(1..=INSTRUCTION_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -914,9 +986,13 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 instance,
                 lifetime,
                 model,
+                instructions,
                 env,
             } => {
                 check_instance(&state, "agent", name, instance)?;
+                if !instructions.is_empty() && bytecode.version < INSTRUCTION_BYTECODE {
+                    bail!("agent '{name}' has instructions, which need bytecode version {INSTRUCTION_BYTECODE}");
+                }
                 if !env.is_empty() && bytecode.version < ENV_BYTECODE {
                     bail!(
                         "agent '{name}' has env grants, which need bytecode version {ENV_BYTECODE}"
@@ -988,6 +1064,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             instance: instance.clone(),
                             lifetime: *lifetime,
                             model: model.clone(),
+                            instructions: instructions.clone(),
                             env: env.clone(),
                         },
                     )
@@ -3142,6 +3219,15 @@ impl ReactionExecutor for AgentReactionExecutor {
         };
         let attempt = admitted.as_ref().map(|(attempt, _)| attempt);
         let mut record = invocation_record(&self.team, &invocation)?;
+        if self.web.contains(&invocation.agent) {
+            let instructions = &self.agents[&invocation.agent].instructions;
+            if !instructions.is_empty() {
+                record.prompt = format!(
+                    "## Workflow instructions\n\n{instructions}\n\n{}",
+                    record.prompt
+                );
+            }
+        }
         record.attempt = attempt.map(|attempt| attempt.key.clone());
         record.check = check;
         let rendered = record.prompt.clone();
@@ -4177,7 +4263,11 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
             .and_then(|agent| crate::backend::by_name(&agent.backend))
             .filter(|backend| backend.topology_only())
         {
-            let rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
+            let mut rendered = render_prompt(&invocation.prompt, &prompt_values(&invocation))?;
+            let instructions = &self.state.agents[&invocation.agent].instructions;
+            if !instructions.is_empty() {
+                rendered = format!("## Workflow instructions\n\n{instructions}\n\n{rendered}");
+            }
             let answer = backend.invoke_topology(&crate::backend::TopologyInvocation {
                 effects: &invocation.allowed_effects,
                 triggers: &invocation.trigger_values,
@@ -6072,6 +6162,15 @@ impl AgentLauncher {
             _ => String::new(),
         };
         fs::write(&prompt_file, format!("{AGENT_PROTOCOL}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
+        if !agent.instructions.is_empty() {
+            use std::io::Write;
+            let mut prompt = fs::OpenOptions::new().append(true).open(&prompt_file)?;
+            writeln!(
+                prompt,
+                "\n\n## Workflow instructions\n\n{}",
+                agent.instructions
+            )?;
+        }
         let backend = canonical_backend(&agent.backend);
         let resolved = crate::backend::resolve(backend).map_err(anyhow::Error::msg)?;
         let mut base_command = resolved.default_command().to_string();
@@ -8087,6 +8186,46 @@ mod tests {
     }
 
     #[test]
+    fn instruction_import_scan_matches_leading_declarations_not_prompt_text() {
+        let source = r#"
+          /* outer /* nested */ comment */
+          instructions Shared
+            from "rules/shared.md"; instructions Review from "rules/review.md"
+          type Label from "./label.json"
+          team Work[a : Claude] {
+            task a(go) -> out """
+              instructions Fake from "private.md"
+            """
+          }
+        "#;
+        assert_eq!(
+            imports_of(source),
+            vec![
+                ("Shared".into(), "rules/shared.md".into()),
+                ("Review".into(), "rules/review.md".into()),
+                ("Label".into(), "./label.json".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn instruction_text_requires_the_new_bytecode_version() {
+        let source = r#"{"version":5,"team":"T","instructions":[
+            {"op":"begin_plan","team":"T"},
+            {"op":"spawn_agent","name":"writer","backend":"Claude","instructions":"Keep it small."},
+            {"op":"commit_plan"}
+        ]}"#;
+        let mut bytecode: Bytecode = serde_json::from_str(source).unwrap();
+        let state = verify(&bytecode).unwrap();
+        assert_eq!(state.agents["writer"].instructions, "Keep it small.");
+        bytecode.version = 4;
+        assert!(verify(&bytecode)
+            .unwrap_err()
+            .to_string()
+            .contains("bytecode version 5"));
+    }
+
+    #[test]
     fn a_program_s_imports_are_read_from_beside_it_to_travel_with_it() {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir_all(directory.path().join("schemas")).unwrap();
@@ -8094,11 +8233,13 @@ mod tests {
         let priority = r#"{"type":"string","enum":["high","low"]}"#;
         fs::write(directory.path().join("schemas/decision.json"), decision).unwrap();
         fs::write(directory.path().join("priority.json"), priority).unwrap();
+        fs::write(directory.path().join("rules.md"), "Keep changes small.").unwrap();
         let program = directory.path().join("review.omar");
         let source = r#"
             // type Commented from "schemas/nowhere.json"
             type Decision from "./schemas/decision.json" // the route
             type   Priority   from   "priority.json"
+            instructions Shared from "rules.md"
             type Elsewhere from "/etc/hostname"
             type Above from "../decision.json"
             team Review[reviewer : Codex] {
@@ -8117,6 +8258,7 @@ mod tests {
                     "./schemas/decision.json".to_string()
                 ),
                 ("Priority".to_string(), "priority.json".to_string()),
+                ("Shared".to_string(), "rules.md".to_string()),
                 ("Elsewhere".to_string(), "/etc/hostname".to_string()),
                 ("Above".to_string(), "../decision.json".to_string()),
             ]
@@ -8128,6 +8270,7 @@ mod tests {
             BTreeMap::from([
                 ("./schemas/decision.json".to_string(), decision.to_string()),
                 ("priority.json".to_string(), priority.to_string()),
+                ("rules.md".to_string(), "Keep changes small.".to_string()),
             ])
         );
 
@@ -8612,6 +8755,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        instructions: String::new(),
                         env: Vec::new(),
                     },
                 ),
@@ -8622,6 +8766,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        instructions: String::new(),
                         env: Vec::new(),
                     },
                 ),
@@ -8632,6 +8777,7 @@ mod tests {
                         instance: String::new(),
                         lifetime: None,
                         model: None,
+                        instructions: String::new(),
                         env: Vec::new(),
                     },
                 ),
@@ -8943,6 +9089,7 @@ mod tests {
                 instance: String::new(),
                 lifetime: None,
                 model: None,
+                instructions: String::new(),
                 env: Vec::new(),
             },
         );
@@ -9188,7 +9335,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(5, r#","within":1"#).is_err());
+        assert!(program(INSTRUCTION_BYTECODE + 1, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -9490,11 +9637,11 @@ mod tests {
         let server = InvocationServer::start().unwrap();
         let bytecode: Bytecode = serde_json::from_str(
             r#"{
-              "version": 1,
+              "version": 5,
               "team": "Desk",
               "instructions": [
                 {"op":"begin_plan","team":"Desk"},
-                {"op":"spawn_agent","name":"panel","backend":"Web"},
+                {"op":"spawn_agent","name":"panel","backend":"Web","instructions":"Check the evidence."},
                 {"op":"define_port","kind":"input","name":"topic","type":"string"},
                 {"op":"define_port","kind":"output","name":"verdict","type":"string"},
                 {"op":"install_reaction","id":"reaction.0","agent":"panel",
@@ -9557,7 +9704,10 @@ mod tests {
         assert_eq!(outputs["verdict"], json!("ship"));
         // The prompt reaches a person already interpolated, so the panel shows
         // the instruction an agent would have read rather than the template.
-        assert_eq!(offered["prompt"], json!("Decide on x"));
+        assert_eq!(
+            offered["prompt"],
+            json!("## Workflow instructions\n\nCheck the evidence.\n\nDecide on x")
+        );
         // What it may set and what it may see, and nothing else in the run.
         assert_eq!(offered["allowed_effects"], json!({"verdict": "string"}));
         assert_eq!(offered["trigger_values"], json!({"topic": "x"}));
@@ -13858,7 +14008,12 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(
+            INSTRUCTION_BYTECODE + 1,
+            "Claude",
+            per("tag", 1)
+        ))
+        .is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
@@ -13891,6 +14046,71 @@ mod tests {
 
     fn life(unit: LifetimeUnit, count: u32) -> Lifetime {
         Lifetime { unit, count }
+    }
+
+    #[test]
+    fn instruction_text_reaches_claude_and_codex_launches_without_replacing_project_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        fs::create_dir_all(&workspace).unwrap();
+        for filename in ["CLAUDE.md", "AGENTS.md"] {
+            fs::write(workspace.join(filename), "Existing project rules").unwrap();
+        }
+        // Fail at tmux creation, after real harness configuration is written.
+        // No Claude or Codex process, credential, or model request is needed.
+        let socket_parent = dir.path().join("not-a-directory");
+        fs::write(&socket_parent, "").unwrap();
+        let launcher = AgentLauncher {
+            run_id: None,
+            evidence_directory: None,
+            client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
+            team: "Work".into(),
+            runtime_dir: dir.path().join("runtime"),
+            omar_dir: dir.path().join("omar"),
+            ea_id: 0,
+            base_prefix: "instructions-".into(),
+            health_idle_warning: 15,
+            endpoint: "127.0.0.1:1".into(),
+            token: "test-token".into(),
+            effect_schemas: BTreeMap::new(),
+            workspaces: BTreeMap::from([(
+                "work".into(),
+                (workspace.clone(), dir.path().join("temp")),
+            )]),
+            resumed: String::new(),
+            setups: BTreeSet::new(),
+            trusted: Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::at(None))),
+            abort: Arc::default(),
+            secrets: Default::default(),
+            sandboxed: false,
+        };
+        for backend in ["Claude", "Codex"] {
+            let name = format!("work.{backend}");
+            let agent: AgentState = serde_json::from_value(json!({
+                "backend": backend, "instance": "work",
+                "instructions": format!("Shared rules.\n\nOnly {backend} rules.")
+            }))
+            .unwrap();
+            assert!(launcher.launch(&name, &agent, None).is_err());
+            let prompt = launcher
+                .runtime_dir
+                .join("agents")
+                .join(&name)
+                .join("system.md");
+            let first = fs::read_to_string(&prompt).unwrap();
+            assert!(first.starts_with(AGENT_PROTOCOL));
+            assert!(first.contains(&agent.instructions));
+            // Retrying uses compiled state, not whatever files now exist.
+            fs::write(workspace.join("rules.md"), "Changed external rules").unwrap();
+            assert!(launcher.launch(&name, &agent, None).is_err());
+            assert_eq!(fs::read_to_string(prompt).unwrap(), first);
+        }
+        for filename in ["CLAUDE.md", "AGENTS.md"] {
+            assert_eq!(
+                fs::read_to_string(workspace.join(filename)).unwrap(),
+                "Existing project rules"
+            );
+        }
     }
 
     #[test]

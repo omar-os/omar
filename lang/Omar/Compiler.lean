@@ -337,6 +337,8 @@ structure Agent where
   /-- `Claude(model = "...")`: the model its worker runs, else the CLI's own
       default. -/
   model : Option String := none
+  instructionNames : Array String := #[]
+  instructions : String := ""
   /-- What `env NAME(agent) = …` lines of its own team grant it, in
       declaration order. Nothing else is granted: not by a nested team, not
       by a sibling. -/
@@ -662,6 +664,20 @@ private def parseLifetime (agent : String) : Parser (Option Lifetime)
       | _ => throw usage
   | rest => pure (none, rest)
 
+/-- An explicit ordered list: shared rules can be selected by several agents. -/
+private def parseAgentInstructions : Parser (Array String)
+  | Token.word "instructions" :: Token.sym "(" :: rest => names #[] rest
+  | rest => pure (#[], rest)
+where
+  names (acc : Array String) : Parser (Array String)
+    | Token.word name :: rest => do
+        if acc.contains name then throw s!"duplicate instruction '{name}'"
+        match rest with
+        | Token.sym "," :: rest => names (acc.push name) rest
+        | Token.sym ")" :: rest => pure (acc.push name, rest)
+        | _ => throw "instructions must be written instructions(Name, Other)"
+    | _ => throw "instructions requires at least one imported name"
+
 private partial def parseAgents (tokens : List Token) : Except String (Array Agent × List Token) := do
   match tokens with
   | Token.sym "]" :: _ => pure (#[], tokens)
@@ -670,6 +686,7 @@ private partial def parseAgents (tokens : List Token) : Except String (Array Age
       let (_, tokens) ← expectSym ":" tokens
       let (backend, tokens) ← word tokens
       let (model, tokens) ← parseAgentOptions name tokens
+      let (instructionNames, tokens) ← parseAgentInstructions tokens
       let (lifetime, tokens) ← parseLifetime name tokens
       -- Refused here, before any bytecode exists, in the runtime's words: a
       -- backend that cannot promise a fresh conversation, or one omarc does
@@ -687,7 +704,7 @@ private partial def parseAgents (tokens : List Token) : Except String (Array Age
       if model.isSome && !Backends.modelSelectable.any (·.contains backend.toLower) then
         throw s!"agent '{name}' sets a model, but backend '{backend}' cannot take one; \
           supported: {", ".intercalate (Backends.modelSelectable.map (·[0]!)).toList}"
-      let agent := { name, backend, lifetime, model : Agent }
+      let agent := { name, backend, lifetime, model, instructionNames : Agent }
       match tokens with
       | Token.sym "," :: rest =>
           let (agents, tail) ← parseAgents rest
@@ -1671,6 +1688,7 @@ def instructionTexts (program : Program) : Array String :=
       ++ (match agent.model with
         | some model => [("model", toJson model)]
         | none => [])
+      ++ (if agent.instructions.isEmpty then [] else [("instructions", toJson agent.instructions)])
       -- The vault entry's name, never its value: bytecode is a cache of the
       -- source, and the source holds no secret.
       ++ (if agent.env.isEmpty then [] else [("env", Json.arr (agent.env.map fun var =>
@@ -1754,7 +1772,8 @@ def instructionTexts (program : Program) : Array String :=
     adds agents' `env`: a runtime that dropped it would start agents without
     what the program grants them. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.agents.any (!·.env.isEmpty) then 4
+  if program.agents.any (!·.instructions.isEmpty) then 5
+  else if program.agents.any (!·.env.isEmpty) then 4
   else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 
@@ -1902,27 +1921,33 @@ private def importedSchema (source : String) : Except String (String × Option S
 
 /-- Imports precede team declarations. The compiler CLI resolves paths; pure
     callers supply schema contents explicitly, without filesystem access. -/
-private partial def parseSchemaImports (acc : Array (String × String)) :
-    Parser (Array (String × String))
-  | Token.word "type" :: rest => do
-      let (name, rest) ← word rest
-      if ["bool", "int", "float", "string", "path", "bytes", "list", "option"].contains name then
-        throw s!"schema type '{name}' conflicts with a built-in type"
-      if acc.any (fun entry => entry.1 == name) then
-        throw s!"duplicate schema type '{name}'"
-      let (_, rest) ← expectWord "from" rest
-      match rest with
-      | Token.text path :: rest =>
-          if path.isEmpty then throw s!"schema type '{name}' has an empty path"
-          let rest := match rest with
-            | Token.sym ";" :: tail => tail
-            | tail => tail
-          parseSchemaImports (acc.push (name, path)) rest
-      | _ => throw s!"schema type '{name}' requires a quoted JSON Schema path"
-  | rest => pure (acc, rest)
+private partial def parseImports (types notes : Array (String × String)) :
+    Parser (Array (String × String) × Array (String × String))
+  | Token.word kind :: rest =>
+      if kind == "type" || kind == "instructions" then do
+        let (name, rest) ← word rest
+        let acc := if kind == "type" then types else notes
+        if kind == "type" && ["bool", "int", "float", "string", "path", "bytes", "list", "option"].contains name then
+          throw s!"schema type '{name}' conflicts with a built-in type"
+        if acc.any (fun entry => entry.1 == name) then
+          throw s!"duplicate {kind} '{name}'"
+        let (_, rest) ← expectWord "from" rest
+        match rest with
+        | Token.text path :: rest =>
+            if path.isEmpty then throw s!"{kind} '{name}' has an empty path"
+            let rest := match rest with
+              | Token.sym ";" :: tail => tail
+              | tail => tail
+            if kind == "type" then parseImports (types.push (name, path)) notes rest
+            else parseImports types (notes.push (name, path)) rest
+        | _ => throw s!"{kind} '{name}' requires a quoted file path"
+      else pure ((types, notes), Token.word kind :: rest)
+  | rest => pure ((types, notes), rest)
 
+/-- All companion files, including instruction text, travel with the source. -/
 def schemaImports (source : String) : Except String (Array (String × String)) := do
-  pure (← parseSchemaImports #[] (← lex source)).1
+  let ((types, notes), _) ← parseImports #[] #[] (← lex source)
+  pure (types ++ notes)
 
 /-- `within(...)` moved from before the prompt or body to after it. A run
     paused before the move keeps the old placement in its checkpointed
@@ -1957,7 +1982,7 @@ def elaborateSourceWithSchemas (programName source : String)
     (schemas : Array (String × String)) (legacyWithin : Bool := false) : Except String Program := do
   let tokens ← lex source
   let tokens := if legacyWithin then markBareWithin (moveLegacyWithin tokens) else tokens
-  let (imports, tokens) ← parseSchemaImports #[] tokens
+  let ((imports, notes), tokens) ← parseImports #[] #[] tokens
   let types ← imports.mapM fun (name, path) => do
     let contents ← match schemas.find? (fun entry => entry.1 == path) with
       | some (_, contents) => pure contents
@@ -1968,7 +1993,19 @@ def elaborateSourceWithSchemas (programName source : String)
     pure { name, type, title, description : SchemaType }
   let aliases := types.map fun declared => (declared.name, declared.type)
   let program ← parse programName tokens aliases
-  pure { program with types }
+  let agents ← program.agents.mapM fun agent => do
+    let contents ← agent.instructionNames.mapM fun name => do
+      let path ← match notes.find? (fun entry => entry.1 == name) with
+        | some (_, path) => pure path
+        | none => throw s!"agent '{agent.name}' names unknown instructions '{name}'"
+      match schemas.find? (fun entry => entry.1 == path) with
+      | some (_, text) =>
+          if text.trimAscii.toString.isEmpty then
+            throw s!"instructions '{name}' from '{path}' is empty"
+          pure text
+      | none => throw s!"instructions '{name}': no contents supplied for '{path}'"
+    pure { agent with instructions := "\n\n".intercalate contents.toList }
+  pure { program with types, agents }
 
 def compileSourceWithSchemas (programName source : String)
     (schemas : Array (String × String)) : Except String String :=
