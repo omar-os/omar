@@ -15,7 +15,6 @@ mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
-mod github_webhook;
 mod grants;
 mod http_socket;
 mod knowledge;
@@ -301,7 +300,7 @@ enum Commands {
         #[arg(long)]
         hard: bool,
     },
-    /// Send an event to a running topology's physical action; it is tagged at its arrival
+    /// Send an event to a running topology's physical action declared `from api`; it is tagged at its arrival
     Schedule {
         /// Run id (or team name)
         deployment: String,
@@ -310,18 +309,10 @@ enum Commands {
         /// The value, read by the action's type as `--input` is: a `string` takes the text as is. Omit for a signal
         value: Option<String>,
     },
-    /// Receive GitHub webhooks and schedule each signed delivery on a run's physical action
-    GithubWebhook {
+    /// What can trigger a run's physical actions, and how: each webhook's URL and what to enter at the sender, the buttons in Mission Control, and the `omar schedule` command
+    Triggers {
         /// Run id (or team name)
         deployment: String,
-        /// The physical action (a `string`) each delivery's summary goes to
-        action: String,
-        /// Where to listen. Only this listener faces GitHub, not the session's own port
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        listen: std::net::SocketAddr,
-        /// File holding the webhook's secret, as set on GitHub
-        #[arg(long)]
-        secret_file: std::path::PathBuf,
     },
 
     /// Show a deployment's lifecycle state
@@ -736,7 +727,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Run(_)
             | Commands::Runs { .. }
             | Commands::Schedule { .. }
-            | Commands::GithubWebhook { .. }
+            | Commands::Triggers { .. }
             | Commands::Memory
             | Commands::Pause { .. }
             | Commands::Resume { .. }
@@ -1029,7 +1020,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
             "status",
             "stop",
             "schedule",
-            "github-webhook",
+            "triggers",
             "pause",
             "resume",
             "mutate",

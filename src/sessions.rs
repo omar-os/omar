@@ -1617,8 +1617,11 @@ fn handle_operation(
             operation["action"]
                 .as_str()
                 .context("physical action required")?,
-            operation["value"].clone(),
             operation["text"].as_str().map(String::from),
+        ),
+        "triggers" => server.session_triggers(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
         ),
         "resume" => server.session_resume(
             target.id,
@@ -1781,6 +1784,7 @@ async fn daemon(directory: &Path) -> Result<()> {
                 );
             }
             server.serve_https(listen, source)?;
+            server.set_public_url(&url);
             Some(url)
         }
         None => None,
@@ -2486,16 +2490,9 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             // Read by the action's type, as `--input` is; omitted is a signal.
             rpc(&s, json!({"op":"schedule","ea":ea_selector(cli),"run":deployment,"action":action,"text":value}), Duration::from_secs(5))
         }).and_then(print_value),
-        Some(Commands::GithubWebhook { deployment, action, listen, secret_file }) => target(cli).and_then(|s| {
-            let secret = fs::read_to_string(secret_file)
-                .with_context(|| format!("read webhook secret {}", secret_file.display()))?;
-            let secret = secret.trim().as_bytes().to_vec();
-            anyhow::ensure!(!secret.is_empty(), "webhook secret {} is empty", secret_file.display());
-            let (ea, run, action) = (ea_selector(cli), deployment.clone(), action.clone());
-            crate::github_webhook::listen(*listen, secret, std::sync::Arc::new(move |value| {
-                rpc(&s, json!({"op":"schedule","ea":ea,"run":run,"action":action,"value":value}), Duration::from_secs(5))
-            }))
-        }),
+        Some(Commands::Triggers { deployment }) => target(cli)
+            .and_then(|s| rpc(&s, json!({"op":"triggers","ea":ea_selector(cli),"run":deployment}), Duration::from_secs(5)))
+            .and_then(|triggers| if cli.json { print_value(triggers) } else { print!("{}", crate::serve::hooks::instructions(&triggers)?); Ok(()) }),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;

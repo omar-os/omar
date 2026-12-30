@@ -1170,7 +1170,7 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
-                        physical: false,
+                        sources: Vec::new(),
                     },
                 ),
                 (
@@ -1181,7 +1181,7 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
-                        physical: false,
+                        sources: Vec::new(),
                     },
                 ),
             ]),
@@ -1219,7 +1219,7 @@ mod tests {
             declared: None,
             delay: None,
             instance: instance.to_string(),
-            physical: false,
+            sources: Vec::new(),
         };
         VmState {
             version: 1,

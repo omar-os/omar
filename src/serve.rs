@@ -32,6 +32,8 @@ use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
 #[path = "serve_admin.rs"]
 mod admin;
+#[path = "serve_hooks.rs"]
+pub mod hooks;
 #[path = "serve_recovery.rs"]
 mod recovery;
 use recovery::WorkflowFollowup;
@@ -266,7 +268,18 @@ fn default_retry_seconds() -> u64 {
 
 type Runs = Arc<Mutex<BTreeMap<String, RunRecord>>>;
 type Panels = Arc<Mutex<BTreeMap<String, topology::PanelAccess>>>;
-type Inboxes = Arc<Mutex<BTreeMap<String, Arc<topology::Inbox>>>>;
+
+/// A run in progress, as events from outside reach it.
+struct Live {
+    team: String,
+    inbox: Arc<topology::Inbox>,
+    /// Each physical action's declared sources.
+    sources: BTreeMap<String, Vec<topology::TriggerSource>>,
+    /// Holds its webhooks' secrets.
+    secrets: Arc<crate::grants::Secrets>,
+}
+
+type LiveRuns = Arc<Mutex<BTreeMap<String, Live>>>;
 
 /// Who spoke. Two parties, and a client draws them differently, so this is a
 /// vocabulary rather than free text.
@@ -502,6 +515,9 @@ struct Workspaces {
     key_check: Mutex<crate::grants::KeyChecker>,
     /// The administrator's policy (`crate::managed`); unset is none.
     managed: std::sync::OnceLock<crate::managed::Managed>,
+    /// `omar up --url https://...`: where browsers and webhook senders
+    /// elsewhere reach this daemon.
+    public_url: std::sync::OnceLock<String>,
     /// When this daemon started, for its uptime.
     started: Instant,
 }
@@ -539,7 +555,7 @@ struct Context_ {
     /// Where each live run accepts events for its physical actions. Present
     /// for every run while its thread is alive; the inbox itself says
     /// whether it is accepting right now.
-    inboxes: Inboxes,
+    live: LiveRuns,
     /// Mutations waiting for their run to pause: the new program, compiled,
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
@@ -897,7 +913,7 @@ impl Serve {
                     context.agent_token.lock().unwrap().clear();
                     context.chat.lock().unwrap().subscribers.clear();
                     context.panels.lock().unwrap().clear();
-                    context.inboxes.lock().unwrap().clear();
+                    context.live.lock().unwrap().clear();
                 }
                 Ok(())
             },
@@ -1038,44 +1054,30 @@ impl Serve {
         Ok(value)
     }
 
-    /// An event for a run's physical action, from the CLI or a webhook.
+    /// `omar schedule`: an event for a run's physical action.
     pub(crate) fn session_schedule(
         &self,
         ea: EaId,
         selector: &str,
         port: &str,
-        value: Value,
         text: Option<String>,
     ) -> Result<Value> {
-        let contexts = self
-            .workspaces
-            .contexts
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut matches = Vec::new();
-        for context in contexts {
-            if context.ea_id != ea {
-                continue;
-            }
-            for run in context.runs.lock().unwrap().values() {
-                if run.run_id == selector || (run.team == selector && run.status.holds_team()) {
-                    matches.push((context.clone(), run.run_id.clone()));
-                }
-            }
-        }
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let event = text.map_or(Scheduled::Value(Value::Null), Scheduled::Text);
+        let (status, value) = schedule_event(&context, &id, port, topology::Via::Api, event);
         anyhow::ensure!(
-            matches.len() == 1,
-            "run '{selector}' is missing or ambiguous; use its run id"
+            status < 400,
+            "{}",
+            value["error"].as_str().unwrap_or("refused")
         );
-        let (context, id) = &matches[0];
-        let event = match text {
-            Some(text) => Scheduled::Text(text),
-            None => Scheduled::Value(value),
-        };
-        let (status, value) = schedule_event(context, id, port, event);
+        Ok(value)
+    }
+
+    /// `omar triggers`: what can trigger a run's physical actions.
+    pub(crate) fn session_triggers(&self, ea: EaId, selector: &str) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let public = self.workspaces.public_url.get().map(String::as_str);
+        let (status, value) = hooks::triggers(&context, public, &id);
         anyhow::ensure!(
             status < 400,
             "{}",
@@ -1318,7 +1320,7 @@ impl Serve {
             sandbox: config.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
-            inboxes: Inboxes::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -1364,6 +1366,7 @@ impl Serve {
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
             managed: std::sync::OnceLock::new(),
+            public_url: std::sync::OnceLock::new(),
             started: Instant::now(),
         });
         let shared_workspaces = workspaces.clone();
@@ -1447,6 +1450,14 @@ impl Serve {
         let inner_address = inner.local_addr()?;
         self.accept(inner, Access::Full, Listener::Https)?;
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// The HTTPS address [`Self::serve_https`] answers at. Once only.
+    pub fn set_public_url(&self, url: &str) {
+        let _ = self
+            .workspaces
+            .public_url
+            .set(url.trim_end_matches('/').to_string());
     }
 
     /// Serve Mission Control on the Unix socket `path` (`crate::http_socket`)
@@ -2006,10 +2017,16 @@ fn handle_client(
     // predates it finds no credential rather than full access.
     let mut view_token = None;
     let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
+    let hook = access == Access::Full && path.starts_with(hooks::PREFIX);
+    let mut hook_headers = hooks::Headers::default();
+    let mut hook_length = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
+        }
+        if hook {
+            hook_headers.push(&line);
         }
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("x-attachment-extension:") {
@@ -2026,6 +2043,7 @@ fn handle_client(
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
+            hook_length = value.trim().parse().ok();
         }
         // Loopback binding does not stop a page the operator visits from
         // calling this, so only loopback origins are granted CORS.
@@ -2065,6 +2083,19 @@ fn handle_client(
                 view_token = Some(Zeroizing::new(token.trim().to_string()));
             }
         }
+    }
+    // Before anything a sign-in or a body gets: a delivery is let in by its
+    // own secret, and gets nothing but its answer.
+    if hook {
+        let (status, answer) = hooks::deliver(
+            &workspaces,
+            &method,
+            &path,
+            &hook_headers,
+            hook_length,
+            &mut reader,
+        )?;
+        return write_json(&mut stream, status, &answer, None);
     }
     // Over HTTPS the page's own origin is the one it was served from; the
     // certificate already ties that name to this server.
@@ -3136,16 +3167,34 @@ fn handle_client(
                 stop_run(&context, &id)
             }
         }
+        ("GET", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/triggers") => {
+            let id = rest
+                .trim_start_matches("/v1/runs/")
+                .trim_end_matches("/triggers");
+            hooks::triggers(
+                &context,
+                workspaces.public_url.get().map(String::as_str),
+                id,
+            )
+        }
+        // `/actions/<port>` is `from api`; Mission Control's button posts to
+        // `/actions/<port>/button`, so the run knows which way it came.
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.contains("/actions/") => {
             let (id, port) = rest
                 .trim_start_matches("/v1/runs/")
                 .split_once("/actions/")
                 .expect("route has /actions/");
-            let (id, port) = (id.to_string(), port.to_string());
-            if content_length > MAX_BODY_BYTES {
+            let (port, via) = match port.strip_suffix("/button") {
+                Some(port) => (port, topology::Via::Button),
+                None => (port, topology::Via::Api),
+            };
+            // A page the operator visits must not press a button for them.
+            if !same_origin {
+                (403, json!({"error": "origin rejected"}))
+            } else if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "event too large"}))
             } else {
-                schedule_physical(&context, &id, &port, &read_body(content_length)?)
+                schedule_physical(&context, id, port, via, &read_body(content_length)?)
             }
         }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/panel") => {
@@ -4623,7 +4672,7 @@ impl Workspaces {
             sandbox: self.settings.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
-            inboxes: Inboxes::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -6553,6 +6602,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 
     context.chat.lock().expect("chat poisoned").latest_run = Some(run_id.clone());
     let (ready_sender, ready_receiver) = mpsc::channel();
+    let inbox = register_live(context, &run_id, &state, &secrets);
     spawn_run_thread(
         context,
         &run_id,
@@ -6561,6 +6611,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         inputs,
         &request,
         secrets,
+        inbox,
         ready_sender,
     );
 
@@ -6916,6 +6967,7 @@ fn spawn_run_thread(
     inputs: Vec<String>,
     request: &StartRunRequest,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
@@ -6951,7 +7003,6 @@ fn spawn_run_thread(
         .as_deref()
         .and_then(|period| crate::checkpoint::parse_policy(period).ok());
     let keep_workspaces = request.keep_workspaces;
-    let inbox = register_inbox(&context, &run_id);
     let sandbox_template = request.sandbox_template.clone();
     thread::spawn(move || {
         let diagram_address: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
@@ -7742,11 +7793,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     // Read again: a paused run let go of its values. Refused here, the run
     // stays paused, to resume once the vault is unlocked.
     let secrets = Arc::new(crate::grants::Secrets::default());
-    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
-        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
-    {
-        return (409, json!({"error": format!("{error:#}")}));
-    }
+    let resolved = topology::paused_program(&context.omar_dir, context.ea_id, &team).and_then(
+        |(state, sandboxed)| {
+            secrets.resolve(&context.vault, &state, sandboxed)?;
+            Ok(state)
+        },
+    );
+    let state = match resolved {
+        Ok(state) => state,
+        Err(error) => return (409, json!({"error": format!("{error:#}")})),
+    };
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -7768,7 +7824,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
+    let inbox = register_live(context, id, &state, &secrets);
+    spawn_resume_thread(
+        context,
+        id,
+        &team,
+        program_path,
+        secrets,
+        inbox,
+        ready_sender,
+    );
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -8057,15 +8122,31 @@ fn run_program(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
 }
 
-/// A fresh inbox for a run that is about to start or resume. The run's loop
-/// opens it once its clock starts; until then events are refused.
-fn register_inbox(context: &Arc<Context_>, run_id: &str) -> Arc<topology::Inbox> {
+/// Make a run that is about to start or resume reachable from outside. Its
+/// loop opens the inbox once its clock starts; until then events are refused.
+fn register_live(
+    context: &Arc<Context_>,
+    run_id: &str,
+    state: &VmState,
+    secrets: &Arc<crate::grants::Secrets>,
+) -> Arc<topology::Inbox> {
     let inbox = Arc::new(topology::Inbox::default());
+    let live = Live {
+        team: state.team.clone(),
+        inbox: inbox.clone(),
+        sources: state
+            .ports
+            .iter()
+            .filter(|(_, port)| port.physical())
+            .map(|(name, port)| (name.clone(), port.sources.clone()))
+            .collect(),
+        secrets: secrets.clone(),
+    };
     context
-        .inboxes
+        .live
         .lock()
-        .expect("serve inboxes poisoned")
-        .insert(run_id.to_string(), inbox.clone());
+        .expect("serve live runs poisoned")
+        .insert(run_id.to_string(), live);
     inbox
 }
 
@@ -8075,6 +8156,7 @@ fn schedule_physical(
     context: &Arc<Context_>,
     run_id: &str,
     port: &str,
+    via: topology::Via,
     body: &[u8],
 ) -> (u16, Value) {
     #[derive(Deserialize)]
@@ -8087,7 +8169,7 @@ fn schedule_physical(
         Ok(event) => event,
         Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
     };
-    schedule_value(context, run_id, port, event.value)
+    schedule_event(context, run_id, port, via, Scheduled::Value(event.value))
 }
 
 /// What an event carries: a JSON value (HTTP), or text read by the port's
@@ -8097,22 +8179,19 @@ enum Scheduled {
     Text(String),
 }
 
-fn schedule_value(context: &Arc<Context_>, run_id: &str, port: &str, value: Value) -> (u16, Value) {
-    schedule_event(context, run_id, port, Scheduled::Value(value))
-}
-
 fn schedule_event(
     context: &Arc<Context_>,
     run_id: &str,
     port: &str,
+    via: topology::Via,
     event: Scheduled,
 ) -> (u16, Value) {
     let inbox = context
-        .inboxes
+        .live
         .lock()
-        .expect("serve inboxes poisoned")
+        .expect("serve live runs poisoned")
         .get(run_id)
-        .cloned();
+        .map(|live| live.inbox.clone());
     let Some(inbox) = inbox else {
         return match context
             .runs
@@ -8125,8 +8204,8 @@ fn schedule_event(
         };
     };
     let accepted = match event {
-        Scheduled::Value(value) => inbox.accept(port, value),
-        Scheduled::Text(text) => inbox.accept_text(port, &text),
+        Scheduled::Value(value) => inbox.accept(port, via, value),
+        Scheduled::Text(text) => inbox.accept_text(port, via, &text),
     };
     match accepted {
         Ok((timestamp, microstep)) => (
@@ -8139,6 +8218,17 @@ fn schedule_event(
         Err(topology::Refusal::UnknownPort) => (
             404,
             json!({"error": format!("'{port}' is not a physical action of this run")}),
+        ),
+        Err(topology::Refusal::Undeclared(declared)) => (
+            403,
+            json!({"error": format!(
+                "'{port}' does not take events from {}; it is declared from {declared}",
+                match via {
+                    topology::Via::Webhook => "a webhook",
+                    topology::Via::Button => "a button",
+                    topology::Via::Api => "api (omar schedule or POST /actions)",
+                }
+            )}),
         ),
         Err(topology::Refusal::Invalid(error)) => (400, json!({"error": error})),
     }
@@ -8154,9 +8244,9 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
         .expect("serve panels poisoned")
         .remove(run_id);
     context
-        .inboxes
+        .live
         .lock()
-        .expect("serve inboxes poisoned")
+        .expect("serve live runs poisoned")
         .remove(run_id);
     let mut runs = context.runs.lock().expect("serve runs poisoned");
     if let Some(record) = runs.get_mut(run_id) {
@@ -8218,6 +8308,7 @@ fn spawn_resume_thread(
     team: &str,
     program_path: std::path::PathBuf,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
@@ -8240,7 +8331,6 @@ fn spawn_resume_thread(
     let context = context.clone();
     let run_id = run_id.to_string();
     let team = team.to_string();
-    let inbox = register_inbox(&context, &run_id);
     thread::spawn(move || {
         let diagram_address: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
         let generated = topology::generated_dir(&program_path);
@@ -9002,7 +9092,7 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
-                        physical: false,
+                        sources: Vec::new(),
                     },
                 ),
                 (
@@ -9013,7 +9103,7 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
-                        physical: false,
+                        sources: Vec::new(),
                     },
                 ),
                 (
@@ -9024,7 +9114,7 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
-                        physical: false,
+                        sources: Vec::new(),
                     },
                 ),
             ]),
@@ -12685,6 +12775,173 @@ while True:
         // A viewer can't conjure a chat (or the OMAR agent one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
+    }
+
+    /// A run of `W` in progress on `server`, with `w.pr` (GitHub, button),
+    /// `w.ci` (bearer) and `w.go` (api), holding their secrets.
+    fn live_run(server: &Serve) -> Arc<topology::Inbox> {
+        let state = topology::verify(
+            &serde_json::from_value(json!({"version":5,"team":"W","instructions":[
+                {"op":"begin_plan","team":"W"},
+                {"op":"declare_instance","name":"w","parent":"","team":"W"},
+                {"op":"define_port","instance":"w","kind":"action","name":"w.pr","type":"string",
+                 "sources":[{"kind":"webhook","sender":"github","secret":"hooks/github"},
+                            {"kind":"button","label":"Review now"}]},
+                {"op":"define_port","instance":"w","kind":"action","name":"w.ci","type":"int",
+                 "sources":[{"kind":"webhook","sender":"bearer","secret":"hooks/ci"}]},
+                {"op":"define_port","instance":"w","kind":"action","name":"w.go","type":"signal",
+                 "sources":[{"kind":"api"}]},
+                {"op":"commit_plan"}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let context = &server.context;
+        let mut run = record("W", RunStatus::Running);
+        run.run_id = "r".into();
+        context.runs.lock().unwrap().insert("r".into(), run);
+        let secrets = Arc::new(crate::grants::Secrets::from_values(
+            &state,
+            BTreeMap::from([
+                ("hooks/github".to_string(), "s3cret-github".to_string()),
+                ("hooks/ci".to_string(), "s3cret-ci".to_string()),
+            ]),
+        ));
+        register_live(context, "r", &state, &secrets);
+        let inbox = Arc::new(topology::Inbox::accepting(&state));
+        context.live.lock().unwrap().get_mut("r").unwrap().inbox = inbox.clone();
+        inbox
+    }
+
+    #[test]
+    fn a_delivery_is_let_in_only_by_its_secret_and_learns_nothing_else() {
+        let server = test_server();
+        let ea = server.context.ea_id;
+        // Mission Control needs a sign-in; a hook URL does not.
+        server.workspaces.login.set_public();
+        let address = server.address();
+        let post = |path: &str, headers: &str, body: &str| {
+            let response = request_with(address, "POST", path, headers, body);
+            (
+                status(&response),
+                response.split("\r\n\r\n").nth(1).unwrap().to_string(),
+            )
+        };
+        let (pr, ci) = (hooks::path(ea, "W", "w.pr"), hooks::path(ea, "W", "w.ci"));
+        let body = r#"{"action":"opened","pull_request":{"number":1,"head":{"sha":"a"}}}"#;
+        let sign = |key: &str, event: &str| {
+            let signature: String = hooks::hmac_sha256(key.as_bytes(), body.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("X-GitHub-Event: {event}\r\nX-GitHub-Delivery: d-1\r\nX-Hub-Signature-256: sha256={signature}\r\n")
+        };
+        let good = sign("s3cret-github", "pull_request");
+        // Nothing is running: what every stranger is told, whatever they send.
+        let unproven = post(&pr, &good, body);
+        assert_eq!(unproven.0, 401);
+
+        let inbox = live_run(&server);
+        for (path, headers) in [
+            (&pr, ""),
+            (&pr, sign("wrong", "pull_request").as_str()),
+            (&pr, "Authorization: Bearer s3cret-github\r\n"),
+            (&pr, format!("{good}{good}").as_str()),
+            (&ci, ""),
+            (&ci, "Authorization: Bearer wrong\r\n"),
+            (&ci, "Authorization: s3cret-ci\r\n"),
+            // No webhook on that action, no such action, team or agent.
+            (&hooks::path(ea, "W", "w.go"), good.as_str()),
+            (&hooks::path(ea, "W", "w.none"), good.as_str()),
+            (&hooks::path(ea, "Other", "w.pr"), good.as_str()),
+            (&hooks::path(ea + 1, "W", "w.pr"), good.as_str()),
+            (&"/hooks/".to_string(), good.as_str()),
+        ] {
+            assert_eq!(post(path, headers, body), unproven, "{path} {headers}");
+        }
+        assert!(inbox.accepted().is_empty());
+
+        // Proven: a ping is answered, not forwarded; an event is scheduled.
+        assert_eq!(post(&pr, &sign("s3cret-github", "ping"), body).0, 200);
+        assert!(inbox.accepted().is_empty());
+        let (code, answer) = post(&pr, &good, body);
+        assert_eq!(code, 202, "{answer}");
+        let bearer = "Authorization: Bearer s3cret-ci\r\n";
+        assert_eq!(post(&ci, bearer, "7").0, 202);
+        assert_eq!(post(&ci, bearer, "seven").0, 400);
+        let accepted = inbox.accepted();
+        assert_eq!(accepted.len(), 2);
+        let summary: Value = serde_json::from_str(accepted[0].1.as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary,
+            json!({"event":"pull_request","delivery":"d-1","action":"opened","pr":1,"sha":"a"})
+        );
+        assert_eq!(accepted[1], ("w.ci".to_string(), json!(7)));
+
+        // Bounded, a POST with a length, and nothing on the view port.
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST {pr} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            hooks::MAX_BODY + 1
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert_eq!(status(&response), 413);
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST {pr} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert_eq!(status(&response), 411);
+        assert_eq!(status(&request(address, "GET", &pr, None)), 405);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(status(&request_with(view, "POST", &pr, &good, body)), 403);
+
+        // The run is over: strangers and senders alike hear the first answer.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(post(&pr, &good, body), unproven);
+    }
+
+    #[test]
+    fn a_button_and_the_api_reach_only_actions_that_declare_them() {
+        let server = test_server();
+        let inbox = live_run(&server);
+        let address = server.address();
+        let post = |path: &str, headers: &str| {
+            let body = r#"{"value":null}"#;
+            request_with(address, "POST", path, headers, body)
+        };
+        let text = r#"{"value":"now"}"#;
+        let pressed = request(
+            address,
+            "POST",
+            "/v1/runs/r/actions/w.pr/button",
+            Some(text),
+        );
+        assert_eq!(status(&pressed), 202, "{pressed}");
+        assert_eq!(status(&post("/v1/runs/r/actions/w.go", "")), 202);
+        // The other way round, neither declares it, and says what it does.
+        let refused = request(address, "POST", "/v1/runs/r/actions/w.pr", Some(text));
+        assert_eq!(status(&refused), 403);
+        assert!(refused.contains("button(\\\"Review now\\\")"), "{refused}");
+        let refused = post("/v1/runs/r/actions/w.go/button", "");
+        assert_eq!(status(&refused), 403);
+        assert_eq!(status(&post("/v1/runs/r/actions/w.none", "")), 404);
+        assert_eq!(status(&post("/v1/runs/none/actions/w.go", "")), 404);
+        // Another site's page cannot press it, nor can a viewer.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(status(&post("/v1/runs/r/actions/w.go", evil)), 403);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let viewed = request(view, "POST", "/v1/runs/r/actions/w.pr/button", Some(text));
+        assert!(viewed.contains("read-only view"), "{viewed}");
+        assert_eq!(inbox.accepted().len(), 2);
+        // Over: refused, as not running.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(status(&post("/v1/runs/r/actions/w.go", "")), 409);
     }
 
     #[test]

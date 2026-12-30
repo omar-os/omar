@@ -357,7 +357,7 @@ def testDelayUnits : IO Unit := do
 
   -- A physical action is an action the outside schedules: a reaction may
   -- trigger on it, and the bytecode marks it so the runtime accepts events.
-  match lex (wireTeam "physical action ping(delay=5ms) : int reaction(ping) -> dst {= dst = ping; =}")
+  match lex (wireTeam "physical action ping(delay=5ms) : int from api reaction(ping) -> dst {= dst = ping; =}")
       >>= parse "Wire" with
   | .ok program => do
       assertEqual "a physical action is an action"
@@ -366,10 +366,29 @@ def testDelayUnits : IO Unit := do
       assertEqual "an ordinary action is not physical"
         (program.ports.any fun port => port.name == "w.dst" && port.physical) false
   | .error message => throw (IO.userError s!"physical action: {message}")
-  match compileSource "Wire" (wireTeam "physical action ping : int reaction(ping) -> dst {= dst = ping; =}") with
+  -- What may trigger it travels in the bytecode, in declaration order, with
+  -- the vault entry's name. Version 5 makes an older runtime refuse it. A
+  -- signal takes `from` straight after its name, and a comma goes on only to
+  -- another source: the declaration after it is its own.
+  match compileSource "Wire" (wireTeam "physical action go : string
+      from webhook(github, secret = \"hooks/github\"), button(\"Review now\"), api
+    physical action ping from webhook(bearer, secret = \"hooks/ci\")
+    reaction(go, ping) -> dst {= dst = Some(1); =}") with
   | .ok bytecode =>
-      assertEqual "bytecode marks a physical action" (mentions bytecode "\"physical\": true") true
+      let json ← IO.ofExcept (Json.parse bytecode)
+      let ports := ((json.getObjValAs? (Array Json) "instructions").toOption.getD #[]).filterMap
+        fun op => (op.getObjVal? "sources").toOption
+      assertEqual "sources in bytecode" (ports.map (·.compress)) #[
+        "[{\"kind\":\"webhook\",\"secret\":\"hooks/github\",\"sender\":\"github\"},\
+          {\"kind\":\"button\",\"label\":\"Review now\"},{\"kind\":\"api\"}]",
+        "[{\"kind\":\"webhook\",\"secret\":\"hooks/ci\",\"sender\":\"bearer\"}]"]
+      assertEqual "physical action version" (mentions bytecode "\"version\": 5") true
   | .error message => throw (IO.userError s!"physical bytecode: {message}")
+  -- `from` is a word only where a source may follow: a port may be named it.
+  match compileSource "Wire" "team Wire { input from : int output dst : int action a : int
+      from -> dst reaction(a) -> a {= =} } main { w = Wire() }" with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"a port named from: {message}")
 
   match lex (wireTeam "src -> dst after 0 timer t(0, 10ns)") >>= parse "Wire" with
   | .ok program => do
@@ -431,11 +450,41 @@ def rejectionCases : Array (String × String × String) := #[
     nodeTeam ++ " main { a = Node(1) a.out -> b.token }", "unknown instance 'b'"),
   -- Only the outside schedules a physical action, so its tag is its arrival.
   ("a reaction writing a physical action",
-    wireTeam "physical action ping : int reaction(src) -> ping {= ping = src; =}",
+    wireTeam "physical action ping : int from api reaction(src) -> ping {= ping = src; =}",
     "physical action 'w.ping' is scheduled from outside the run; a reaction cannot write it"),
   ("a connection into a physical action",
-    wireTeam "physical action ping : int src -> ping",
+    wireTeam "physical action ping : int from api src -> ping",
     "physical action 'w.ping' is scheduled from outside the run; a connection cannot write it"),
+  -- What can trigger a physical action is part of its declaration.
+  ("a physical action with no from",
+    wireTeam "physical action ping : int",
+    "physical action 'ping' does not say what can trigger it; end its declaration with `from` and \
+      one or more of webhook(github, secret = \"VAULT_ENTRY\"), webhook(bearer, secret = \
+      \"VAULT_ENTRY\"), button(\"LABEL\") or api"),
+  ("a physical signal with no from",
+    wireTeam "physical action ping reaction(ping) -> dst {= =}", "does not say what can trigger it"),
+  ("an unknown source", wireTeam "physical action ping from email", "after `from`, name webhook"),
+  ("a source missing after a comma", wireTeam "physical action ping from api, timer t(0, 1s)",
+    "after `from`, name webhook"),
+  ("an unknown webhook sender", wireTeam "physical action ping from webhook(gitlab, secret = \"a\")",
+    "no webhook sender 'gitlab'"),
+  ("a webhook without a secret", wireTeam "physical action ping : string from webhook(github)",
+    "naming the vault entry that holds the secret"),
+  ("a webhook secret that is not a vault entry's name",
+    wireTeam "physical action ping : string from webhook(github, secret = \"not a name\")",
+    "is not a vault entry name"),
+  ("a webhook secret that is OMAR's own",
+    wireTeam "physical action ping : string from webhook(github, secret = \"backends/claude\")",
+    "is OMAR's own (backends/*)"),
+  ("a GitHub webhook on an action that is not a string",
+    wireTeam "physical action ping : int from webhook(github, secret = \"hooks/github\")",
+    "a GitHub delivery arrives as a string"),
+  ("a button with no label", wireTeam "physical action ping from button(\" \")", "1 to 60 characters"),
+  ("a button without parentheses", wireTeam "physical action ping from button", "write button("),
+  ("the same source twice", wireTeam "physical action ping from button(\"A\"), button(\"B\")",
+    "names button twice"),
+  ("a from on a logical action", wireTeam "action ping : int from api",
+    "only a physical action is triggered from outside"),
   ("duplicate instance",
     nodeTeam ++ " main { a = Node(1) a = Node(2) }", "duplicate instance 'a'"),
   -- A port holds one value per tag: two connections into it would keep the

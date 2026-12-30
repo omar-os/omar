@@ -77,10 +77,11 @@ pub enum Instruction {
         delay: Option<u64>,
         #[serde(default)]
         instance: String,
-        /// `physical action`: only the outside schedules it, through
-        /// [`Inbox::accept`], and its tag is its arrival (spec §4.4).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        physical: bool,
+        /// What a `physical action` is `from`: only the outside schedules it,
+        /// through one of these ([`Inbox::accept`]), and its tag is its
+        /// arrival (spec §4.4). Empty for every other port.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<TriggerSource>,
     },
     /// `type Decision from "./schemas/decision.json"`: a name for a type the
     /// program imported. Ports carry the expanded type, so this changes
@@ -287,6 +288,106 @@ pub const HANDLER_BYTECODE: u32 = 3;
 /// runtime would start its agents without what the program grants them.
 pub const ENV_BYTECODE: u32 = 4;
 
+/// The bytecode version a program with a physical action carries: an older
+/// runtime would drop its `sources`, let nothing trigger it, and end the run
+/// at once.
+pub const PHYSICAL_BYTECODE: u32 = 5;
+
+/// One way an event may reach a physical action, as its `from` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerSource {
+    /// A delivery to the session's hook URL (`serve::hooks`). `secret` is a
+    /// vault entry's name, never its value.
+    Webhook {
+        sender: WebhookSender,
+        secret: String,
+    },
+    /// A button in Mission Control.
+    Button { label: String },
+    /// `omar schedule` and `POST /v1/runs/<id>/actions/<port>`.
+    Api {},
+}
+
+/// How a webhook delivery proves it knows the secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookSender {
+    /// GitHub: the body's HMAC in `X-Hub-Signature-256`.
+    Github,
+    /// Any sender: the secret itself, as `Authorization: Bearer <secret>`.
+    Bearer,
+}
+
+/// The kind of a [`TriggerSource`]: how an event arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Webhook,
+    Button,
+    Api,
+}
+
+impl TriggerSource {
+    pub fn via(&self) -> Via {
+        match self {
+            Self::Webhook { .. } => Via::Webhook,
+            Self::Button { .. } => Via::Button,
+            Self::Api {} => Via::Api,
+        }
+    }
+}
+
+/// As the source spells it, for an error to quote.
+impl std::fmt::Display for TriggerSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Webhook { sender, secret } => {
+                let sender = match sender {
+                    WebhookSender::Github => "github",
+                    WebhookSender::Bearer => "bearer",
+                };
+                write!(f, "webhook({sender}, secret = \"{secret}\")")
+            }
+            Self::Button { label } => write!(f, "button(\"{label}\")"),
+            Self::Api {} => f.write_str("api"),
+        }
+    }
+}
+
+/// The sources of physical action `name`, held to what omarc allows: one of
+/// each kind, a one-line label, a program's own vault entry.
+fn check_sources(name: &str, ty: &str, sources: &[TriggerSource]) -> Result<()> {
+    for (at, source) in sources.iter().enumerate() {
+        if sources[..at]
+            .iter()
+            .any(|other| other.via() == source.via())
+        {
+            bail!("physical action '{name}' names one kind of source twice");
+        }
+        match source {
+            TriggerSource::Webhook { sender, secret } => {
+                crate::vault::check_name(secret)?;
+                if let Some(reserved) = VAULT_RESERVED.iter().find(|p| secret.starts_with(*p)) {
+                    bail!("physical action '{name}' has a webhook secret from vault entry '{secret}', which is OMAR's own ({reserved}*)");
+                }
+                if *sender == WebhookSender::Github && ty != "string" {
+                    bail!("physical action '{name}' takes GitHub deliveries, which arrive as a string, but is {ty}");
+                }
+            }
+            TriggerSource::Button { label } => {
+                if label.trim().is_empty()
+                    || label.chars().count() > 60
+                    || label.chars().any(|c| (c as u32) < 32)
+                {
+                    bail!("physical action '{name}' has a button whose label is not one line of 1 to 60 characters");
+                }
+            }
+            TriggerSource::Api {} => {}
+        }
+    }
+    Ok(())
+}
+
 /// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
 /// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
 /// its value) and `value`.
@@ -418,8 +519,16 @@ pub struct PortState {
     pub delay: Option<u64>,
     #[serde(default)]
     pub instance: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub physical: bool,
+    /// What may trigger a physical action; empty for every other port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<TriggerSource>,
+}
+
+impl PortState {
+    /// A physical action: scheduled only from outside the run.
+    pub fn physical(&self) -> bool {
+        !self.sources.is_empty()
+    }
 }
 
 /// A named type the program imported, kept so an agent can be told the name
@@ -839,7 +948,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
+    if !(1..=PHYSICAL_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -1009,7 +1118,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 declared,
                 delay,
                 instance,
-                physical,
+                sources,
             } => {
                 require_identifier("port", name)?;
                 check_instance(&state, "port", name, instance)?;
@@ -1036,8 +1145,14 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if delay.is_some() && *kind != PortKind::Action {
                     bail!("only action ports may declare a fixed delay");
                 }
-                if *physical && *kind != PortKind::Action {
-                    bail!("port '{name}' is physical but not an action");
+                if !sources.is_empty() {
+                    if *kind != PortKind::Action {
+                        bail!("port '{name}' has trigger sources but is not an action");
+                    }
+                    if bytecode.version < PHYSICAL_BYTECODE {
+                        bail!("action '{name}' is physical, which needs bytecode version {PHYSICAL_BYTECODE}");
+                    }
+                    check_sources(name, ty, sources)?;
                 }
                 if state
                     .ports
@@ -1049,7 +1164,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             declared: declared.clone(),
                             delay: *delay,
                             instance: instance.clone(),
-                            physical: *physical,
+                            sources: sources.clone(),
                         },
                     )
                     .is_some()
@@ -1218,7 +1333,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
-                if target_port.physical {
+                if target_port.physical() {
                     bail!("physical action '{target}' is scheduled from outside the run; a connection cannot write it");
                 }
                 // omarc refuses an action relaying to a port: the reaction that
@@ -1352,7 +1467,7 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
                     }
-                    if port.physical {
+                    if port.physical() {
                         bail!("physical action '{effect}' is scheduled from outside the run; a reaction cannot write it");
                     }
                 }
@@ -6430,7 +6545,8 @@ impl Tag {
 
 /// Where events for a run's physical actions arrive from outside (spec §4.4).
 ///
-/// Shared by the run loop and whoever accepts events (the session daemon). A tag is
+/// Shared by the run loop and whoever accepts events (the session daemon), which
+/// says how each arrived: one its action did not declare is refused. A tag is
 /// assigned here, under the same lock the loop holds when it starts a tag, so
 /// an accepted event always lands after every tag already started: the loop
 /// either drained it before choosing, or it was tagged after.
@@ -6455,11 +6571,23 @@ struct InboxState {
 }
 
 struct OpenInbox {
-    /// Each physical action: its type and fixed delay.
-    ports: BTreeMap<String, (String, u64)>,
+    /// The physical actions.
+    ports: BTreeMap<String, PortState>,
     /// The loop's logical clock: `origin.elapsed() + base` is now.
     origin: Instant,
     base: Duration,
+}
+
+impl OpenInbox {
+    /// The physical action `name`, if it takes events that arrive `via`.
+    fn port(&self, name: &str, via: Via) -> std::result::Result<&PortState, Refusal> {
+        let port = self.ports.get(name).ok_or(Refusal::UnknownPort)?;
+        if !port.sources.iter().any(|source| source.via() == via) {
+            let declared: Vec<_> = port.sources.iter().map(ToString::to_string).collect();
+            return Err(Refusal::Undeclared(declared.join(", ")));
+        }
+        Ok(port)
+    }
 }
 
 /// Why an event was not accepted.
@@ -6469,6 +6597,8 @@ pub enum Refusal {
     NotRunning,
     /// No physical action of that name in the run.
     UnknownPort,
+    /// The action's `from` does not name this way in. What it does name.
+    Undeclared(String),
     /// The value does not have the port's type.
     Invalid(String),
 }
@@ -6479,14 +6609,20 @@ impl Inbox {
     /// started, or than the last event on this same action, does it take the
     /// microstep after that instead. An event pending on another action does
     /// not hold it back. Returns the tag as `(timestamp, microstep)`.
-    pub fn accept(&self, port: &str, value: Value) -> std::result::Result<(u64, u64), Refusal> {
+    pub fn accept(
+        &self,
+        port: &str,
+        via: Via,
+        value: Value,
+    ) -> std::result::Result<(u64, u64), Refusal> {
         let mut inner = self.inner.lock().expect("inbox poisoned");
         let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
-        let (ty, delay) = open.ports.get(port).ok_or(Refusal::UnknownPort)?;
-        validate_value(ty, &value).map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
+        let action = open.port(port, via)?;
+        validate_value(&action.ty, &value)
+            .map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
         let now = (open.origin.elapsed() + open.base).as_nanos() as u64;
         let mut tag = Tag {
-            timestamp: now.saturating_add(*delay),
+            timestamp: now.saturating_add(action.delay.unwrap_or(0)),
             microstep: 0,
         };
         let floor = inner.started.max(inner.last.get(port).copied());
@@ -6505,15 +6641,20 @@ impl Inbox {
 
     /// [`Inbox::accept`] for a value written as `omar run --input` reads one:
     /// by the port's type, so a `string` takes the text as it is.
-    pub fn accept_text(&self, port: &str, text: &str) -> std::result::Result<(u64, u64), Refusal> {
+    pub fn accept_text(
+        &self,
+        port: &str,
+        via: Via,
+        text: &str,
+    ) -> std::result::Result<(u64, u64), Refusal> {
         let ty = {
             let inner = self.inner.lock().expect("inbox poisoned");
             let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
-            open.ports.get(port).ok_or(Refusal::UnknownPort)?.0.clone()
+            open.port(port, via)?.ty.clone()
         };
         let value =
             parse_input_value(&ty, text).map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
-        self.accept(port, value)
+        self.accept(port, via, value)
     }
 
     /// Start accepting. `completed` and `queue` are where the run stands: a
@@ -6530,8 +6671,8 @@ impl Inbox {
         let ports: BTreeMap<_, _> = state
             .ports
             .iter()
-            .filter(|(_, port)| port.physical)
-            .map(|(name, port)| (name.clone(), (port.ty.clone(), port.delay.unwrap_or(0))))
+            .filter(|(_, port)| port.physical())
+            .map(|(name, port)| (name.clone(), port.clone()))
             .collect();
         let mut inner = self.inner.lock().expect("inbox poisoned");
         inner.started = inner.started.max(completed);
@@ -6559,6 +6700,30 @@ impl Inbox {
         if self.inner.lock().expect("inbox poisoned").open.is_none() {
             self.open(state, origin, base, None, queue);
         }
+    }
+
+    /// Accepting events for `state`, as while its run executes.
+    #[cfg(test)]
+    pub(crate) fn accepting(state: &VmState) -> Self {
+        let inbox = Self::default();
+        inbox.open(
+            state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
+        inbox
+    }
+
+    /// What was accepted, in order.
+    #[cfg(test)]
+    pub(crate) fn accepted(&self) -> Vec<(String, Value)> {
+        let inner = self.inner.lock().unwrap();
+        let events = inner.pending.iter();
+        events
+            .map(|(_, port, value)| (port.clone(), value.clone()))
+            .collect()
     }
 
     fn close(&self) {
@@ -7308,7 +7473,7 @@ fn run_event_loop_with_inbox<E: ReactionExecutor>(
         );
     }
     // Only a run that can hear from outside waits on an empty queue.
-    let awaits_events = inbox.is_some() && state.ports.values().any(|port| port.physical);
+    let awaits_events = inbox.is_some() && state.ports.values().any(PortState::physical);
     let snapshot_queue = |queue: &BTreeMap<Tag, BTreeMap<String, Value>>| match inbox {
         Some(inbox) => inbox.queued(queue),
         None => queued(queue),
@@ -8626,12 +8791,12 @@ mod tests {
     fn physical_bytecode(extra: &str) -> Bytecode {
         serde_json::from_str(&format!(
             r#"{{
-              "version": 1,
+              "version": 5,
               "team": "W",
               "instructions": [
                 {{"op":"begin_plan","team":"W"}},
                 {{"op":"declare_instance","name":"w","parent":"","team":"W"}},
-                {{"op":"define_port","instance":"w","kind":"action","name":"w.ping","type":"int","physical":true}},
+                {{"op":"define_port","instance":"w","kind":"action","name":"w.ping","type":"int","sources":[{{"kind":"api"}}]}},
                 {{"op":"define_port","instance":"w","kind":"output","name":"w.seen","type":"int"}},
                 {extra}
                 {{"op":"install_reaction","instance":"w","id":"w.reaction.0","agent":"",
@@ -8664,7 +8829,10 @@ mod tests {
     fn a_physical_event_is_tagged_at_arrival_and_never_before_a_started_tag() {
         let state = verify(&physical_bytecode("")).unwrap();
         let inbox = Inbox::default();
-        assert_eq!(inbox.accept("w.ping", json!(1)), Err(Refusal::NotRunning));
+        assert_eq!(
+            inbox.accept("w.ping", Via::Api, json!(1)),
+            Err(Refusal::NotRunning)
+        );
         // A resumed run whose last completed tag is (10s, 0).
         let ten = 10_000_000_000;
         inbox.open(
@@ -8677,17 +8845,20 @@ mod tests {
             }),
             &BTreeMap::new(),
         );
-        assert_eq!(inbox.accept("w.ping", json!(1)), Ok((ten, 1)));
-        assert_eq!(inbox.accept("w.ping", json!(2)), Ok((ten, 2)));
-        assert_eq!(inbox.accept("w.seen", json!(3)), Err(Refusal::UnknownPort));
+        assert_eq!(inbox.accept("w.ping", Via::Api, json!(1)), Ok((ten, 1)));
+        assert_eq!(inbox.accept("w.ping", Via::Api, json!(2)), Ok((ten, 2)));
+        assert_eq!(
+            inbox.accept("w.seen", Via::Api, json!(3)),
+            Err(Refusal::UnknownPort)
+        );
         assert!(matches!(
-            inbox.accept("w.ping", json!("three")),
+            inbox.accept("w.ping", Via::Api, json!("three")),
             Err(Refusal::Invalid(_))
         ));
         // Text is read by the port's type, as `--input` is.
-        assert_eq!(inbox.accept_text("w.ping", "3"), Ok((ten, 3)));
+        assert_eq!(inbox.accept_text("w.ping", Via::Api, "3"), Ok((ten, 3)));
         assert!(matches!(
-            inbox.accept_text("w.ping", "three"),
+            inbox.accept_text("w.ping", Via::Api, "three"),
             Err(Refusal::Invalid(_))
         ));
         // A checkpoint sees what was accepted, before the loop drained it.
@@ -8696,9 +8867,12 @@ mod tests {
         assert_eq!(queued[2].events["w.ping"], json!(3));
         // Closed for a pause, and reopened: no tag repeats.
         inbox.close();
-        assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
+        assert_eq!(
+            inbox.accept("w.ping", Via::Api, json!(4)),
+            Err(Refusal::NotRunning)
+        );
         inbox.reopen(&state, Instant::now(), Duration::ZERO, &BTreeMap::new());
-        assert_eq!(inbox.accept("w.ping", json!(4)), Ok((ten, 4)));
+        assert_eq!(inbox.accept("w.ping", Via::Api, json!(4)), Ok((ten, 4)));
         // Past those, an event takes its own arrival time.
         inbox.close();
         inbox.open(
@@ -8708,7 +8882,7 @@ mod tests {
             None,
             &BTreeMap::new(),
         );
-        let (timestamp, microstep) = inbox.accept("w.ping", json!(5)).unwrap();
+        let (timestamp, microstep) = inbox.accept("w.ping", Via::Api, json!(5)).unwrap();
         assert!(timestamp >= 20_000_000_000 && microstep == 0);
     }
 
@@ -8720,7 +8894,7 @@ mod tests {
         struct Stops<'a>(&'a Inbox, Mutex<Vec<Accepted>>);
         impl ReactionExecutor for Stops<'_> {
             fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
-                let during = self.0.accept("w.ping", json!(2));
+                let during = self.0.accept("w.ping", Via::Api, json!(2));
                 self.1.lock().unwrap().push(during);
                 Ok(BTreeMap::from([(
                     crate::reaction::STOP.to_string(),
@@ -8754,7 +8928,7 @@ mod tests {
                     Some(&inbox),
                 )
             });
-            while inbox.accept("w.ping", json!(1)) == Err(Refusal::NotRunning) {
+            while inbox.accept("w.ping", Via::Api, json!(1)) == Err(Refusal::NotRunning) {
                 assert!(!run.is_finished(), "the run ended before accepting");
                 thread::sleep(Duration::from_millis(5));
             }
@@ -8774,7 +8948,7 @@ mod tests {
     #[test]
     fn a_pending_event_on_a_delayed_action_does_not_hold_back_another_action() {
         let state = verify(&physical_bytecode(
-            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.slow","type":"int","physical":true,"delay":5000000000},"#,
+            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.slow","type":"int","sources":[{"kind":"api"}],"delay":5000000000},"#,
         ))
         .unwrap();
         let five = 5_000_000_000;
@@ -8786,15 +8960,15 @@ mod tests {
             None,
             &BTreeMap::new(),
         );
-        let slow = inbox.accept("w.slow", json!(1)).unwrap();
+        let slow = inbox.accept("w.slow", Via::Api, json!(1)).unwrap();
         assert!(slow.0 >= five && slow.1 == 0, "{slow:?}");
-        let quick = inbox.accept("w.ping", json!(2)).unwrap();
+        let quick = inbox.accept("w.ping", Via::Api, json!(2)).unwrap();
         assert!(
             quick.0 < five && quick.1 == 0,
             "{quick:?} waited for {slow:?}"
         );
         // On one action, events keep their order.
-        assert!(inbox.accept("w.slow", json!(3)).unwrap() > slow);
+        assert!(inbox.accept("w.slow", Via::Api, json!(3)).unwrap() > slow);
 
         // Resumed from a checkpoint with a slow event still queued: only the
         // next slow event is held after it, and none repeats its tag.
@@ -8809,9 +8983,9 @@ mod tests {
         let events = queue.remove(&last).unwrap();
         queue.insert(slower, events);
         resumed.open(&state, Instant::now(), Duration::ZERO, None, &queue);
-        assert!(resumed.accept("w.ping", json!(4)).unwrap().0 < five);
+        assert!(resumed.accept("w.ping", Via::Api, json!(4)).unwrap().0 < five);
         assert_eq!(
-            resumed.accept("w.slow", json!(5)),
+            resumed.accept("w.slow", Via::Api, json!(5)),
             Ok((slower.timestamp, 1))
         );
         // Nothing lands on or before a tag already started.
@@ -8820,11 +8994,11 @@ mod tests {
         started.open(&state, Instant::now(), Duration::ZERO, None, &queue);
         assert!(started.start(&mut queue, slower));
         assert_eq!(
-            started.accept("w.ping", json!(6)),
+            started.accept("w.ping", Via::Api, json!(6)),
             Ok((slower.timestamp, 1))
         );
         assert_eq!(
-            started.accept("w.slow", json!(7)),
+            started.accept("w.slow", Via::Api, json!(7)),
             Ok((slower.timestamp, 1))
         );
     }
@@ -8850,15 +9024,15 @@ mod tests {
             });
             // The loop opens the inbox once its clock starts.
             let first = loop {
-                match inbox.accept("w.ping", json!(1)) {
+                match inbox.accept("w.ping", Via::Api, json!(1)) {
                     Err(Refusal::NotRunning) if !run.is_finished() => {
                         thread::sleep(Duration::from_millis(5))
                     }
                     accepted => break accepted.expect("the run accepts events"),
                 }
             };
-            let second = inbox.accept("w.ping", json!(2)).unwrap();
-            let third = inbox.accept("w.ping", json!(3)).unwrap();
+            let second = inbox.accept("w.ping", Via::Api, json!(2)).unwrap();
+            let third = inbox.accept("w.ping", Via::Api, json!(3)).unwrap();
             assert!(
                 first < second && second < third,
                 "{first:?} {second:?} {third:?}"
@@ -8887,7 +9061,10 @@ mod tests {
             };
             assert_eq!(settled.outputs["w.seen"], json!(3));
         });
-        assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
+        assert_eq!(
+            inbox.accept("w.ping", Via::Api, json!(4)),
+            Err(Refusal::NotRunning)
+        );
     }
 
     #[test]
@@ -8919,7 +9096,7 @@ mod tests {
                     Some(&inbox),
                 )
             });
-            while inbox.accept("w.ping", json!(7)) == Err(Refusal::NotRunning) {
+            while inbox.accept("w.ping", Via::Api, json!(7)) == Err(Refusal::NotRunning) {
                 assert!(!run.is_finished(), "the run ended before accepting");
                 thread::sleep(Duration::from_millis(5));
             }
@@ -8949,10 +9126,13 @@ mod tests {
         let error = verify(&connected).unwrap_err().to_string();
         assert!(error.contains("a connection cannot write it"), "{error}");
         let input = physical_bytecode(
-            r#"{"op":"define_port","instance":"w","kind":"input","name":"w.other","type":"int","physical":true},"#,
+            r#"{"op":"define_port","instance":"w","kind":"input","name":"w.other","type":"int","sources":[{"kind":"api"}]},"#,
         );
         let error = verify(&input).unwrap_err().to_string();
-        assert!(error.contains("physical but not an action"), "{error}");
+        assert!(
+            error.contains("has trigger sources but is not an action"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -9403,7 +9583,7 @@ mod tests {
                     declared: None,
                     delay: None,
                     instance: String::new(),
-                    physical: false,
+                    sources: Vec::new(),
                 },
             );
         }
@@ -9936,7 +10116,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(5, r#","within":1"#).is_err());
+        assert!(program(6, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -14691,7 +14871,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(6, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the

@@ -162,15 +162,22 @@ pub fn save_backend_key(
     Ok(saved)
 }
 
-/// The vault entries a program's `env NAME(...) = vault("id")` lines name,
-/// read from its source without compiling it, for the Secrets page to say
-/// which saved workflows use a secret. Like `topology::imports_of`, a scan:
-/// omarc is the authority, and a line this misses only goes unlisted.
+/// The vault entries a program's `env NAME(...) = vault("id")` lines and
+/// `webhook(..., secret = "id")` sources name, read from its source without
+/// compiling it, for the Secrets page to say which saved workflows use a
+/// secret. Like `topology::imports_of`, a scan: omarc is the authority, and a
+/// line this misses only goes unlisted.
 pub fn vault_ids_in_source(source: &str) -> BTreeSet<String> {
     source
         .lines()
         .filter_map(|line| {
             let line = line.split("//").next().unwrap_or_default().trim();
+            if let Some((_, webhook)) = line.split_once("webhook(") {
+                let (_, value) = webhook.split_once("secret")?;
+                let id = value.trim_start().strip_prefix('=')?.trim_start();
+                let (id, _) = id.strip_prefix('"')?.split_once('"')?;
+                return (!id.is_empty()).then(|| id.to_string());
+            }
             let rest = line.strip_prefix("env")?;
             rest.starts_with(char::is_whitespace).then_some(())?;
             let (_, value) = rest.split_once('=')?;
@@ -182,7 +189,17 @@ pub fn vault_ids_in_source(source: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The vault entries a run of `state` reads: every `vault(...)` grant, and,
+/// The vault entries `state`'s webhooks check their deliveries against.
+fn webhook_secrets(state: &VmState) -> impl Iterator<Item = &String> {
+    let sources = state.ports.values().flat_map(|port| &port.sources);
+    sources.filter_map(|source| match source {
+        crate::topology::TriggerSource::Webhook { secret, .. } => Some(secret),
+        _ => None,
+    })
+}
+
+/// The vault entries a run of `state` reads: every `vault(...)` grant, each
+/// webhook's secret (kept by the daemon, given to no agent or sandbox), and,
 /// on the host, each agent's own backend key where the vault holds one
 /// (`stored`: the vault's record names). In a sandbox backend keys go through
 /// sbx's proxy, so none is read.
@@ -191,6 +208,7 @@ pub fn vault_reads(state: &VmState, stored: &[String], sandboxed: bool) -> BTree
         .agents
         .values()
         .flat_map(|agent| agent.env.iter().filter_map(|var| var.vault.clone()))
+        .chain(webhook_secrets(state).cloned())
         .collect();
     if !sandboxed {
         reads.extend(
@@ -368,6 +386,11 @@ impl Secrets {
         secrets
     }
 
+    /// One entry's value, for the daemon to check a webhook delivery against.
+    pub fn value(&self, entry: &str) -> Option<Zeroizing<String>> {
+        self.values.lock().unwrap().get(entry).cloned()
+    }
+
     /// The values `instance`'s agents' grants name: all a sandbox VM gets.
     pub fn for_instance(&self, state: &VmState, instance: &str) -> BTreeMap<String, String> {
         let values = self.values.lock().unwrap();
@@ -527,12 +550,18 @@ team Payments[coder : Claude, reviewer : Claude] {
     env  GH (coder, reviewer)=vault ( "github/token" ) // why
     env STRIPE_MODE(coder) = "test"
     // env OLD(coder) = vault("old/key")
+    physical action pr : string from api, webhook(github, secret = "hooks/github")
+    // physical action old : string from webhook(github, secret = "hooks/old")
     task coder(hourly) -> change "Never read vault("prompt/text") here."
     environment = vault("not/an_env_line")
 }"#;
         assert_eq!(
             vault_ids_in_source(source),
-            BTreeSet::from(["github/token".into(), "stripe/api_key".into()])
+            BTreeSet::from([
+                "github/token".into(),
+                "hooks/github".into(),
+                "stripe/api_key".into()
+            ])
         );
     }
 
@@ -610,6 +639,18 @@ team Payments[coder : Claude, reviewer : Claude] {
         assert_eq!(
             vault_reads(&state, &stored, true),
             BTreeSet::from(["app/stripe_key".into()])
+        );
+        // The daemon checks a webhook's deliveries, wherever the agents run.
+        let hook = serde_json::json!({
+            "kind": "action", "type": "string",
+            "sources": [{"kind": "webhook", "sender": "github", "secret": "hooks/github"}]
+        });
+        state
+            .ports
+            .insert("t.pr".into(), serde_json::from_value(hook).unwrap());
+        assert_eq!(
+            vault_reads(&state, &stored, true),
+            BTreeSet::from(["app/stripe_key".into(), "hooks/github".into()])
         );
     }
 

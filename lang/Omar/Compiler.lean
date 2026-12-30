@@ -350,6 +350,25 @@ inductive PortKind where
   | input | output | action
   deriving Repr, BEq
 
+/-- Who may deliver to a `webhook(...)`, which says how a delivery proves it
+    knows the secret: `github` signs the body (`X-Hub-Signature-256`), `bearer`
+    sends it as `Authorization: Bearer <secret>`. -/
+inductive WebhookSender where
+  | github | bearer
+  deriving Repr, BEq
+
+/-- One way an event may reach a physical action, as its `from` names it. The
+    runtime refuses an event that arrives any other way. -/
+inductive TriggerSource where
+  /-- A delivery to the session's hook URL. `secret` is a vault entry's name,
+      never its value. -/
+  | webhook (sender : WebhookSender) (secret : String)
+  /-- A button in Mission Control, by its label. -/
+  | button (label : String)
+  /-- `omar schedule` and `POST /v1/runs/<id>/actions/<port>`. -/
+  | api
+  deriving Repr, BEq
+
 structure Port where
   name : String
   kind : PortKind
@@ -360,10 +379,13 @@ structure Port where
       `list<Decision>` where `type` is the expanded refinement. The VM checks
       `type`; this is how the agent is told the name the program used. -/
   declared : Option String := none
-  /-- `physical action`: scheduled only from outside the run, tagged at its
-      arrival (spec §4.4). Always an action. -/
-  physical : Bool := false
+  /-- What a `physical action` is `from`: scheduled only from outside the run,
+      through one of these, and tagged at its arrival (spec §4.4). Empty for
+      every other port. -/
+  sources : Array TriggerSource := #[]
   deriving Repr
+
+def Port.physical (port : Port) : Bool := !port.sources.isEmpty
 
 /-- `timer t(offset, period)`.
 
@@ -921,6 +943,65 @@ def credentialPrefixes : Array String := #[
   "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "ghp_", "gho_", "ghs_", "github_pat_",
   "xoxb-", "xoxp-", "xoxa-", "AKIA"]
 
+private def sourceChoices : String :=
+  "webhook(github, secret = \"VAULT_ENTRY\"), webhook(bearer, secret = \"VAULT_ENTRY\"), \
+    button(\"LABEL\") or api"
+
+private def TriggerSource.kind : TriggerSource -> String
+  | .webhook .. => "webhook"
+  | .button .. => "button"
+  | .api => "api"
+
+/-- One source of physical action `name`. `type` is the action's, which has to
+    be able to hold what the source sends. -/
+private def parseSource (name type : String) : Parser TriggerSource
+  | Token.word "api" :: rest => pure (.api, rest)
+  | Token.word "button" :: Token.sym "(" :: Token.text label :: Token.sym ")" :: rest => do
+      if label.trimAscii.toString.isEmpty || label.length > 60 || label.toList.any fun c => c.toNat < 32 then
+        throw s!"physical action '{name}': a button's label is one line of 1 to 60 characters"
+      pure (.button label, rest)
+  | Token.word "button" :: _ =>
+      throw s!"physical action '{name}': write button(\"LABEL\"), the text on the button"
+  | Token.word "webhook" :: Token.sym "(" :: Token.word sender :: Token.sym "," ::
+      Token.word "secret" :: Token.sym "=" :: Token.text secret :: Token.sym ")" :: rest => do
+      let what := s!"physical action '{name}': secret = \"{secret}\""
+      let sender ← match sender with
+        | "github" => pure WebhookSender.github
+        | "bearer" => pure WebhookSender.bearer
+        | other => throw s!"physical action '{name}': no webhook sender '{other}'; use github (a \
+            signed GitHub delivery) or bearer (any sender that can send `Authorization: Bearer SECRET`)"
+      if !validVaultId secret then
+        throw s!"{what} is not a vault entry name: use letters, digits, \
+          '.', '_' and '-', in segments split by '/'"
+      if let some reserved := vaultReserved.find? fun p => secret.startsWith p then
+        throw s!"{what} is OMAR's own ({reserved}*), not a program's to use"
+      if sender == .github && type != "string" then
+        throw s!"physical action '{name}': a GitHub delivery arrives as a string (JSON text), so \
+          declare it `physical action {name} : string from ...`"
+      pure (.webhook sender secret, rest)
+  | Token.word "webhook" :: _ =>
+      throw s!"physical action '{name}': write webhook(github, secret = \"VAULT_ENTRY\") or \
+        webhook(bearer, secret = \"VAULT_ENTRY\"), naming the vault entry that holds the secret"
+  | _ => throw s!"physical action '{name}': after `from`, name {sourceChoices}"
+
+/-- `from S, S...`: what may trigger physical action `name`. Required: an
+    action nobody said how to trigger could only wait. One of each kind, since
+    a hook's URL and a button are the action's. -/
+private partial def parseSources (name type : String) (acc : Array TriggerSource) :
+    Parser (Array TriggerSource) := fun tokens => do
+  let (source, rest) ← parseSource name type tokens
+  if acc.any (·.kind == source.kind) then
+    throw s!"physical action '{name}' names {source.kind} twice; it takes one of each, so \
+      declare a second physical action"
+  match rest with
+  | Token.sym "," :: rest => parseSources name type (acc.push source) rest
+  | rest => pure (acc.push source, rest)
+
+private def parseFrom (name type : String) : Parser (Array TriggerSource)
+  | Token.word "from" :: rest => parseSources name type #[] rest
+  | _ => throw s!"physical action '{name}' does not say what can trigger it; end its declaration \
+      with `from` and one or more of {sourceChoices}, separated by commas"
+
 private partial def parseDeclarations
     (aliases : Array (String × String))
     (reactionIndex : Nat)
@@ -964,17 +1045,25 @@ private partial def parseDeclarations
       match rest with
       | Token.sym ":" :: tail =>
           let ((type, spelled), tail) ← parseType aliases tail
+          let (sources, tail) ← parseFrom name type tail
           parseDeclarations aliases reactionIndex
             (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled,
-                          physical := true })
+                          sources })
             timers connections reactions instances states setup envs tail
       | _ =>
+          let (sources, rest) ← parseFrom name "signal" rest
           parseDeclarations aliases reactionIndex
-            (ports.push { name, kind := .action, type := "signal", delay, physical := true })
+            (ports.push { name, kind := .action, type := "signal", delay, sources })
             timers connections reactions instances states setup envs rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
+      let bare ← match rest with
+        | Token.sym ":" :: tail => (·.2) <$> parseType aliases tail
+        | _ => pure rest
+      if let Token.word "from" :: Token.word _ :: _ := bare then
+        throw s!"action '{name}' has a `from`; only a physical action is triggered from outside, \
+          so declare it `physical action {name}`"
       match rest with
       | Token.sym ":" :: tail =>
           let ((type, spelled), tail) ← parseType aliases tail
@@ -1709,7 +1798,14 @@ def instructionTexts (program : Program) : Array String :=
       | none => []) ++ match port.delay with
       | some delay => [("delay", toJson delay)]
       | none => []
-    instruction "define_port" (fields ++ if port.physical then [("physical", toJson true)] else [])
+    instruction "define_port" (fields ++ if port.sources.isEmpty then [] else
+      [("sources", Json.arr (port.sources.map fun source => Json.mkObj (("kind", toJson source.kind) ::
+        match source with
+        | .webhook sender secret =>
+            [("sender", toJson (if sender == .github then "github" else "bearer")),
+             ("secret", toJson secret)]
+        | .button label => [("label", toJson label)]
+        | .api => [])))])
   let timers := program.timers.map fun timer =>
     instruction "declare_timer" ([
       ("instance", toJson timer.instance_),
@@ -1773,9 +1869,12 @@ def instructionTexts (program : Program) : Array String :=
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
     dropped one would fail or skip a tag the program said to handle. Version 4
     adds agents' `env`: a runtime that dropped it would start agents without
-    what the program grants them. -/
+    what the program grants them. Version 5 adds physical actions: a runtime
+    that dropped a port's `sources` would let nothing trigger it, and end the
+    run at once. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.agents.any (!·.env.isEmpty) then 4
+  if program.ports.any (·.physical) then 5
+  else if program.agents.any (!·.env.isEmpty) then 4
   else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 

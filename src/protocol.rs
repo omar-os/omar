@@ -32,11 +32,12 @@ use crate::diagram::{
     DiagramTimer, EdgeKind, ReactionStatus,
 };
 use crate::properties::{ProofProblem, PropertyVerdict};
+use crate::serve::hooks::{RunTriggers, TriggerAction};
 use crate::serve::{
     ChatFile, ChatMessage, ChatRole, MutationRecord, MutationStatus, ProposedDesign, RunRecord,
     RunStatus,
 };
-use crate::topology::{EnvVar, Lifetime, LifetimeUnit, PortKind};
+use crate::topology::{EnvVar, Lifetime, LifetimeUnit, PortKind, TriggerSource, WebhookSender};
 
 /// Where the generated file lives, relative to the repository root.
 pub const GENERATED_PATH: &str = "web/app/lib/protocol-generated.ts";
@@ -175,6 +176,12 @@ fn vocabularies() -> Vec<Vocabulary> {
             "Who spoke.",
             &[ChatRole::Operator, ChatRole::Assistant],
         ),
+        vocabulary(
+            "WEBHOOK_SENDERS",
+            "WebhookSender",
+            "How a webhook delivery proves it knows the secret.",
+            &[WebhookSender::Github, WebhookSender::Bearer],
+        ),
     ]
 }
 
@@ -231,6 +238,9 @@ pub fn generate() -> String {
         ConversationSummary::decl(&config),
         MutationRecord::decl(&config),
         RunRecord::decl(&config),
+        TriggerSource::decl(&config),
+        TriggerAction::decl(&config),
+        RunTriggers::decl(&config),
     ];
     for decl in &mut decls {
         out.push_str("export ");
@@ -266,6 +276,7 @@ mod tests {
             "LifetimeUnit",
             "DiagramEventKind",
             "ChatRole",
+            "WebhookSender",
         ] {
             assert!(
                 generated.contains(&format!("export type {name} = (typeof")),
