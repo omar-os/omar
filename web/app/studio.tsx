@@ -19,8 +19,8 @@ import { Timeline } from "./timeline";
 import { BackendMenu, MissingBackend } from "./backend-menu";
 import { BackendsPage } from "./backends-page";
 import { SecretsPage } from "./secrets-page";
-import { UsagePage, useUsage } from "./usage-page";
-import { chatUsage, runUsage, usageDetail, usageLine } from "./lib/usage";
+import { ChatUsageMenu, UsagePage, useUsage } from "./usage-page";
+import { agentUsage, chatUsage, runUsage, usageDetail, usageLine } from "./lib/usage";
 import { MemoryManager } from "./memory-manager";
 import { UpgradeDialog } from "./upgrade-dialog";
 import { SettingsMenu, useShowTerminal, type Account } from "./settings-menu";
@@ -69,6 +69,7 @@ import {
   attachmentUrl,
   chatFileUrl,
   checkServeHealth,
+  type ServeAccess,
   diagramUrlFor,
   fetchChatFiles,
   fetchDiagram,
@@ -96,6 +97,7 @@ import {
   fetchBackendStatus,
   checkProperties,
   openProofEditor,
+  AssistantUnreachable,
   describeError,
   isUnreachable,
   reconnectNow,
@@ -204,6 +206,12 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
   const [restoredUrl, setRestoredUrl] = useState<string | null>(null);
   // Known before the workspace renders, so a view port never flashes controls.
   const [readOnly, setReadOnly] = useState(false);
+  // A view that also shows backends, secrets and usage.
+  const [credentialed, setCredentialed] = useState(false);
+  const setAccess = useCallback((health: { access: ServeAccess; credentialed?: true }) => {
+    setReadOnly(health.access === "view");
+    setCredentialed(health.access === "view" && health.credentialed === true);
+  }, []);
   const select = useCallback((conversation: ConversationSummary) => {
     setSelected(conversation.id);
     const url = new URL(window.location.href);
@@ -221,7 +229,7 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
     saved = new URLSearchParams(window.location.search).get("chat") ?? saved;
     const abort = new AbortController();
     const health = checkServeHealth(serveUrl, abort.signal).then((health) => {
-      if (!abort.signal.aborted && health.ok) setReadOnly(health.access === "view");
+      if (!abort.signal.aborted && health.ok) setAccess(health);
       return health.ok && health.access === "view";
     });
     // A workflow the cached list still has opens without waiting for the
@@ -256,14 +264,14 @@ export function Studio({ serveUrl = "", designAgent, account }: StudioProps) {
       setRestoredUrl(serveUrl);
     }).catch(async () => { await health; if (!abort.signal.aborted) setRestoredUrl(serveUrl); });
     return () => abort.abort();
-  }, [serveUrl]);
+  }, [serveUrl, setAccess]);
   // Resolve the tab's saved selection before subscribing to the daemon's
   // default chat. Otherwise its initial replay can overwrite this tab's choice.
   if (serveUrl && restoredUrl !== serveUrl) return <main className="studio-shell"><p className="workspace-loading" role="status">{t("studio.openingWorkflows")}</p></main>;
   const scopedUrl = selected ? `${serveUrl.replace(/\/$/, "")}/chats/${encodeURIComponent(selected)}` : serveUrl;
   return <StudioWorkspace serveUrl={scopedUrl} historyUrl={serveUrl}
     designAgent={designAgent} selectedId={selected} onSelect={select}
-    readOnly={readOnly} onReadOnly={setReadOnly} account={account} />;
+    readOnly={readOnly} credentialed={credentialed} onAccess={setAccess} account={account} />;
 }
 
 /** The browser's lasting storage, or null where it is off (some private windows throw). */
@@ -280,13 +288,15 @@ const ESC_OWNERS = 'dialog, [role="dialog"], [role="menu"], [role="listbox"], .q
 /** Open overlays that take Esc wherever focus is; a native dialog closes on it. */
 const OPEN_OVERLAYS = 'dialog[open], [role="dialog"], [role="menu"], .quote-comment';
 
-function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, onReadOnly, account }: StudioProps & {
+function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, onSelect, readOnly, credentialed, onAccess, account }: StudioProps & {
   historyUrl: string;
   selectedId: string | null;
   onSelect: (conversation: ConversationSummary) => void;
   /** Served from a view port: watch everything, change nothing. */
   readOnly: boolean;
-  onReadOnly: (readOnly: boolean) => void;
+  /** A view of the daemon's own: backends, secrets and usage are shown too. */
+  credentialed: boolean;
+  onAccess: (health: { access: ServeAccess; credentialed?: true }) => void;
 }) {
   const t = useT();
   const isDemo = serveUrl.trim().length === 0;
@@ -724,7 +734,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (health.ok && unreachable) reconnectNow();
       unreachable = !health.ok;
       setDaemon(health.ok ? { state: "live" } : { state: "offline", reason: health.reason });
-      if (health.ok) onReadOnly(health.access === "view");
+      if (health.ok) onAccess(health);
     };
     void probe();
     const timer = setInterval(() => void probe(), HEALTH_POLL_MS);
@@ -732,7 +742,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       cancelled = true;
       clearInterval(timer);
     };
-  }, [isDemo, serveUrl, onReadOnly, healthProbe]);
+  }, [isDemo, serveUrl, onAccess, healthProbe]);
 
   // Agents stopped on a prompt only the operator can answer. Polled while the
   // runtime is reachable and the page is shown; a runtime without the
@@ -987,6 +997,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     }
   }
 
+  // How many messages were sent, so a restart knows if one was meanwhile.
+  const sendsRef = useRef(0);
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const request = prompt.trim();
@@ -1004,6 +1016,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     setQuotes([]);
     clearAttachments();
     const scope = scopeRef.current;
+    sendsRef.current += 1;
     setError("");
     // The selection belonged to the message just sent. Keeping it would
     // silently attach it to the next one too.
@@ -1015,6 +1028,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     } catch (cause) {
       if (scope !== scopeRef.current) return;
       setError(describeError(cause));
+      if (cause instanceof AssistantUnreachable) setRestartable(describeError(cause));
       // It never reached the runtime: the words go back in the box, unless
       // something new was typed there meanwhile.
       if (isUnreachable(cause)) {
@@ -1029,7 +1043,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       // Undelivered, so nothing is running for the next message to queue behind.
       awaitingRef.current.awaiting = false;
       setAssistantBusy(false);
-      setPhase(run && !isRunFinished(run.status) ? "observing" : "idle");
+      // The proposal may have been run or replaced while this was on its way.
+      setPhase((current) => (current === "drafting" ? "idle" : current));
     }
   }
 
@@ -1048,6 +1063,38 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       if (scope === scopeRef.current) setError(describeError(cause));
     } finally {
       interruptingRef.current = false;
+    }
+  }
+
+  // The chat asked about, so a question never outlives a switch to another;
+  // and the error a restart may fix, which offers it only while it shows.
+  const [restartAsked, setRestartAsked] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState<string | null>(null);
+  const [restartable, setRestartable] = useState("");
+  const canRestart = !readOnly && !!agent.restart && daemon.state === "live";
+  const assistantWorking = assistantBusy || assistantEvents.status?.state === "busy";
+  async function restart() {
+    const scope = scopeRef.current;
+    const chat = conversationId;
+    const sends = sendsRef.current;
+    setRestartAsked(null);
+    setRestarting(chat);
+    setError("");
+    try {
+      // A turn it interrupts ends with a line on the stream, as Esc's does.
+      const restarted = await agent.restart?.();
+      // A message sent meanwhile has a turn of its own to wait on.
+      if (scope !== scopeRef.current || sends !== sendsRef.current) return;
+      // A turn already lost with its terminal ends here, with no line to say
+      // so; messages that waited behind it may be running now.
+      awaitingRef.current.awaiting = !!restarted?.busy;
+      setAssistantBusy(!!restarted?.busy);
+    } catch (cause) {
+      if (scope !== scopeRef.current) return;
+      setError(describeError(cause));
+      setRestartable(describeError(cause));
+    } finally {
+      setRestarting((current) => (current === chat ? null : current));
     }
   }
   const canInterrupt = assistantBusy && !readOnly && !!agent.stop;
@@ -1580,7 +1627,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   }, [agent, restoreConversation, observe, serveUrl, historyUrl, onSelect, draftStore]);
 
   async function confirmDesign(options: DeployOptions) {
-    if (!design || !["review", "finished", "failed"].includes(phase)) return;
+    if (!design || !canConfirm) return;
     setConfirming(false);
     setPhase("spawning");
     const scope = scopeRef.current;
@@ -1909,9 +1956,15 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
   // How far behind its own schedule the run is. A sequence number counted
   // messages, which told an operator nothing they wanted to know.
   const lag = typeof snapshot?.lag === "number" ? formatDuration(snapshot.lag) : "—";
-  // Fetched again for another chat, a new message and a run's status change.
-  const usageReport = useUsage(serveUrl, ["conversation", "run"], daemon.state === "live" && !readOnly && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}`);
+  // Backends, secrets and usage: not on the public view port.
+  const showsPages = !readOnly || credentialed;
+  /** The agent whose window is open, its chat or its terminal. */
+  const shownAgent = chatAgent ?? terminalAgent;
+  // Fetched again for another chat, a new message, a run's status change and an agent's window.
+  const usageReport = useUsage(serveUrl, ["conversation", "agent", "run"], daemon.state === "live" && showsPages && !isDemo, `${conversationId}|${messages.length}|${run?.run_id}|${run?.status}|${shownAgent}`);
   const shownChatUsage = chatUsage(usageReport, conversationId);
+  const shownAgentUsage = agentUsage(usageReport, conversationId, shownAgent);
+  const agentTotal = shownAgentUsage && usageReport ? { line: usageLine(shownAgentUsage, t) ?? "", detail: usageDetail(shownAgentUsage, usageReport.prices.as_of, t) } : undefined;
   const shownRunUsage = runUsage(usageReport, run?.run_id);
   const canRun = daemon.state === "live";
   // With no backend signed in there is nothing for the assistant to run on,
@@ -1929,7 +1982,11 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     };
   }, [canRun, readOnly, isDemo, serveUrl]);
   const retrying = run !== null && isRunFinished(run.status);
-  const canConfirm = !readOnly && design !== null && ["review", "finished", "failed"].includes(phase);
+  // A follow-up message moves the phase to drafting, then idle, but the
+  // proposal on screen is still the operator's to run or discard. A paused run
+  // keeps its own controls instead.
+  const canConfirm = !readOnly && design !== null &&
+    (["review", "finished", "failed"].includes(phase) || (["drafting", "idle"].includes(phase) && run?.status !== "paused"));
   const failedRun = run?.status === "failed";
   const failureDetails = failedRun ? (run.error || error || t("studio.runFailed")) : "";
   const failure = failedRun ? describeRunFailure(failureDetails, snapshot?.agents ?? [], t) : null;
@@ -2321,8 +2378,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           <h1 className="visually-hidden">{workflowNames[conversationId]?.name ?? shownTitle}</h1>
           <header className="conversation-header" inert={switchingChat}>
             {!isDemo && historyDrawer ? <button type="button" ref={historyButtonRef} className="history-button" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={historyVisible} aria-controls="chat-history" aria-haspopup="dialog" aria-label={t("studio.openHistory")}><WorkflowIcon name="menu" size={21} /></button> : null}
-            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length || mainChat ? shownTitle : t("history.new"))}</strong>{shownChatUsage && usageReport ? <span className="usage-line" aria-label={t("usage.chatLabel")} title={usageDetail(shownChatUsage, usageReport.prices.as_of, t)}>{usageLine(shownChatUsage, t)}</span> : null}</div>
-            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && !readOnly ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && !readOnly ? () => setSecretsOpen(true) : undefined} onOpenUsage={daemon.state === "live" && !readOnly ? () => setUsageOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
+            <div className="conversation-crumb"><strong>{workflowNames[conversationId]?.name ?? snapshot?.team ?? (messages.length || mainChat ? shownTitle : t("history.new"))}</strong>{shownChatUsage && usageReport ? <ChatUsageMenu key={conversationId} report={usageReport} chat={shownChatUsage} /> : null}</div>
+            <div className="conversation-actions">{daemon.state === "live" && !readOnly && <MemoryManager key={serveUrl} url={serveUrl} open={memoryOpen} onClose={() => setMemoryOpen(false)} />}{!isDemo && !readOnly && <UpgradeDialog key={serveUrl} url={serveUrl} open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />}<SettingsMenu onOpenBackends={daemon.state === "live" && showsPages ? () => setBackendsOpen(true) : undefined} onOpenSecrets={daemon.state === "live" && showsPages ? () => setSecretsOpen(true) : undefined} onOpenUsage={daemon.state === "live" && showsPages ? () => setUsageOpen(true) : undefined} onOpenMemory={daemon.state === "live" && !readOnly ? () => setMemoryOpen(true) : undefined} onOpenUpgrade={!isDemo && !readOnly ? () => setUpgradeOpen(true) : undefined} account={account} advanced={!isDemo} />{showWorkflow && !paned ? <button type="button" className="conversation-fold" onClick={() => setBuilder(0)} aria-label={t("studio.hideConversation")}><WorkflowIcon name="chevron" size={16} /></button> : null}</div>
           </header>
           {daemon.state === "offline" ? (
             // The one place the outage is reported: the sidebar and composer
@@ -2360,6 +2417,8 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                 imageUrl={isDemo ? undefined : (path) => attachmentUrl(serveUrl, path)}
                 fileUrl={isDemo ? undefined : (id, download) => chatFileUrl(serveUrl, id, download)}
                 onOpenChat={isDemo ? undefined : openChat}
+                // Only while it is the latest word: a later message found it running.
+                onRestart={canRestart && !restarting && !assistantBusy && entry.message.restart && entry.message === messages[messages.length - 1] ? () => void restart() : undefined}
               />
             ))}
             <MissingBackend
@@ -2383,9 +2442,26 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
           />
           {readOnly ? null : <QuoteSelection threadRef={threadRef} onQuote={(item) => { setQuotes((current) => [...current, item]); composerRef.current?.focus(); }} />}
 
+          {canRestart && restartAsked === conversationId ? (
+            // Esc puts the question away; it does not also interrupt the turn.
+            <div className="restart-ask" role="alertdialog" aria-label={t("backend.restartAssistant")} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setRestartAsked(null); } }}>
+              <p>{assistantWorking ? t("backend.restartInterrupts") : t("backend.restartAsk")}</p>
+              <span>
+                <button type="button" className="restart-button" onClick={() => void restart()}>{t("backend.restart")}</button>
+                {/* Focused, so the Enter that opened the question cannot also answer it. */}
+                <button type="button" className="restart-button" autoFocus onClick={() => setRestartAsked(null)}>{t("common.cancel")}</button>
+              </span>
+            </div>
+          ) : restarting === conversationId && restarting ? (
+            <div className="restart-ask" role="status"><p>{t("backend.restarting")}</p></div>
+          ) : null}
+
           {error ? (
             <div className="connection-error" role="alert">
               <span>{error}</span>
+              {canRestart && error === restartable ? (
+                <button type="button" className="restart-button" onClick={() => (assistantWorking ? setRestartAsked(conversationId) : void restart())}>{t("backend.restartAssistant")}</button>
+              ) : null}
               <button type="button" className="error-dismiss" aria-label={t("studio.dismissError")} onClick={() => setError("")}>×</button>
             </div>
           ) : null}
@@ -2475,6 +2551,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
                     live={daemon.state === "live"}
                     onConnectMore={readOnly ? undefined : () => setBackendsOpen(true)}
                     onSwitched={() => setBackendAsked((n) => n + 1)}
+                    onRestart={canRestart && !restarting ? () => setRestartAsked(conversationId) : undefined}
                   />
                 )}
                 {!isDemo ? assistantTerminal : null}
@@ -2851,22 +2928,23 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
       ) : null}
 
       {filesOpen && !readOnly ? <Artifacts key={serveUrl} serveUrl={serveUrl} runId={run?.run_id ?? null} proposal={design ? { ...design, program: source } : null} onWorkflowChange={(workflow) => { setSource(workflow.program); setDesign((current) => current ? { ...current, ...workflow } : current); stageDraft(workflow.program, filename, design ? { ...design, ...workflow } : null); }} onClose={() => setFilesOpen(false)} chatFiles={[...new Map([...sharedFiles, ...messages.flatMap((message) => message.role === "assistant" ? message.files ?? [] : [])].map((file) => [file.id, file])).values()]} chatFileUrl={(id, download) => chatFileUrl(serveUrl, id, download)} /> : null}
-      {backendsOpen && !readOnly ? (
-        <BackendsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => { setBackendsOpen(false); setBackendAsked((n) => n + 1); }} />
+      {backendsOpen && showsPages ? (
+        <BackendsPage serveUrl={hydratedUrl ?? serveUrl} readOnly={readOnly} onClose={() => { setBackendsOpen(false); setBackendAsked((n) => n + 1); }} />
       ) : null}
-      {usageOpen && !readOnly ? (
+      {usageOpen && showsPages ? (
         <UsagePage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setUsageOpen(false)} />
       ) : null}
-      {secretsOpen && !readOnly ? (
-        <SecretsPage serveUrl={hydratedUrl ?? serveUrl} onClose={() => setSecretsOpen(false)} />
+      {secretsOpen && showsPages ? (
+        <SecretsPage serveUrl={hydratedUrl ?? serveUrl} readOnly={readOnly} onClose={() => setSecretsOpen(false)} />
       ) : null}
       {chatAgent ? (
-        <AgentChat key={chatAgent} serveUrl={serveUrl} agent={chatAgent} readOnly={readOnly} onClose={() => setChatAgent(null)} />
+        <AgentChat key={chatAgent} serveUrl={serveUrl} agent={chatAgent} total={agentTotal} readOnly={readOnly} onClose={() => setChatAgent(null)} />
       ) : null}
       {terminalAgent ? (
         <AgentTerminal
           serveUrl={serveUrl}
           agent={terminalAgent}
+          total={agentTotal}
           readOnly={readOnly}
           onClose={() => setTerminalAgent(null)}
         />

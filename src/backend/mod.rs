@@ -724,7 +724,7 @@ pub(crate) fn launch_failed(error: &anyhow::Error) -> String {
 /// Native IDs are scoped to both the OMAR agent (one per chat) and backend. Never use
 /// a backend's global "last session", which may belong to another window.
 pub(crate) fn saved_conversation(context: &McpLaunchContext, backend: &str) -> Option<String> {
-    if context.serve.is_none() || context.agent_name.is_some() || context.topology.is_some() {
+    if !context.is_assistant() {
         return None;
     }
     std::fs::read_to_string(conversation_path(&context.omar_dir, context.ea_id, backend))
@@ -745,7 +745,7 @@ pub(crate) fn remember_conversation(
     backend: &str,
     id: &str,
 ) -> Result<()> {
-    if context.serve.is_some() && context.agent_name.is_none() && context.topology.is_none() {
+    if context.is_assistant() {
         crate::manager::write_private_file(
             &conversation_path(&context.omar_dir, context.ea_id, backend),
             id.as_bytes(),

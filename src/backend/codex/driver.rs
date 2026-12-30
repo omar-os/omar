@@ -96,21 +96,24 @@ impl Codex {
         // Servers starting together on a new CODEX_HOME race to create its
         // state database, and the loser exits ("failed to initialize sqlite
         // state runtime", codex-cli 0.163): the next start finds it made.
-        let mut engine = start_server("codex", async || {
+        // `account/read` can fail too: it asks OpenAI, for 15 seconds at most.
+        let (mut engine, account) = start_server("codex", async || {
             let mut engine = Engine::start(&line, config, context)?;
-            Ok(match engine.rpc("initialize", json!({"clientInfo": {"name": "omar", "title": "omar", "version": env!("CARGO_PKG_VERSION")}})).await {
-                Ok(_) => Started::Up(engine),
+            let account = async {
+                engine.rpc("initialize", json!({"clientInfo": {"name": "omar", "title": "omar", "version": env!("CARGO_PKG_VERSION")}})).await.context("Codex app-server did not start")?;
+                engine.write(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}})).await?;
+                engine.rpc("account/read", json!({})).await
+            };
+            Ok(match account.await {
+                Ok(account) => Started::Up((engine, account)),
                 Err(error) => {
                     let _ = engine.child.kill().await;
-                    Started::Exited(error.context("Codex app-server did not start"))
+                    Started::Exited(error)
                 }
             })
         })
         .await?;
-        engine
-            .write(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-            .await?;
-        if let Some(error) = signed_out(&engine.rpc("account/read", json!({})).await?) {
+        if let Some(error) = signed_out(&account) {
             bail!(error);
         }
         let saved = sessions.current().await;
@@ -730,13 +733,29 @@ mod tests {
     /// again, and the runner goes on to open its thread.
     #[tokio::test]
     async fn a_server_that_exits_at_startup_is_started_again() {
+        starts_after("echo 'failed to initialize sqlite state runtime' >&2; exit 1").await;
+    }
+
+    /// So is one that could not look the account up at OpenAI in time.
+    #[tokio::test]
+    async fn a_server_whose_account_check_times_out_is_started_again() {
+        starts_after(
+            r#"read l; echo '{"id":1,"result":{}}'
+read l; read l; echo '{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}'
+cat >/dev/null"#,
+        )
+        .await;
+    }
+
+    /// Start a codex whose first server fails as `failure` does.
+    async fn starts_after(failure: &str) {
         let dir = tempfile::tempdir().unwrap();
         let lost = dir.path().join("lost");
         let script = dir.path().join("codex.sh");
         std::fs::write(
             &script,
             format!(
-                "[ -e '{lost}' ] || {{ touch '{lost}'; echo 'failed to initialize sqlite state runtime' >&2; exit 1; }}
+                "[ -e '{lost}' ] || {{ touch '{lost}'; {failure}; }}
 read l; echo '{{\"id\":1,\"result\":{{}}}}'
 read l; read l; echo '{{\"id\":2,\"result\":{{\"account\":null,\"requiresOpenaiAuth\":false}}}}'
 read l; echo '{{\"id\":3,\"result\":{{\"thread\":{{\"id\":\"t-1\"}}}}}}'

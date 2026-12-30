@@ -74,6 +74,19 @@ impl Mapper {
         }
     }
 
+    /// The turn's usage so far.
+    fn usage(&self) -> Event {
+        let [input, output, read, write] = self.used;
+        Event::Usage {
+            model: self.model.clone(),
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(read),
+            cache_write_tokens: Some(write),
+            cost_usd: None,
+        }
+    }
+
     pub(crate) fn map(&mut self, message: &Value) -> Vec<Event> {
         let params = &message["params"];
         let thread = params["threadId"]
@@ -120,7 +133,7 @@ impl Mapper {
                 self.used[1] += last["outputTokens"].as_u64().unwrap_or(0);
                 self.used[2] += last["cachedInputTokens"].as_u64().unwrap_or(0);
                 self.used[3] += last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
-                Vec::new()
+                vec![Event::UsageSoFar(Box::new(self.usage()))]
             }
             "turn/completed" => {
                 // An interrupted turn ends its running tools without their
@@ -132,15 +145,8 @@ impl Mapper {
                         Event::tool_result(id, &format!("turn {status}"), None, true)
                     })
                     .collect();
-                let [input, output, read, write] = std::mem::take(&mut self.used);
-                events.push(Event::Usage {
-                    model: self.model.clone(),
-                    input_tokens: Some(input),
-                    output_tokens: Some(output),
-                    cache_read_tokens: Some(read),
-                    cache_write_tokens: Some(write),
-                    cost_usd: None,
-                });
+                events.push(self.usage());
+                self.used = Default::default();
                 events
             }
             "turn/plan/updated" => {
@@ -620,6 +626,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e,
             Event::Thinking { text, delta: false, .. } if text == "**Patching update text**")));
         crate::backend::events::assert_finals(&events);
+        crate::backend::events::assert_used_so_far(&events);
         let usage: Vec<_> = events
             .iter()
             .filter(|e| matches!(e, Event::Usage { .. }))

@@ -1660,7 +1660,6 @@ mod tests {
         AgentInfo {
             session: Session {
                 name: name.to_string(),
-                activity: 0,
                 attached: false,
                 pane_pid: 0,
             },

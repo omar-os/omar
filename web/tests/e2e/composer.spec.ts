@@ -68,13 +68,13 @@ test("a message after one that failed to deliver is not shown queued, live or re
   };
   await box.fill("!!undeliverable!! first");
   await send.click();
-  await expect(page.locator(".connection-error")).toContainText("not running");
+  await expect(page.locator(".connection-error")).toContainText("could not resume assistant");
   await sendAndCheck("Review the release plan");
   await expect(page.locator(".messages")).toContainText("Which agent should own");
 
   await box.fill("!!undeliverable!! again");
   await send.click();
-  await expect(page.locator(".connection-error")).toContainText("not running");
+  await expect(page.locator(".connection-error")).toContainText("could not resume assistant");
   await page.reload();
   await expect(page.locator(".message.operator").filter({ hasText: "again" })).toBeVisible();
   await sendAndCheck("The planner");

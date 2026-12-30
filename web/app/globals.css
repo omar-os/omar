@@ -1456,7 +1456,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 /* The assistant's CLI is not installed: in the conversation, where its
    answers would be, with the way to install one. Amber like an outage: it
    clears once a backend is there. */
-.backend-missing {
+.backend-missing,
+.restart-ask {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1470,9 +1471,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: 0.875rem;
   line-height: 1.45;
 }
-.backend-missing p { flex: 1; min-width: 14em; margin: 0; }
+.backend-missing p,
+.restart-ask p { flex: 1; min-width: 14em; margin: 0; }
 .backend-missing strong { font-weight: 600; }
-.backend-missing button {
+.backend-missing button,
+.restart-button {
   flex: none;
   height: 28px;
   padding: 0 12px;
@@ -1483,6 +1486,11 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-size: inherit;
   cursor: pointer;
 }
+
+/* Above the composer, lined up with it as an error is. */
+.restart-ask { margin: 10px; }
+.restart-ask span { display: flex; gap: 8px; }
+.restart-button { border-color: currentColor; white-space: nowrap; }
 
 /* The chat's stream is reopening: small, since it clears by itself. */
 .stream-reconnecting {
@@ -2031,7 +2039,8 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
 .builder-panel.solo .messages > *,
 .builder-panel.solo .prompt-box,
 .builder-panel.solo .runtime-offline,
-.builder-panel.solo .connection-error {
+.builder-panel.solo .connection-error,
+.builder-panel.solo .restart-ask {
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
@@ -3168,6 +3177,15 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   color: var(--accent-text);
 }
 
+/* Its own row, so on a phone it takes no room from the name or Close. */
+.terminal-usage {
+  padding: 4px 14px;
+  border-bottom: 1px solid #26242d;
+  color: #8b8695;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
 /* The screen reflows to the panel and the session is told to match, so the
    text is always at its own scale. */
 .terminal-frame {
@@ -3187,11 +3205,30 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   inset: 0;
 }
 
+/* A viewer's keeps the agent's own size, and scrolls where that is too big
+   for the panel even in the smallest text. */
+.terminal-frame.watched {
+  overflow: auto;
+}
+
+.terminal-frame.watched .terminal-screen {
+  inset: 0 auto auto 0;
+  /* xterm keeps a hidden layer at its first, largest text size. */
+  overflow: hidden;
+}
+
 .terminal-note {
   padding: 8px 14px;
   border-top: 1px solid #26242d;
   color: #6f6b78;
   font-size: 0.78125rem;
+}
+
+/* No keys or Shift-drag on a touch screen: leave the room to the rest. */
+@media (hover: none) and (pointer: coarse) {
+  .terminal-keys {
+    display: none;
+  }
 }
 
 /* Which assistant is answering. It sits at the bottom of the composer, so the
@@ -3229,7 +3266,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   left: 0;
   z-index: 20;
   min-width: 240px;
-  overflow: hidden;
+  overflow: hidden auto;
   border: 1px solid var(--line-2);
   border-radius: 9px;
   background: var(--panel-2);
@@ -3331,7 +3368,7 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   color: white;
 }
 
-.backend-options > button.backend-connect-more {
+.backend-options > button.backend-action {
   border-top: 1px solid var(--line-2);
   color: var(--accent-text);
 }
@@ -3451,6 +3488,12 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   border-color: transparent;
   background: var(--purple);
   color: white;
+}
+
+.backends-panel button:disabled,
+.backends-panel li button.link-button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .backends-panel li .backend-actions {
@@ -4297,6 +4340,8 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
    many agents wait. One line each collapsed; screens open on demand. */
 .blocked-prompts {
   display: grid;
+  /* Not auto: a wide screen would stretch the notice past the chat. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   max-height: min(32vh, 240px);
   margin: 0 16px 8px;
@@ -4328,6 +4373,7 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .blocked-toggle strong { flex: 1; font-weight: 600; }
 .blocked-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 4px 0 2px;
   padding: 4px 0 0;
@@ -4387,12 +4433,26 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   background: var(--pre-bg);
   color: var(--text-2);
   font-size: 0.75rem;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .builder-panel.solo .blocked-prompts {
   width: min(100% - 32px, 720px);
   margin-left: auto;
   margin-right: auto;
+}
+/* A phone: the title keeps the first line, its buttons take the next, and
+   each takes a finger. */
+@media (max-width: 760px) {
+  .blocked-toggle { min-height: 44px; }
+  .blocked-line { flex-wrap: wrap; padding: 4px 0; }
+  .blocked-line strong {
+    flex-basis: calc(100% - 96px);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .blocked-line button { flex: 1; min-height: 44px; }
+  .blocked-line .blocked-dismiss { flex: none; min-width: 44px; }
 }
 .omar-reaction.blocked-on-prompt .omar-reaction-body {
   stroke: var(--warn);
@@ -4431,6 +4491,7 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
     white-space: normal;
   }
   .backend-options > button { min-height: 44px; }
+  .restart-button { min-height: 44px; }
   .backend-note code { white-space: normal; overflow-wrap: anywhere; }
 }
 

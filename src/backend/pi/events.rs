@@ -36,6 +36,19 @@ impl Mapper {
         format!("{}-{}", self.message, index.as_u64().unwrap_or(0))
     }
 
+    /// The run's usage so far.
+    fn usage(&self) -> Event {
+        let [input, output, read, write] = self.used;
+        Event::Usage {
+            model: self.model.clone(),
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(read),
+            cache_write_tokens: Some(write),
+            cost_usd: Some(self.cost),
+        }
+    }
+
     pub(crate) fn map(&mut self, event: &Value) -> Vec<Event> {
         match event["type"].as_str().unwrap_or_default() {
             "message_start" if event["message"]["role"] == "assistant" => {
@@ -80,20 +93,12 @@ impl Mapper {
             }
             "tool_execution_end" => self.tool_end(event),
             "agent_settled" => {
-                let [input, output, read, write] = std::mem::take(&mut self.used);
-                let cost = std::mem::take(&mut self.cost);
                 let mut events = Vec::new();
                 if event["aborted"] == true {
                     events.push(Event::status("busy", Some("aborted".into())));
                 }
-                events.push(Event::Usage {
-                    model: self.model.clone(),
-                    input_tokens: Some(input),
-                    output_tokens: Some(output),
-                    cache_read_tokens: Some(read),
-                    cache_write_tokens: Some(write),
-                    cost_usd: Some(cost),
-                });
+                events.push(self.usage());
+                (self.used, self.cost) = Default::default();
                 events
             }
             "extension_ui_request" => match event["method"].as_str().unwrap_or_default() {
@@ -167,7 +172,7 @@ impl Mapper {
         {
             self.model = Some(format!("{provider}/{model}"));
         }
-        let mut events = Vec::new();
+        let mut events = vec![Event::UsageSoFar(Box::new(self.usage()))];
         for (index, block) in message["content"]
             .as_array()
             .into_iter()
@@ -401,6 +406,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Event::Thinking { delta: true, .. })));
         crate::backend::events::assert_finals(&events);
+        crate::backend::events::assert_used_so_far(&events);
         assert!(events.iter().any(|e| matches!(e,
             Event::Usage { model: Some(model), input_tokens: Some(500), output_tokens: Some(100), .. } if model == "mock/mock")));
     }

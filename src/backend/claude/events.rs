@@ -34,6 +34,10 @@ pub(crate) struct Mapper {
     /// difference. `None` until known, when a resumed conversation's first
     /// turn has no cost of its own to report.
     pub(crate) cost_so_far: Option<f64>,
+    /// The turn's finished model calls' tokens, and the current call's:
+    /// input (cache included), output, cache read, cache write.
+    used: [u64; 4],
+    call: [u64; 4],
 }
 
 impl Mapper {
@@ -52,6 +56,12 @@ impl Mapper {
 
     pub(crate) fn map(&mut self, event: &Value) -> Vec<Event> {
         match event["type"].as_str() {
+            // A subagent's calls are not in the turn's `result` usage either.
+            Some("stream_event") if event["parent_tool_use_id"].is_null() => {
+                let mut events = self.partial(&event["event"]);
+                events.extend(self.used_so_far(&event["event"]));
+                events
+            }
             Some("stream_event") => self.partial(&event["event"]),
             Some("assistant") => self.assistant(event),
             Some("user") => self.user(event),
@@ -102,6 +112,35 @@ impl Mapper {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The turn's usage so far, as a model call starts and as it ends.
+    fn used_so_far(&mut self, event: &Value) -> Option<Event> {
+        let usage = match event["type"].as_str() {
+            Some("message_start") => {
+                for (sum, call) in self.used.iter_mut().zip(std::mem::take(&mut self.call)) {
+                    *sum += call;
+                }
+                &event["message"]["usage"]
+            }
+            Some("message_delta") => &event["usage"],
+            _ => return None,
+        };
+        let used = counts(usage);
+        // A delta may repeat only the output count.
+        for (call, used) in self.call.iter_mut().zip(used) {
+            *call = used.max(*call);
+        }
+        let [input, output, read, write] = std::array::from_fn(|n| self.used[n] + self.call[n]);
+        Some(Event::UsageSoFar(Box::new(Event::Usage {
+            model: self.model.clone(),
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(read),
+            cache_write_tokens: Some(write),
+            // The running cost arrives with `result`.
+            cost_usd: None,
+        })))
     }
 
     fn partial(&mut self, event: &Value) -> Vec<Event> {
@@ -227,6 +266,21 @@ impl Mapper {
     }
 }
 
+/// A usage object's input (cache included), output, cache read and write.
+fn counts(usage: &Value) -> [u64; 4] {
+    let input = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    [
+        tokens(usage, &input),
+        tokens(usage, &["output_tokens"]),
+        tokens(usage, &["cache_read_input_tokens"]),
+        tokens(usage, &["cache_creation_input_tokens"]),
+    ]
+}
+
 /// A shell call's exit code: 0, or the `Exit code N` Claude Code reports.
 fn exit_code(error: bool, text: &str) -> i64 {
     if !error {
@@ -264,6 +318,7 @@ fn file_change(id: &str, detail: &Value) -> Option<Event> {
 
 impl Mapper {
     fn result(&mut self, event: &Value) -> Vec<Event> {
+        (self.used, self.call) = Default::default();
         let usage = &event["usage"];
         let input = tokens(
             usage,
@@ -342,14 +397,6 @@ mod tests {
         ("system/compact_boundary", "context compaction bookkeeping"),
         ("system/files_persisted", "transcript bookkeeping"),
         (
-            "stream_event/message_start",
-            "the message's text and usage arrive in later events",
-        ),
-        (
-            "stream_event/message_delta",
-            "per-call usage; the turn's total arrives with `result`",
-        ),
-        (
             "stream_event/content_block_start",
             "a block's start: its deltas and its final carry the text",
         ),
@@ -425,6 +472,7 @@ mod tests {
             }
         )));
         crate::backend::events::assert_finals(&events);
+        crate::backend::events::assert_used_so_far(&events);
     }
 
     /// Claude Code's `total_cost_usd` is the conversation's running total

@@ -110,7 +110,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -162,6 +162,7 @@ jobs:
           python3 tests/ci/legacy_supervision.py
           python3 tests/ci/backend_coordination_contracts.py
           python3 tests/ci/protocol_runner.py
+          python3 tests/ci/agent_status.py
           python3 tests/ci/mission_control_lifecycle.py
           python3 tests/ci/backend_status.py
           python3 tests/ci/claude_live_trust_dialog.py

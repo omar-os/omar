@@ -159,7 +159,8 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
     assert.match(await selector.innerText(), /My subscription · not set up/);
     assert.match(await selector.getAttribute("title"), /admin key can't be removed here/);
     await claude.getByText("Use", { exact: true }).waitFor();
-    const text = await backends.innerText();
+    await claude.getByText("Workflows: using the admin key.").waitFor();
+    const text = await claude.innerText();
     assert.doesNotMatch(text, /Your admin provided|ANTHROPIC_API_KEY|set where this OMAR runs/);
     // No admin key and only a sign-in: no selector, as before.
     const cursor = backends.locator("li").filter({ hasText: "Cursor" });
@@ -211,6 +212,7 @@ describe("keys provided where OMAR runs", { skip: AVAILABLE ? false : "no bundle
       available: { provided: true, own_key: false, subscription: true },
       active: "provided",
       options: ["automatic", "provided", "own_key", "subscription"],
+      workflows: { state: "ready", source: "provided", last4: null },
     });
     bodies.push(JSON.stringify(listing));
     assert.ok(bodies.length > 5, `only ${bodies.length} responses seen`);

@@ -1680,6 +1680,7 @@ test("the composer says which assistant is answering, and can change it", async 
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Claude CodeClaude Max",
     "CodexChatGPT✓",
+    "Restart assistant",
     "Connect more backends…",
   ]);
 
@@ -1712,7 +1713,7 @@ test("no backend can be chosen before its status is known", async ({ page }) => 
   const menu = page.getByRole("menu");
   // Still asking: only the current one, so a signed-out one cannot slip
   // through and nothing is listed only to vanish.
-  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/]);
+  await expect(menu.getByRole("menuitem")).toHaveText([/^Codex/, "Restart assistant"]);
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toHaveCount(0);
 
   answer();
@@ -1746,6 +1747,7 @@ test("the backend menu opens on the status asked at load, and a new ask changes 
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Claude CodeClaude Max",
     "CodexChatGPT✓",
+    "Restart assistant",
     "Connect more backends…",
   ]);
   await expect(menu.getByRole("menuitem", { name: /Claude Code/ })).toBeEnabled();
@@ -1839,7 +1841,7 @@ test("a backend is set up for sandboxes from the Backends page", async ({ page }
   const backends = page.getByRole("dialog", { name: "Backends" });
   // Each backend says whether sandboxed teams can use it.
   await expect(backends.getByRole("listitem").first()).toHaveText(
-    /Claude CodeConnected · Claude MaxSandboxes · not connected/,
+    /Claude CodeConnected · Claude Max.*Sandboxes · not connected/,
   );
   await expect(backends.getByRole("listitem").nth(1)).toHaveText(/Sandboxes · ChatGPT/);
   await expect(backends.getByRole("button", { name: "Set up Codex for sandboxes" })).toHaveCount(0);
@@ -1855,7 +1857,7 @@ test("a backend is set up for sandboxes from the Backends page", async ({ page }
   // ends, so does the terminal, and the row reads the new sign-in.
   await expect(terminal).toBeHidden({ timeout: 10_000 });
   await expect(backends.getByRole("listitem").first()).toHaveText(
-    /Claude CodeConnected · Claude MaxSandboxes · anthropic key/,
+    /Claude CodeConnected · Claude Max.*Sandboxes · anthropic key/,
   );
   await expect(backends.getByRole("button", { name: "Set up Claude Code for sandboxes" })).toHaveCount(0);
 });

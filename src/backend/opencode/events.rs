@@ -51,6 +51,25 @@ impl Mapper {
         }
     }
 
+    /// The turn's usage so far.
+    fn used(&self) -> Event {
+        let used = self.usage.values().fold(Used::default(), |sum, used| Used {
+            input: sum.input + used.input,
+            output: sum.output + used.output,
+            read: sum.read + used.read,
+            write: sum.write + used.write,
+            cost: sum.cost + used.cost,
+        });
+        Event::Usage {
+            model: self.model.clone(),
+            input_tokens: Some(used.input),
+            output_tokens: Some(used.output),
+            cache_read_tokens: Some(used.read),
+            cache_write_tokens: Some(used.write),
+            cost_usd: Some(used.cost),
+        }
+    }
+
     pub(crate) fn map(&mut self, event: &Value) -> Vec<Event> {
         let properties = &event["properties"];
         if properties["sessionID"]
@@ -64,6 +83,7 @@ impl Mapper {
                 let info = &properties["info"];
                 let id = info["id"].as_str().unwrap_or_default().to_owned();
                 let role = info["role"].as_str().unwrap_or_default().to_owned();
+                let before = self.used();
                 if role == "assistant" {
                     let tokens = &info["tokens"];
                     let input = ["input", "cache.read", "cache.write"]
@@ -93,7 +113,12 @@ impl Mapper {
                     }
                 }
                 self.roles.insert(id, role);
-                Vec::new()
+                // Most updates of a message repeat its counts.
+                let used = self.used();
+                if used == before {
+                    return Vec::new();
+                }
+                vec![Event::UsageSoFar(Box::new(used))]
             }
             "message.part.delta" => {
                 let id = properties["partID"].as_str().unwrap_or_default().to_owned();
@@ -119,30 +144,13 @@ impl Mapper {
                 )]
             }
             "session.idle" => {
-                let used =
-                    self.usage
-                        .drain()
-                        .map(|(_, used)| used)
-                        .fold(Used::default(), |sum, used| Used {
-                            input: sum.input + used.input,
-                            output: sum.output + used.output,
-                            read: sum.read + used.read,
-                            write: sum.write + used.write,
-                            cost: sum.cost + used.cost,
-                        });
                 let mut events: Vec<Event> = self
                     .tools
                     .drain()
                     .map(|(id, _)| Event::tool_result(&id, "turn ended", None, true))
                     .collect();
-                events.push(Event::Usage {
-                    model: self.model.clone(),
-                    input_tokens: Some(used.input),
-                    output_tokens: Some(used.output),
-                    cache_read_tokens: Some(used.read),
-                    cache_write_tokens: Some(used.write),
-                    cost_usd: Some(used.cost),
-                });
+                events.push(self.used());
+                self.usage.clear();
                 events
             }
             "session.error" => {
@@ -444,6 +452,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e,
             Event::Thinking { text, delta: false, .. } if text == "**Applying file patch**")));
         crate::backend::events::assert_finals(&events);
+        crate::backend::events::assert_used_so_far(&events);
         // The user's own message is not echoed as the agent's.
         assert!(!events.iter().any(|e| matches!(e,
             Event::Message { text, .. } if text.contains("Think briefly first"))));

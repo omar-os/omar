@@ -9,6 +9,7 @@ mod checkpoint;
 mod computer;
 mod config;
 mod credential;
+mod daemon_run;
 mod deploy;
 mod diagram;
 mod ea;
@@ -42,6 +43,7 @@ mod redact;
 mod sandbox;
 mod scheduler;
 mod schema;
+mod sd_notify;
 mod serve;
 mod sessions;
 mod setup;
@@ -640,7 +642,15 @@ fn main() -> Result<()> {
     // We deliberately don't use `#[tokio::main]`: that macro builds
     // the runtime BEFORE the `async fn` body runs, so any panic on a
     // worker spawned during runtime construction would miss the hook.
-    panic_hook::install(omar_dir().join("logs").join("panics"));
+    //
+    // A session daemon writes crash reports beside its runtime.log instead
+    // (`daemon_run`), where whoever supervises it looks.
+    match &cli.command {
+        Some(Commands::SessionDaemon { directory }) => {
+            daemon_run::install_crash_hook(directory.clone())
+        }
+        _ => panic_hook::install(omar_dir().join("logs").join("panics")),
+    }
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

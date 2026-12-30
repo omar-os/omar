@@ -652,7 +652,8 @@ fn auth_list(stdout: &str) -> Option<Connection> {
 }
 
 /// opencode 1 marks each stored or environment credential with `●`, its
-/// provider name ending where the dimmed source begins.
+/// provider name ending where the dimmed source begins. With CI set it colors
+/// the `●` too, leaving that color's reset before the name.
 fn auth_table(stdout: &str) -> Connection {
     if !stdout.contains("Credentials") {
         return Connection::unknown("`opencode auth list` gave no answer OMAR knows");
@@ -660,7 +661,7 @@ fn auth_table(stdout: &str) -> Connection {
     let names: Vec<&str> = stdout
         .lines()
         .filter_map(|line| line.split_once('●'))
-        .filter_map(|(_, rest)| rest.split('\x1b').next())
+        .filter_map(|(_, rest)| rest.trim_start_matches("\x1b[39m").split('\x1b').next())
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect();
@@ -701,6 +702,26 @@ mod tests {
                    ●  Google Vertex \x1b[90mGOOGLE_CLOUD_PROJECT\n│\n└  1 environment variable\n";
         assert_eq!(
             auth_table(two),
+            Connection::connected("OpenAI, Google Vertex")
+        );
+
+        // The same with CI set, which colors the bullets and borders too.
+        let empty = "\x1b[90m┌\x1b[39m  Credentials \x1b[90m~/.local/share/opencode/auth.json\n\
+                     \x1b[90m│\x1b[39m\n\x1b[90m└\x1b[39m  0 credentials\n";
+        assert_eq!(auth_table(empty), Connection::SignedOut);
+        let one = "\x1b[90m┌\x1b[39m  Credentials \x1b[90m~/.local/share/opencode/auth.json\n\
+                   \x1b[90m│\x1b[39m\n\x1b[34m●\x1b[39m  OpenAI \x1b[90moauth\n\
+                   \x1b[90m│\x1b[39m\n\x1b[90m└\x1b[39m  1 credentials\n";
+        assert_eq!(auth_table(one), Connection::connected("OpenAI"));
+        let environment = "\n\x1b[90m┌\x1b[39m  Environment\n\x1b[90m│\x1b[39m\n\
+                           \x1b[34m●\x1b[39m  Google Vertex \x1b[90mGOOGLE_CLOUD_PROJECT\n\
+                           \x1b[90m│\x1b[39m\n\x1b[90m└\x1b[39m  1 environment variable\n";
+        assert_eq!(
+            auth_table(&format!("{empty}{environment}")),
+            Connection::connected("Google Vertex")
+        );
+        assert_eq!(
+            auth_table(&format!("{one}{environment}")),
             Connection::connected("OpenAI, Google Vertex")
         );
         assert!(matches!(

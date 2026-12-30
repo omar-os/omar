@@ -32,8 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # agy is off until the runner has a paid Antigravity plan, as in
-        # Live Topology.
+        # agy is off until the runner has a paid Antigravity plan, and cursor
+        # until OMAR supports Grok Build (#715), as in Live Topology.
         include:
           - backend: claude
             program: claude
@@ -41,9 +41,6 @@ jobs:
           - backend: codex
             program: codex
             update: codex update
-          - backend: cursor
-            program: cursor-agent
-            update: cursor-agent update
           - backend: opencode
             program: opencode
             update: opencode upgrade
@@ -89,7 +86,6 @@ jobs:
             codex)
               printf '%s' "sk-$key" | HOME="$scratch" codex login --with-api-key
               set -- env HOME="$scratch" ;;
-            cursor) set -- env CURSOR_API_KEY="$key" ;;
             opencode) set -- env XDG_DATA_HOME="$scratch" OPENAI_API_KEY="$key" ;;
             pi) set -- env PI_CODING_AGENT_DIR="$scratch" GROQ_API_KEY="$key" ;;
           esac

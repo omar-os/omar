@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use super::Session;
+use super::{private, Session};
 
 /// Bound how long a newly launched backend may take to publish its channel.
 #[derive(Debug, Clone)]
@@ -57,8 +57,13 @@ const SESSION_BACKEND_VERSION_VAR: &str = "OMAR_BACKEND_VERSION";
 /// Session-environment key describing the backend's side channel, if it has one.
 const SESSION_DELIVERY_VAR: &str = "OMAR_DELIVERY";
 const SESSION_STARTUP_VAR: &str = "@omar_startup_pending";
+/// Which credential the session was launched with; never a value.
+const CREDENTIAL_VAR: &str = "@omar_credential";
 /// The excerpt of a prompt the session is blocked on; see `tmux::prompt`.
 pub(crate) const BLOCKED_PROMPT_VAR: &str = "@omar_blocked_prompt";
+/// What the session's protocol runner is doing: its pid during a turn, else
+/// `idle`. See `TmuxClient::in_turn`.
+pub(crate) const TURN_VAR: &str = "@omar_turn";
 /// When a launch began, in Unix seconds, until its backend confirms it has
 /// started; see `tmux::prompt`. Apart from `SESSION_STARTUP_VAR`, which a
 /// banner on screen clears.
@@ -66,6 +71,10 @@ const LAUNCH_SINCE_VAR: &str = "@omar_launch_since";
 /// What a started backend's own hook said it waits on its user for: the
 /// screen when it said so. See `tmux::prompt`.
 const WAITING_VAR: &str = "@omar_waiting";
+/// The approval a protocol runner's backend waits on. Apart from
+/// `WAITING_VAR`, which any hook of the backend clears, and seeing the
+/// terminal too: this one is answered in Mission Control.
+pub(crate) const APPROVAL_VAR: &str = "@omar_approval";
 /// Set while an operator's terminal, one that can type, is attached; its
 /// detach means the operator has seen the session.
 const ATTACHED_VAR: &str = "@omar_attached";
@@ -185,6 +194,25 @@ fn popup_attach_command_with_server(target: &str, tmux_server: Option<&str>) -> 
     command
 }
 
+/// A session whose process ended.
+#[derive(Debug, thiserror::Error)]
+pub(crate) struct Exited {
+    pub(crate) session: String,
+    /// The exit status and what the pane showed, when it was held open.
+    pub(crate) held: Option<(String, String)>,
+}
+
+impl std::fmt::Display for Exited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.held {
+            Some((status, output)) => {
+                write!(f, "{} exited (status {status}): {output}", self.session)
+            }
+            None => write!(f, "{} exited", self.session),
+        }
+    }
+}
+
 impl TmuxClient {
     pub fn new(prefix: impl Into<String>) -> Self {
         Self {
@@ -221,6 +249,26 @@ impl TmuxClient {
             Some(server) => tmux_command_for_server(server.as_deref()),
             None => tmux_command(),
         }
+    }
+
+    /// What tells the server `command` reaches from others.
+    fn server_name(&self) -> String {
+        match (&self.socket, &self.server) {
+            (Some(name), _) | (None, Some(Some(name))) => name.clone(),
+            (None, Some(None)) => String::new(),
+            (None, None) => std::env::var("OMAR_TMUX_SERVER").unwrap_or_default(),
+        }
+    }
+
+    /// The tmux directory of the agent in session `name` (`private`).
+    fn private_dir(&self, name: &str) -> std::path::PathBuf {
+        private::directory(&self.server_name(), name.trim_start_matches('='))
+    }
+
+    /// End the tmux servers that this server's agents started themselves,
+    /// once the server itself has ended.
+    pub fn end_private_servers(&self) {
+        private::remove_all(&self.server_name());
     }
 
     pub fn prefix(&self) -> &str {
@@ -310,7 +358,7 @@ impl TmuxClient {
         let output = self.run(&[
             "list-sessions",
             "-F",
-            "#{session_name}|#{session_activity}|#{session_attached}|#{pane_pid}",
+            "#{session_name}|#{session_attached}|#{pane_pid}",
         ])?;
 
         if output.is_empty() {
@@ -322,14 +370,13 @@ impl TmuxClient {
             .filter(|line| self.prefix.is_empty() || line.starts_with(&self.prefix))
             .filter_map(|line| {
                 let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() != 4 {
+                if parts.len() != 3 {
                     return None;
                 }
                 Some(Session::new(
                     parts[0].to_string(),
-                    parts[1].parse().ok()?,
-                    parts[2] == "1",
-                    parts[3].parse().ok()?,
+                    parts[1] == "1",
+                    parts[2].parse().ok()?,
                 ))
             })
             .collect();
@@ -342,7 +389,7 @@ impl TmuxClient {
         let output = self.run(&[
             "list-sessions",
             "-F",
-            "#{session_name}|#{session_activity}|#{session_attached}|#{pane_pid}",
+            "#{session_name}|#{session_attached}|#{pane_pid}",
         ])?;
 
         if output.is_empty() {
@@ -353,14 +400,13 @@ impl TmuxClient {
             .lines()
             .filter_map(|line| {
                 let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() != 4 {
+                if parts.len() != 3 {
                     return None;
                 }
                 Some(Session::new(
                     parts[0].to_string(),
-                    parts[1].parse().ok()?,
-                    parts[2] == "1",
-                    parts[3].parse().ok()?,
+                    parts[1] == "1",
+                    parts[2].parse().ok()?,
                 ))
             })
             .collect();
@@ -565,6 +611,15 @@ impl TmuxClient {
     /// itself resolves startup gates. A pane `launch_session` held because
     /// its process exited fails the wait with what the pane showed.
     pub fn wait_backend_ready(&self, session: &str, timeout: Duration) -> Result<()> {
+        self.wait_backend_ready_held(session, timeout)?;
+        // Launched: from here an exit closes the pane as usual.
+        self.hold_on_exit(session, false);
+        Ok(())
+    }
+
+    /// `wait_backend_ready`, for a caller who then watches the pane: it stays
+    /// held on exit until they let it go (`hold_on_exit`).
+    pub(crate) fn wait_backend_ready_held(&self, session: &str, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         let socket = self.session_delivery(session).and_then(|stamp| {
             crate::backend::codex::from_stamp(&stamp)
@@ -577,9 +632,6 @@ impl TmuxClient {
                 None => start.elapsed() >= LAUNCH_GRACE,
             };
             if ready {
-                // Launched: from here an exit closes the pane as usual.
-                let target = exact_pane_target(session);
-                let _ = self.run(&["set-option", "-wu", "-t", &target, "remain-on-exit"]);
                 return Ok(());
             }
             anyhow::ensure!(
@@ -590,10 +642,21 @@ impl TmuxClient {
         }
     }
 
+    /// Keep the session's pane when its process exits, so `check_launch_alive`
+    /// can read why; or, once nobody waits on it, let it close as usual.
+    pub(crate) fn hold_on_exit(&self, session: &str, hold: bool) {
+        let target = exact_pane_target(session);
+        let _ = if hold {
+            self.run(&["set-option", "-w", "-t", &target, "remain-on-exit", "on"])
+        } else {
+            self.run(&["set-option", "-wu", "-t", &target, "remain-on-exit"])
+        };
+    }
+
     /// Fail if the session's process has exited: gone, or a pane held by
     /// `launch_session` (until `wait_backend_ready` releases it). A held pane
     /// is read for its error, then closed.
-    fn check_launch_alive(&self, session: &str) -> Result<()> {
+    pub(crate) fn check_launch_alive(&self, session: &str) -> Result<()> {
         let target = exact_pane_target(session);
         let state = match self.run(&[
             "display-message",
@@ -604,7 +667,11 @@ impl TmuxClient {
         ]) {
             Ok(state) => state,
             Err(_) if !self.has_session(session)? => {
-                anyhow::bail!("{session} exited")
+                return Err(Exited {
+                    session: session.to_owned(),
+                    held: None,
+                }
+                .into())
             }
             Err(error) => return Err(error),
         };
@@ -620,7 +687,11 @@ impl TmuxClient {
             .filter(|line| !line.starts_with("Pane is dead"))
             .collect::<Vec<_>>()
             .join("\n");
-        anyhow::bail!("{session} exited (status {status}): {}", output.trim())
+        Err(Exited {
+            session: session.to_owned(),
+            held: Some((status.to_owned(), output.trim().to_owned())),
+        }
+        .into())
     }
 
     fn startup_state(&self, session: &str, option: &str) -> Option<String> {
@@ -641,6 +712,25 @@ impl TmuxClient {
     /// it; `None` while it is not blocked on one.
     pub fn blocked_on_prompt(&self, session: &str) -> Option<String> {
         self.startup_state(session, BLOCKED_PROMPT_VAR)
+    }
+
+    /// Whether the session's agent is in a turn, as its protocol runner says.
+    /// `None` when nobody can say, and only its terminal shows what it does:
+    /// it has no runner, the runner died in a turn, or it is blocked on a
+    /// prompt.
+    pub fn in_turn(&self, session: &str) -> Option<bool> {
+        let format = format!("#{{?{BLOCKED_PROMPT_VAR},,#{{{TURN_VAR}}}}} #{{pane_pid}}");
+        let target = exact_pane_target(session);
+        let state = self
+            .run(&["display-message", "-t", &target, "-p", &format])
+            .ok()?;
+        match state.trim().split_once(' ')? {
+            ("idle", _) => Some(false),
+            // Alive, and in this pane: not a later process with its pid.
+            (runner, pane) => (crate::process::session_of(runner.parse().ok()?)
+                == Some(pane.parse().ok()?))
+            .then_some(true),
+        }
     }
 
     /// Said after an error, when the session waits on a prompt: the reason.
@@ -680,10 +770,12 @@ impl TmuxClient {
         .map(drop)
     }
 
-    /// The screen a started backend's hook said it waits on its user at;
-    /// `None` while it waits on nobody.
+    /// The approval the session's runner waits on, or the screen a started
+    /// backend's hook said it waits on its user at; `None` while it waits on
+    /// nobody.
     pub(crate) fn waiting_mark(&self, session: &str) -> Option<String> {
-        self.startup_state(session, WAITING_VAR)
+        self.startup_state(session, APPROVAL_VAR)
+            .or_else(|| self.startup_state(session, WAITING_VAR))
     }
 
     pub(crate) fn set_waiting_mark(&self, session: &str, excerpt: Option<&str>) -> Result<()> {
@@ -697,8 +789,9 @@ impl TmuxClient {
     }
 
     /// The operator has seen what the session waits on: it waits on nobody
-    /// OMAR should tell of, until its backend says so again. What detaching
-    /// from it does (see `seen_hooks`), and the dismiss in Mission Control.
+    /// OMAR should tell of, until its backend says so again. What the dismiss
+    /// in Mission Control does, and detaching from it (see `seen_hooks`), but
+    /// for a runner's approval.
     pub(crate) fn operator_saw(&self, session: &str) -> Result<()> {
         let target = exact_session_target(session);
         let target = target.trim_start_matches('=');
@@ -708,6 +801,12 @@ impl TmuxClient {
             "-t",
             target,
             WAITING_VAR,
+            ";",
+            "set-option",
+            "-u",
+            "-t",
+            target,
+            APPROVAL_VAR,
             ";",
             "set-option",
             "-u",
@@ -1057,6 +1156,7 @@ impl TmuxClient {
         // The credential its backend's agents run on, as the user chose
         // (`crate::credential`): set, or unset so its CLI uses its own login.
         let plan = backend.map(crate::credential::plan).unwrap_or_default();
+        let credential = plan.launched.stamp();
         let own_vars = backend.map_or(&[][..], |backend| backend.credential_vars());
         // Which variables the keys provided where this OMAR runs are in
         // (`crate::provided`), for what the pane starts in turn; not its
@@ -1128,7 +1228,19 @@ impl TmuxClient {
         // Execute the provided command through a shell so the full string is
         // interpreted consistently (including quoted args and shell metacharacters)
         // instead of relying on tmux's shell-command parser heuristics.
-        args.extend(["sh", "-lc", &setup.command]);
+        let private_dir = self.private_dir(name);
+        if !self.has_session(name).unwrap_or(true) {
+            // Left by an agent of this name that exited by itself.
+            private::end_servers(&private_dir);
+        }
+        private::create(&private_dir).with_context(|| {
+            format!(
+                "cannot make the agent's tmux directory {}",
+                private_dir.display()
+            )
+        })?;
+        let hidden = private::hide_from(&setup.command, &private_dir);
+        args.extend(["sh", "-lc", &hidden]);
         let palette = setup.window_style.as_ref().map(|style| {
             format!(
                 "set-option -w -t {} window-style '{style}'",
@@ -1166,6 +1278,7 @@ impl TmuxClient {
         // for any npm-installed backend, and banner text scrolls away.
         if let Some(backend) = backend {
             let _ = self.set_session_backend(name, backend.kind().name());
+            let _ = self.set_session_credential(name, &credential);
             let target = exact_session_target(name);
             let target = target.trim_start_matches('=');
             let [attached, detached] = seen_hooks();
@@ -1247,6 +1360,26 @@ impl TmuxClient {
         Ok(())
     }
 
+    /// Stamp the credential the session was launched with
+    /// (`crate::credential::Launched`).
+    fn set_session_credential(&self, name: &str, stamp: &str) -> Result<()> {
+        // tmux ends a command at an argument's last `;`, which a key may end in.
+        let stamp = match stamp.strip_suffix(';') {
+            Some(start) => format!("{start}\\;"),
+            None => stamp.to_string(),
+        };
+        let target = exact_session_target(name);
+        let target = target.trim_start_matches('=');
+        self.run(&["set-option", "-t", target, CREDENTIAL_VAR, &stamp])
+            .map(drop)
+    }
+
+    /// The credential the session was launched with; `None` for one that an
+    /// older build launched.
+    pub fn session_credential(&self, name: &str) -> Option<crate::credential::Launched> {
+        crate::credential::Launched::parse(&self.startup_state(name, CREDENTIAL_VAR)?)
+    }
+
     /// Read one variable out of a session's own environment.
     pub fn session_env(&self, name: &str, var: &str) -> Option<String> {
         let target = exact_session_target(name);
@@ -1301,8 +1434,11 @@ impl TmuxClient {
 
     /// Kill a session
     pub fn kill_session(&self, name: &str) -> Result<()> {
-        let target = exact_session_target(name);
-        self.run(&["kill-session", "-t", &target])?;
+        let private_dir = self.private_dir(name);
+        // First: the caller may be the agent itself, and end with its pane.
+        private::end_servers(&private_dir);
+        self.run(&["kill-session", "-t", &exact_session_target(name)])?;
+        private::remove(&private_dir);
         Ok(())
     }
 
@@ -1311,13 +1447,18 @@ impl TmuxClient {
     pub fn kill_session_tree(&self, name: &str) -> Result<()> {
         self.has_session(name)?;
         let tree = crate::process::process_tree(self.get_pane_pid(name)?);
+        let private_dir = self.private_dir(name);
+        private::end_servers(&private_dir);
         // Capture ownership before closing tmux. Always signal the captured
         // descendants, including when kill-session itself fails.
-        let teardown = self.kill_session(name);
+        let teardown = self.run(&["kill-session", "-t", &exact_session_target(name)]);
         crate::process::signal_tree(&tree, "-TERM");
         thread::sleep(Duration::from_millis(500));
         crate::process::signal_tree(&tree, "-KILL");
-        teardown
+        teardown?;
+        // Last: without it, tmux in what is left would use `/tmp`.
+        private::remove(&private_dir);
+        Ok(())
     }
 
     /// Capture every pane in every window, including descendant processes.
@@ -1424,6 +1565,7 @@ impl TmuxClient {
             if stderr.contains("can't find")
                 || stderr.contains("no server running")
                 || stderr.contains("no sessions")
+                || stderr.contains("server exited unexpectedly")
                 || stderr.contains("error connecting to")
             {
                 return Ok(false);
@@ -2160,8 +2302,8 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
         assert_eq!(client.blocked_on_prompt(&session), None);
     }
 
-    /// A tmux client of the test server's `session`, read-only or not,
-    /// from `tmux attach` or Mission Control's terminal, until dropped.
+    /// A tmux client of the test server's `session`: `tmux attach`, read-only
+    /// or not, or Mission Control's terminal, until dropped.
     struct Attached {
         client: Option<Box<dyn std::any::Any>>,
         session: String,
@@ -2184,11 +2326,7 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
     impl Attached {
         fn new(session: &str, read_only: bool, mission_control: bool) -> Self {
             let client: Box<dyn std::any::Any> = if mission_control {
-                Box::new(if read_only {
-                    crate::terminal::Attachment::open_session_read_only(session, None).unwrap()
-                } else {
-                    crate::terminal::Attachment::open_session(session).unwrap()
-                })
+                Box::new(crate::terminal::Attachment::open_session(session).unwrap())
             } else {
                 let pty = portable_pty::native_pty_system()
                     .openpty(portable_pty::PtySize::default())
@@ -2264,7 +2402,12 @@ with Path(sys.argv[1]).open('ab', buffering=0) as log:
             assert_eq!(client.blocked_on_prompt(&session), Some(excerpt.clone()));
             let mission_control = path == "Mission Control";
             let attach = |read_only| Attached::new(&session, read_only, mission_control);
-            drop(attach(true));
+            // Mission Control's viewers only read the screen.
+            if mission_control {
+                crate::terminal::screen(&session).unwrap();
+            } else {
+                drop(attach(true));
+            }
             assert_eq!(
                 client.waiting_mark(&session),
                 Some(excerpt.clone()),

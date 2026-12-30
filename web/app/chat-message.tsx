@@ -47,6 +47,20 @@ export function chatLink(href: string | undefined): string | null {
 }
 
 /**
+ * A link in a message. The web opens in a new tab, so Mission Control stays;
+ * a chat opens in place, a footnote (`#…`) scrolls, and an address opens its
+ * app. A link whose target `react-markdown` refused, such as `file:`, opens
+ * nothing, so it is its text.
+ */
+export function MessageLink({ node, onOpenChat, ...link }: ComponentProps<"a"> & { node?: unknown; onOpenChat?: (id: string) => void }) {
+  void node; // react-markdown's, not an attribute
+  if (!link.href) return <>{link.children}</>;
+  const chat = chatLink(link.href);
+  if (chat) return <a {...link} className="chat-link" onClick={onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined} />;
+  return <a {...link} {...(/^(#|mailto:|ircs?:|xmpp:)/i.test(link.href) ? {} : { target: "_blank", rel: "noopener noreferrer" })} />;
+}
+
+/**
  * Chat messages are markdown — participants write bold, inline code, fenced
  * diagrams and lists, and reads as noise unrendered.
  *
@@ -65,13 +79,15 @@ export function chatLink(href: string | undefined): string | null {
  * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
  * place follows the text.
  */
-export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat }: {
+export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat, onRestart }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
   fileUrl?: (id: string, download: boolean) => string;
   /** Opens a chat a reply links to as `[name](?chat=<id>)`, in place. */
   onOpenChat?: (id: string) => void;
+  /** Restarts the assistant, offered under a notice that it stopped. */
+  onRestart?: () => void;
 }) {
   const t = useT();
   if (message.interrupted) {
@@ -118,13 +134,13 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpen
                 components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
                   const file = files.find((f) => f.id === node?.properties?.dataFileId);
                   return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
-                }, a: ({ href, title, children }: ComponentProps<"a">) => {
-                  const chat = chatLink(href);
-                  return <a href={href} title={title} className={chat ? "chat-link" : undefined} onClick={chat && onOpenChat ? (event) => { event.preventDefault(); onOpenChat(chat); } : undefined}>{children}</a>;
-                } } as Components}
+                }, a: (props: ComponentProps<"a">) => <MessageLink {...props} onOpenChat={onOpenChat} /> } as Components}
               >{part.text}</Markdown>
             </div>
           ))}
+        {onRestart ? (
+          <button type="button" className="restart-button" onClick={onRestart}>{t("backend.restartAssistant")}</button>
+        ) : null}
         {attachments.some((image) => image.url) ? (
           <div className="message-images">
             {attachments.map(({ path, url }) => url ? (

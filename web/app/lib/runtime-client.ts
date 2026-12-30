@@ -139,6 +139,18 @@ export type AgentBackends = {
   sandboxInstalled: boolean;
   /** The CLI the assistant runs, when it is not installed; null when it is. */
   missing: string | null;
+  /** What it runs on; null from older runtimes and the public view port. */
+  credential: ChatCredential | null;
+};
+
+/** What the chat's assistant runs on: never a key itself. */
+export type ChatCredential = {
+  /** Null when nothing says, as for an assistant an older OMAR started. */
+  source: CredentialSource | null;
+  available: boolean;
+  last4: string | null;
+  /** It is running on this; false, its next start would. */
+  live: boolean;
 };
 
 export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
@@ -154,6 +166,7 @@ export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
     sandboxDefault: body.sandbox?.default === true,
     sandboxInstalled: body.sandbox?.installed === true,
     missing: typeof body.missing === "string" ? body.missing : null,
+    credential: body.credential ?? null,
   };
 }
 
@@ -193,6 +206,11 @@ export type Credentials = {
   active: CredentialSource | null;
   /** The choices this backend offers, `automatic` first. */
   options: CredentialChoice[];
+  /**
+   * What a workflow run on this host would give its agents, or `locked`: it
+   * would not start. Absent from older runtimes and the public view port.
+   */
+  workflows?: { state: "ready" | "missing" | "locked"; source: CredentialSource; last4: string | null };
 };
 
 /** A key provided where this OMAR runs: its variable and whose key it is. */
@@ -288,6 +306,10 @@ async function readError(response: Response): Promise<string> {
   return `Runtime returned HTTP ${response.status}.`;
 }
 
+/** A message the assistant did not get because it could not be started or
+ * reached: restarting it may help. The runtime says which failures are. */
+export class AssistantUnreachable extends Error {}
+
 /** Send an operator message to the OMAR agent. Replies arrive on the chat stream. */
 export async function sendChat(
   serveUrl: string,
@@ -304,8 +326,20 @@ export async function sendChat(
     signal,
   });
   if (!response.ok) {
+    const restart = await response.clone().json().then((body) => body?.restart === true, () => false);
+    throw new (restart ? AssistantUnreachable : Error)(await readError(response));
+  }
+}
+
+/** Restart the chat's assistant in its saved conversation, interrupting a
+ * turn in progress. Answers once it is up, with whether it is answering
+ * messages that waited behind that turn, or fails with why it is not. */
+export async function restartAssistant(serveUrl: string): Promise<{ busy: boolean }> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agent/restart`, { method: "POST" });
+  if (!response.ok) {
     throw new Error(await readError(response));
   }
+  return { busy: (await response.json())?.busy === true };
 }
 
 /** Stop waiting on the assistant's turn. Its terminal is left as it is. */
@@ -558,7 +592,7 @@ export type ServeAccess = "full" | "view";
 export async function checkServeHealth(
   serveUrl: string,
   signal?: AbortSignal,
-): Promise<{ ok: true; access: ServeAccess } | { ok: false; reason: string }> {
+): Promise<{ ok: true; access: ServeAccess; credentialed?: true } | { ok: false; reason: string }> {
   try {
     const base = normalizeRuntimeUrl(serveUrl);
     const response = await fetch(`${base}/health`, { signal });
@@ -568,6 +602,7 @@ export async function checkServeHealth(
     const body = (await response.json()) as {
       protocol_version?: unknown;
       access?: unknown;
+      credentialed?: unknown;
     };
     if (body.protocol_version !== SERVE_PROTOCOL_VERSION) {
       return {
@@ -576,7 +611,10 @@ export async function checkServeHealth(
       };
     }
     // A daemon that predates view ports does not say, and is full access.
-    return { ok: true, access: body.access === "view" ? "view" : "full" };
+    const access = body.access === "view" ? "view" : "full";
+    // A view asked for with the daemon's own token also shows what the public
+    // view port leaves out.
+    return body.credentialed === true ? { ok: true, access, credentialed: true } : { ok: true, access };
   } catch (cause) {
     return {
       ok: false,

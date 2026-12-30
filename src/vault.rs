@@ -994,7 +994,7 @@ impl Vault {
 
 /// The last four characters, with control and bidi-override characters
 /// replaced by U+FFFD so a value cannot drive the terminal that lists it.
-fn last4(value: &[u8]) -> Option<String> {
+pub(crate) fn last4(value: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(value).ok()?;
     let count = text.chars().count();
     (count >= 8).then(|| {

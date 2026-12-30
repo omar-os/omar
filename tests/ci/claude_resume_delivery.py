@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+import assistant_recovery
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 
@@ -117,3 +119,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # The other way an assistant resumes: its terminal went away mid-session.
+    assistant_recovery.run()

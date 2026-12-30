@@ -8,6 +8,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 const VALUE: &str = "sk_live_SENTINEL_abcd1234";
 
 struct Session {

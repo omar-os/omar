@@ -524,10 +524,38 @@ mod tests {
         assert_eq!(status, 400);
         let (status, _) = get(server.address(), "/v1/admin/usage?since=yesterday", &token);
         assert_eq!(status, 400);
+        // A turn in progress is in it too, for its agent.
+        let mut running = crate::usage::Running::start(omar_dir).unwrap();
+        running
+            .update(&record("worker", None, "ANTHROPIC_API_KEY", today))
+            .unwrap();
+        let (_, live) = get(
+            server.address(),
+            "/v1/admin/usage?group_by=agent,conversation",
+            &token,
+        );
+        let worker = |body: &Value| {
+            let agents = body["groups"]["agent"].as_array().unwrap();
+            assert_eq!(agents.len(), 3, "{agents:?}");
+            agents.iter().find(|row| row["agent"] == "worker").unwrap()["turns"].clone()
+        };
+        assert_eq!(worker(&live), 2);
+        assert_eq!(live["groups"]["conversation"][0]["turns"], 5);
+        running
+            .finish(
+                omar_dir,
+                &record("worker", None, "ANTHROPIC_API_KEY", 86_400),
+            )
+            .unwrap();
+        let (_, ended) = get(server.address(), "/v1/admin/usage?group_by=agent", &token);
+        assert_eq!(
+            (worker(&ended), &ended["total"]["turns"]),
+            (json!(2), &json!(5))
+        );
         // Mission Control's own route answers the same, and only on the
         // full port.
         let (status, ui) = get(server.address(), "/v1/usage", "");
-        assert_eq!((status, &ui["total"]["turns"]), (200, &json!(4)));
+        assert_eq!((status, &ui["total"]["turns"]), (200, &json!(5)));
         let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
         assert_ne!(get(view, "/v1/usage", "").0, 200);
         // A deleted chat's usage still counts, under no chat.
@@ -540,7 +568,7 @@ mod tests {
         let (_, deleted) = get(server.address(), "/v1/admin/usage", &token);
         let chats = &deleted["groups"]["conversation"];
         assert_eq!(chats[0]["conversation_id"], Value::Null, "{chats}");
-        assert_eq!(deleted["total"]["turns"], 4);
+        assert_eq!(deleted["total"]["turns"], 5);
     }
 
     #[test]
