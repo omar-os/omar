@@ -1016,10 +1016,22 @@ session executing now, that names the source.
 - `503`: nothing is taking events from the source now, or the vault is locked.
   The sender may try again; GitHub does so only by hand (Redeliver).
 
+Two things a program must see to itself:
+
+- **Deliveries are not deduplicated.** The same one sent twice runs twice. Make
+  the work idempotent on something stable: for reviews, the repository, PR and
+  head SHA.
+- **A signature proves where an event came from, not that its content is
+  safe.** On a public repository a stranger can open a PR. Treat an event's
+  text, and any code fetched because of it, as untrusted data, and do not run
+  that code where credentials are within reach. An agent receives its trigger's
+  value even if the prompt does not interpolate it.
+
 Example: reviewing every PR in one run. GitHub sends each webhook once, lost
 if nothing is listening, so a timer re-reads the open PRs and catches up on
 what was missed. The poll is an agent task, so its answer is recorded like any
-other write.
+other write. The event itself goes to a code reaction, not an agent, which
+passes on only a PR and its SHA, each once.
 
 ```text
 team Intake[poller : Codex] {
@@ -1030,13 +1042,15 @@ team Intake[poller : Codex] {
     timer reconcile(5min, 5min)
     action open_prs : string
     output review : string
-    state seen : string = "{}"              // pr -> newest sha already queued
+    state seen : string = "{}"              // every (pr, sha) already queued
 
     task poller(reconcile, recheck) -> open_prs within(2min)
     "Run `gh pr list --json number,headRefOid` and set open_prs to its output."
 
     reaction(pr_event, open_prs) -> review? {=
-        // Queue each (pr, sha) not in `seen`; record it there.
+        // Read only the PR's number and SHA, and check that is what they are.
+        // Queue each (pr, sha) not in `seen`; record it there. The review
+        // reads the PR as data and runs none of its code.
     =}
 }
 ```
