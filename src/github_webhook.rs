@@ -1,8 +1,8 @@
 //! `omar github-webhook`: GitHub's webhook deliveries, verified, as events on
 //! one run's physical action (spec §4.4).
 //!
-//! A listener of its own rather than a route on `omar serve`: serve's port is
-//! full access and stays loopback, while this one may face the internet and can
+//! A listener of its own rather than a route on the session's port: that one is
+//! Mission Control, full access, while this one may face the internet and can
 //! do exactly one thing, schedule a signed event on the action it was given.
 
 use std::io::{BufRead, BufReader, Read, Write};

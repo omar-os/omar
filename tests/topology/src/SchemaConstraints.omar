@@ -1,0 +1,8 @@
+// No agent: validate an input and forward it unchanged across a typed port.
+type Briefing from "./schemas/briefing.json"
+team Gate {
+    input report : Briefing
+    output result : Briefing
+    report -> result
+}
+main SchemaConstraints { gate = Gate() }

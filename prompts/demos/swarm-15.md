@@ -46,7 +46,7 @@ All agents use their backend's default model — no model overrides.
 
 ## How to Run
 
-EA first registers a project, then spawns only the root. Paste the root task below and use the `spawn_agent` MCP tool:
+OMAR agent first registers a project, then spawns only the root. Paste the root task below and use the `spawn_agent` MCP tool:
 
 ```
 add_project({"name": "swarm-15-chat-system"})
@@ -60,7 +60,7 @@ spawn_agent({
 })
 ```
 
-The root spawns the rest of the tree via its own `spawn_agent` calls, reusing the same `project_id`. EA monitors `claude-architect` for `[TASK COMPLETE]` but does NOT kill any agents.
+The root spawns the rest of the tree via its own `spawn_agent` calls, reusing the same `project_id`. OMAR agent monitors `claude-architect` for `[TASK COMPLETE]` but does NOT kill any agents.
 
 ## Global Rules for Every Agent
 
@@ -85,7 +85,7 @@ Steps:
 3. Spawn opencode-frontend (backend="opencode") with the Frontend-Lead task below.
 4. Wait for `[CHILD COMPLETE]` messages from both. Use `get_agent` + `schedule_omar_event` as fallback if a child hasn't notified after a reasonable time.
 5. Run the tests: `cd junk/chat-system && npm install && npm test`.
-6. Report [TASK COMPLETE] with results. Wake the EA: `schedule_omar_event({"receiver": "ea", "payload": "[CHILD COMPLETE] claude-architect: <results>", "delay_seconds": 0})`. Do NOT kill any agents.
+6. Report [TASK COMPLETE] with results. Wake the OMAR agent: `schedule_omar_event({"receiver": "ea", "payload": "[CHILD COMPLETE] claude-architect: <results>", "delay_seconds": 0})`. Do NOT kill any agents.
 ```
 
 ## Level-2 Tasks
@@ -271,7 +271,7 @@ Report [TASK COMPLETE], then wake the parent: `schedule_omar_event({"receiver": 
 
 ## Expected Behavior
 
-1. EA spawns `claude-architect`.
+1. OMAR agent spawns `claude-architect`.
 2. `claude-architect` creates project scaffolding, spawns `codex-backend` and `opencode-frontend`.
 3. `codex-backend` spawns `cursor-api` and `claude-data`.
 4. `opencode-frontend` spawns `codex-ui` and `opencode-infra`.

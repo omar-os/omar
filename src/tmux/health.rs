@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,9 +6,9 @@ use super::TmuxClient;
 /// Health state of an agent
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthState {
-    /// Agent is actively producing output
+    /// Agent is in a turn, or producing output
     Running,
-    /// Agent has not produced new output recently
+    /// Agent is between turns, or has not produced new output recently
     Idle,
 }
 
@@ -23,8 +21,9 @@ impl HealthState {
     }
 }
 
-/// Reports terminal activity, never semantic task completion. An unchanged
-/// frame becomes idle only after the configured interval has elapsed.
+/// Reports whether an agent works, never semantic task completion: its turn
+/// where its runner tells (`TmuxClient::in_turn`), else its terminal, where an
+/// unchanged frame becomes idle only after the configured interval.
 pub struct HealthChecker {
     client: TmuxClient,
     /// Last captured pane content per session name
@@ -44,6 +43,11 @@ impl HealthChecker {
     /// Check the health of a session by comparing against the previous frame.
     /// Initial observations use tmux activity instead of assuming Running.
     pub fn check(&mut self, session_name: &str) -> HealthState {
+        match self.client.in_turn(session_name) {
+            Some(true) => return HealthState::Running,
+            Some(false) => return HealthState::Idle,
+            None => {}
+        }
         let current = self
             .client
             .capture_pane(session_name, 50)
@@ -129,5 +133,49 @@ mod tests {
             checker.observe("new", "changed".into(), now + Duration::from_secs(17), now),
             HealthState::Running
         );
+    }
+
+    /// The runner's word on its turn wins over a still or a fresh terminal,
+    /// and is not taken once the runner is gone or while a prompt waits.
+    #[test]
+    fn a_turn_outranks_the_terminal_while_its_runner_lives() {
+        use crate::tmux::{tmux_command, BLOCKED_PROMPT_VAR, TURN_VAR};
+        if tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let client = TmuxClient::new("");
+        let session = format!("omar-test-turn-{}", std::process::id());
+        client.new_session(&session, "sleep 60", None).unwrap();
+        let set = |option: &str, value: &str| {
+            let target = format!("={session}:");
+            let set = tmux_command()
+                .args(["set-option", "-t", &target, option, value])
+                .status();
+            assert!(set.unwrap().success());
+        };
+        // A threshold of 0 reads any terminal as idle, a huge one as running.
+        let check = |threshold| HealthChecker::new(client.clone(), threshold).check(&session);
+        let terminal_decides =
+            || (check(0), check(9999)) == (HealthState::Idle, HealthState::Running);
+        let raw_window = terminal_decides();
+        set(
+            TURN_VAR,
+            &client.get_pane_pid(&session).unwrap().to_string(),
+        );
+        let in_turn = check(0);
+        set(BLOCKED_PROMPT_VAR, "Continue? (y/n)");
+        let blocked = terminal_decides();
+        set(BLOCKED_PROMPT_VAR, "");
+        set(TURN_VAR, "idle");
+        let between_turns = check(9999);
+        // Its pid now belongs to a process outside the pane, or to none.
+        set(TURN_VAR, &std::process::id().to_string());
+        let pid_reused = terminal_decides();
+        set(TURN_VAR, &i32::MAX.to_string());
+        let runner_died = terminal_decides();
+        let _ = client.kill_session(&session);
+        assert!(raw_window && blocked && pid_reused && runner_died);
+        assert_eq!(in_turn, HealthState::Running);
+        assert_eq!(between_turns, HealthState::Idle);
     }
 }

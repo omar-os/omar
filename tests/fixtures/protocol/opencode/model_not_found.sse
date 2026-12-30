@@ -1,0 +1,22 @@
+data: {"id":"evt_2916ad1e7001uVUWByF8KIjGD1","type":"server.connected","properties":{}}
+
+data: {"id":"evt_2916ad338002ctG2btPjWLm0l6","type":"session.created","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","info":{"id":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","slug":"curious-cactus","version":"1.19.5","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:07:06.936Z","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797736026936,"updated":1797736026936}}}}
+
+data: {"id":"evt_2916ad36b001iMgs1iwN1ashpY","type":"session.updated","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","info":{"id":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","slug":"curious-cactus","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:07:06.936Z","agent":"build","model":{"id":"claude-haiku-4-5","providerID":"anthropic","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797736026936,"updated":1797736026986}}}}
+
+data: {"id":"evt_2916ad370001SG7uiQicWTCpcL","type":"message.updated","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","info":{"id":"msg_2916ad36a001Ltt4xQrR16lq38","role":"user","sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","time":{"created":1797736026986},"agent":"build","model":{"providerID":"anthropic","modelID":"claude-haiku-4-5"}}}}
+
+data: {"id":"evt_2916ad372001gm4qpwXGINoQdK","type":"message.part.updated","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","part":{"type":"text","text":"turn one","messageID":"msg_2916ad36a001Ltt4xQrR16lq38","sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","id":"prt_2916ad36f001e67EXn0aRE8o1J"},"time":1797736026994}}
+
+data: {"id":"evt_2916ad375001coJg027yjCDIDf","type":"session.updated","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","info":{"id":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","slug":"curious-cactus","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:07:06.936Z","agent":"build","model":{"id":"claude-haiku-4-5","providerID":"anthropic","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797736026936,"updated":1797736026996}}}}
+
+data: {"id":"evt_2916ad37a0014H1HUzS6HlXneA","type":"session.status","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","status":{"type":"busy"}}}
+
+data: {"id":"evt_2916ad5ea0015T6rlkztFtLh6T","type":"session.error","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","error":{"name":"UnknownError","data":{"message":"Model not found: anthropic/claude-haiku-4-5. Did you mean: claude-haiku-4-5, claude-haiku-4-5-20251001?"}}}}
+
+data: {"id":"evt_2916ad5ea0023g3H6x9tF0kWQH","type":"session.status","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","status":{"type":"idle"}}}
+
+data: {"id":"evt_2916ad5ea003o1JMN4pL4FVHpE","type":"session.idle","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq"}}
+
+data: {"id":"evt_2916ad5ec0010aRKf0m3jJ9mE1","type":"session.error","properties":{"sessionID":"ses_d6e952cc7ffe3vHq9Cz85wQxkq","error":{"name":"UnknownError","data":{"message":"ProviderModelNotFoundError: Model not found: anthropic/claude-haiku-4-5. Did you mean: claude-haiku-4-5, claude-haiku-4-5-20251001?\n    at <anonymous> (/$bunfs/root/chunk-vhbb8cv6.js:2:64514)\n    at SessionPrompt.getModel (/$bunfs/root/chunk-8vxdhsjf.js:50:11031)\n    at SessionPrompt.getModel (definition) (/$bunfs/root/chunk-8vxdhsjf.js:50:831)\n    at SessionPrompt.run (/$bunfs/root/chunk-8vxdhsjf.js:50:14576)\n    at SessionPrompt.run (definition) (/$bunfs/root/chunk-8vxdhsjf.js:50:10099)\n    at SessionRunState.ensureRunning (/$bunfs/root/chunk-8vxdhsjf.js:50:14545)\n    at SessionRunState.ensureRunning (definition) (/$bunfs/root/chunk-8vxdhsjf.js:2:6839)\n    at SessionPrompt.loop (/$bunfs/root/chunk-8vxdhsjf.js:50:9849)\n    at SessionPrompt.loop (definition) (/$bunfs/root/chunk-8vxdhsjf.js:50:14481)\n    at SessionPrompt.prompt (/$bunfs/root/chunk-hb03pxng.js:6:11963)\n    at SessionPrompt.prompt (definition) (/$bunfs/root/chunk-8vxdhsjf.js:50:9462)"}}}}
+

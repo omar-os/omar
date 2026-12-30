@@ -1,0 +1,55 @@
+// A sample notebook order. Enter a quantity in Mission Control to follow
+// the two price calculations into the final quote. All amounts are dollars.
+team Order[customer : Web] {
+    timer open(1s, 0)
+    output quantity : int
+
+    // @title Choose the notebook quantity
+    task customer(open) -> quantity
+    "Enter 3 for the sample order, or choose another whole number from 1 to 100. Each notebook costs $8. Shipping is $5 for up to three notebooks and free for four or more."
+}
+
+team Items {
+    input quantity : int
+    output subtotal : int
+
+    // @title Price the notebooks
+    reaction(quantity) -> subtotal {=
+        let count = quantity.unwrap();
+        assert!((1..=100).contains(&count), "Choose 1 to 100 notebooks");
+        subtotal = Some(count * 8);
+    =}
+}
+
+team Delivery {
+    input quantity : int
+    output fee : int
+
+    // @title Calculate shipping
+    reaction(quantity) -> fee {=
+        fee = Some(if quantity.unwrap() >= 4 { 0 } else { 5 });
+    =}
+}
+
+team Quote {
+    input subtotal : int
+    input fee : int
+    output total : int
+
+    // @title Combine items and shipping
+    reaction(subtotal, fee) -> total {=
+        total = Some(subtotal.unwrap() + fee.unwrap());
+    =}
+}
+
+main NotebookQuote {
+    order = Order()
+    items = Items()
+    delivery = Delivery()
+    quote = Quote()
+
+    order.quantity -> items.quantity after 3s
+    order.quantity -> delivery.quantity after 3s
+    items.subtotal -> quote.subtotal after 3s
+    delivery.fee -> quote.fee after 3s
+}

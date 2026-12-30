@@ -58,3 +58,49 @@ jobs:
         env:
           OMAR_OPENCODE_E2E: '1'
         run: bash tests/ci/opencode_binary_tree.sh
+
+  # The newest opencode release driven exactly the way production drives a
+  # workflow agent: a real `omar up` + `omar run`, whose launch lines come
+  # from OMAR's own builder and whose workers run opencode's headless server
+  # under `omar backend-runner`. HOME and every XDG directory are new and
+  # empty, the workspace a fresh git worktree, and the model a loopback mock,
+  # so no secrets. tests/ci/same_mechanism.py fails CI if this job, or
+  # anything it runs, starts a backend CLI itself.
+  opencode-workflow-agents:
+    name: OpenCode Workflow Agents (latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean and build the compiler
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lang
+          build: true
+          test: false
+      - name: Install tmux
+        run: .github/scripts/install-packages.sh tmux curl
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build omar
+        run: cargo build --bin omar
+      - name: Install latest opencode CLI
+        run: |
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Run OpenCode workflow agents through omar run
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          opencode --version
+          python3 tests/ci/opencode_invocation_scope.py

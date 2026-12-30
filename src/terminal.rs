@@ -82,6 +82,83 @@ pub fn window_size(session: &str) -> Result<WindowSize> {
     parse_window_size(String::from_utf8_lossy(&output.stdout).trim())
 }
 
+/// What a session shows at one moment, for a viewer that only watches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// The window's size, which watching never changes.
+    pub cols: u16,
+    pub rows: u16,
+    /// Clears the viewer's terminal, then draws the pane and its cursor.
+    pub frame: Vec<u8>,
+}
+
+/// Read the session's screen without attaching to it. Any tmux client, even
+/// a read-only one, resizes the window while it is the only one.
+pub fn screen(session: &str) -> Result<Screen> {
+    let target = exact_target(session);
+    let output = tmux_command()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{window_width} #{window_height} #{cursor_x} #{cursor_y} #{cursor_flag}",
+            ";",
+            // -J rejoins wrapped lines, so a vault value split by a wrap is
+            // whole when redacted; the viewer's terminal wraps them again.
+            "capture-pane",
+            "-p",
+            "-e",
+            "-J",
+            "-t",
+            &target,
+        ])
+        .output()
+        .context("failed to read the session's screen")?;
+    if !output.status.success() {
+        bail!(
+            "tmux could not show session '{session}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_screen(&output.stdout).context("tmux described the screen unreadably")
+}
+
+fn parse_screen(output: &[u8]) -> Option<Screen> {
+    let end = output.iter().position(|byte| *byte == b'\n')?;
+    let state: Vec<u16> = std::str::from_utf8(&output[..end])
+        .ok()?
+        .split(' ')
+        .map(|field| field.parse().ok())
+        .collect::<Option<_>>()?;
+    let [cols, rows, cursor_x, cursor_y, cursor_shown] = state[..] else {
+        return None;
+    };
+    let content = &output[end + 1..];
+    let content = crate::redact::screen(content.strip_suffix(b"\n").unwrap_or(content));
+    // Plain attributes and G1 as line drawing, which tmux's captures shift
+    // to for box characters.
+    let mut frame = b"\x1b[?25l\x0f\x1b)0\x1b[0m\x1b[H\x1b[2J".to_vec();
+    for (row, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        if row > 0 {
+            frame.extend_from_slice(b"\r\n");
+        }
+        frame.extend_from_slice(line);
+    }
+    frame.extend_from_slice(
+        format!(
+            "\x1b[{};{}H",
+            cursor_y.saturating_add(1),
+            cursor_x.saturating_add(1)
+        )
+        .as_bytes(),
+    );
+    if cursor_shown == 1 {
+        frame.extend_from_slice(b"\x1b[?25h");
+    }
+    Some(Screen { cols, rows, frame })
+}
+
 /// All viewers served by this daemon share one baseline. Serializing open/drop
 /// prevents one viewer from restoring over another (including opposite close
 /// orders). Immutable tmux IDs prevent cleanup from touching a replacement
@@ -158,6 +235,8 @@ pub struct Attachment {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     output: mpsc::Receiver<Vec<u8>>,
+    /// Shows a run's vault values as `[secret NAME]`, even split across reads.
+    redact: Mutex<crate::redact::Stream>,
     /// Registry key includes the tmux socket and immutable window ID.
     viewer_key: String,
     pub size: WindowSize,
@@ -176,16 +255,6 @@ impl Attachment {
     /// Start the PTY at the viewer's measured geometry, before tmux emits its
     /// first redraw. The optional size is in client cells, including status.
     pub fn open_session_sized(session: &str, dimensions: Option<(u16, u16)>) -> Result<Self> {
-        Self::open(session, dimensions, false)
-    }
-
-    /// Attach as a read-only tmux client at the window's own size, for a
-    /// viewer that may watch but must not type into or reshape the session.
-    pub fn open_session_read_only(session: &str) -> Result<Self> {
-        Self::open(session, None, true)
-    }
-
-    fn open(session: &str, dimensions: Option<(u16, u16)>, read_only: bool) -> Result<Self> {
         if let Some((cols, rows)) = dimensions {
             validate_dimensions(cols, rows)?;
         }
@@ -241,9 +310,6 @@ impl Attachment {
             command.args(["-T", "RGB"]);
         }
         command.args(["attach-session", "-t", target]);
-        if read_only {
-            command.arg("-r");
-        }
         // A nested tmux would refuse to attach.
         command.env_remove("TMUX");
         // tmux refuses to attach without a terminal it recognises, and the
@@ -285,6 +351,15 @@ impl Attachment {
         let _ = tmux_command()
             .args(["set-option", "-t", target, "mouse", "on"])
             .output();
+        // Agents copy with OSC 52 (Claude Code's "c to copy" on its sign-in
+        // link). tmux's default, `external`, drops an application's OSC 52;
+        // `on` forwards it to clients, this browser among them. It is a server
+        // option, so an operator's explicit `off` is left alone.
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "external") {
+            let _ = tmux_command()
+                .args(["set-option", "-s", "set-clipboard", "on"])
+                .output();
+        }
 
         // The master must outlive the reader thread but is not itself Send in
         // every implementation, so the thread owns only the reader.
@@ -308,6 +383,7 @@ impl Attachment {
             master: pty.master,
             writer,
             output,
+            redact: Mutex::default(),
             viewer_key,
             size,
         })
@@ -319,9 +395,27 @@ impl Attachment {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    /// Bytes the agent has drawn since the last call, if any.
+    /// Bytes the agent has drawn since the last call, if any. What could be
+    /// the start of a vault value is held back until the next bytes show
+    /// whether it is one, or until a read finds nothing new.
     pub fn read(&self, timeout: std::time::Duration) -> Option<Vec<u8>> {
-        self.output.recv_timeout(timeout).ok()
+        let deadline = std::time::Instant::now() + timeout;
+        let mut redact = self.redact.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.output.recv_timeout(left) {
+                Ok(bytes) => {
+                    let shown = redact.push(&bytes);
+                    if !shown.is_empty() {
+                        return Some(shown);
+                    }
+                }
+                Err(_) => {
+                    let held = redact.flush();
+                    return (!held.is_empty()).then_some(held);
+                }
+            }
+        }
     }
 
     /// Reflow the session to the viewer's shape.
@@ -505,6 +599,53 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_is_drawn_whole_with_its_colors_box_characters_and_cursor() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = "omar-terminal-screen-probe";
+        let _ = tmux_command()
+            .args(["kill-session", "-t", &exact_session(session)])
+            .output();
+        let _guard = SessionGuard(session.to_string());
+        tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                "60",
+                "-y",
+                "12",
+                "printf '\\033[31mred\\033[0m\\n\\033(0lqk\\033(B\\nlast'; sleep 60",
+            ])
+            .output()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (seen, text) = loop {
+            let seen = screen(session).unwrap();
+            let text = String::from_utf8_lossy(&seen.frame).into_owned();
+            if text.contains("last") || std::time::Instant::now() > deadline {
+                break (seen, text);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!((seen.cols, seen.rows), (60, 12));
+        assert!(
+            text.starts_with("\x1b[?25l\x0f\x1b)0\x1b[0m\x1b[H\x1b[2J"),
+            "{text:?}"
+        );
+        assert!(text.contains("\x1b[31mred"), "{text:?}");
+        assert!(text.contains("lqk") && text.contains('\x0e'), "{text:?}");
+        assert!(text.ends_with("\x1b[3;5H\x1b[?25h"), "{text:?}");
+        // As many rows as the window: one more would scroll the first away.
+        assert_eq!(text.matches("\r\n").count(), 11, "{text:?}");
+        assert!(screen("omar-terminal-does-not-exist").is_err());
+    }
+
+    #[test]
     fn attaching_relays_both_ways_and_leaves_the_window_alone() {
         if !tmux_available() {
             eprintln!("skipping: tmux is not installed");
@@ -599,6 +740,112 @@ mod tests {
         assert!(
             seen.contains("38;2;17;83;149m"),
             "RGB was lost or reduced to indexed color: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn the_web_attachment_forwards_an_agents_osc_52_copy() {
+        if !tmux_available() {
+            return;
+        }
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "off") {
+            eprintln!("skipping: this tmux server has set-clipboard off");
+            return;
+        }
+        let session = "omar-terminal-osc52";
+        let _guard = test_session(session, None);
+        let attachment = Attachment::open_session(session).unwrap();
+        // Copy only once the client is attached, as a sign-in's "c" would be.
+        tmux_text(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &exact_target(session),
+            r"sleep 0.5; printf '\033]52;c;aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu\a'; sleep 30",
+        ])
+        .unwrap();
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !seen.contains("aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu")
+            && std::time::Instant::now() < deadline
+        {
+            if let Some(chunk) = attachment.read(std::time::Duration::from_millis(100)) {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        assert!(
+            seen.contains("]52;") && seen.contains("aHR0cHM6Ly9vbWFyLmV4YW1wbGUuY29tL2xvZ2lu"),
+            "tmux did not forward the copy to the viewer: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_drag_select_in_the_web_viewer_copies_through_osc_52() {
+        // The browser cannot see tmux's selection: with mouse on, a drag is
+        // tmux's copy-mode, and on release tmux's own copy-pipe-and-cancel
+        // sends the text as OSC 52. That is the only way it reaches the
+        // operator's clipboard, so pin it down against real tmux.
+        if !tmux_available() {
+            return;
+        }
+        if tmux_text(&["show-options", "-sv", "set-clipboard"]).is_ok_and(|v| v == "off") {
+            eprintln!("skipping: this tmux server has set-clipboard off");
+            return;
+        }
+        use base64::Engine as _;
+        let session = "omar-terminal-drag-copy";
+        let _guard = test_session(session, None);
+        // Longer than the 120-column window, so it wraps onto a second row.
+        let line = format!("omar-copy-start-{}-omar-copy-end", "x".repeat(140));
+        tmux_text(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &exact_target(session),
+            &format!("printf '{line}\\n'; sleep 30"),
+        ])
+        .unwrap();
+        let mut attachment = Attachment::open_session(session).unwrap();
+        // Reads until `done` holds, or five seconds pass.
+        fn until(attachment: &Attachment, done: impl Fn(&str) -> bool) -> String {
+            let mut seen = String::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done(&seen) && std::time::Instant::now() < deadline {
+                if let Some(chunk) = attachment.read(std::time::Duration::from_millis(100)) {
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            seen
+        }
+        until(&attachment, |seen| seen.contains("omar-copy-end"));
+        // What xterm.js sends for a left drag from the first cell to the
+        // second row, in the SGR encoding tmux asks for.
+        for event in [
+            "\x1b[<0;1;1M",
+            "\x1b[<32;40;1M",
+            "\x1b[<32;60;2M",
+            "\x1b[<0;60;2m",
+        ] {
+            attachment.write(event.as_bytes()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let seen = until(&attachment, |seen| {
+            seen.find("]52;")
+                .is_some_and(|at| seen[at..].contains('\x07'))
+        });
+        let start = seen.find("]52;").expect("tmux sent no OSC 52 for the drag") + 4;
+        let body = &seen[start..start + seen[start..].find('\x07').unwrap()];
+        let encoded = &body[body.find(';').unwrap() + 1..];
+        let copied = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        // One line, though the screen showed it on two rows.
+        assert!(
+            copied.starts_with("omar-copy-start-xxx") && !copied.contains('\n'),
+            "the drag copied {copied:?}"
         );
     }
 

@@ -15,6 +15,10 @@ use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 const TEST_PREFIX: &str = "omar-test-";
 static FALLBACK_TMUX_SERVER: OnceLock<String> = OnceLock::new();
 
@@ -98,6 +102,11 @@ fn runtime_logs(home: &Path) -> String {
 }
 
 fn session_for(home: &Path) -> Value {
+    session_with_env(home, &[])
+}
+
+/// `session_for`, with `env` added to the `omar up` that starts the session.
+fn session_with_env(home: &Path, env: &[(&str, &str)]) -> Value {
     if let Some(record) = SESSION.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -121,6 +130,7 @@ fn session_for(home: &Path) -> Value {
     let output = command
         .args(["up", "--no-ea", "--json"])
         .env("HOME", home)
+        .envs(env.iter().copied())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run omar up");
@@ -775,21 +785,46 @@ fn test_spawn_custom_command() {
     let _ = tmux(&["kill-session", "-t", &session_name]);
 }
 
-/// Test that the omar binary can be built and shows help
+/// Bare invocation and both help flags show the quick start and grouped help.
 #[test]
 fn test_omar_help() {
-    let output = Command::new("cargo")
-        .args(["run", "--", "--help"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("Failed to run omar");
+    for args in [vec![], vec!["--help"], vec!["-h"]] {
+        let output = Command::new(omar_bin())
+            .args(&args)
+            .output()
+            .expect("Failed to run omar");
+        assert_eq!(
+            output.status.code(),
+            Some(if args.is_empty() { 2 } else { 0 })
+        );
+        let help = if args.is_empty() {
+            String::from_utf8_lossy(&output.stderr)
+        } else {
+            String::from_utf8_lossy(&output.stdout)
+        };
+        assert!(
+            help.starts_with(
+                "Quick start:
+  A session is a background OMAR server; detach with z or close the browser to
+  leave agents running, or use omar down to pause workflows and stop it.
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("Independent agent runtimes and topology orchestration"),
-        "Help should contain description: {}",
-        stdout
-    );
+  omar up -s dev --tui      Start a session and open it
+  omar attach -s dev --tui  Reopen it later (--web for the browser)
+  omar down -s dev          Pause it; `omar up -s dev` resumes it
+  omar rm -s dev            Delete it and all its state (cannot be undone)
+"
+            ),
+            "Help should start with session commands: {help}"
+        );
+        assert!(
+            help.contains("Independent agent runtimes and topology orchestration"),
+            "Help should contain description: {help}"
+        );
+        assert!(
+            help.contains("Sessions:\n"),
+            "Help should retain command groups: {help}"
+        );
+    }
 }
 
 #[test]
@@ -841,7 +876,7 @@ fn test_omar_spawn_and_kill() {
         stdout
     );
 
-    // Resolve the full spawned session name — prefix depends on active EA.
+    // Resolve the full spawned session name — prefix depends on active OMAR agent.
     thread::sleep(Duration::from_millis(200));
     let suffix = format!("-{}", agent_name);
     let all_sessions = tmux(&["list-sessions", "-F", "#{session_name}"]).unwrap_or_default();
@@ -893,6 +928,52 @@ fn test_omar_spawn_and_kill() {
     );
 }
 
+/// `omar up` run by a Codex agent inherits Codex's tool environment, which
+/// sets NO_COLOR=1. Agents draw into tmux and Mission Control, not that
+/// terminal: a daemon passing it on made a Codex OMAR agent render monochrome.
+#[test]
+fn test_daemon_launched_agents_do_not_inherit_launcher_no_color() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let home = test_home();
+    // Written before the session exists: `up` takes it as the template.
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).expect("template dir");
+    fs::write(
+        template.join("config.toml"),
+        r#"
+[agent]
+default_command = "sh -c 'echo color=${NO_COLOR-unset}; exec sleep 600'"
+"#,
+    )
+    .expect("write test config.toml");
+    session_with_env(home.path(), &[("NO_COLOR", "1")]);
+
+    // The daemon, not this CLI, launches the OMAR agent.
+    let output = omar_command(home.path())
+        .args(["ea", "start", "0"])
+        .output()
+        .expect("Failed to run omar ea start");
+    assert!(
+        output.status.success(),
+        "ea start failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut pane = String::new();
+    for _ in 0..50 {
+        pane = tmux(&["capture-pane", "-p", "-t", "omar-agent-ea-0"]).unwrap_or_default();
+        if pane.contains("color=") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(pane.contains("color=unset"), "OMAR agent pane: {pane}");
+}
+
 #[test]
 fn test_mcp_delete_ea_refuses_attached_session() {
     if !tmux_available() {
@@ -908,7 +989,7 @@ fn test_mcp_delete_ea_refuses_attached_session() {
     let mut server = McpCliServer::start(home.path(), "bash");
 
     let created = server.tool_call("create_ea", json!({ "name": "attached-ea" }));
-    let ea_id = created["id"].as_u64().expect("created EA id") as u32;
+    let ea_id = created["id"].as_u64().expect("created OMAR agent id") as u32;
 
     let ea_dir = omar_dir(home.path()).join(format!("ea/{}", ea_id));
     std::fs::create_dir_all(&ea_dir).expect("ea state dir");
@@ -941,7 +1022,7 @@ fn test_mcp_delete_ea_refuses_attached_session() {
     assert_eq!(delete["isError"].as_bool(), Some(true));
     let err = delete["content"][0]["text"].as_str().unwrap_or("");
     assert!(
-        err.contains("Cannot delete EA")
+        err.contains("Cannot delete OMAR agent")
             || err.contains("Cannot delete attached")
             || err.contains("Cannot delete attached session"),
         "expected attached guard error: {}",
@@ -971,7 +1052,7 @@ fn test_mcp_delete_ea_refuses_attached_session() {
     );
     assert!(
         !ea_dir.exists(),
-        "EA state should be removed after successful delete"
+        "OMAR agent state should be removed after successful delete"
     );
 }
 
@@ -1158,7 +1239,7 @@ fn test_omar_event_cli_roundtrip() {
     );
 }
 
-/// Register a project by writing directly to the EA's tasks.md file.
+/// Register a project by writing directly to the OMAR agent's tasks.md file.
 ///
 /// `spawn_agent` now requires an existing `project_id`. This helper is only
 /// used by legacy-path tests that need to pre-seed on-disk project state
@@ -1363,6 +1444,133 @@ fn test_omar_mcp_server_spawn_agent_raw_command_via_cli() {
         "CLI list should not show killed agent: {}",
         listed
     );
+}
+
+/// A Codex whose app-server exits at startup, as 0.178 did on a config
+/// setting it rejects (issue #560).
+fn failing_codex(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("fake-codex");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\ncase \" $* \" in *\" app-server \"*)\n  echo 'Error: unknown configuration field features.bogus' >&2; exit 1 ;;\nesac\nsleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    codex
+}
+
+/// `ea start` fails with the app-server's error instead of reporting an
+/// assistant that is already gone.
+#[test]
+fn test_ea_start_reports_a_backend_that_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+    // Written before the session exists: `up` takes it as the template.
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).unwrap();
+    fs::write(
+        template.join("config.toml"),
+        format!("[agent]\ndefault_command = \"{}\"\n", codex.display()),
+    )
+    .unwrap();
+
+    let output = omar_command(home.path())
+        .args(["ea", "start", "0"])
+        .output()
+        .expect("Failed to run omar ea start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "ea start should fail: {stderr}");
+    assert!(
+        stderr.contains("unknown configuration field features.bogus"),
+        "ea start should carry the app-server's error: {stderr}"
+    );
+    assert!(!tmux_has_session("omar-agent-ea-0"));
+}
+
+/// `omar up` fails when its assistant dies at startup, and the runtime log
+/// says why.
+#[test]
+fn test_up_fails_when_the_assistant_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+    let template = home.path().join(".omar");
+    fs::create_dir_all(&template).unwrap();
+    fs::write(
+        template.join("config.toml"),
+        format!("[agent]\ndefault_command = \"{}\"\n", codex.display()),
+    )
+    .unwrap();
+    let mut command = Command::new(omar_bin());
+    for key in [
+        "TMUX",
+        "TMUX_PANE",
+        "OMAR_SESSION_ID",
+        "OMAR_STATE_DIR",
+        "OMAR_TMUX_SERVER",
+        "OMAR_HOME",
+        "OMAR_EA_ID",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
+        .args(["up", "--json"])
+        .env("HOME", home.path())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run omar up");
+    let logs = runtime_logs(home.path());
+    assert!(
+        !output.status.success(),
+        "omar up should fail: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        logs.contains("omar-agent-ea-0 exited (status 1)")
+            && logs.contains("unknown configuration field features.bogus"),
+        "runtime log should carry the app-server's error: {logs}"
+    );
+}
+
+/// spawn_agent fails with the app-server's error and leaves no session.
+#[test]
+fn test_spawn_agent_reports_a_backend_that_dies_at_startup() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let codex = failing_codex(home.path());
+
+    let mut server = McpCliServer::start(home.path(), "bash");
+    let name = format!("dies-{}", &Uuid::new_v4().to_string()[..8]);
+    let project_id = register_project(home.path(), "launch failure");
+    let result = server.tool_call_result(
+        "spawn_agent",
+        json!({
+            "name": name,
+            "project_id": project_id,
+            "task": "never runs",
+            "command": codex.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(result["isError"].as_bool(), Some(true), "{result}");
+    let error = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("unknown configuration field features.bogus"),
+        "spawn_agent should carry the app-server's error: {error}"
+    );
+    assert!(!tmux_has_session(&format!("omar-agent-0-{name}")));
 }
 
 #[test]
@@ -1748,17 +1956,17 @@ fn test_integer_fields_accept_strings() {
     let _ = server.tool_call("kill_agent", json!({ "name": agent_name }));
 }
 
-/// Test that `deliver_to_tmux` routes messages to EA-scoped session names.
+/// Test that `deliver_to_tmux` routes messages to OMAR-agent-scoped session names.
 ///
 /// Session naming (from `ea::ea_prefix` + receiver, or `ea::ea_manager_session`):
-///   - EA 0 worker "recv":  "omar-agent-0-recv"
-///   - EA 1 worker "recv":  "omar-agent-1-recv"
-///   - EA 0 manager ("ea"): "omar-agent-ea-0"
-///   - EA 1 manager ("ea"): "omar-agent-ea-1"
+///   - OMAR agent 0 worker "recv":  "omar-agent-0-recv"
+///   - OMAR agent 1 worker "recv":  "omar-agent-1-recv"
+///   - OMAR agent 0 manager ("ea"): "omar-agent-ea-0"
+///   - OMAR agent 1 manager ("ea"): "omar-agent-ea-1"
 ///
-/// The test creates one session per EA, delivers a distinct message to each by
+/// The test creates one session per OMAR agent, delivers a distinct message to each by
 /// replicating the exact tmux send-keys pattern used by `deliver_to_tmux`, then
-/// asserts that each session received only its own message (EA isolation).
+/// asserts that each session received only its own message (OMAR agent isolation).
 #[test]
 fn test_deliver_to_tmux_ea_scoped() {
     if !tmux_available() {
@@ -1766,7 +1974,7 @@ fn test_deliver_to_tmux_ea_scoped() {
         return;
     }
 
-    // EA-scoped session names: ea_prefix(ea_id, "omar-agent-") + receiver
+    // OMAR-agent-scoped session names: ea_prefix(ea_id, "omar-agent-") + receiver
     //   ea_prefix(0, "omar-agent-") = "omar-agent-0-"
     //   ea_prefix(1, "omar-agent-") = "omar-agent-1-"
     const BASE_PREFIX: &str = "omar-agent-";
@@ -1777,18 +1985,18 @@ fn test_deliver_to_tmux_ea_scoped() {
     let _ = tmux(&["kill-session", "-t", &ea0_session]);
     let _ = tmux(&["kill-session", "-t", &ea1_session]);
 
-    // Create one agent session per EA
+    // Create one agent session per OMAR agent
     let r0 = tmux(&["new-session", "-d", "-s", &ea0_session, INPUT_RECEIVER]);
     assert!(
         r0.is_ok(),
-        "Failed to create EA 0 session '{}': {:?}",
+        "Failed to create OMAR agent 0 session '{}': {:?}",
         ea0_session,
         r0
     );
     let r1 = tmux(&["new-session", "-d", "-s", &ea1_session, INPUT_RECEIVER]);
     assert!(
         r1.is_ok(),
-        "Failed to create EA 1 session '{}': {:?}",
+        "Failed to create OMAR agent 1 session '{}': {:?}",
         ea1_session,
         r1
     );
@@ -1811,30 +2019,30 @@ fn test_deliver_to_tmux_ea_scoped() {
     let out0 = wait_for_pane_output(&ea0_session, msg_ea0);
     let out1 = wait_for_pane_output(&ea1_session, msg_ea1);
 
-    // EA isolation: messages must not cross EA boundaries
+    // OMAR agent isolation: messages must not cross OMAR agent boundaries
     assert!(
         !out0.contains(msg_ea1),
-        "EA 0 session must NOT contain EA 1's message '{}': {}",
+        "OMAR agent 0 session must NOT contain OMAR agent 1's message '{}': {}",
         msg_ea1,
         out0
     );
     assert!(
         !out1.contains(msg_ea0),
-        "EA 1 session must NOT contain EA 0's message '{}': {}",
+        "OMAR agent 1 session must NOT contain OMAR agent 0's message '{}': {}",
         msg_ea0,
         out1
     );
 
-    // Verify the EA-scoped session name format
+    // Verify the OMAR-agent-scoped session name format
     assert!(
         ea0_session.starts_with(&format!("{}0-", BASE_PREFIX)),
-        "EA 0 session '{}' should start with '{}0-'",
+        "OMAR agent 0 session '{}' should start with '{}0-'",
         ea0_session,
         BASE_PREFIX
     );
     assert!(
         ea1_session.starts_with(&format!("{}1-", BASE_PREFIX)),
-        "EA 1 session '{}' should start with '{}1-'",
+        "OMAR agent 1 session '{}' should start with '{}1-'",
         ea1_session,
         BASE_PREFIX
     );
@@ -1843,16 +2051,19 @@ fn test_deliver_to_tmux_ea_scoped() {
     //   = "{base_prefix}ea-{ea_id}"  (e.g., "omar-agent-ea-0", "omar-agent-ea-1")
     let mgr0 = format!("{}ea-0", BASE_PREFIX);
     let mgr1 = format!("{}ea-1", BASE_PREFIX);
-    assert_ne!(mgr0, mgr1, "Manager sessions must be distinct across EAs");
+    assert_ne!(
+        mgr0, mgr1,
+        "Manager sessions must be distinct across OMAR agents"
+    );
     assert!(
         mgr0.starts_with(BASE_PREFIX),
-        "EA 0 manager session '{}' must start with '{}'",
+        "OMAR agent 0 manager session '{}' must start with '{}'",
         mgr0,
         BASE_PREFIX
     );
     assert!(
         mgr1.starts_with(BASE_PREFIX),
-        "EA 1 manager session '{}' must start with '{}'",
+        "OMAR agent 1 manager session '{}' must start with '{}'",
         mgr1,
         BASE_PREFIX
     );
@@ -1862,17 +2073,17 @@ fn test_deliver_to_tmux_ea_scoped() {
     let _ = tmux(&["kill-session", "-t", &ea1_session]);
 }
 
-/// Test the full EA-scoped scheduler event delivery cycle.
+/// Test the full OMAR-agent-scoped scheduler event delivery cycle.
 ///
 /// The scheduler's `run_event_loop` calls `deliver_to_tmux(ea_id, receiver, ...)`,
 /// which routes the formatted event payload to the session:
 ///   `ea_prefix(ea_id, base_prefix) + receiver`  (for non-manager receivers)
 ///
 /// This test validates:
-///   1. Two EAs can have same-named agents without session conflicts.
+///   1. Two OMAR agents can have same-named agents without session conflicts.
 ///   2. A formatted event payload (as `format_delivery` produces) is delivered
-///      correctly to each EA-scoped session.
-///   3. Events do not leak across EA boundaries (isolation invariant).
+///      correctly to each OMAR-agent-scoped session.
+///   3. Events do not leak across OMAR agent boundaries (isolation invariant).
 #[test]
 fn test_scheduler_event_delivery_cycle_ea_scoped() {
     if !tmux_available() {
@@ -1882,7 +2093,7 @@ fn test_scheduler_event_delivery_cycle_ea_scoped() {
 
     const BASE_PREFIX: &str = "omar-agent-";
 
-    // Both EAs have a same-named agent "sched-recv".
+    // Both OMAR agents have a same-named agent "sched-recv".
     // ea_prefix(0, BASE_PREFIX) + "sched-recv" = "omar-agent-0-sched-recv"
     // ea_prefix(1, BASE_PREFIX) + "sched-recv" = "omar-agent-1-sched-recv"
     let ea0_session = format!("{}0-sched-recv", BASE_PREFIX);
@@ -1892,18 +2103,18 @@ fn test_scheduler_event_delivery_cycle_ea_scoped() {
     let _ = tmux(&["kill-session", "-t", &ea0_session]);
     let _ = tmux(&["kill-session", "-t", &ea1_session]);
 
-    // Create one session per EA
+    // Create one session per OMAR agent
     let r0 = tmux(&["new-session", "-d", "-s", &ea0_session, INPUT_RECEIVER]);
     assert!(
         r0.is_ok(),
-        "Failed to create EA 0 session '{}': {:?}",
+        "Failed to create OMAR agent 0 session '{}': {:?}",
         ea0_session,
         r0
     );
     let r1 = tmux(&["new-session", "-d", "-s", &ea1_session, INPUT_RECEIVER]);
     assert!(
         r1.is_ok(),
-        "Failed to create EA 1 session '{}': {:?}",
+        "Failed to create OMAR agent 1 session '{}': {:?}",
         ea1_session,
         r1
     );
@@ -1928,28 +2139,28 @@ fn test_scheduler_event_delivery_cycle_ea_scoped() {
     let out0 = wait_for_pane_output(&ea0_session, &payload_ea0);
     let out1 = wait_for_pane_output(&ea1_session, &payload_ea1);
 
-    // EA isolation: events must not cross EA boundaries
+    // OMAR agent isolation: events must not cross OMAR agent boundaries
     assert!(
         !out0.contains("sched-ea1-only"),
-        "EA 0 session must NOT contain EA 1's event: {}",
+        "OMAR agent 0 session must NOT contain OMAR agent 1's event: {}",
         out0
     );
     assert!(
         !out1.contains("sched-ea0-only"),
-        "EA 1 session must NOT contain EA 0's event: {}",
+        "OMAR agent 1 session must NOT contain OMAR agent 0's event: {}",
         out1
     );
 
-    // Verify session names match the EA-scoped prefix convention
+    // Verify session names match the OMAR-agent-scoped prefix convention
     assert_eq!(
         ea0_session,
         format!("{}0-sched-recv", BASE_PREFIX),
-        "EA 0 session name must follow ea_prefix(0, ...) + receiver"
+        "OMAR agent 0 session name must follow ea_prefix(0, ...) + receiver"
     );
     assert_eq!(
         ea1_session,
         format!("{}1-sched-recv", BASE_PREFIX),
-        "EA 1 session name must follow ea_prefix(1, ...) + receiver"
+        "OMAR agent 1 session name must follow ea_prefix(1, ...) + receiver"
     );
 
     // Cleanup
@@ -1957,13 +2168,13 @@ fn test_scheduler_event_delivery_cycle_ea_scoped() {
     let _ = tmux(&["kill-session", "-t", &ea1_session]);
 }
 
-/// Verifies the EA's manager-notes contract end-to-end without relying on an
-/// LLM: an EA persists state by running a shell heredoc command that writes
-/// `~/.omar/manager_notes_ea<ID>.md`, and a subsequently spawned EA session
+/// Verifies the OMAR agent's manager-notes contract end-to-end without relying on an
+/// LLM: an OMAR agent persists state by running a shell heredoc command that writes
+/// `~/.omar/manager_notes_ea<ID>.md`, and a subsequently spawned OMAR agent session
 /// must load those notes verbatim into its startup prompt at
 /// `~/.omar/ea/<ID>/ea_prompt_combined.md`. This is the contract documented in
 /// `prompts/executive-assistant.md` and matches main's behavior, where there
-/// is no MCP write path for notes — only the EA's own shell.
+/// is no MCP write path for notes — only the OMAR agent's own shell.
 #[test]
 fn test_manager_notes_shell_write_persists_across_ea_restart() {
     if !tmux_available() {
@@ -1997,11 +2208,11 @@ default_command = "exec bash"
     bootstrap_cli_home(home.path());
     let omar_dir = omar_dir(home.path());
 
-    // EA 0's manager session under the test tmux server.
+    // OMAR agent 0's manager session under the test tmux server.
     let manager_session = format!("{session_prefix}ea-0");
     cleanup_session(&manager_session);
 
-    // First "EA spawn": render the EA prompt, create a tmux session running
+    // First "OMAR agent spawn": render the OMAR agent prompt, create a tmux session running
     // bash, attach (no-op without a TTY but harmless). The combined prompt
     // file gets written to disk before the session is created.
     let output = omar_command(home.path())
@@ -2023,7 +2234,7 @@ default_command = "exec bash"
     );
 
     // Sanity: the rendered prompt contains the documented heredoc instruction
-    // — i.e. the EA is told to write notes via shell, not via an MCP tool.
+    // — i.e. the OMAR agent is told to write notes via shell, not via an MCP tool.
     let combined_prompt = omar_dir.join("ea/0/ea_prompt_combined.md");
     let prompt_content = fs::read_to_string(&combined_prompt)
         .expect("ea_prompt_combined.md must exist after first manager start");
@@ -2035,7 +2246,7 @@ default_command = "exec bash"
     // prompt keeps the placeholder.
     assert!(
         prompt_content.contains("cat > ~/.omar/manager_notes_ea{{EA_ID}}.md << 'NOTES'"),
-        "prompt must instruct the EA to write notes via shell heredoc; got:\n{}",
+        "prompt must instruct the OMAR agent to write notes via shell heredoc; got:\n{}",
         prompt_content,
     );
     // No MCP append-note tool should be advertised — main has no such tool
@@ -2047,7 +2258,7 @@ default_command = "exec bash"
     );
 
     // Drive the bash session with the exact heredoc the prompt teaches. This
-    // is the EA's "write via shell" path; it must land at the correct file.
+    // is the OMAR agent's "write via shell" path; it must land at the correct file.
     let notes_path = omar_dir.join("manager_notes_ea0.md");
     assert!(
         !notes_path.exists(),
@@ -2109,7 +2320,7 @@ NOTES",
     }
     assert!(
         wrote,
-        "EA never wrote expected content into {} via shell heredoc",
+        "OMAR agent never wrote expected content into {} via shell heredoc",
         notes_path.display(),
     );
 
@@ -2124,7 +2335,7 @@ NOTES",
         written,
     );
 
-    // Tear down the first EA session before re-spawning. `omar ea start`
+    // Tear down the first OMAR agent session before re-spawning. `omar ea start`
     // will reuse a live session instead of rebuilding the prompt, so we MUST
     // kill it to exercise the second-spawn path.
     cleanup_session(&manager_session);
@@ -2133,7 +2344,7 @@ NOTES",
         "first session not killed"
     );
 
-    // Second "EA spawn": same EA id, fresh tmux session. The newly built
+    // Second "OMAR agent spawn": same OMAR agent id, fresh tmux session. The newly built
     // combined prompt must contain the manager notes verbatim under the
     // documented "Manager Notes (from previous session)" header.
     fs::remove_file(&combined_prompt).ok();
@@ -2168,4 +2379,196 @@ NOTES",
     }
 
     cleanup_session(&manager_session);
+}
+
+/// A run that is never admitted leaves no session of its own behind: not one
+/// whose program is missing, nor one the runtime refuses to compile.
+#[test]
+fn a_run_never_admitted_leaves_no_session() {
+    let home = tempfile::tempdir().expect("temp home");
+    let omarc = home.path().join("omarc");
+    fs::write(&omarc, "#!/bin/sh\necho refused >&2\nexit 1\n").expect("write omarc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&omarc, fs::Permissions::from_mode(0o755)).expect("chmod omarc");
+    }
+    let program = home.path().join("Refused.omar");
+    fs::write(
+        &program,
+        "team T[a : Stub] { input i : string }\nmain M { t = T() }\n",
+    )
+    .expect("write program");
+    let missing = home.path().join("Missing.omar");
+    for path in [&missing, &program] {
+        let mut command = Command::new(omar_bin());
+        for key in [
+            "TMUX",
+            "TMUX_PANE",
+            "OMAR_SESSION_ID",
+            "OMAR_STATE_DIR",
+            "OMAR_TMUX_SERVER",
+            "OMAR_HOME",
+            "OMAR_EA_ID",
+        ] {
+            command.env_remove(key);
+        }
+        let output = command
+            .args(["run", path.to_str().unwrap(), "--fg"])
+            .env("HOME", home.path())
+            .env("OMARC_BIN", &omarc)
+            .output()
+            .expect("run omar run");
+        assert!(!output.status.success(), "{path:?} was admitted");
+        let omar = home.path().join(".omar");
+        let left: Vec<_> = ["registry", "sessions"]
+            .iter()
+            .flat_map(|dir| fs::read_dir(omar.join(dir)).into_iter().flatten().flatten())
+            .map(|entry| entry.file_name())
+            .filter(|name| name != ".lock")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{path:?} left {left:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// `omar` with no session environment of its own, as a service would run it.
+fn service_omar(home: &Path) -> Command {
+    let mut cmd = Command::new(omar_bin());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("OMAR_") || key == "TMUX" || key == "TMUX_PANE" {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("HOME", home)
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    cmd
+}
+
+/// Stops a named session when the test ends, passing or not.
+struct NamedSession<'a>(&'a Path, &'a str);
+
+impl Drop for NamedSession<'_> {
+    fn drop(&mut self) {
+        let _ = service_omar(self.0)
+            .args(["down", "-s", self.1, "--force", "--timeout", "5"])
+            .output();
+    }
+}
+
+fn up_named(home: &Path, name: &str, env: &[(&str, &str)]) -> (Value, String) {
+    let output = service_omar(home)
+        .args(["up", "-s", name, "--no-ea", "--json"])
+        .envs(env.iter().copied())
+        .output()
+        .expect("run omar up");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "omar up failed: {stderr}\n{}",
+        runtime_logs(home)
+    );
+    (
+        serde_json::from_slice(&output.stdout).expect("session record"),
+        stderr,
+    )
+}
+
+fn down_named(home: &Path, name: &str) {
+    let output = service_omar(home)
+        .args(["down", "-s", name])
+        .output()
+        .expect("run omar down");
+    assert!(
+        output.status.success(),
+        "omar down failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn pid_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A systemd unit tracks the daemon through `PIDFile=`: `omar up` returns
+/// with daemon.pid naming the live daemon, `omar down` removes it, and a
+/// stale one (the daemon was SIGKILLed) is reported and overwritten.
+#[test]
+fn test_daemon_pid_file_tracks_the_daemon_and_reports_an_unclean_exit() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let name = "pidfile";
+    let _session = NamedSession(home.path(), name);
+    let (record, _) = up_named(home.path(), name, &[]);
+    let directory = PathBuf::from(record["directory"].as_str().unwrap());
+    let pid_file = directory.join("daemon.pid");
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    assert!(pid_alive(pid), "daemon {pid} is not running");
+
+    down_named(home.path(), name);
+    assert!(!pid_file.exists(), "omar down left daemon.pid");
+    assert!(!directory.join("daemon.running").exists());
+    // As a unit's `ExecStop=omar down` needs: the process is gone too.
+    assert!(!pid_alive(pid), "daemon {pid} outlived omar down");
+
+    // As a SIGKILLed daemon leaves it.
+    fs::write(&pid_file, "999999\n").unwrap();
+    let (record, stderr) = up_named(home.path(), name, &[]);
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    assert!(
+        stderr.contains("Warning: previous daemon exited uncleanly (pid 999999); see "),
+        "omar up did not report it: {stderr}"
+    );
+    let reports: Vec<_> = fs::read_dir(directory.join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("crash-") && name.ends_with("-999999-unclean.txt"))
+        .collect();
+    assert_eq!(reports.len(), 1, "crash reports: {reports:?}");
+    down_named(home.path(), name);
+}
+
+/// Under a `Type=notify` unit the daemon, not `omar up`, reports READY with
+/// its own PID as MAINPID, and STOPPING when it shuts down.
+#[test]
+fn test_daemon_notifies_systemd_readiness_and_main_pid() {
+    if !tmux_available() {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+    let home = test_home();
+    let name = "notify";
+    let _session = NamedSession(home.path(), name);
+    let socket_path = home.path().join("notify.sock");
+    let socket = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let receive = || {
+        let mut buffer = [0u8; 512];
+        let len = socket.recv(&mut buffer).expect("sd_notify datagram");
+        String::from_utf8_lossy(&buffer[..len]).into_owned()
+    };
+    let (record, _) = up_named(
+        home.path(),
+        name,
+        &[("NOTIFY_SOCKET", socket_path.to_str().unwrap())],
+    );
+    let pid = record["pid"].as_u64().unwrap();
+    assert_eq!(receive(), format!("READY=1\nMAINPID={pid}"));
+    down_named(home.path(), name);
+    assert_eq!(receive(), "STOPPING=1");
 }

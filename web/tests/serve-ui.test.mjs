@@ -1,5 +1,5 @@
 /**
- * `omar serve --ui`: the daemon handing out Mission Control itself.
+ * `omar up --ui`: the daemon handing out Mission Control itself.
  *
  * The point of serving it from the daemon's own port is that the page is
  * same-origin with the API, so the address is read from the page rather than
@@ -28,7 +28,7 @@ import { chromium } from "@playwright/test";
 const OMAR_BIN = process.env.OMAR_BIN ?? resolve("../target/debug/omar");
 const PORT = Number(process.env.SERVE_UI_PORT ?? 7356);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-// Serving owns durable chat/EA metadata: never write the operator's state.
+// Serving owns durable chat/OMAR agent metadata: never write the operator's state.
 const testHome = mkdtempSync(resolve(tmpdir(), "omar-serve-ui-"));
 const testEnv = { ...process.env, HOME: testHome };
 after(() => rmSync(testHome, { recursive: true, force: true }));
@@ -40,7 +40,7 @@ after(() => rmSync(testHome, { recursive: true, force: true }));
  */
 function bundled() {
   if (!existsSync(OMAR_BIN)) return false;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,
@@ -51,10 +51,10 @@ function bundled() {
 const AVAILABLE = bundled();
 
 /** A GET returning exactly what came over the wire, undecoded. */
-function get(path) {
+function get(path, headers = {}) {
   return new Promise((settle, fail) => {
     const call = httpRequest(
-      { host: "127.0.0.1", port: PORT, path, method: "GET" },
+      { host: "127.0.0.1", port: PORT, path, method: "GET", headers },
       (response) => {
         const chunks = [];
         response.on("data", (chunk) => chunks.push(chunk));
@@ -72,13 +72,13 @@ function get(path) {
   });
 }
 
-describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
+describe("omar up --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, () => {
   let daemon;
 
   before(async () => {
     // `--no-ea` keeps this from launching an assistant in tmux: the bundle is
     // what is under test, not the agent.
-    daemon = spawn(OMAR_BIN, ["serve", "--port", String(PORT), "--no-ea"], {
+    daemon = spawn(OMAR_BIN, ["up", "--fg", "--port", String(PORT), "--no-ea"], {
       stdio: "ignore",
       env: testEnv,
     });
@@ -93,7 +93,17 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
     throw new Error("the daemon never answered /health");
   });
 
-  after(() => daemon?.kill());
+  // On SIGTERM the daemon publishes `stopping` then `stopped` under
+  // `$HOME/.omar`; removing the home before it exits races those writes
+  // (ENOTEMPTY).
+  after(async () => {
+    if (!daemon || daemon.exitCode !== null || daemon.signalCode !== null) return;
+    const exited = new Promise((done) => daemon.once("exit", done));
+    daemon.kill();
+    const forced = setTimeout(() => daemon.kill("SIGKILL"), 30_000);
+    await exited;
+    clearTimeout(forced);
+  });
 
   test("the shell is served, compressed, from the API's own port", async () => {
     const response = await fetch(ORIGIN, { headers: { "accept-encoding": "gzip" } });
@@ -120,6 +130,20 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
     const script = gunzipSync(body);
     assert.ok(script.length > 1_000_000, `suspiciously small: ${script.length} bytes`);
     assert.match(script.subarray(0, 4096).toString("utf8"), /function|const|var/);
+  });
+
+  test("a reload revalidates the bundle rather than downloading it again", async () => {
+    // A phone reloading over a slow link spent seconds on the 0.8 MB bundle.
+    const first = await get("/app.js");
+    assert.equal(first.headers["cache-control"], "no-cache");
+    const etag = first.headers.etag;
+    assert.match(etag, /^"[0-9a-f]{24}"$/);
+    const again = await get("/app.js", { "if-none-match": etag });
+    assert.equal(again.statusCode, 304);
+    assert.equal(again.body.length, 0);
+    // Each file has its own; another build's copy is sent anew.
+    assert.notEqual((await get("/app.css")).headers.etag, etag);
+    assert.equal((await get("/app.js", { "if-none-match": '"0000"' })).statusCode, 200);
   });
 
   test("an unknown path is the shell, not a 404", async () => {
@@ -165,7 +189,7 @@ describe("omar serve --ui", { skip: AVAILABLE ? false : "no bundled runtime" }, 
 /** Guards the other half: a build without the feature must say so. */
 test("a runtime without the bundle refuses --ui and explains itself", { skip: AVAILABLE }, () => {
   if (!existsSync(OMAR_BIN)) return;
-  const probe = spawnSync(OMAR_BIN, ["serve", "--ui", "--no-ea", "--port", "0"], {
+  const probe = spawnSync(OMAR_BIN, ["up", "--fg", "--ui", "--no-ea", "--port", "0"], {
     encoding: "utf8",
     env: testEnv,
     timeout: 20_000,

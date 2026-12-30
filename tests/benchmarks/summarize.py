@@ -92,7 +92,7 @@ def main():
         'failures must be distinguished from failures after delegated work completed.','',
         'A pass requires correct aggregation, worker-attributed execution, zero surviving child',
         'sessions and a completion report from the model-driven PM. Integrated results also',
-        'record unacknowledged terminal tasks. The scripted EA does not manage the children.','',
+        'record unacknowledged terminal tasks. The scripted OMAR agent does not manage the children.','',
         'Model IDs, source revisions, binary hashes, harness hash, budgets and all trial outcomes',
         'are included in the adjacent JSON. Native account state and raw transcripts are excluded.','']
     a.json.parent.mkdir(parents=True,exist_ok=True)

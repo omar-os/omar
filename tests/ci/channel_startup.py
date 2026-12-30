@@ -52,7 +52,8 @@ HTTPServer(('127.0.0.1', port), Handler).serve_forever()
     (root/'.omar/config.toml').write_text(
         '[agent]\ndefault_command = '+json.dumps(str(backend))+
         '\ndefault_workdir = '+json.dumps(folder)+'\n')
-    env = dict(os.environ, HOME=folder)
+    # Covers the interactive OMAR agent's startup channel: the TUI fallback.
+    env = dict(os.environ, HOME=folder, OMAR_TUI_AGENTS='all')
     for key in ['TMUX', 'TMUX_PANE', 'OMAR_DIR', 'OMAR_EA_ID', 'OMAR_TMUX_SERVER', 'OMAR_SESSION_ID', 'OMAR_STATE_DIR', 'OMAR_HOME']:
         env.pop(key, None)
     session = json.loads(subprocess.run([OMAR, 'up', '--no-ea', '--json'], cwd=folder, env=env,

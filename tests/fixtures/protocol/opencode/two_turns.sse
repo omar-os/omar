@@ -1,0 +1,96 @@
+data: {"id":"evt_291691af7001QwgVKZ4EWoPiTP","type":"server.connected","properties":{}}
+
+data: {"id":"evt_291691cef002MR22hYbbzIoFuf","type":"session.created","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","version":"1.19.5","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:05:14.735Z","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735914735}}}}
+
+data: {"id":"evt_291691d16001r7SzXF4Kk0IYLh","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:05:14.735Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735914772}}}}
+
+data: {"id":"evt_291691d1b0012wfhsSbLfbFOfQ","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291691d14001C96fDnVBOtoFf8","role":"user","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","time":{"created":1797735914772},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions"}}}
+
+data: {"id":"evt_291691d1d001Mzu21UtNB0ori3","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"type":"text","text":"turn one","messageID":"msg_291691d14001C96fDnVBOtoFf8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","id":"prt_291691d19001miLTNK6RRpQ2E4"},"time":1797735914781}}
+
+data: {"id":"evt_291691d1f001eL1tYImMG7SkFu","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:05:14.735Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735914783}}}}
+
+data: {"id":"evt_291691d24001BxKGb372aSEAJ1","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291691f63001TXiTxKscL58RIS","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291691f63001Ch0K405sRq4iz8","parentID":"msg_291691d14001C96fDnVBOtoFf8","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735915363},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}}
+
+data: {"id":"evt_291691f94001vJEJTgJhSHLVgd","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"New session - 2026-12-20T03:05:14.735Z","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735915411}}}}
+
+data: {"id":"evt_291691f96001nNz5iXVXhUHW0t","type":"session.diff","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","diff":[]}}
+
+data: {"id":"evt_291691f98001A6D0A3w9BxtRSR","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"role":"user","time":{"created":1797735914772},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions","id":"msg_291691d14001C96fDnVBOtoFf8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","summary":{"diffs":[]}}}}
+
+data: {"id":"evt_291691fa3001NiXDlsqrf6NeYP","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"REPLY1","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735915411}}}}
+
+data: {"id":"evt_29169212a001ywfrIaKSv4M3ru","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291692133001W88Zpb7bOdA3O7","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_291692133001Og1ASdYB5rRNnL","messageID":"msg_291691f63001Ch0K405sRq4iz8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"step-start"},"time":1797735915827}}
+
+data: {"id":"evt_2916921350016kfEMCfeAEX2tx","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_2916921350014tHPuoFzO5H32p","messageID":"msg_291691f63001Ch0K405sRq4iz8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"text","text":"","time":{"start":1797735915829}},"time":1797735915829}}
+
+data: {"id":"evt_291692137001p4KcmGJh5gBjfg","type":"message.part.delta","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","messageID":"msg_291691f63001Ch0K405sRq4iz8","partID":"prt_2916921350014tHPuoFzO5H32p","field":"text","delta":"REPLY2"}}
+
+data: {"id":"evt_291692137002Q9JleCn38BeRI5","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_2916921350014tHPuoFzO5H32p","messageID":"msg_291691f63001Ch0K405sRq4iz8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"text","text":"REPLY2","time":{"start":1797735915829,"end":1797735915831}},"time":1797735915831}}
+
+data: {"id":"evt_29169213b001SlCIPo5sjw4Sc9","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_29169213b001iRLNdtVSltf3bD","reason":"stop","messageID":"msg_291691f63001Ch0K405sRq4iz8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"step-finish","tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"cost":0},"time":1797735915835}}
+
+data: {"id":"evt_29169213d001LTIPVHsgMYl4Tx","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291691f63001Ch0K405sRq4iz8","parentID":"msg_291691d14001C96fDnVBOtoFf8","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735915363,"completed":1797735915839},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","finish":"stop"}}}
+
+data: {"id":"evt_29169213f001p0Y39aOE0o70XI","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291691f63001Ch0K405sRq4iz8","parentID":"msg_291691d14001C96fDnVBOtoFf8","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735915363,"completed":1797735915839},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","finish":"stop"}}}
+
+data: {"id":"evt_2916921410016sp3JIZUGveCDl","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291692143001cbDDeDajO5tJ5U","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"idle"}}}
+
+data: {"id":"evt_291692143002VpmWgby2FoMIEH","type":"session.idle","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}
+
+data: {"id":"evt_291692143003Xro6IK5VgZ0xw4","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"REPLY1","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":3,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735915843}}}}
+
+data: {"id":"evt_291692145001FoWzCr5b7dy6W1","type":"session.diff","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","diff":[]}}
+
+data: {"id":"evt_291692145002LZ2uh3B5K4cL43","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"role":"user","time":{"created":1797735914772},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions","summary":{"diffs":[]},"id":"msg_291691d14001C96fDnVBOtoFf8","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}}
+
+data: {"id":"evt_291692cb6001eYRs25XrSBGsSh","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291692cb5001ElajMAp8whBFKn","role":"user","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","time":{"created":1797735918773},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions"}}}
+
+data: {"id":"evt_291692cb7001PB6T6IonLLPTRD","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"type":"text","text":"turn two","messageID":"msg_291692cb5001ElajMAp8whBFKn","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","id":"prt_291692cb50021uo0Qz76Sahg7b"},"time":1797735918775}}
+
+data: {"id":"evt_291692cb9001RRARFREfH8Omw2","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"REPLY1","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":3,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735918776}}}}
+
+data: {"id":"evt_291692cbc001sfNy5salf1OfMs","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291692cbe0010FcwkkM1ZvceOQ","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291692cbe001ET3M5P5j2JW1gm","parentID":"msg_291692cb5001ElajMAp8whBFKn","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735918782},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}}
+
+data: {"id":"evt_291692cc3001UtCPIm1FVLPFvh","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"REPLY1","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":3,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735918786}}}}
+
+data: {"id":"evt_291692cc4001C5hxI1HnSPOyZA","type":"session.diff","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","diff":[]}}
+
+data: {"id":"evt_291692cc5001Ln4jb4nN4WYUvN","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"role":"user","time":{"created":1797735918773},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions","id":"msg_291692cb5001ElajMAp8whBFKn","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","summary":{"diffs":[]}}}}
+
+data: {"id":"evt_291692ccf001rQzz4S805DU1ub","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291692cd5001YAbjQWAQj2MMJM","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_291692cd4001cIMyTXjRdGG44T","messageID":"msg_291692cbe001ET3M5P5j2JW1gm","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"step-start"},"time":1797735918805}}
+
+data: {"id":"evt_291692cd6001iBWRZy7qAPRJym","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_291692cd6001SlXbhsjdWvx65E","messageID":"msg_291692cbe001ET3M5P5j2JW1gm","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"text","text":"","time":{"start":1797735918806}},"time":1797735918806}}
+
+data: {"id":"evt_291692cd7001TO1hYNzLT4qmMS","type":"message.part.delta","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","messageID":"msg_291692cbe001ET3M5P5j2JW1gm","partID":"prt_291692cd6001SlXbhsjdWvx65E","field":"text","delta":"REPLY3"}}
+
+data: {"id":"evt_291692cd8001QHLWiR1NxWJCGx","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_291692cd6001SlXbhsjdWvx65E","messageID":"msg_291692cbe001ET3M5P5j2JW1gm","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"text","text":"REPLY3","time":{"start":1797735918806,"end":1797735918808}},"time":1797735918808}}
+
+data: {"id":"evt_291692cd9001jx79tb2rkXIxzM","type":"message.part.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","part":{"id":"prt_291692cd9001BNRGqgSN45yME4","reason":"stop","messageID":"msg_291692cbe001ET3M5P5j2JW1gm","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","type":"step-finish","tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"cost":0},"time":1797735918809}}
+
+data: {"id":"evt_291692cdb001yynMb9SUE1M1ib","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291692cbe001ET3M5P5j2JW1gm","parentID":"msg_291692cb5001ElajMAp8whBFKn","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735918782,"completed":1797735918812},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","finish":"stop"}}}
+
+data: {"id":"evt_291692cdc001BNtPV7BNxwinjd","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"msg_291692cbe001ET3M5P5j2JW1gm","parentID":"msg_291692cb5001ElajMAp8whBFKn","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/ws","root":"/"},"cost":0,"tokens":{"total":4,"input":3,"output":1,"reasoning":0,"cache":{"write":0,"read":0}},"modelID":"mock","providerID":"omar_mock","time":{"created":1797735918782,"completed":1797735918812},"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","finish":"stop"}}}
+
+data: {"id":"evt_291692cdd001A3EWsLpjL6EkJi","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"busy"}}}
+
+data: {"id":"evt_291692cdf001DfOMwOCOw82qdm","type":"session.status","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","status":{"type":"idle"}}}
+
+data: {"id":"evt_291692cdf0025iPTEHaUdb5okM","type":"session.idle","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}
+
+data: {"id":"evt_291692cdf003t5FWmeyZBl1dcS","type":"session.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"id":"ses_d6e96e310ffehLFNgnimPytUzT","slug":"neon-wolf","projectID":"global","directory":"/tmp/ws","path":"tmp/ws","title":"REPLY1","agent":"build","model":{"id":"mock","providerID":"omar_mock","variant":"default"},"version":"1.19.5","summary":{"additions":0,"deletions":0,"files":0},"cost":0,"tokens":{"input":6,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1797735914735,"updated":1797735918815}}}}
+
+data: {"id":"evt_291692ce1001Dtb6MjxV9lCt2M","type":"session.diff","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","diff":[]}}
+
+data: {"id":"evt_291692ce1002IJ7HgrV1ZDoT0z","type":"message.updated","properties":{"sessionID":"ses_d6e96e310ffehLFNgnimPytUzT","info":{"role":"user","time":{"created":1797735918773},"agent":"build","model":{"providerID":"omar_mock","modelID":"mock"},"system":"SYSPROOF instructions","summary":{"diffs":[]},"id":"msg_291692cb5001ElajMAp8whBFKn","sessionID":"ses_d6e96e310ffehLFNgnimPytUzT"}}}
+

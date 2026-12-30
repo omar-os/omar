@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::Backend;
-use crate::backend_probe;
 
 /// A status command may reach its vendor's servers; past this it is unknown.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,14 +67,24 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<O
     run_until(program, args, Instant::now() + timeout)
 }
 
-/// Run a status command with no terminal, giving up at `deadline`.
+/// Run a status command with no terminal, giving up at `deadline`. It
+/// reports the CLI's own sign-in: without the keys provided where this OMAR
+/// runs, which the Backends page shows apart (`crate::credential`).
 pub(crate) fn run_until(program: &str, args: &[&str], deadline: Instant) -> Option<Output> {
     let mut command = Command::new(program);
     command.args(args);
+    without_provided(&mut command);
     run_command(command, deadline)
 }
 
-fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
+/// Leave the keys provided where this OMAR runs out of `command`.
+fn without_provided(command: &mut Command) {
+    for name in crate::provided::names() {
+        command.env_remove(name);
+    }
+}
+
+pub(crate) fn run_command(mut command: Command, deadline: Instant) -> Option<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -157,9 +166,120 @@ pub fn check_sign_in(backend: &dyn Backend) -> Result<(), String> {
         .map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
     let mut run = Command::new(program);
     run.args(&args).current_dir(&dir);
-    let output = run_command(run, Instant::now() + CHECK_TIMEOUT);
+    without_provided(&mut run);
+    let result = run_checked(run);
     let _ = std::fs::remove_dir_all(&dir);
-    match output {
+    result
+}
+
+/// How a test prompt with an API key went ([`check_key`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    Works,
+    /// The prompt never reached the vendor: no network, a timeout, or the
+    /// CLI is not installed here. Says nothing about the key.
+    Untested(String),
+    /// The CLI answered and failed: a mistyped or revoked key, most often.
+    Failed(String),
+}
+
+/// Whether `key` works for `backend`: its CLI answers [`CHECK_PROMPT`] as
+/// in [`check_sign_in`], with the key in the variable it reads (never on
+/// the command line) and none of the backend's other credentials, so the
+/// stored sign-in cannot answer in its place. What the CLI says back has
+/// the key taken out.
+pub fn check_key(backend: &dyn Backend, key: &str) -> KeyCheck {
+    let command = backend.default_command();
+    check_key_as(
+        backend,
+        command.split_whitespace().next().unwrap_or(command),
+        key,
+    )
+}
+
+fn check_key_as(backend: &dyn Backend, program: &str, key: &str) -> KeyCheck {
+    let name = backend.kind().name();
+    let (Some(args), Some(var)) = (backend.sign_in_check(program), backend.key_check_var()) else {
+        return KeyCheck::Untested(format!("{name} has no test prompt"));
+    };
+    if !installed(program) {
+        return KeyCheck::Untested(format!("{program} is not installed here"));
+    }
+    let dir = std::env::temp_dir().join(format!("omar-key-check-{name}-{}", std::process::id()));
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return KeyCheck::Untested(format!("cannot make {}: {error}", dir.display()));
+    }
+    let mut run = Command::new(program);
+    run.args(&args).current_dir(&dir);
+    for other in backend.credential_vars() {
+        run.env_remove(other);
+    }
+    // An empty sign-in home: its stored login cannot answer for the key.
+    if let Some(home) = backend.sign_in_home() {
+        run.env(home.var, &dir);
+    }
+    run.env(var, key);
+    let result = run_checked(run);
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(()) => KeyCheck::Works,
+        Err(said) => {
+            let said = said.replace(key, "[the key]");
+            if unreachable(&said) {
+                KeyCheck::Untested(said)
+            } else {
+                KeyCheck::Failed(said)
+            }
+        }
+    }
+}
+
+pub(crate) fn installed(program: &str) -> bool {
+    if program.contains('/') {
+        return std::path::Path::new(program).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Whether a failed test prompt never reached its vendor, by what the CLI
+/// said; a rejected key's message wins over any of these words.
+fn unreachable(said: &str) -> bool {
+    const REJECTED: &[&str] = &[
+        "401",
+        "403",
+        "invalid",
+        "unauthorized",
+        "incorrect",
+        "api key",
+    ];
+    const UNREACHABLE: &[&str] = &[
+        "no answer within",
+        "failed to reach",
+        "could not reach",
+        "unable to reach",
+        "connection refused",
+        "econnrefused",
+        "enotfound",
+        "eai_again",
+        "etimedout",
+        "getaddrinfo",
+        "dns error",
+        "network",
+        "timed out",
+        "offline",
+        "error sending request",
+        "fetch failed",
+    ];
+    let said = said.to_lowercase();
+    !REJECTED.iter().any(|word| said.contains(word))
+        && UNREACHABLE.iter().any(|word| said.contains(word))
+}
+
+/// Run a sign-in check's command, capped at [`CHECK_TIMEOUT`]; `Err` holds
+/// what it said last.
+pub(crate) fn run_checked(command: Command) -> Result<(), String> {
+    match run_command(command, Instant::now() + CHECK_TIMEOUT) {
         Some(output) if output.success => Ok(()),
         Some(output) => Err(last_words(&output.text)),
         None => Err(format!("no answer within {}s", CHECK_TIMEOUT.as_secs())),
@@ -194,12 +314,15 @@ fn last_words(text: &str) -> String {
 
 /// Ask one backend, through the executable its default command runs.
 pub fn connection(backend: &dyn Backend) -> Connection {
-    let command = backend.default_command();
-    let program = command.split_whitespace().next().unwrap_or(command);
-    if !backend_probe::backend_version_probe_succeeds(program) {
+    let program = super::version::program(backend);
+    // Its release is kept for the report (`installed_version`).
+    if super::version::probe(program).is_none() {
         return Connection::NotInstalled;
     }
-    backend.connection(program)
+    let connection = backend.connection(program);
+    // So a launch soon after need not ask again (`crate::credential`).
+    crate::credential::saw_sign_in(backend, matches!(connection, Connection::Connected { .. }));
+    connection
 }
 
 /// Every assistant backend, asked at once so the slowest bounds the wait.
@@ -221,6 +344,16 @@ pub fn assistants() -> Vec<(&'static dyn Backend, Connection)> {
     })
 }
 
+/// [`assistants`], and beside each, whether its agents can run in sandboxes
+/// (`crate::sandbox::connections`). Asked after the CLIs, not beside them:
+/// sbx is heavy enough to push a CLI's `--version` past its probe timeout.
+pub fn assistants_and_sandboxes() -> (Vec<(&'static dyn Backend, Connection)>, Vec<Connection>) {
+    let statuses = assistants();
+    let backends: Vec<_> = statuses.iter().map(|(backend, _)| *backend).collect();
+    let sandboxes = crate::sandbox::connections(&backends);
+    (statuses, sandboxes)
+}
+
 /// How the CLI shows a connection.
 pub fn label(connection: &Connection) -> String {
     match connection {
@@ -232,12 +365,60 @@ pub fn label(connection: &Connection) -> String {
     }
 }
 
-/// One backend as the CLI, MCP and Mission Control report it.
+/// How a backend stands for sandboxes, said after its host sign-in. Its
+/// sandbox sign-in is its own, in sbx's store: the host's when that is an API
+/// key, but a subscription other than ChatGPT cannot cross into a sandbox.
+/// `missing` also says when it has none.
+pub fn sandbox_note(sandbox: &Connection, missing: bool) -> String {
+    match sandbox {
+        Connection::Connected { via: Some(via) } => format!(" · sandboxes: {via}"),
+        Connection::Connected { via: None } => " · sandboxes too".to_string(),
+        Connection::SignedOut if missing => " · sandboxes: not connected".to_string(),
+        Connection::Unknown { reason } => format!(" · sandboxes: ? {reason}"),
+        _ => String::new(),
+    }
+}
+
+/// The release of `backend` its last status check found, if installed.
+pub fn installed_version(backend: &dyn Backend, connection: &Connection) -> Option<String> {
+    if *connection == Connection::NotInstalled {
+        return None;
+    }
+    super::version::known(super::version::program(backend))
+}
+
+/// One backend as the CLI, MCP and Mission Control report it: its sign-in,
+/// its release against the range OMAR is tested with, which of its key
+/// variables were provided where this OMAR runs (`provided`; never values),
+/// and which credential its agents run on (`credentials`).
 pub fn describe(backend: &dyn Backend, connection: &Connection) -> serde_json::Value {
     let mut value = serde_json::to_value(connection).expect("a connection serializes");
     let name = backend.kind().name();
     value["name"] = name.into();
     value["login"] = format!("omar connect {name}").into();
+    // Its keys provided where this OMAR runs, by name only.
+    let provided = crate::provided::among(backend.credential_vars());
+    if !provided.is_empty() {
+        value["provided"] = provided.into();
+    }
+    // Which credential its agents run on; `status` is the CLI's own sign-in.
+    let signed_in = matches!(connection, Connection::Connected { .. });
+    value["credentials"] = crate::credential::describe(backend, signed_in);
+    let version = installed_version(backend, connection);
+    super::version::annotate(&mut value, backend, version.as_deref());
+    value
+}
+
+/// [`describe`], with how the backend stands for sandboxes under `sandbox`.
+pub fn describe_with_sandbox(
+    backend: &dyn Backend,
+    connection: &Connection,
+    sandbox: &Connection,
+) -> serde_json::Value {
+    let mut value = describe(backend, connection);
+    let mut sandbox = serde_json::to_value(sandbox).expect("a connection serializes");
+    sandbox["login"] = format!("omar connect {} --sandbox", backend.kind().name()).into();
+    value["sandbox"] = sandbox;
     value
 }
 
@@ -355,6 +536,96 @@ mod tests {
         );
         assert!(output.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A fake CLI at `dir/name` running `body` as sh.
+    #[cfg(unix)]
+    fn fake_cli(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_is_tested_in_its_variable_alone_and_kept_out_of_what_the_cli_says() {
+        // Sets a credential variable the check must not pass on.
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let claude = crate::backend::by_name("claude").unwrap();
+        let cli = fake_cli(
+            dir.path(),
+            "claude",
+            r#"[ "$*" = "-p Reply with OK" ] || { echo "argv: $*"; exit 1; }
+[ -z "$ANTHROPIC_AUTH_TOKEN" ] || { echo "another credential came along"; exit 1; }
+case "$ANTHROPIC_API_KEY" in
+  good-key) echo OK ;;
+  offline) echo "Failed to reach the API: getaddrinfo ENOTFOUND" >&2; exit 1 ;;
+  *) echo "Invalid API key: $ANTHROPIC_API_KEY" >&2; exit 1 ;;
+esac
+"#,
+        );
+        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "the-stored-sign-in");
+        let works = check_key_as(claude, &cli, "good-key");
+        let typo = check_key_as(claude, &cli, "good-kye");
+        let offline = check_key_as(claude, &cli, "offline");
+        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        assert_eq!(works, KeyCheck::Works);
+        assert_eq!(typo, KeyCheck::Failed("Invalid API key: [the key]".into()));
+        assert!(
+            matches!(&offline, KeyCheck::Untested(said) if said.contains("ENOTFOUND")),
+            "{offline:?}"
+        );
+        let missing = dir
+            .path()
+            .join("no-such-cli")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            check_key_as(claude, &missing, "good-key"),
+            KeyCheck::Untested(format!("{missing} is not installed here"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_tests_a_key_in_codex_api_key_with_an_empty_sign_in_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = crate::backend::by_name("codex").unwrap();
+        // codex exec answers from a stored ChatGPT sign-in if it finds one.
+        let cli = fake_cli(
+            dir.path(),
+            "codex",
+            r#"[ -z "$(ls -A "$CODEX_HOME")" ] || { echo "a sign-in home"; exit 1; }
+[ -z "$OPENAI_API_KEY" ] || { echo "OPENAI_API_KEY set"; exit 1; }
+[ "$CODEX_API_KEY" = good-key ] || { echo "401 Unauthorized: Incorrect API key provided"; exit 1; }
+"#,
+        );
+        assert_eq!(check_key_as(codex, &cli, "good-key"), KeyCheck::Works);
+        assert!(matches!(
+            check_key_as(codex, &cli, "bad-key"),
+            KeyCheck::Failed(said) if said.contains("401")
+        ));
+    }
+
+    #[test]
+    fn a_failed_test_prompt_is_unreachable_only_when_it_says_so() {
+        for said in [
+            "no answer within 90s",
+            "✗ Failed to reach the Cursor API. Check that your proxy is reachable.",
+            "error sending request: connection refused",
+        ] {
+            assert!(unreachable(said), "{said}");
+        }
+        for said in [
+            "Invalid API key · Fix external API key",
+            "401 Unauthorized: network request rejected",
+            "Credit balance is too low",
+        ] {
+            assert!(!unreachable(said), "{said}");
+        }
     }
 
     #[test]

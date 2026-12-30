@@ -24,7 +24,7 @@ finish() {
   [[ -n $dev_pid ]] && kill "$dev_pid" 2>/dev/null || true
   # Belt and braces: if the script leaked children, this test must not.
   pkill -f "vinext dev --port $web_port" 2>/dev/null || true
-  pkill -f "omar serve --port $serve_port" 2>/dev/null || true
+  pkill -f "omar up --fg --port $serve_port" 2>/dev/null || true
   for record in "$session_home"/registry/*.json; do
     [[ -f $record ]] || continue
     OMAR_HOME="$session_home" "$web_dir/../target/debug/omar" down -s "$(basename "$record" .json)" --force --timeout 5 >/dev/null 2>&1 || true

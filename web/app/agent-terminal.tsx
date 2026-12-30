@@ -5,6 +5,9 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
+import { copyText, isCopyChord, isMac, osc52Text } from "./lib/terminal-clipboard";
+import { tr, useT } from "./lib/i18n";
+import type { AgentTotal } from "./agent-chat";
 
 /**
  * How long a width change waits for the drag to stop.
@@ -14,8 +17,13 @@ import { ASSISTANT, terminalUrlFor } from "./lib/runtime-client";
  */
 const SETTLE_MS = 100;
 
+/** A viewer's text shrinks to fit the agent's window in the panel, this far. */
+const MAX_FONT_PX = 15;
+const MIN_FONT_PX = 6;
+
 /** A live, fitted terminal. The daemon restores the original geometry after
- * the last web viewer detaches, provided no external client owns the window. */
+ * the last web viewer detaches, provided no external client owns the window.
+ * A read-only one is shown at the window's own size instead. */
 export function AgentTerminal({
   serveUrl,
   agent,
@@ -23,6 +31,7 @@ export function AgentTerminal({
   url: socketUrl,
   title,
   note,
+  total,
   onEnded,
   onClose,
 }: {
@@ -34,7 +43,9 @@ export function AgentTerminal({
   title?: string;
   /** What the footer says in place of the agent's, when `url` is given. */
   note?: ReactNode;
-  /** A view port drops keystrokes and resizes, so neither is sent. */
+  /** The agent's usage across its turns, where it is known. */
+  total?: AgentTotal;
+  /** A view drops whatever is sent, so nothing is; the window keeps its size. */
   readOnly?: boolean;
   /** Its session ended, as a sign-in's does when its command finishes. */
   onEnded?: () => void;
@@ -47,8 +58,13 @@ export function AgentTerminal({
   useEffect(() => {
     endedRef.current = onEnded;
   });
+  const t = useT();
   const [error, setError] = useState("");
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
+  // What the agent last copied, and whether the browser let it through.
+  const [copied, setCopied] = useState<{ text: string; ok: boolean } | null>(null);
+  // What the operator has selected in xterm.js itself, not through tmux.
+  const [selection, setSelection] = useState("");
 
   useEffect(() => {
     const screen = screenRef.current;
@@ -59,19 +75,46 @@ export function AgentTerminal({
       cursorBlink: !readOnly,
       disableStdin: readOnly,
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-      fontSize: 15,
+      fontSize: MAX_FONT_PX,
+      ...(readOnly ? { scrollback: 0 } : {}),
       theme: { background: "#0b0b0e", foreground: "#d8d5e0" },
+      // tmux's mouse takes a plain drag. Shift-drag selects in xterm.js
+      // instead; on a Mac that needs Option, which is off by default.
+      macOptionClickForcesSelection: true,
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(screen);
+    // An agent copies with OSC 52, which xterm.js ignores unless handled. The
+    // daemon's tmux forwards it, and with tmux's mouse on, a drag-select
+    // arrives this way too.
+    const clipboard = terminal.parser.registerOscHandler(52, (data) => {
+      const text = osc52Text(data);
+      if (text) void copyText(text).then((ok) => setCopied({ text, ok }));
+      return true;
+    });
+    const selecting = terminal.onSelectionChange(() =>
+      setSelection(terminal.getSelection()),
+    );
+    // Cmd+C on a Mac, Ctrl+Shift+C elsewhere, copies xterm.js's selection.
+    // xterm.js sends neither to the agent, and Chrome would take
+    // Ctrl+Shift+C for its inspector. Ctrl+C still interrupts the agent.
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown" || !isCopyChord(event)) return true;
+      event.preventDefault();
+      const text = terminal.getSelection();
+      if (text) void copyText(text).then((ok) => setCopied({ text, ok }));
+      return false;
+    });
 
     // Fit before any bytes arrive, and start the PTY at this same geometry.
     // Otherwise the first full redraw wraps in xterm's default 80x24 buffer.
-    fit.fit();
+    if (!readOnly) fit.fit();
     const url = new URL(socketUrl ?? terminalUrlFor(serveUrl, agent));
-    url.searchParams.set("cols", String(terminal.cols));
-    url.searchParams.set("rows", String(terminal.rows));
+    if (!readOnly) {
+      url.searchParams.set("cols", String(terminal.cols));
+      url.searchParams.set("rows", String(terminal.rows));
+    }
     const socket = new WebSocket(url);
     socket.binaryType = "arraybuffer";
 
@@ -82,14 +125,32 @@ export function AgentTerminal({
     let frame = 0;
 
     const tell = (cols: number, rows: number) => {
-      if (readOnly || socket.readyState !== WebSocket.OPEN) return;
+      if (socket.readyState !== WebSocket.OPEN) return;
       asked = { cols, rows };
       socket.send(JSON.stringify(asked));
+    };
+
+    // The largest text the whole window fits the panel in; below the minimum
+    // the frame scrolls.
+    const scale = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const panel = frameRef.current;
+        const drawn = screen.querySelector<HTMLElement>(".xterm-screen");
+        if (!panel || !drawn?.offsetWidth) return;
+        const fits = (px: number) => {
+          terminal.options.fontSize = px;
+          return drawn.offsetWidth <= panel.clientWidth && drawn.offsetHeight <= panel.clientHeight;
+        };
+        let px = MAX_FONT_PX;
+        while (!fits(px) && px > MIN_FONT_PX) px -= 1;
+      });
     };
 
     // Ask for the shape this panel can hold. The daemon acknowledges PTY
     // dimensions; tmux arbitrates the shared window if other viewers exist.
     const claim = (immediate = false) => {
+      if (readOnly) return scale();
       // Measuring inside the observer that reported the change is what makes a
       // browser complain about undelivered notifications; a frame later the
       // layout has settled.
@@ -120,7 +181,12 @@ export function AgentTerminal({
     socket.onmessage = (event) => {
       // Text acknowledges the PTY geometry; everything else is raw bytes.
       if (typeof event.data === "string") {
-        setSize(JSON.parse(event.data) as { cols: number; rows: number });
+        const shape = JSON.parse(event.data) as { cols: number; rows: number };
+        setSize(shape);
+        if (readOnly) {
+          terminal.resize(shape.cols, shape.rows);
+          scale();
+        }
         return;
       }
       terminal.write(new Uint8Array(event.data as ArrayBuffer));
@@ -139,11 +205,11 @@ export function AgentTerminal({
     const onDensityChange = () => claim(true);
     density.addEventListener("change", onDensityChange);
     socket.onerror = () =>
-      setError(`Could not attach to ${agent}. Is the run still going?`);
+      setError(tr("terminal.attachFailed", { agent }));
     socket.onclose = (event) => {
       // 1000 and 1005 are an ordinary close, including the one we ask for.
       if (event.code !== 1000 && event.code !== 1005) {
-        setError(`The terminal closed (${event.code}).`);
+        setError(tr("terminal.closed", { code: event.code }));
       } else if (event.reason === "ended") {
         endedRef.current?.();
       }
@@ -163,6 +229,8 @@ export function AgentTerminal({
       cancelAnimationFrame(frame);
       if (settle) clearTimeout(settle);
       typing.dispose();
+      clipboard.dispose();
+      selecting.dispose();
       // Closing the socket detaches. The last viewer can restore the window;
       // the agent's session carries on.
       socket.close();
@@ -188,7 +256,7 @@ export function AgentTerminal({
     <div
       className="terminal-overlay"
       role="dialog"
-      aria-label={`Terminal for ${title ?? (agent === ASSISTANT ? "the assistant" : agent)}`}
+      aria-label={t("terminal.label", { name: title ?? (agent === ASSISTANT ? t("terminal.theAssistant") : agent) })}
       // Clicking the backdrop closes, but a click inside must not.
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
@@ -196,36 +264,79 @@ export function AgentTerminal({
     >
       <div className="terminal-panel">
         <header className="terminal-heading">
-          <h2>{title ?? (agent === ASSISTANT ? "assistant" : agent)}</h2>
+          <h2>{title ?? (agent === ASSISTANT ? t("terminal.assistant") : agent)}</h2>
           <span>
             {error
               ? error
               : size
-                ? `${size.cols}×${size.rows} · attached`
-                : "attaching…"}
+                ? t("terminal.attached", { size: `${size.cols}×${size.rows}` })
+                : t("terminal.attaching")}
           </span>
+          {selection && (
+            <button
+              type="button"
+              // Keep the selection: a click must not move focus into xterm.
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() =>
+                void copyText(selection).then((ok) => setCopied({ text: selection, ok }))
+              }
+            >
+              {t("terminal.copySelection")}
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close terminal"
-            title="Close terminal (Ctrl+Shift+Escape)"
+            aria-label={t("terminal.close")}
+            title={t("terminal.closeHint")}
             aria-keyshortcuts="Control+Shift+Escape"
           >
-            Close
+            {t("common.close")}
           </button>
         </header>
-        <div className="terminal-frame" ref={frameRef}>
+        {total?.line ? <p className="terminal-usage" title={total.detail}>{total.line}</p> : null}
+        <div className={`terminal-frame${readOnly ? " watched" : ""}`} ref={frameRef}>
           <div className="terminal-screen" ref={screenRef} />
         </div>
+        {copied && (
+          <p className="terminal-note" role="status">
+            {copied.ok ? (
+              t("terminal.copied")
+            ) : (
+              <>
+                {t("terminal.blocked")}{" "}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(copied.text).then((ok) => setCopied({ ...copied, ok }))
+                  }
+                >
+                  {t("trace.copy")}
+                </button>{" "}
+                <input readOnly value={copied.text} aria-label={t("terminal.copiedText")} onFocus={(event) => event.target.select()} />
+              </>
+            )}
+          </p>
+        )}
         <p className="terminal-note">
-          {note ? <>{note} </> : readOnly ? "" : "Escape goes to the agent. "}Close with Ctrl+Shift+Escape or the Close button.{" "}
+          {note ? <>{note} </> : null}
+          <span className="terminal-keys">
+            {note || readOnly ? "" : t("terminal.escape")}
+            {
+              // A plain drag is tmux's, which copies on release; a viewer has
+              // no tmux client. The modifier selects in xterm.js.
+              `${readOnly ? "" : t("terminal.dragCopies")}${
+                isMac() ? t("terminal.selectMac") : t("terminal.selectOther")
+              }`
+            }{t("terminal.closeWith")}{" "}
+          </span>
           {note ? null : readOnly
-            ? "View only: typing here is not sent. Closing detaches."
+            ? t("terminal.viewOnly")
             : agent === ASSISTANT
             ? // Worth saying: the chat and this terminal drive one pane, so a
               // half-typed line here collides with the next reply delivered.
-              "This is the same session the chat talks to. Typing here shares the pane with it. Closing detaches; the assistant keeps running."
-            : "Typing here goes straight to the agent. Closing detaches; the agent keeps running."}
+              t("terminal.sameSession")
+            : t("terminal.straight")}
         </p>
       </div>
     </div>

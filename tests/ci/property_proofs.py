@@ -38,7 +38,7 @@ def main():
         for key in ("TMUX", "TMUX_PANE", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
         log = open(home / "serve.log", "w")
-        daemon = subprocess.Popen([str(BIN), "serve", "--no-ea", "-s", "proofs", "--port", str(port)],
+        daemon = subprocess.Popen([str(BIN), "up", "--fg", "--no-ea", "-s", "proofs", "--port", str(port)],
                                   env=env, stdout=log, stderr=log)
 
         def call(method, path, body=None, timeout=330):

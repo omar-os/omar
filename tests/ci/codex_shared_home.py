@@ -98,10 +98,11 @@ trust_level="trusted"
     # the trust prompt does not guarantee its input handler is ready yet.
     (codex_home/'config.toml').write_text(config)
     (work/'.git').mkdir()
-    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home))
+    # Covers the interactive Codex OMAR agent: the fallback kept for a release.
+    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home), OMAR_TUI_AGENTS='all')
     for key in ('TMUX', 'TMUX_PANE', 'OMAR_TMUX_SERVER', 'OMAR_SESSION_ID', 'OMAR_STATE_DIR', 'OMAR_HOME', 'OMAR_DIR', 'OMAR_EA_ID'):
         env.pop(key, None)
-    # One runtime session holds every EA here; it owns the tmux server, the
+    # One runtime session holds every OMAR agent here; it owns the tmux server, the
     # shared Codex runtime sockets, and the HTTP endpoint Mission Control uses.
     session = {}
     server = None
@@ -112,6 +113,15 @@ trust_level="trusted"
         return subprocess.run(['tmux', '-L', server, *args], env=env, capture_output=True, text=True, check=check).stdout
     def pane(name):
         return tmux('capture-pane', '-p', '-t', name)
+    def draft_kept(name, draft):
+        # Codex redraws its composer after a delivered turn; one capture can
+        # land mid-redraw, so wait for the draft. A submitted draft would also
+        # show in the transcript, so check the provider never received it.
+        try:
+            until(lambda: draft in pane(name), 'draft kept in '+name, seconds=5)
+        except AssertionError:
+            raise AssertionError(pane(name))
+        assert draft not in json.dumps(requests), requests
     def omar(*args, **kwargs):
         return subprocess.run([OMAR, '-s', session['name'], *args], cwd=work, env=env, capture_output=True, text=True, **kwargs)
     try:
@@ -121,8 +131,8 @@ trust_level="trusted"
                 tmux('set-environment', '-g', 'CODEX_HOME', str(work/'stale-home'))
                 tmux('set-environment', '-g', 'NO_COLOR', '1')
             if index == 0:
-                # The runtime launches EA 0; the dashboard then attaches inside
-                # a PTY, which must join that EA rather than allocate another.
+                # The runtime launches OMAR agent 0; the dashboard then attaches inside
+                # a PTY, which must join that OMAR agent rather than allocate another.
                 session = json.loads(subprocess.run([OMAR, '-a', 'codex', 'up', '-s', 'shared', '--json'], cwd=work, env=env,
                                                     capture_output=True, text=True, timeout=120, check=True).stdout)
                 server = session['tmux_server']
@@ -131,7 +141,7 @@ trust_level="trusted"
                 tmux('new-session', '-d', '-s', 'cold-launch', '-x', '110', '-y', '35', '-c', str(work), command)
                 until(lambda: 'omar-dashboard' in tmux('list-sessions'), 'cold dashboard')
             else:
-                # A second EA, started without a TTY.
+                # A second OMAR agent, started without a TTY.
                 assert omar('ea', 'create', '--name', '1', '--agent', 'codex', timeout=30).returncode == 0
                 assert omar('ea', 'start', '1', timeout=120).returncode == 0
             tmux_session = 'omar-agent-ea-'+str(index)
@@ -164,17 +174,17 @@ trust_level="trusted"
                 until(lambda: any(dot in pane(tmux_session) for dot in '⠁⠂⠄⠈⠐⠠⡀⢀'), 'starfield despite stale server NO_COLOR', seconds=8)
                 tmux('set-environment', '-g', 'CODEX_HOME', str(codex_home))
                 tmux('set-environment', '-gu', 'NO_COLOR')
-        print('PASS: real OMAR launches two EAs with distinct sockets, working MCP, shared history home, and correct cwd', flush=True)
+        print('PASS: real OMAR launches two OMAR agents with distinct sockets, working MCP, shared history home, and correct cwd', flush=True)
         tmux('send-keys', '-t', first_session, '-l', 'UNSENT_DRAFT')
         until(lambda: 'UNSENT_DRAFT' in pane(first_session), 'draft')
         first_rpc.call('turn/start', {'threadId': first_thread, 'input': [], 'toolOutput': {'name': 'omar_event', 'namespace': 'omar', 'output': 'EVENT_SENTINEL'}})
         until(lambda: requests, 'local provider request')
         until(lambda: 'PROBE_ACK' in pane(first_session), 'event response')
-        assert 'UNSENT_DRAFT' in pane(first_session), pane(first_session)
+        draft_kept(first_session, 'UNSENT_DRAFT')
         assert 'EVENT_SENTINEL' in json.dumps(requests), requests
         assert clients[1].call('thread/loaded/list', {})['data'] != [first_thread]
         print('PASS: event wakes the right agent without submitting its draft', flush=True)
-        # The attached dashboard restarts a missing EA at once; detach it first
+        # The attached dashboard restarts a missing OMAR agent at once; detach it first
         # so the restart below is the one this test asks for.
         tmux('kill-session', '-t', 'cold-launch', check=False)
         tmux('kill-session', '-t', 'omar-dashboard', check=False)
@@ -189,7 +199,7 @@ trust_level="trusted"
         print('PASS: ordinary codex resume restores the OMAR conversation after its pane exits', flush=True)
         tmux('kill-session', '-t', 'plain-resume')
         tmux('set-option', '-g', 'remain-on-exit', 'on')
-        # The EA's assistant-command override is what a start launches.
+        # The OMAR agent's assistant-command override is what a start launches.
         (state/'ea/0/assistant-command').write_text('codex resume '+first_thread)
         result = omar('ea', 'start', '0', timeout=120)
         assert result.returncode == 0, result.stderr
@@ -215,14 +225,14 @@ trust_level="trusted"
         registry = json.loads((state/'eas.json').read_text())
         assert len(registry) == 3 and registry[-1]['id'] == 2 and registry[-1]['name'] == 'ServeTrial', registry
         served = 'omar-agent-ea-2'
-        until(lambda: 'Ask Codex' in tmux('capture-pane', '-p', '-t', served, check=False), 'served EA composer')
+        until(lambda: 'Ask Codex' in tmux('capture-pane', '-p', '-t', served, check=False), 'served OMAR agent composer')
         tmux('send-keys', '-t', served, '-l', 'SERVE_UNSENT_DRAFT')
         until(lambda: 'SERVE_UNSENT_DRAFT' in pane(served), 'served draft')
         assert omar('--ea', 'ServeTrial', 'ea', 'event', 'schedule', '--receiver', 'ea', '--payload', 'LIVE_SCHEDULER_SENTINEL', '--in-seconds', '0', timeout=30).returncode == 0
         until(lambda: 'LIVE_SCHEDULER_SENTINEL' in json.dumps(requests), 'real scheduler event')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         assert tmux('display-message', '-p', '-t', 'omar-agent-ea-1', '#{pane_id}') == second_pane
-        print('PASS: a named EA joins the session and the real scheduler delivers through its socket without consuming the draft', flush=True)
+        print('PASS: a named OMAR agent joins the session and the real scheduler delivers through its socket without consuming the draft', flush=True)
         # Exercise Mission Control through the same shared delivery path used by
         # initial tasks and MCP follow-ups, while a native-terminal draft exists.
         import urllib.request
@@ -232,7 +242,7 @@ trust_level="trusted"
         with urllib.request.urlopen(request, timeout=30) as response:
             assert response.status == 202
         until(lambda: 'MISSION_CONTROL_SENTINEL' in json.dumps(requests), 'Mission Control delivery')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         mcp_messages = [
             {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
                 'protocolVersion': '2024-11-05', 'capabilities': {},
@@ -249,7 +259,7 @@ trust_level="trusted"
         reply = next(r for r in replies if r.get('id') == 2)
         assert 'error' not in reply and not reply.get('result', {}).get('isError'), reply
         until(lambda: 'MCP_FOLLOWUP_SENTINEL' in json.dumps(requests), 'MCP follow-up delivery')
-        assert 'SERVE_UNSENT_DRAFT' in pane(served), pane(served)
+        draft_kept(served, 'SERVE_UNSENT_DRAFT')
         history = codex_home/'history.jsonl'
         history_text = history.read_text() if history.exists() else ''
         for sentinel in ['EVENT_SENTINEL', 'LIVE_SCHEDULER_SENTINEL', 'MISSION_CONTROL_SENTINEL', 'MCP_FOLLOWUP_SENTINEL']:

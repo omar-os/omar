@@ -1,4 +1,4 @@
-//! Cross-process EA admission and restartable daemon-owned deletion.
+//! Cross-process OMAR agent admission and restartable daemon-owned deletion.
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -29,14 +29,14 @@ impl Admission {
     pub(crate) fn acquire(root: &Path, id: EaId) -> Result<Self> {
         anyhow::ensure!(
             !fenced(root, id),
-            "EA {id} is deleting or deleted; inspect the session runtime log"
+            "OMAR agent {id} is deleting or deleted; inspect the session runtime log"
         );
         let lock = lock(root, id)?;
         anyhow::ensure!(
             try_flock(&lock, libc::LOCK_SH),
-            "EA {id} lifecycle operation in progress; retry after it completes"
+            "OMAR agent {id} lifecycle operation in progress; retry after it completes"
         );
-        anyhow::ensure!(!fenced(root, id), "EA {id} is deleting or deleted");
+        anyhow::ensure!(!fenced(root, id), "OMAR agent {id} is deleting or deleted");
         Ok(Self { _lock: lock })
     }
 }
@@ -93,13 +93,16 @@ pub(crate) fn delete(
     let registry = crate::ea::load_registry(root);
     let mut deletion = if path.exists() {
         let saved: Deletion = serde_json::from_slice(&fs::read(&path)?)?;
-        anyhow::ensure!(!saved.complete, "EA {id} was already deleted");
+        anyhow::ensure!(!saved.complete, "OMAR agent {id} was already deleted");
         saved
     } else {
-        anyhow::ensure!(registry.iter().any(|ea| ea.id == id), "EA {id} not found");
+        anyhow::ensure!(
+            registry.iter().any(|ea| ea.id == id),
+            "OMAR agent {id} not found"
+        );
         anyhow::ensure!(
             registry.len() > 1,
-            "Cannot delete the only EA; at least one EA must remain"
+            "Cannot delete the only OMAR agent; at least one OMAR agent must remain"
         );
         let saved = Deletion {
             result: DeleteResult {
@@ -119,13 +122,13 @@ pub(crate) fn delete(
     let file = lock(root, id)?;
     wait_until(
         40,
-        &format!("EA {id} deletion is fenced but requests did not drain; retry deletion"),
+        &format!("OMAR agent {id} deletion is fenced but requests did not drain; retry deletion"),
         || try_flock(&file, libc::LOCK_EX),
     )?;
     let client = crate::tmux::TmuxClient::new("");
     let manager = crate::ea::ea_manager_session(id, prefix);
     let workers = crate::ea::ea_prefix(id, prefix);
-    // Journal the EA's live sessions and their process trees.
+    // Journal the OMAR agent's live sessions and their process trees.
     let capture = |deletion: &mut Deletion| -> Result<Vec<String>> {
         let sessions = client
             .list_all_sessions()?
@@ -134,7 +137,7 @@ pub(crate) fn delete(
             .collect::<Vec<_>>();
         anyhow::ensure!(
             !sessions.iter().any(|s| s.attached),
-            "Cannot delete attached session: EA {id} deletion is pending; detach its agent terminals, then retry deletion"
+            "Cannot delete attached session: OMAR agent {id} deletion is pending; detach its agent terminals, then retry deletion"
         );
         for session in &sessions {
             if !deletion.agents.contains(&session.name) {
@@ -164,13 +167,13 @@ pub(crate) fn delete(
     closed?;
     wait_until(
         5,
-        &format!("EA {id} child processes survived termination; retry deletion"),
+        &format!("OMAR agent {id} child processes survived termination; retry deletion"),
         || !crate::process::tree_alive(&deletion.processes),
     )?;
     for name in &sessions {
         anyhow::ensure!(
             !client.has_session(name)?,
-            "EA process session survived teardown"
+            "OMAR agent process session survived teardown"
         );
     }
     // Admitted requests and run teardown may have allocated a workspace after
@@ -193,7 +196,7 @@ pub(crate) fn delete(
         .filter(|ea| ea.id != id)
         .map(|ea| ea.id)
         .min()
-        .context("no surviving EA in deletion journal")?;
+        .context("no surviving OMAR agent in deletion journal")?;
     retire_history(survivor)?;
     let staging = directory(root).join(format!("deleted-{id}"));
     fs::create_dir_all(&staging)?;
@@ -249,7 +252,7 @@ pub(crate) fn recover(
                         .remove_ea(saved.result.deleted_ea, survivor)
                 },
             )
-            .context("resume pending EA deletion before starting the runtime")?;
+            .context("resume pending OMAR agent deletion before starting the runtime")?;
         }
     }
     Ok(())

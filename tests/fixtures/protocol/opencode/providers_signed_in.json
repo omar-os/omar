@@ -1,0 +1,63 @@
+{
+ "providers": [
+  {
+   "id": "omar_mock",
+   "name": "mock",
+   "source": "config",
+   "env": [],
+   "models": {
+    "mock": {
+     "id": "mock",
+     "providerID": "omar_mock",
+     "api": {
+      "id": "mock",
+      "url": "",
+      "npm": "@ai-sdk/openai-compatible"
+     },
+     "name": "Mock",
+     "family": "",
+     "capabilities": {
+      "temperature": false,
+      "reasoning": false,
+      "attachment": false,
+      "toolcall": true,
+      "input": {
+       "text": true,
+       "audio": false,
+       "image": false,
+       "video": false,
+       "pdf": false
+      },
+      "output": {
+       "text": true,
+       "audio": false,
+       "image": false,
+       "video": false,
+       "pdf": false
+      },
+      "interleaved": false
+     },
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cache": {
+       "read": 0,
+       "write": 0
+      }
+     },
+     "limit": {
+      "context": 32000,
+      "output": 1000
+     },
+     "status": "active",
+     "headers": {},
+     "release_date": "",
+     "variants": {}
+    }
+   }
+  }
+ ],
+ "default": {
+  "omar_mock": "mock"
+ }
+}

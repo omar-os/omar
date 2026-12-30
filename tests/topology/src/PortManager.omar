@@ -47,13 +47,13 @@ team PortManager[panel : Web]
     input reading : string
     output setpoint : int
 
-    task panel(reading) -> setpoint within(10min)
+    task panel(reading) -> setpoint
     "
         The gauge reports: $(reading)
 
         Set `setpoint` to how many minutes should pass before you want to be
         asked again. It takes effect from the next tick, not this one.
-    "
+    " within(10min) {= panic!("the panel set no setpoint within 10min"); =}
 }
 
 main WebPanel {

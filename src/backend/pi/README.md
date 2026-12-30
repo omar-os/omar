@@ -22,7 +22,7 @@ npx --yes --package=@earendil-works/pi-coding-agent@0.85.1 -- pi install ./src/b
 The extension starts one session-scoped `omar mcp-server` child on
 `session_start` and closes it on `session_shutdown`. `OMAR_BINARY` selects the
 binary when `omar` is not on `PATH`; `OMAR_MCP_CONTEXT_FILE` adds
-`--context-file <path>` for an exact per-EA/topology context. `OMAR_DIR` and
+`--context-file <path>` for an exact per-OMAR-agent/topology context. `OMAR_DIR` and
 `OMAR_EA_ID` are also passed through for the usual OMAR context selection.
 
 Shutdown sends SIGTERM, waits up to one second, then sends SIGKILL if necessary;
@@ -46,7 +46,7 @@ npm --prefix src/backend/pi test
 The RPC test uses `npx` to obtain the pinned host unless `PI_BINARY` points to a
 Pi 0.85.1 executable. First use may require network access.
 
-The Rust half is `src/backend/pi.rs`, beside this directory. Launched panes use
+The Rust half is `mod.rs` (launch, delivery) and `driver.rs` (protocol), in this directory. Launched panes use
 `OMAR_PI_SOCKET`, a private per-launch Unix socket published after successful
 tool discovery. Delivery uses `sendMessage` with `triggerTurn` and `followUp`,
 so an idle Pi wakes and a busy Pi queues the event without touching the composer.

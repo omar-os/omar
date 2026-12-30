@@ -10,11 +10,29 @@ Includes:
 - run admission against `omar serve`, then live observation of that run;
 - an LF-inspired diagram: ELK layout drawn as SVG, no KIELER/KLighD;
 - live tag, reaction, value, and execution status;
+- automatic failure investigation with progress in chat and the assistant terminal;
+- immediate instructions for manual response steps and a result handoff after completion;
 - a fixed-viewport three-panel workspace;
 - CI that lints, builds, contract-tests the protocol, and drives the whole
   flow end to end in a browser without invoking a model.
 
 ## Development
+
+When a run fails, its own assistant receives the saved error and artifact paths.
+The assistant investigates, attempts reversible repairs, validates the result,
+and reports one concrete next action. Follow-ups wait for an existing assistant
+turn to finish and are not redelivered after a successful handoff. Run again
+remains explicit because a failed run may already have caused external effects.
+Web steps immediately explain how to submit a response instead of waiting
+silently until their deadline. A GUI runtime also searches the configured Cargo
+installation and `~/.cargo/bin` if Cargo is absent from its inherited `PATH`.
+
+Setup handoffs distinguish verified repairs from remaining blockers and give
+one concrete action, its location, and a verification step. The assistant uses
+existing controls or explains the actual terminal setup, including persistence
+and restart effects. Credentials are entered privately; fallback behavior is
+explained separately. This guidance does not add a credential-entry UI or clear
+the previous run's error banner.
 
 Requires Node.js 22.13 or newer. Everything below runs from `web/`.
 
@@ -32,7 +50,7 @@ you can draft and inspect, but not run.
 told the daemon's address at launch through `OMAR_SERVE_URL`.
 
 `npm run build:spa` produces a static bundle entered from the browser, which
-`omar serve --ui` embeds and hands out from its own port. There the page is
+`omar up --ui` embeds and hands out from its own port. There the page is
 same-origin with the API, so it reads the address from the page it was served
 by and there is no mode to choose. `spa/main.tsx` is that entry; it renders the
 same `Studio` component.
@@ -55,7 +73,7 @@ make dev
 halves separately, if you want them in separate terminals:
 
 ```bash
-cargo run --bin omar -- serve --port 7340                 # from the repository root
+cargo run --bin omar -- up --fg --port 7340               # from the repository root
 OMAR_SERVE_URL=http://127.0.0.1:7340 npm run dev         # from web/
 ```
 
@@ -71,36 +89,36 @@ disabled unless the daemon is live. Both runtime surfaces are loopback-only.
 
 ## Saved conversations
 
-Each chat owns an independent EA workspace using the runtime's multi-EA support.
+Each chat owns an independent OMAR agent workspace using the runtime's multi-OMAR-agent support.
 **Recent chats** lists saved conversations with **Thinking** and **Running**
 indicators. Switch chats while an assistant replies or a topology runs; returning
 to a chat reconnects its conversation, live diagram, terminals and pending port
-panel. Browser tabs select chats independently. Switching reconnects a live EA or resumes its saved backend session; it never
+panel. Browser tabs select chats independently. Switching reconnects a live OMAR agent or resumes its saved backend session; it never
 deploys a proposal.
 
-Messages, selections, proposals and each chat's EA ID are saved atomically in
+Messages, selections, proposals and each chat's OMAR agent ID are saved atomically in
 `~/.omar/ea/<starting-ea-id>/chats.json` under the configured state directory.
-Existing #245 histories remain readable; additional chats receive their own EAs
-when opened. These EAs also appear in the native EA registry. Each workspace has
+Existing #245 histories remain readable; additional chats receive their own OMAR agents
+when opened. These OMAR agents also appear in the native OMAR agent registry. Each workspace has
 its own sessions, callbacks, runs and panels; identical topology names can run
 in different chats simultaneously.
 
 Reloading the browser reconnects to live work. The deploy confirmation opens a
 modal explaining that a running topology keeps the runtime and assistants alive
 after every Mission Control window closes. Reopening the same URL reconnects to
-the live run and saved chat. `omar serve --ui` also reuses an existing runtime.
+the live run and saved chat. `omar up --ui` also reuses an existing runtime.
 
 With no active topologies (including starting or stopping runs) and no connected
 Mission Control windows, a 10-second grace period precedes shutdown of the owned
-EA processes, their child processes, and the runtime. Reconnecting during the
+OMAR agent processes, their child processes, and the runtime. Reconnecting during the
 grace period cancels shutdown. When a background run finishes, the grace period
 starts then. API-only daemons that have never had a chat stream stay running.
 
-After idle shutdown, launch `omar serve --ui` again to start the runtime and
+After idle shutdown, launch `omar up --ui` again to start the runtime and
 restore the highlighted chat. Its native backend session is resumed when an ID
 is available: Claude and Codex use native resume, Cursor loads its ACP session,
 Antigravity restores its conversation, and OpenCode reselects its saved session.
-IDs and the selected backend are scoped to each chat's EA, never the provider's
+IDs and the selected backend are scoped to each chat's OMAR agent, never the provider's
 global "last" conversation. OMAR's durable transcript remains available as
 context when native history is unavailable. Restarting the runtime does not
 recover topology execution; running topologies prevent automatic shutdown.
@@ -111,7 +129,7 @@ The catalog routes remain `/v1/chats` and `/v1/chats/<id>/activate`. Activation
 only remembers a default selection. Clients pin a workspace by prefixing its
 API and terminal routes with `/chats/<id>` (for example,
 `/chats/<id>/v1/chat/events` and `/chats/<id>/v1/runs`). Unprefixed routes use the
-remembered selection. Agent callbacks are routed by their EA's private token,
+remembered selection. Agent callbacks are routed by their OMAR agent's private token,
 not by the dashboard's selection. Chat streams replay the transcript followed
 by a `chat_state` event containing the current busy state and latest run.
 
@@ -176,7 +194,7 @@ starting the same runtime if it stopped. Use
 conversation, source, companion files, inputs, and display names persist locally.
 A workflow editor shows **Saving…** until its draft is durable. Conflicting edits
 from another tab are rejected; the unsaved version stays in the browser for recovery.
-Legacy EA histories are backed up and imported once by chat ID without rewriting
+Legacy OMAR agent histories are backed up and imported once by chat ID without rewriting
 original transcripts. Reopening a workspace never starts a campaign.
 
 ### Harness-independent saved work
@@ -205,6 +223,6 @@ or a blank one if none remain. Other tabs follow that change when they refresh.
 The trash action appears only inside Archive. Its confirmation names the workflow,
 focuses Cancel initially, and requires Delete permanently before erasing its saved
 messages, title, and configuration. Errors leave it available for retry. Generated
-files, run records, and existing backups are retained. A content-free ID/EA mapping
+files, run records, and existing backups are retained. A content-free ID/OMAR agent mapping
 prevents deleted workflows from returning through legacy imports or stale writes.
 Old `/remove` and `/removed` routes remain compatible aliases for archiving.

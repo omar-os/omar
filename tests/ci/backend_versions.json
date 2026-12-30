@@ -1,0 +1,85 @@
+{
+  "claude": {
+    "package": "@anthropic-ai/claude-code",
+    "results": [
+      {
+        "version": "2.1.274",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "3cb07628cad726e7559d520bfe11aa031e9ebd87",
+        "run": "https://github.com/omar-os/omar/actions/runs/50597772092"
+      },
+      {
+        "version": "2.1.353",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "3cb07628cad726e7559d520bfe11aa031e9ebd87",
+        "run": "https://github.com/omar-os/omar/actions/runs/50597772092"
+      }
+    ]
+  },
+  "codex": {
+    "package": "@openai/codex",
+    "results": [
+      {
+        "version": "0.154.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "0.164.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      }
+    ]
+  },
+  "opencode": {
+    "package": "opencode-ai",
+    "results": [
+      {
+        "version": "1.18.31",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "1.19.4",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "1.19.5",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "177348ed148f78ce1a073bf05f011961a4ead590",
+        "run": "https://github.com/omar-os/omar/actions/runs/50585871541/job/156088875493"
+      }
+    ]
+  },
+  "pi": {
+    "package": "@earendil-works/pi-coding-agent",
+    "results": [
+      {
+        "version": "0.85.1",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      },
+      {
+        "version": "1.4.0",
+        "result": "compatible",
+        "date": "2026-12-20",
+        "commit": "5a1c4e85bf4f9c6ca8edc68f4130f00553ba56ef",
+        "run": "https://github.com/omar-os/omar/actions/runs/50564020367"
+      }
+    ]
+  }
+}

@@ -20,6 +20,13 @@ impl Backend for Cursor {
     fn executables(&self) -> &'static [&'static str] {
         &["cursor", "cursor-agent", "agent"]
     }
+    /// CI pins these (`version::tests::ci_pins_stay_in_each_backends_tested_range`).
+    fn tested(&self) -> Option<super::version::Tested> {
+        Some(super::version::Tested {
+            min: "2026.10.22-27dcf5f",
+            max: "2026.10.22-27dcf5f",
+        })
+    }
     fn default_command(&self) -> &'static str {
         command_for(on_path)
     }
@@ -76,6 +83,20 @@ impl Backend for Cursor {
     fn readiness_markers(&self) -> &'static [&'static str] {
         &["Cursor Agent"]
     }
+    // No `fresh_conversation`: cursor-agent saves every chat under
+    // `~/.cursor/projects/<workspace>/agent-transcripts/` and names that
+    // folder in each new chat's context, where the agent greps it and finds
+    // what an earlier chat said. The only switch,
+    // `--exclude-workspace-context`, is print-mode only and rejected for some
+    // accounts. A new conversation id is not a new context, so omarc refuses
+    // `Cursor per tag`.
+    /// `--model`, ahead of the `acp` the runner appends.
+    fn model_flag(&self, model: &str) -> Option<String> {
+        Some(format!(
+            "--model {}",
+            crate::manager::shell_single_quote(model)
+        ))
+    }
     /// Cursor takes no message from outside its protocol, so it runs under
     /// OMAR's protocol runner, which owns a durable inbox for it.
     fn launch_command(&self, launch: &Launch<'_>) -> String {
@@ -121,6 +142,15 @@ impl Backend for Cursor {
     /// event cannot wake an idle one.
     fn spool_wakes_idle(&self) -> bool {
         false
+    }
+    /// Ctrl+C, the stop key a working turn's footer offers ("ctrl+c to stop").
+    /// Esc only skips a wait there. Idle, Ctrl+C arms exit, so it is never sent then.
+    fn discover_and_interrupt(
+        &self,
+        _target: &super::Target<'_>,
+        screen: &str,
+    ) -> Result<super::Interrupt> {
+        Ok(super::key_while_offered(screen, "ctrl+c to stop", "C-c"))
     }
     fn hook_reply(&self, events: &[String]) -> Option<String> {
         Some(if events.is_empty() {

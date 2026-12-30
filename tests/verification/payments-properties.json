@@ -1,0 +1,14 @@
+{
+  "properties": [
+    {
+      "name": "stripe_key_only_in_coder",
+      "statement": "∀ a n, e.injected a n = some (.vault \"stripe/api_key\") → a = \"pay.coder\" ∧ n = \"STRIPE_KEY\"",
+      "proof": "by\n  intro a n h\n  obtain ⟨g, hg, rfl, rfl, hs⟩ := injected_from hv h\n  simp [topology] at hg\n  rcases hg with rfl | rfl | rfl <;> simp_all"
+    },
+    {
+      "name": "reviewer_gets_no_vault_secret",
+      "statement": "∀ n id, e.injected \"pay.reviewer\" n ≠ some (.vault id)",
+      "proof": "by\n  intro n id h\n  obtain ⟨g, hg, ha, -, hs⟩ := injected_from hv h\n  simp [topology] at hg\n  rcases hg with rfl | rfl | rfl <;> simp_all"
+    }
+  ]
+}

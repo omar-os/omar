@@ -1,0 +1,61 @@
+name: Pi Latest Contract
+
+# The newest Pi release, each night, driven exactly the way production drives
+# it: a real `omar up` + `omar run` of a program with Pi agents, whose launch
+# lines come from OMAR's own builder and whose workers run under
+# `omar backend-runner` in Pi's RPC mode, with OMAR's Pi extension for tools.
+# HOME is new and empty, and the workspace is a fresh untrusted git worktree,
+# so a protocol change fails here before a release does. No secrets: the
+# model is a loopback mock. PR CI runs the same test against pinned Pi.
+# tests/ci/same_mechanism.py fails CI if this workflow, or anything it runs,
+# starts a backend CLI itself.
+
+on:
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  pi-workflow-agents:
+    name: Pi Workflow Agents (latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install latest Pi and tmux
+        run: |
+          npm install -g @earendil-works/pi-coding-agent@latest
+          .github/scripts/install-packages.sh tmux
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean and build the compiler
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lang
+          build: true
+          test: false
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build OMAR
+        run: cargo build --bin omar
+      - name: Run Pi workflow agents through omar run
+        env:
+          OMARC_BIN: ${{ github.workspace }}/lang/.lake/build/bin/omarc
+        run: |
+          export PI_BINARY="$(command -v pi)"
+          "$PI_BINARY" --version
+          python3 tests/ci/pi_invocation_scope.py

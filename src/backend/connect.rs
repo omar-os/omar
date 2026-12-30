@@ -22,17 +22,17 @@ pub fn host(backend: &dyn Backend, replace: bool) -> Result<()> {
 }
 
 /// `omar connect` on a terminal: pick a backend with the arrow keys, connect,
-/// replace or disconnect its sign-in, and come back to the list for the next
-/// one.
-pub fn wizard() -> Result<()> {
+/// replace or disconnect its sign-in, or connect it for sandboxes, and come
+/// back to the list for the next one.
+pub fn wizard(sandbox: &crate::sandbox::Config) -> Result<()> {
     let mut selected = 0;
     loop {
         println!("{}", "Checking backends…".dim());
-        let statuses = connection::assistants();
+        let (statuses, sandboxes) = connection::assistants_and_sandboxes();
         let mut stdout = std::io::stdout();
         stdout.queue(cursor::MoveToPreviousLine(1))?;
         stdout.queue(terminal::Clear(terminal::ClearType::FromCursorDown))?;
-        let outcome = match pick(&statuses, selected)? {
+        let outcome = match pick(&statuses, &sandboxes, selected)? {
             Choice::Quit => return Ok(()),
             Choice::Connect(index, replace) => {
                 selected = index;
@@ -41,6 +41,14 @@ pub fn wizard() -> Result<()> {
             Choice::Disconnect(index) => {
                 selected = index;
                 disconnect(statuses[index].0)
+            }
+            Choice::Sandbox(index) => {
+                selected = index;
+                crate::sandbox::connect(statuses[index].0, sandbox, false)
+            }
+            Choice::ApiKey(index) => {
+                selected = index;
+                api_key(statuses[index].0)
             }
         };
         if let Err(error) = outcome {
@@ -74,7 +82,25 @@ enum Choice {
     /// Connect; `true` replaces a sign-in it already has.
     Connect(usize, bool),
     Disconnect(usize),
+    Sandbox(usize),
+    /// Keep an API key for it in the vault instead of a sign-in.
+    ApiKey(usize),
     Quit,
+}
+
+/// Whether the vault can hold `backend`'s API key (`backends/<name>`):
+/// not pi's or opencode's, whose key depends on the provider.
+fn takes_api_key(backend: &dyn Backend) -> bool {
+    crate::grants::vault_key_backends()
+        .iter()
+        .any(|(name, _)| *name == backend.kind().name())
+}
+
+/// Whether sbx is here, so sandboxes are worth showing at all.
+fn sandboxed(sandboxes: &[Connection]) -> bool {
+    sandboxes
+        .iter()
+        .any(|sandbox| *sandbox != Connection::NotInstalled)
 }
 
 /// What the picker asks before acting on a connected backend.
@@ -86,7 +112,11 @@ enum Ask {
 
 /// What to do next. Drawn inline, so what each sign-in prints stays in the
 /// scrollback above the next list.
-fn pick(statuses: &[(&dyn Backend, Connection)], selected: usize) -> Result<Choice> {
+fn pick(
+    statuses: &[(&dyn Backend, Connection)],
+    sandboxes: &[Connection],
+    selected: usize,
+) -> Result<Choice> {
     let _raw = RawMode::enable()?;
     let mut stdout = std::io::stdout();
     let mut selected = selected.min(statuses.len().saturating_sub(1));
@@ -94,7 +124,7 @@ fn pick(statuses: &[(&dyn Backend, Connection)], selected: usize) -> Result<Choi
     // How wide each drawn line was; a resize redraws.
     let mut drawn: Vec<usize> = Vec::new();
     loop {
-        let lines = menu(statuses, selected, confirming);
+        let lines = menu(statuses, sandboxes, selected, confirming);
         up_over(&mut stdout, &drawn)?;
         for line in &lines {
             write!(stdout, "{line}\r\n")?;
@@ -120,6 +150,8 @@ fn pick(statuses: &[(&dyn Backend, Connection)], selected: usize) -> Result<Choi
                 confirming = connected.then_some(Ask::SignOut);
                 continue;
             }
+            KeyCode::Char('s') if sandboxed(sandboxes) => Choice::Sandbox(selected),
+            KeyCode::Char('a') if takes_api_key(statuses[selected].0) => Choice::ApiKey(selected),
             KeyCode::Up | KeyCode::Char('k') => {
                 selected = selected.checked_sub(1).unwrap_or(statuses.len() - 1);
                 continue;
@@ -149,6 +181,15 @@ fn pick(statuses: &[(&dyn Backend, Connection)], selected: usize) -> Result<Choi
             }
             Choice::Disconnect(index) => {
                 format!("Disconnecting {}", statuses[index].0.kind().name())
+            }
+            Choice::Sandbox(index) => {
+                format!(
+                    "Connecting {} for sandboxes",
+                    statuses[index].0.kind().name()
+                )
+            }
+            Choice::ApiKey(index) => {
+                format!("Using an API key for {}", statuses[index].0.kind().name())
             }
             Choice::Quit => "Done".to_string(),
         };
@@ -198,13 +239,20 @@ fn visible_width(line: &str) -> usize {
 /// or signing out its sign-in.
 fn menu(
     statuses: &[(&dyn Backend, Connection)],
+    sandboxes: &[Connection],
     selected: usize,
     confirming: Option<Ask>,
 ) -> Vec<String> {
+    let sandboxed = sandboxed(sandboxes);
+    let keys = if sandboxed {
+        "↑/↓ move · enter connect · s sandboxes · d disconnect · q quit"
+    } else {
+        "↑/↓ move · enter connect · d disconnect · q quit"
+    };
     let mut lines = vec![format!(
         "{} Connect an agent backend  {}",
         "◆".cyan(),
-        "↑/↓ move · enter connect · d disconnect · q quit".dim()
+        keys.dim()
     )];
     for (index, (backend, status)) in statuses.iter().enumerate() {
         let name = format!("{:<10}", backend.kind().name());
@@ -213,16 +261,28 @@ fn menu(
             Connection::Connected { .. } => label.green(),
             _ => label.yellow(),
         };
+        let label = match sandboxes.get(index) {
+            Some(sandbox) if sandboxed => {
+                format!("{label}{}", connection::sandbox_note(sandbox, true).dim())
+            }
+            _ => label.to_string(),
+        };
         lines.push(if index == selected {
             format!("{} {} {name}{label}", "│".cyan(), "●".cyan())
         } else {
             format!("{} {} {}{label}", "│".cyan(), "○".dim(), name.dim())
         });
     }
-    let name = statuses[selected].0.kind().name();
+    let backend = statuses[selected].0;
+    let name = backend.kind().name();
     lines.push(match confirming {
         Some(Ask::Replace) => format!("{} Replace {name}'s sign-in? {}", "└".cyan(), "y / n".dim()),
         Some(Ask::SignOut) => format!("{} Sign {name} out? {}", "└".cyan(), "y / n".dim()),
+        None if takes_api_key(backend) => format!(
+            "{} {}",
+            "└".cyan(),
+            "a  use an API key instead of the sign-in".dim()
+        ),
         None => format!("{}", "└".cyan()),
     });
     lines
@@ -401,6 +461,61 @@ fn check(backend: &dyn Backend) -> Result<(), String> {
     })
 }
 
+/// Keep an API key for `backend` in the vault, where workflow agents get it
+/// from: the Backends page's "Use an API key instead", on a terminal. Root's
+/// password unlocks the vault here (or, with none yet, is set first, as for
+/// `omar secret set`); the key is typed with echo off. Stored only once its
+/// test prompt works (`crate::grants::save_backend_key`).
+fn api_key(backend: &dyn Backend) -> Result<()> {
+    crate::vault::harden_process();
+    let password = match crate::vault::cli::create_if_missing()? {
+        Some(password) => password,
+        None => {
+            crate::vault::cli::read_password(&format!("Password for {}: ", crate::login::user()))?
+        }
+    };
+    let vault = crate::vault::Holder::new(crate::vault::Vault::at(&crate::sessions::home_root()));
+    vault.unlock(&password)?;
+    drop(password);
+    let name = backend.kind().name();
+    let key = crate::vault::cli::read_password(&format!("{name} API key (hidden): "))?;
+    store_key(&vault, backend, &key, connection::check_key)
+}
+
+/// [`api_key`] once the vault is open and the key typed.
+fn store_key(
+    vault: &crate::vault::Holder,
+    backend: &dyn Backend,
+    key: &str,
+    check: crate::grants::KeyChecker,
+) -> Result<()> {
+    println!(
+        "Checking {} with a test prompt and this key…",
+        backend.kind().name()
+    );
+    let saved = crate::grants::save_backend_key(vault, backend, key, check)?;
+    print_saved(backend, &saved);
+    Ok(())
+}
+
+/// What [`crate::grants::save_backend_key`] did with `backend`'s key, for
+/// `omar connect` and `omar secret set backends/<name>`.
+pub(crate) fn print_saved(backend: &dyn Backend, saved: &crate::grants::KeySaved) {
+    let name = backend.kind().name();
+    let entry = crate::grants::backend_vault_id(name);
+    let var = crate::grants::backend_key_var(backend).unwrap_or_default();
+    match saved {
+        crate::grants::KeySaved::Tested => println!(
+            "{} {name}'s API key works; saved in the vault as {entry}. Workflow agents get it as ${var}.",
+            "✓".green()
+        ),
+        crate::grants::KeySaved::Untested(why) => println!(
+            "{} Saved {name}'s API key in the vault as {entry}, but could not test it: {why}",
+            "!".yellow()
+        ),
+    }
+}
+
 /// Have `backend`'s CLI sign itself out, then check that it took.
 pub fn disconnect(backend: &dyn Backend) -> Result<()> {
     let name = backend.kind().name();
@@ -564,14 +679,60 @@ mod tests {
             .iter()
             .map(|kind| (crate::backend::of(*kind), Connection::SignedOut))
             .collect();
-        menu(&statuses, 0, None)
+        let sandboxes = vec![Connection::NotInstalled; statuses.len()];
+        menu(&statuses, &sandboxes, 0, None)
             .iter()
             .map(|line| visible_width(line))
             .collect()
     }
 
     #[test]
+    fn the_picker_offers_an_api_key_for_backends_the_vault_holds_one_for() {
+        let statuses: Vec<_> = crate::backend::ASSISTANT
+            .iter()
+            .map(|kind| (crate::backend::of(*kind), Connection::SignedOut))
+            .collect();
+        let sandboxes = vec![Connection::NotInstalled; statuses.len()];
+        for (index, (backend, _)) in statuses.iter().enumerate() {
+            let name = backend.kind().name();
+            let last = menu(&statuses, &sandboxes, index, None).pop().unwrap();
+            let offered = last.contains("a  use an API key instead of the sign-in");
+            assert_eq!(
+                offered,
+                ["claude", "codex", "cursor"].contains(&name),
+                "{name}: {last}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_api_key_is_saved_only_once_its_test_prompt_works() {
+        fn fake(_: &dyn Backend, key: &str) -> super::super::KeyCheck {
+            if key == "sk-FAKE-good" {
+                super::super::KeyCheck::Works
+            } else {
+                super::super::KeyCheck::Failed("Invalid API key".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::vault::Vault::at(dir.path()).create("pw").unwrap();
+        let vault = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
+        vault.unlock("pw").unwrap();
+        let cursor = crate::backend::by_name("cursor").unwrap();
+        let typo = store_key(&vault, cursor, "sk-FAKE-goood", fake).unwrap_err();
+        assert!(format!("{typo:#}").contains("not saved: Invalid API key"));
+        assert!(vault.names().unwrap().is_empty());
+        store_key(&vault, cursor, "sk-FAKE-good", fake).unwrap();
+        assert_eq!(
+            vault.read(&["backends/cursor"]).unwrap()[0].as_deref(),
+            Some(&b"sk-FAKE-good".to_vec())
+        );
+    }
+
+    #[test]
     fn install_dirs_come_after_the_operators_own() {
+        // Reads HOME, which other tests repoint at a temp dir.
+        let _env = crate::test_env_lock();
         let home = dirs::home_dir().unwrap();
         let path = with_install_dirs(&OsString::from("/usr/bin"));
         let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();

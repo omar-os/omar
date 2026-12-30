@@ -49,7 +49,7 @@ function runtimeSupports(args, needle) {
   return `${probe.stdout}${probe.stderr}`.includes(needle);
 }
 
-const SERVES_HEADLESS = runtimeSupports(["serve", "--help"], "--no-ea");
+const SERVES_HEADLESS = runtimeSupports(["up", "--help"], "--fg");
 const HAS_STUB_AGENT = runtimeSupports(["stub-agent", "--help"], null);
 // Topology agents run in tmux panes, so a real run needs one.
 const HAS_TMUX = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
@@ -57,7 +57,7 @@ const HAS_TMUX = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
 const WIRE_SKIP = !AVAILABLE
   ? "OMAR_BIN/OMARC_BIN not found"
   : !SERVES_HEADLESS
-    ? "runtime predates `omar serve --no-ea`"
+    ? "runtime predates `omar up --fg`"
     : false;
 const RUN_SKIP =
   WIRE_SKIP ||
@@ -114,7 +114,7 @@ async function startRealServe() {
     join(home, ".omar/config.toml"),
     `[dashboard]\nsession_prefix = "${sessionPrefix}"\n`,
   );
-  const child = spawn(OMAR_BIN, ["serve", "--port", "0", "--no-ea"], {
+  const child = spawn(OMAR_BIN, ["up", "--fg", "--port", "0", "--no-ea"], {
     env: { ...process.env, HOME: home, OMARC_BIN },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -239,6 +239,59 @@ describe("wire conformance between the fake and the real daemon", { skip: WIRE_S
         assert.ok(statuses.includes(backend.status), backend.status);
         assert.equal(typeof backend.login, "string");
       }
+    }
+    // And of the credentials each runs on.
+    const shape = (body) => {
+      const { credentials } = body.backends[0];
+      return [credentials, credentials.workflows].map((value) => Object.keys(value).sort());
+    };
+    assert.deepEqual(shape(f.body), shape(r.body));
+  });
+
+  test("the assistant's credential has the same shape", async () => {
+    const { real: r, fake: f } = await both("/v1/agent");
+    assert.equal(r.status, 200);
+    assert.deepEqual(Object.keys(f.body.credential).sort(), Object.keys(r.body.credential).sort());
+  });
+
+  test("a credentialed view answers and refuses alike on both", async () => {
+    // The daemon takes the view as a credential on its own port; the fake
+    // serves what a proxy sending it would show.
+    const token = (await readFile(join(real.stateDir, "serve.token"), "utf8")).trim();
+    const view = await startFakeServe({ viewPort: 0, credentialed: true });
+    try {
+      const ask = async (path, method) => {
+        const [r, f] = await Promise.all([
+          fetch(`${real.url}${path}`, { method, headers: { authorization: `OMAR-View ${token}` } }),
+          fetch(`${view.viewUrl}${path}`, { method }),
+        ]);
+        return [r, f];
+      };
+      const [health, fakeHealth] = await ask("/health", "GET");
+      const said = await health.json();
+      assert.deepEqual(said, { status: "ok", protocol_version: 1, access: "view", credentialed: true });
+      assert.deepEqual(await fakeHealth.json(), said);
+      for (const [method, path, status] of [
+        ["GET", "/v1/usage", 200],
+        ["GET", "/v1/secrets", 200],
+        ["GET", "/v1/agent", 200],
+        ["GET", "/v1/workflows", 403],
+        ["GET", "/v1/memory", 403],
+        ["GET", "/v1/workspaces", 403],
+        ["POST", "/v1/secrets", 403],
+        ["POST", "/v1/chats", 403],
+      ]) {
+        const [r, f] = await ask(path, method);
+        assert.equal(r.status, status, `real ${method} ${path}`);
+        assert.equal(f.status, status, `fake ${method} ${path}`);
+        const [realBody, fakeBody] = [await r.json(), await f.json()];
+        if (status === 403) assert.deepEqual(fakeBody, realBody);
+        else assert.deepEqual(Object.keys(fakeBody).sort(), Object.keys(realBody).filter((key) => key !== "missing").sort());
+      }
+      const forged = await fetch(`${real.url}/health`, { headers: { authorization: "OMAR-View forged" } });
+      assert.equal(forged.status, 401);
+    } finally {
+      await view.close();
     }
   });
 
@@ -394,19 +447,33 @@ describe("wire conformance between the fake and the real daemon", { skip: WIRE_S
     const token = context.serve?.token;
     assert.equal(typeof token, "string", "serve wrote its token into the context");
 
-    const response = await fetch(`${real.url}/v1/agent/proposals`, {
-      ...post({ token, program: UNRESOLVABLE, summary: "conformance", inputs: {} }),
+    const plain = await fetch(`${real.url}/v1/agent/proposals`, {
+      ...post({ token, program: UNRESOLVABLE, summary: "plain", inputs: {} }),
     });
-    assert.equal(response.status, 202, `proposal rejected: ${response.status}`);
+    assert.equal(plain.status, 202);
+
+    const title = "Echo the supplied value";
+    const description = "Copy the supplied go input into the done output.";
+    const program = UNRESOLVABLE.replace(
+      "task worker(go) -> done",
+      `// @title ${title}\n// @desc ${description}\ntask worker(go) -> done`,
+    );
+    const response = await fetch(`${real.url}/v1/agent/proposals`, {
+      ...post({ token, program, summary: "conformance", inputs: {} }),
+    });
+    const responseBody = await response.text();
+    assert.equal(response.status, 202, `proposal rejected: ${responseBody}`);
 
     const { messages } = await (await fetch(`${real.url}/v1/chat`)).json();
-    const proposal = messages.find((message) => message.design);
+    const proposal = messages.findLast((message) => message.design);
     assert.ok(proposal, "the proposal reached the conversation");
 
     // Everything the renderer resolves against, produced by the real compiler.
     const preview = proposal.design.preview;
     assert.equal(preview.protocol_version, 1);
     assert.equal(preview.team, "Conformance");
+    assert.equal(preview.reactions[0].title, title);
+    assert.equal(preview.reactions[0].description, description);
     const ids = new Set([
       ...preview.ports.map((port) => port.id),
       ...preview.reactions.map((reaction) => reaction.id),
@@ -551,7 +618,7 @@ test("two chats run the same topology independently and retain their live panels
   const program = `team Concurrent[panel : Web] {
     input question : string
     output answer : string
-    task panel(question) -> answer within(1min) "Answer $(question)."
+    task panel(question) -> answer "Answer $(question)."
   }
   main Concurrent { flow = Concurrent() }`;
   try {
@@ -580,7 +647,7 @@ test("two chats run the same topology independently and retain their live panels
     assert.notEqual(pa.task_id, pb.task_id);
     await request(`/v1/chats/${first.id}/activate`, post({}));
     const listing = await request("/v1/chats");
-    for (const chat of listing.conversations) assert.equal(chat.run.status, "running");
+    for (const chat of listing.conversations.filter((chat) => !chat.main)) assert.equal(chat.run.status, "running");
     assert.equal((await fetch(`${real.url}${secondBase}/v1/runs/${a.run_id}`)).status, 404);
     const answer = (base, run, panel, value) => request(`${base}/v1/runs/${run.run_id}/panel`, post({ task_id: panel.task_id, agent: panel.agent, values: { "flow.answer": value } }));
     await answer(firstBase, a, pa, "First result");

@@ -2,9 +2,9 @@
 //
 // Two reactions fire from the same timer tag:
 //   - `punctual` has a generous deadline it will meet, and a mandatory effect.
-//   - `tardy` has a deadline of 1ms that no agent can meet. Its contract is
-//     optional (missed?), so expiry completes the tag with no write rather
-//     than failing the run.
+//   - `tardy` has a deadline of 1ms that no agent can meet. Its handler
+//     writes nothing, which its optional contract (missed?) allows, so expiry
+//     completes the tag with no write rather than failing the run.
 //
 // `reporter` triggers on both, so it fires at that tag with the met value
 // present and the missed one expanding to <absent>. That difference is the
@@ -18,21 +18,21 @@ team DeadlineProbe[punctual : ClaudeCode, tardy : ClaudeCode, reporter : ClaudeC
     action missed : string
     output report : string
 
-    task punctual(start) -> met within(10min)
+    task punctual(start) -> met
     "
         The timer fired at logical time $(start).
         Your deadline is 10 minutes, far more than you need.
         Set `met` to exactly: punctual
-    "
+    " within(10min) {= panic!("punctual missed a 10min deadline"); =}
 
-    task tardy(start) -> missed? within(1ms)
+    task tardy(start) -> missed?
     "
         The timer fired at logical time $(start).
         This invocation has a deadline of 1ms, which has almost certainly
         expired before you read this. If you somehow answer in time, set
         `missed` to exactly: tardy. Otherwise the deadline passes and nothing
         is written, which is the expected outcome.
-    "
+    " within(1ms) {= eprintln!("tardy missed its 1ms deadline, as expected"); =}
 
     task reporter(met, missed) -> report
     "
@@ -44,7 +44,7 @@ team DeadlineProbe[punctual : ClaudeCode, tardy : ClaudeCode, reporter : ClaudeC
         met=$(met) missed=$(missed)
 
         A value of <absent> for the second one means its deadline expired and
-        its optional contract absorbed the expiry. That is a pass, not an
+        its handler wrote nothing in its place. That is a pass, not an
         error.
     "
 }

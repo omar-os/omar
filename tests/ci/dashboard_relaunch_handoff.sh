@@ -5,9 +5,9 @@ set -euo pipefail
 # unit tests cover the serde round-trip and the App-side apply; this test runs
 # the real `omar` binary against a session whose dashboard tmux session is a
 # fake "already running" one and asserts the handoff JSON written to the
-# session's dashboard_handoff.json carries the named EA, the session's backend
+# session's dashboard_handoff.json carries the named OMAR agent, the session's backend
 # and workdir, and restart_manager=false; and that no handoff is written when
-# no EA is named or when no dashboard is running.
+# no OMAR agent is named or when no dashboard is running.
 #
 # Why this works without a TTY: the handoff is written *before* the attach.
 # The attach fails in a non-interactive subshell, after which omar tries to
@@ -142,12 +142,12 @@ launch_handoff() {
   ) || true
 }
 
-# The runtime launched EA 0 with the fixture backend; a second EA is the handoff target.
+# The runtime launched OMAR agent 0 with the fixture backend; a second OMAR agent is the handoff target.
 assert_backend_alive 0
 original_pane="$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_id}')"
 HOME="$home_dir" "$OMAR_BIN" -s "$session_id" ea create --name second >/dev/null || fail "ea create failed"
 
-# Case 1: naming an EA for a dashboard that is already running hands it off.
+# Case 1: naming an OMAR agent for a dashboard that is already running hands it off.
 start_fake_dashboard
 launch_handoff --ea second
 [ -f "$handoff_file" ] || fail "fresh dashboard_handoff.json was not written for --ea second"
@@ -164,17 +164,17 @@ if "claude" not in str(h.get("default_command", "")):
 if h.get("default_workdir") != work_dir:
     errs.append(f"default_workdir: expected {work_dir!r}, got {h.get('default_workdir')!r}")
 if h.get("restart_manager") is not False:
-    errs.append(f"restart_manager: expected False (a handoff never kicks the live EA), got {h.get('restart_manager')!r}")
+    errs.append(f"restart_manager: expected False (a handoff never kicks the live OMAR agent), got {h.get('restart_manager')!r}")
 if errs:
     raise SystemExit("handoff field mismatch (case: --ea second with a running dashboard):\n  " + "\n  ".join(errs))
 PY
-[ "$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_id}')" = "$original_pane" ] || fail "existing EA was replaced by a handoff"
+[ "$(tmux_cmd display-message -p -t omar-agent-ea-0 '#{pane_id}')" = "$original_pane" ] || fail "existing OMAR agent was replaced by a handoff"
 
-# Case 2: attaching without naming an EA keeps the running dashboard's EA: no handoff.
+# Case 2: attaching without naming an OMAR agent keeps the running dashboard's OMAR agent: no handoff.
 start_fake_dashboard
 launch_handoff
 if [ -f "$handoff_file" ]; then
-  fail "dashboard_handoff.json was written although no EA was named"
+  fail "dashboard_handoff.json was written although no OMAR agent was named"
 fi
 
 # Case 3: no running dashboard => no handoff, even with --ea (a fresh dashboard starts on it).
@@ -185,4 +185,4 @@ if [ -f "$handoff_file" ]; then
 fi
 assert_backend_alive 0
 
-echo "PASS: dashboard attach writes a handoff only for a named EA on a running dashboard"
+echo "PASS: dashboard attach writes a handoff only for a named OMAR agent on a running dashboard"

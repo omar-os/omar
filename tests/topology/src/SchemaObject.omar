@@ -1,0 +1,17 @@
+// Stub-backed smoke: a schema-shaped object flows unchanged between teams.
+type Report from "./schemas/report.json"
+team Produce[writer : Stub] {
+    input request : Report
+    output report : Report
+    task writer(request) -> report "Return a report for $(request)."
+}
+team Receive {
+    input report : Report
+    output result : Report
+    report -> result
+}
+main SchemaObject {
+    produce = Produce()
+    receive = Receive()
+    produce.report -> receive.report
+}

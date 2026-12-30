@@ -13,7 +13,7 @@
 
 ## How to Run
 
-EA registers a project for the stress test, then spawns only the root `t-1` via `spawn_agent`:
+OMAR agent registers a project for the stress test, then spawns only the root `t-1` via `spawn_agent`:
 
 ```
 add_project({"name": "binary-tree-127"})
@@ -27,7 +27,7 @@ spawn_agent({
 })
 ```
 
-The root recursively spawns the whole tree, reusing the same `project_id`. EA only monitors `t-1` for `[TASK COMPLETE]`.
+The root recursively spawns the whole tree, reusing the same `project_id`. OMAR agent only monitors `t-1` for `[TASK COMPLETE]`.
 
 ## Root Agent Task
 
@@ -81,13 +81,13 @@ complete AND killed.
 
 ## Expected Behavior
 
-1. EA spawns `t-1`.
+1. OMAR agent spawns `t-1`.
 2. `t-1` spawns `t-2` and `t-3`.
 3. Recursion continues until all 64 leaf nodes (level 7) exist.
 4. Leaves immediately report `[TASK COMPLETE]`.
 5. Parents detect both children complete, kill them, report `[TASK COMPLETE]`.
 6. Cascade continues up to `t-1`.
-7. `t-1` reports `[TASK COMPLETE]` to EA.
+7. `t-1` reports `[TASK COMPLETE]` to OMAR agent.
 
 ## Success Criteria
 
@@ -99,10 +99,10 @@ complete AND killed.
 
 - **Duration:** ~4 minutes total.
 - **Self-cleanup rate:** 89% (113/127 agents self-terminated).
-- **Stragglers:** 14/127 needed manual cleanup by EA.
+- **Stragglers:** 14/127 needed manual cleanup by OMAR agent.
 - **Root cause:** Some parents exit before confirming child `kill_agent` calls completed, leaving orphans.
 
 ## Known Issues
 
-- **Straggler problem:** Parents sometimes output `[TASK COMPLETE]` and exit before kills for their children are confirmed. Mitigation: EA should sweep remaining `t-*` agents after `t-1` reports complete, via `list_agents` + `kill_agent`.
+- **Straggler problem:** Parents sometimes output `[TASK COMPLETE]` and exit before kills for their children are confirmed. Mitigation: OMAR agent should sweep remaining `t-*` agents after `t-1` reports complete, via `list_agents` + `kill_agent`.
 - **Polling overhead:** Deep trees create many concurrent polling loops. Use `schedule_omar_event` wake-ups rather than sleep loops to avoid resource waste.

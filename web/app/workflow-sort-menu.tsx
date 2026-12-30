@@ -2,16 +2,18 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import { WorkflowIcon } from "./workflow-icon";
+import { useT } from "./lib/i18n";
 
 const options = [
-  { value: "recent", label: "Recent activity" },
-  { value: "name", label: "Name A–Z" },
-  { value: "status", label: "Status" },
+  { value: "recent", label: "sort.recent" },
+  { value: "name", label: "sort.name" },
+  { value: "status", label: "sort.status" },
 ] as const;
 
 export type WorkflowSort = typeof options[number]["value"];
 
 export function WorkflowSortMenu({ value, onChange }: { value: WorkflowSort; onChange: (value: WorkflowSort) => void }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -41,8 +43,8 @@ export function WorkflowSortMenu({ value, onChange }: { value: WorkflowSort; onC
         ref={triggerRef}
         type="button"
         className="workflow-sort-trigger"
-        aria-label="Sort workflows"
-        title="Sort workflows"
+        aria-label={t("sort.label")}
+        title={t("sort.label")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -56,7 +58,7 @@ export function WorkflowSortMenu({ value, onChange }: { value: WorkflowSort; onC
       >
         <WorkflowIcon name="layers" size={17} />
       </button>
-      {open ? <div className="workflow-sort-menu" id={menuId} role="menu" aria-label="Sort workflows" onKeyDown={(event) => {
+      {open ? <div className="workflow-sort-menu" id={menuId} role="menu" aria-label={t("sort.label")} onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
@@ -68,7 +70,7 @@ export function WorkflowSortMenu({ value, onChange }: { value: WorkflowSort; onC
           optionRefs.current[next]?.focus();
         }
       }}>
-        <div className="workflow-sort-heading">SORT WORKFLOWS</div>
+        <div className="workflow-sort-heading">{t("sort.heading")}</div>
         {options.map((option, index) => <button
           key={option.value}
           ref={(element) => { optionRefs.current[index] = element; }}
@@ -78,7 +80,7 @@ export function WorkflowSortMenu({ value, onChange }: { value: WorkflowSort; onC
           tabIndex={-1}
           onClick={() => { onChange(option.value); close(); }}
         >
-          <span>{option.label}</span>
+          <span>{t(option.label)}</span>
           {value === option.value ? <svg className="workflow-sort-check" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 4 4L19 6" /></svg> : null}
         </button>)}
       </div> : null}

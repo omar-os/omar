@@ -12,14 +12,13 @@ pub enum AppEvent {
     /// Advance the scrolling ticker by one character
     TickerScroll,
     /// Terminal was resized
-    #[allow(dead_code)]
-    Resize(u16, u16),
+    Resize,
 }
 
 fn app_event_from_crossterm(event: Event) -> Option<AppEvent> {
     match event {
         Event::Key(key) => Some(AppEvent::Key(key)),
-        Event::Resize(w, h) => Some(AppEvent::Resize(w, h)),
+        Event::Resize(..) => Some(AppEvent::Resize),
         _ => None,
     }
 }

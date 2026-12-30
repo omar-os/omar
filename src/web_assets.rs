@@ -72,6 +72,33 @@ pub fn lookup(path: &str) -> Option<&'static Asset> {
     ASSETS.iter().find(|asset| asset.path == wanted)
 }
 
+/// The asset's validator: a hash of its bytes, so a reload asks "still this?"
+/// and gets a bodiless 304, rather than downloading the 0.8MB bundle again,
+/// and a new build is never mistaken for the old one.
+pub fn etag(asset: &Asset) -> &'static str {
+    use sha2::{Digest, Sha256};
+    static TAGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let tags = TAGS.get_or_init(|| {
+        ASSETS
+            .iter()
+            .map(|asset| format!("\"{:.24x}\"", Sha256::digest(asset.gzipped)))
+            .collect()
+    });
+    let index = ASSETS
+        .iter()
+        .position(|known| known.path == asset.path)
+        .expect("an embedded asset");
+    &tags[index]
+}
+
+/// Whether an `If-None-Match` header names `etag`, so the browser's copy is current.
+pub fn matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match
+        .split(',')
+        .map(|tag| tag.trim().trim_start_matches("W/"))
+        .any(|tag| tag == etag || tag == "*")
+}
+
 /// What to tell someone whose binary has no UI in it.
 pub const MISSING: &str = "This build has no UI in it. Build one with:\n  \
     (cd web && npm install && npm run build:spa)\n  \
@@ -105,6 +132,32 @@ mod tests {
             );
             assert!(lookup(asset.path).is_some(), "{} not routable", asset.path);
         }
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn each_asset_has_its_own_stable_etag() {
+        let tags: Vec<&str> = ASSETS.iter().map(etag).collect();
+        for (asset, tag) in ASSETS.iter().zip(&tags) {
+            assert_eq!(etag(asset), *tag, "{} changed", asset.path);
+            assert!(
+                tag.starts_with('"') && tag.ends_with('"') && tag.len() == 26,
+                "{tag}"
+            );
+        }
+        let mut unique = tags.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), tags.len());
+    }
+
+    #[test]
+    fn if_none_match_lists_weak_and_several_tags() {
+        assert!(matches("\"abc\"", "\"abc\""));
+        assert!(matches("W/\"x\", \"abc\"", "\"abc\""));
+        assert!(matches("*", "\"abc\""));
+        assert!(!matches("\"abd\"", "\"abc\""));
+        assert!(!matches("", "\"abc\""));
     }
 
     #[cfg(feature = "ui")]

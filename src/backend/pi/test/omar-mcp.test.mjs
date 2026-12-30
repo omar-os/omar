@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import net from "node:net";
 import test from "node:test";
 import extension from "../index.js";
 
@@ -60,6 +62,13 @@ test("prefixes and sanitizes Pi tool names (discovery checks collisions)", () =>
   assert.equal(piToolName("tool/name"), "omar_tool_name");
 });
 
+test("Pi sees the tool names OMAR prompts use, not omar_omar_*", () => {
+  // The server lists bare names (set_port); piToolName adds omar_ back once.
+  assert.ok(new OmarMcpClient({ binary: "/custom/omar" }).args.includes("--bare-tool-names"));
+  assert.equal(piToolName("set_port"), "omar_set_port");
+  assert.equal(piToolName("complete"), "omar_complete");
+});
+
 test("keeps MCP JSON Schema without a TypeBox runtime dependency", () => {
   const schema = { type: "object", properties: { limit: { type: "integer" } } };
   assert.equal(jsonSchemaForPi(schema), schema);
@@ -96,13 +105,13 @@ test("uses an exact per-context OMAR MCP command", () => {
     binary: "/custom/omar",
     env: { OMAR_MCP_CONTEXT_FILE: "/tmp/context.json" },
   });
-  assert.deepEqual(client.args, ["mcp-server", "--context-file", "/tmp/context.json"]);
+  assert.deepEqual(client.args, ["mcp-server", "--bare-tool-names", "--context-file", "/tmp/context.json"]);
 
   const previous = process.env.OMAR_MCP_CONTEXT_FILE;
   process.env.OMAR_MCP_CONTEXT_FILE = "/tmp/context.json";
   try {
     const contextual = new OmarMcpClient({ binary: "/custom/omar" });
-    assert.deepEqual(contextual.args, ["mcp-server", "--context-file", "/tmp/context.json"]);
+    assert.deepEqual(contextual.args, ["mcp-server", "--bare-tool-names", "--context-file", "/tmp/context.json"]);
   } finally {
     if (previous === undefined) delete process.env.OMAR_MCP_CONTEXT_FILE;
     else process.env.OMAR_MCP_CONTEXT_FILE = previous;
@@ -145,6 +154,37 @@ function extensionHarness(tools, register = () => {}) {
     stop: () => handlers.get("session_shutdown")(),
   };
 }
+
+test("requests strict completion only for schemas every strict provider takes", async () => {
+  const complete = (ports) => ({ name: "complete", inputSchema: { type: "object", properties: {
+    task_id: { type: "integer", minimum: 1 }, effects: { type: "object", properties: ports } } } });
+  const text = { type: "string", minLength: 1 };
+  const plain = complete({ "a.items": { type: "array", items: text }, items: { type: "array", items: text } });
+  const cases = [
+    [plain, true],
+    [{ ...plain, name: "set_port" }, false],
+    [{ name: "complete", inputSchema: { type: "object" } }, false],
+    // Bounds, which Claude refuses with a 400, at any depth.
+    [complete({ "a.items": { type: "array", maxItems: 5, items: text } }), false],
+    [complete({ "a.r": { type: "object", properties: { score: { type: "number", minimum: 0 } } } }), false],
+    // A null written for an unused alias would replace the port's value.
+    [complete({ "a.note": { anyOf: [text, { type: "null" }] }, note: { anyOf: [text, { type: "null" }] } }), false],
+    [complete({ "a.text": text, "a.done": { type: "null" } }), false],
+    [complete({ "a.any": {} }), false],
+  ];
+  for (const [tool, strict] of cases) {
+    const harness = extensionHarness([tool]);
+    await harness.start();
+    const registered = harness.registered.get(piToolName(tool.name));
+    assert.deepEqual(registered.constrainedSampling,
+      strict ? { type: "json_schema", strict: "prefer" } : undefined, JSON.stringify(tool));
+    if (strict) {
+      assert.deepEqual(registered.parameters.properties.task_id, { type: "integer" });
+      assert.deepEqual(registered.parameters.properties.effects, tool.inputSchema.properties.effects);
+    } else assert.equal(registered.parameters, tool.inputSchema);
+    await harness.stop();
+  }
+});
 
 test("retries every tool after partial registration failure and session shutdown", async () => {
   let fail = true;
@@ -313,6 +353,27 @@ test("close rejects pending requests and removes abort listeners", async () => {
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
+test("a tool call outlives the control-plane timeout, since omar_complete waits on a check", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const client = new OmarMcpClient({ spawnProcess: () => new FakeChild(), timeoutMs: 10 });
+  await client.start();
+  let outcome = "pending";
+  client.child.stdin.write = (payload) => {
+    client.child.stdin.writes.push(JSON.parse(payload));
+  };
+  const call = client.callTool("omar_complete").then(
+    () => (outcome = "done"),
+    (error) => (outcome = error.message),
+  );
+  t.mock.timers.tick(60_000);
+  await Promise.resolve();
+  assert.equal(outcome, "pending");
+  client.child.reply(client.child.stdin.writes.at(-1).id, { content: [{ type: "text", text: "ok" }] });
+  await call;
+  assert.equal(outcome, "done");
+  await client.close();
+});
+
 test("request timeout removes abort listeners", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const client = new OmarMcpClient({ spawnProcess: () => new FakeChild(), timeoutMs: 10 });
@@ -340,6 +401,8 @@ test("reaps an actual child that ignores SIGTERM", { timeout: 5000 }, async (t) 
   assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
 });
 
+// As a `per`-lifetime attempt launches it: an in-memory conversation with
+// the id OMAR chose, which the delivery socket reports.
 test("is runnable by Pi 0.85.1 with the E2E provider loaded before RPC", async (t) => {
   const agentDir = await mkdtemp(join(tmpdir(), "omar-pi-rpc-"));
   t.after(() => rm(agentDir, { recursive: true, force: true }));
@@ -350,15 +413,18 @@ test("is runnable by Pi 0.85.1 with the E2E provider loaded before RPC", async (
   }));
   const fakeOmar = fakeOmarPath;
   await chmod(fakeOmar, 0o755);
+  const sessionId = randomUUID();
+  const socketPath = join(agentDir, "pi.sock");
   const pi = spawn(
     process.env.PI_BINARY || "npx",
     process.env.PI_BINARY
-      ? ["--mode", "rpc", "--no-session", "--offline", "-e", extensionPath]
-      : ["--yes", "--package=@earendil-works/pi-coding-agent@0.85.1", "--", "pi", "--mode", "rpc", "--no-session", "--offline", "-e", extensionPath],
+      ? ["--mode", "rpc", "--no-session", "--session-id", sessionId, "--offline", "-e", extensionPath]
+      : ["--yes", "--package=@earendil-works/pi-coding-agent@0.85.1", "--", "pi", "--mode", "rpc", "--no-session", "--session-id", sessionId, "--offline", "-e", extensionPath],
     {
       env: {
         ...process.env,
         OMAR_BINARY: fakeOmar,
+        OMAR_PI_SOCKET: socketPath,
         PI_CODING_AGENT_DIR: agentDir,
         PI_E2E_BASE_URL: "http://127.0.0.1:9/v1",
       },
@@ -406,6 +472,16 @@ test("is runnable by Pi 0.85.1 with the E2E provider loaded before RPC", async (
   assert.equal(state.data.model.provider, "omar-pi-e2e");
   assert.equal(state.data.model.id, "tree");
   assert.match(output, /OMAR: loaded [1-9][0-9]* MCP tools/);
+  assert.equal(state.data.sessionId, sessionId);
+  const reply = await new Promise((resolvePromise, reject) => {
+    const socket = net.connect(socketPath);
+    let text = "";
+    socket.on("error", reject);
+    socket.on("connect", () => socket.write('{"session":true}\n'));
+    socket.on("data", (chunk) => { text += chunk; });
+    socket.on("end", () => resolvePromise(JSON.parse(text)));
+  });
+  assert.deepEqual(reply, { session: null, id: sessionId });
 });
 
 test("registers and calls the discovered omar_spawn_agent Pi tool", async () => {

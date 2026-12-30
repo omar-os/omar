@@ -160,20 +160,18 @@ fn load_events_from_store(store_path: &Path) -> Vec<ScheduledEvent> {
         .unwrap_or_default()
 }
 
-fn save_events_to_store(store_path: &Path, queue: &BinaryHeap<ScheduledEvent>) {
+fn save_events_to_store(
+    store_path: &Path,
+    queue: &BinaryHeap<ScheduledEvent>,
+) -> std::io::Result<()> {
     let mut events: Vec<ScheduledEvent> = queue.iter().cloned().collect();
     events.sort_by_key(|event| (event.timestamp, event.created_at));
     if let Some(parent) = store_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
     let tmp = store_path.with_extension("tmp");
-    if let Ok(content) = serde_json::to_string_pretty(&events) {
-        if fs::write(&tmp, content).is_ok() {
-            let _ = fs::rename(&tmp, store_path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
-    }
+    fs::write(&tmp, serde_json::to_string_pretty(&events)?)?;
+    fs::rename(&tmp, store_path)
 }
 
 impl Scheduler {
@@ -202,11 +200,12 @@ impl Scheduler {
         self.store_path.is_some()
     }
 
+    /// Returns the operation result and whether its persistent write succeeded.
     fn transaction<R>(
         &self,
         persist: bool,
         f: impl FnOnce(&mut BinaryHeap<ScheduledEvent>) -> R,
-    ) -> R {
+    ) -> (R, bool) {
         match &self.store_path {
             Some(store_path) => {
                 // If the on-disk lock can't be acquired (stuck peer, slow FS),
@@ -236,7 +235,7 @@ impl Scheduler {
                             );
                         }
                         let mut queue = self.queue.lock().unwrap();
-                        return f(&mut queue);
+                        return (f(&mut queue), false);
                     }
                 };
                 let mut queue = BinaryHeap::new();
@@ -244,20 +243,18 @@ impl Scheduler {
                     queue.push(event);
                 }
                 let result = f(&mut queue);
-                if persist {
-                    save_events_to_store(store_path, &queue);
-                }
+                let persisted = !persist || save_events_to_store(store_path, &queue).is_ok();
                 *self.queue.lock().unwrap() = queue;
-                result
+                (result, persisted)
             }
             None => {
                 let mut queue = self.queue.lock().unwrap();
-                f(&mut queue)
+                (f(&mut queue), false)
             }
         }
     }
 
-    /// Persistent schedulers refuse work for an EA being deleted.
+    /// Persistent schedulers refuse work for an OMAR agent being deleted.
     fn admit(&self, ea_id: u32) -> anyhow::Result<Option<crate::ea_lifecycle::Admission>> {
         let root = self.store_path.as_deref().and_then(Path::parent);
         root.map(|root| crate::ea_lifecycle::Admission::acquire(root, ea_id))
@@ -279,15 +276,15 @@ impl Scheduler {
         self.notify.notify_one();
     }
 
-    /// Cancel an event only if it belongs to the specified EA.
-    /// Fix S1: Atomic EA-scoped cancellation — no TOCTOU window where the event
+    /// Cancel an event only if it belongs to the specified OMAR agent.
+    /// Fix S1: Atomic OMAR-agent-scoped cancellation — no TOCTOU window where the event
     /// is temporarily absent from the queue (as happens with cancel + re-insert).
     /// Returns:
     ///   Ok(event) if found and ea_id matches (event removed)
     ///   Err(true)  if found but ea_id doesn't match (event stays in queue)
     ///   Err(false) if not found
     pub fn cancel_if_ea(&self, event_id: &str, ea_id: u32) -> Result<ScheduledEvent, bool> {
-        let result = self.transaction(true, |queue| {
+        let (result, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
             let mut cancelled = None;
             let mut wrong_ea = false;
@@ -314,11 +311,12 @@ impl Scheduler {
         result
     }
 
-    /// List events for a specific EA only.
+    /// List events for a specific OMAR agent only.
     pub fn list_by_ea(&self, ea_id: u32) -> Vec<ScheduledEvent> {
         self.transaction(false, |queue| {
             queue.iter().filter(|e| e.ea_id == ea_id).cloned().collect()
         })
+        .0
     }
 
     /// Deletion must never acknowledge an in-memory-only cancellation.
@@ -343,9 +341,9 @@ impl Scheduler {
         Ok(count)
     }
 
-    /// Cancel all events for a specific EA. Returns the number cancelled.
+    /// Cancel all events for a specific OMAR agent. Returns the number cancelled.
     pub fn cancel_by_ea(&self, ea_id: u32) -> usize {
-        let count = self.transaction(true, |queue| {
+        let (count, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
             let mut count = 0;
             let mut remaining = BinaryHeap::new();
@@ -363,10 +361,10 @@ impl Scheduler {
         count
     }
 
-    /// Cancel all events for a given receiver within a specific EA only.
-    /// Fix V5: EA-scoped receiver cancellation prevents cross-EA event leaks.
+    /// Cancel all events for a given receiver within a specific OMAR agent only.
+    /// Fix V5: OMAR-agent-scoped receiver cancellation prevents cross-OMAR-agent event leaks.
     pub fn cancel_by_receiver_and_ea(&self, receiver: &str, ea_id: u32) -> usize {
-        let count = self.transaction(true, |queue| {
+        let (count, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
             let mut count = 0;
             let mut remaining = BinaryHeap::new();
@@ -384,11 +382,11 @@ impl Scheduler {
         count
     }
 
-    /// Pop all events matching the given receiver, EA, and timestamp.
-    /// Fix V7: EA-scoped batching prevents cross-EA event delivery.
+    /// Pop all events matching the given receiver, OMAR agent, and timestamp.
+    /// Fix V7: OMAR-agent-scoped batching prevents cross-OMAR-agent event delivery.
     #[cfg(test)]
     pub fn pop_batch(&self, receiver: &str, ea_id: u32, timestamp: u64) -> Vec<ScheduledEvent> {
-        let batch = self.transaction(true, |queue| {
+        let (batch, _) = self.transaction(true, |queue| {
             let events: Vec<ScheduledEvent> = queue.drain().collect();
             let mut batch = Vec::new();
             let mut remaining = BinaryHeap::new();
@@ -408,6 +406,7 @@ impl Scheduler {
 
     fn next_timestamp(&self) -> Option<u64> {
         self.transaction(false, |queue| queue.peek().map(|event| event.timestamp))
+            .0
     }
     fn take_due_deliveries(&self) -> Vec<DueDelivery> {
         self.transaction(true, |queue| {
@@ -484,6 +483,7 @@ impl Scheduler {
             *queue = remaining;
             deliveries
         })
+        .0
     }
 }
 
@@ -584,10 +584,99 @@ struct DueDelivery {
     batch: Vec<ScheduledEvent>,
 }
 
+/// How often agent panes are read for a prompt nobody is answering.
+const PROMPT_SCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The OMAR agent and agent a session belongs to: `None` for the agent is
+/// the OMAR agent.
+fn session_owner(session: &str, base_prefix: &str) -> Option<(ea::EaId, Option<String>)> {
+    let rest = session.strip_prefix(base_prefix)?;
+    if let Some(id) = rest.strip_prefix("ea-").and_then(|id| id.parse().ok()) {
+        return Some((id, None));
+    }
+    let (id, agent) = rest.split_once('-')?;
+    Some((id.parse().ok()?, Some(agent.to_owned())))
+}
+
+/// What the OMAR agent is told about an agent waiting on a prompt.
+fn blocked_notice(agent: &str, session: &str, excerpt: &str) -> String {
+    format!(
+        "Agent {agent} is blocked on a prompt in its terminal and cannot continue \
+         until someone answers it. Its screen:\n{excerpt}\n\
+         Tell the operator. They can answer it in Mission Control (Attach to answer) \
+         or with `tmux attach -t {session}`. list_agents and get_agent show its health \
+         as blocked_on_prompt until it moves on."
+    )
+}
+
+/// Record and log each agent that started or stopped waiting on a prompt.
+/// The OMAR agent hears of an agent's; its own is shown in Mission Control,
+/// as a blocked OMAR agent cannot read a notice.
+pub(crate) fn report_prompts(
+    scheduler: &Scheduler,
+    watch: &mut crate::tmux::prompt::PromptWatch,
+    base_prefix: &str,
+    ticker: &TickerBuffer,
+) {
+    use crate::tmux::prompt::Change;
+    let client = crate::tmux::TmuxClient::new("");
+    for (session, change, first) in watch.scan(&client, base_prefix) {
+        let Some((ea_id, agent)) = session_owner(&session, base_prefix) else {
+            continue;
+        };
+        let id = format!("prompt-{session}");
+        let line = match &change {
+            Change::Blocked(excerpt) => {
+                // Its first words, not the frame drawn around them.
+                let first = excerpt
+                    .lines()
+                    .find(|l| l.chars().any(char::is_alphanumeric))
+                    .unwrap_or("");
+                format!("{session} is blocked on a prompt: {}", first.trim())
+            }
+            Change::Updated(_) => continue,
+            Change::Cleared => format!("{session} moved past its prompt"),
+        };
+        // Each watching process logs what it saw; one tells the OMAR agent.
+        eprintln!("{line}");
+        ticker.push(line);
+        let (Some(agent), true) = (agent, first) else {
+            continue;
+        };
+        scheduler.transaction(true, |queue| {
+            let queued = queue.len();
+            queue.retain(|event| event.id != id);
+            let payload = match &change {
+                Change::Blocked(excerpt) => blocked_notice(&agent, &session, excerpt),
+                // Moved on before the OMAR agent was told: it need not be.
+                Change::Cleared if queue.len() < queued => return,
+                // The OMAR agent was told it waits, so it is told it no longer does.
+                _ => format!("Agent {agent} moved past its prompt and is running again."),
+            };
+            queue.push(ScheduledEvent {
+                id,
+                sender: "omar".into(),
+                receiver: "ea".into(),
+                timestamp: now_ns(),
+                created_at: now_ns(),
+                payload,
+                recurring_ns: None,
+                ea_id,
+            });
+        });
+    }
+}
+
 pub async fn run_event_loop(scheduler: Arc<Scheduler>, ticker: TickerBuffer, base_prefix: String) {
     let external_poll_interval = std::time::Duration::from_millis(500);
     let mut last_supervision = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    let mut prompts = crate::tmux::prompt::PromptWatch::default();
+    let mut last_prompt_scan = std::time::Instant::now() - PROMPT_SCAN;
     loop {
+        if last_prompt_scan.elapsed() >= PROMPT_SCAN {
+            last_prompt_scan = std::time::Instant::now();
+            report_prompts(&scheduler, &mut prompts, &base_prefix, &ticker);
+        }
         if last_supervision.elapsed() >= std::time::Duration::from_secs(5) {
             last_supervision = std::time::Instant::now();
             if let Some(root) = scheduler.store_path.as_deref().and_then(Path::parent) {
@@ -601,16 +690,15 @@ pub async fn run_event_loop(scheduler: Arc<Scheduler>, ticker: TickerBuffer, bas
                                 .filter(|s| client.session_has_live_pane(&s.name).unwrap_or(true))
                                 .map(|s| s.name)
                                 .collect();
-                            match crate::supervision::reconcile(
+                            let result = crate::supervision::reconcile(
                                 root,
                                 crate::supervision::now_ms(),
                                 &live,
-                            ) {
-                                Ok(wakes) => {
-                                    for (ea_id, receiver, payload) in wakes {
+                                |wakes| {
+                                    for (ea_id, receiver, payload) in wakes.iter().cloned() {
                                         let id = format!("supervisor-{ea_id}-{receiver}");
                                         // Upsert preserves bounded queue size through outages.
-                                        scheduler.transaction(true, |queue| {
+                                        let (_, persisted) = scheduler.transaction(true, |queue| {
                                             queue.retain(|event| event.id != id);
                                             queue.push(ScheduledEvent {
                                                 id,
@@ -623,9 +711,16 @@ pub async fn run_event_loop(scheduler: Arc<Scheduler>, ticker: TickerBuffer, bas
                                                 ea_id,
                                             });
                                         });
+                                        anyhow::ensure!(
+                                            persisted,
+                                            "supervision queue write was not persisted"
+                                        );
                                     }
-                                }
-                                Err(error) => ticker.push(format!("supervision: {error}")),
+                                    Ok(())
+                                },
+                            );
+                            if let Err(error) = result {
+                                ticker.push(format!("supervision: {error}"));
                             }
                         }
                         Err(error) => ticker.push(format!("supervision inventory: {error}")),
@@ -869,7 +964,7 @@ mod tests {
 
     #[test]
     fn test_pop_batch_ea_scoped() {
-        // Fix V7: pop_batch must scope by ea_id to prevent cross-EA batching
+        // Fix V7: pop_batch must scope by ea_id to prevent cross-OMAR-agent batching
         let sched = Scheduler::new();
         let mut ev0 = make_event("auth", "alice", 100, "ea0-event");
         ev0.ea_id = 0;
@@ -878,13 +973,13 @@ mod tests {
         sched.insert(ev0);
         sched.insert(ev1);
 
-        // Pop only EA 0's auth events at timestamp 100
+        // Pop only OMAR agent 0's auth events at timestamp 100
         let batch = sched.pop_batch("auth", 0, 100);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].ea_id, 0);
         assert_eq!(batch[0].payload, "ea0-event");
 
-        // EA 1's auth event should still be in the queue
+        // OMAR agent 1's auth event should still be in the queue
         let remaining = sched.list_by_ea(1);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].ea_id, 1);
@@ -918,15 +1013,15 @@ mod tests {
     #[test]
     fn test_cancel_by_receiver_and_ea() {
         let sched = Scheduler::new();
-        // EA 0 has "auth" events
+        // OMAR agent 0 has "auth" events
         let mut ev1 = make_event("auth", "alice", 100, "ea0-auth-1");
         ev1.ea_id = 0;
         let mut ev2 = make_event("auth", "carol", 200, "ea0-auth-2");
         ev2.ea_id = 0;
-        // EA 1 also has "auth" events
+        // OMAR agent 1 also has "auth" events
         let mut ev3 = make_event("auth", "dave", 300, "ea1-auth-1");
         ev3.ea_id = 1;
-        // EA 0 has "bob" events
+        // OMAR agent 0 has "bob" events
         let mut ev4 = make_event("bob", "alice", 400, "ea0-bob");
         ev4.ea_id = 0;
         sched.insert(ev1);
@@ -934,15 +1029,15 @@ mod tests {
         sched.insert(ev3);
         sched.insert(ev4);
 
-        // Cancel only EA 0's "auth" events — EA 1's "auth" and EA 0's "bob" survive
+        // Cancel only OMAR agent 0's "auth" events — OMAR agent 1's "auth" and OMAR agent 0's "bob" survive
         let cancelled = sched.cancel_by_receiver_and_ea("auth", 0);
         assert_eq!(cancelled, 2);
         let remaining_ea0 = sched.list_by_ea(0);
         let remaining_ea1 = sched.list_by_ea(1);
         assert_eq!(remaining_ea0.len() + remaining_ea1.len(), 2);
-        // Verify EA 1's auth event survived
+        // Verify OMAR agent 1's auth event survived
         assert!(remaining_ea1.iter().any(|e| e.receiver == "auth"));
-        // Verify EA 0's bob event survived
+        // Verify OMAR agent 0's bob event survived
         assert!(remaining_ea0.iter().any(|e| e.receiver == "bob"));
     }
 
@@ -954,7 +1049,7 @@ mod tests {
         let id = ev.id.clone();
         sched.insert(ev);
 
-        // Cancel with correct EA — should succeed
+        // Cancel with correct OMAR agent — should succeed
         let result = sched.cancel_if_ea(&id, 0);
         assert!(result.is_ok());
         assert_eq!(result.unwrap().payload, "ea0-event");
@@ -969,10 +1064,10 @@ mod tests {
         let id = ev.id.clone();
         sched.insert(ev);
 
-        // Cancel with wrong EA — should fail and leave event in queue
+        // Cancel with wrong OMAR agent — should fail and leave event in queue
         let result = sched.cancel_if_ea(&id, 1);
         assert!(result.is_err());
-        assert!(result.unwrap_err()); // true = wrong EA (event exists but wrong owner)
+        assert!(result.unwrap_err()); // true = wrong OMAR agent (event exists but wrong owner)
                                       // Event must still be in the queue (atomic — no TOCTOU window)
         let remaining = sched.list_by_ea(0);
         assert_eq!(remaining.len(), 1);
@@ -1228,6 +1323,74 @@ mod tests {
             "event must still be deferred; delta={}s",
             delta_secs
         );
+    }
+
+    #[test]
+    fn wake_handoff_crash_after_queue_write_can_only_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = events_store_path(root);
+        let scheduler = Scheduler::with_store(store.clone());
+        let task = serde_json::from_value(serde_json::json!({
+            "id":"", "ea_id":0, "agent":"worker", "session":"s-worker", "parent":"ea",
+            "project_id":1, "assignment":"work", "status":"running", "result":null,
+            "acknowledged":false, "retired":false
+        }))
+        .unwrap();
+        let id = crate::supervision::register(root, task).unwrap();
+        crate::supervision::finish(
+            root,
+            0,
+            "worker",
+            &id,
+            crate::supervision::Status::Completed,
+            serde_json::json!("done"),
+        )
+        .unwrap();
+        let live = std::collections::BTreeSet::from(["s-worker".into()]);
+        let handoff =
+            crate::supervision::reconcile(root, crate::supervision::now_ms(), &live, |wakes| {
+                let (_, persisted) = scheduler.transaction(true, |queue| {
+                    for (_, receiver, payload) in wakes {
+                        queue.push(make_event(receiver, "omar-runtime", now_ns(), payload));
+                    }
+                });
+                assert!(persisted);
+                // Simulate process death before the ledger-clear transaction.
+                anyhow::bail!("crash after persistent queue write")
+            });
+        assert!(handoff.is_err());
+        let restarted = Scheduler::with_store(store);
+        assert_eq!(restarted.list_by_ea(0).len(), 1);
+        assert_eq!(restarted.list_by_ea(0)[0].receiver, "ea");
+        crate::supervision::reconcile(root, crate::supervision::now_ms(), &live, |wakes| {
+            assert_eq!(wakes.len(), 1, "ledger still owes the wake");
+            Ok(())
+        })
+        .unwrap();
+        crate::supervision::reconcile(root, crate::supervision::now_ms(), &live, |wakes| {
+            assert!(wakes.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            restarted.list_by_ea(0).len(),
+            1,
+            "durable wake was never lost"
+        );
+    }
+
+    #[test]
+    fn queue_transaction_reports_failed_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = Scheduler::with_store(events_store_path(dir.path()));
+        fs::create_dir(dir.path().join("scheduled_events.tmp")).unwrap();
+        assert!(!scheduler.transaction(true, |_| ()).1);
+        // A live lock owner must not be mistaken for a successful disk write.
+        let lock =
+            StoreLock::acquire(store_lock_path(scheduler.store_path.as_ref().unwrap())).unwrap();
+        assert!(!scheduler.transaction(true, |_| ()).1);
+        drop(lock);
     }
 
     #[test]

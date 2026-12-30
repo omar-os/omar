@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         result = subprocess.run([str(BIN), *args], cwd=root, env=context or env,
                                 text=True, capture_output=True, timeout=90)
         if ok and result.returncode != 0 and "runtime.log" in result.stderr:
-            log = Path(result.stderr.split("see ", 1)[1].strip())
+            log = Path(re.search(r"(?:see|Full log:) (\S+runtime\.log)", result.stderr)[1])
             if log.exists(): print("runtime.log:", log.read_text()[-2000:])
         assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
         return result.stdout if ok else result.stderr
@@ -134,8 +134,62 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         assert reborn["socket"] == doomed["socket"]
         cli("rm", "-s", "doomed")
         sessions.remove(reborn)
-        # Foreground serve honours --json for its startup record.
-        foreground = subprocess.Popen([str(BIN), "--json", "serve", "-s", "fg", "--no-ea"], cwd=root, env=env,
+        # `omar serve` is gone; its error names the `omar up` that does the same.
+        error = cli("serve", "-s", "old", "--port", "7340", "--no-ea", ok=False)
+        assert "omar serve was removed. Use: omar up -s old --fg --no-ea --port 7340" in error, error
+        error = cli("serve", "--listen", "0.0.0.0:443", "--domain", "omar.example.com", ok=False)
+        assert "omar up --fg --url https://omar.example.com" in error, error
+        assert not re.search(r"^  serve ", cli("--help"), re.M)
+        # --url: what is rejected, before anything starts.
+        for url, reason in [("http://10.0.0.5:8080", "plain HTTP"), ("https://omar.example.com/app", "only scheme"),
+                            ("ftp://omar.example.com", "https://"), ("https://0.0.0.0", "browsers use")]:
+            assert reason in cli("up", "-s", "badurl", "--no-ea", "--url", url, ok=False), url
+        assert "omar passwd" in cli("up", "-s", "badurl", "--no-ea", "--url", "https://203.0.113.7:18443", ok=False)
+        assert "badurl" not in {s["name"] for s in json.loads(cli("ls", "--json"))}
+        # --url is kept across a restart, and a new one replaces it.
+        def free_port():
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0)); return probe.getsockname()[1]
+        tls_port, plain_port = free_port(), free_port()
+        secure = json.loads(cli("up", "-s", "url", "--no-ea", "--json", "--url", f"https://127.0.0.1:{tls_port}"))
+        sessions.append(secure)
+        assert secure["https_url"] == f"https://127.0.0.1:{tls_port}", secure
+        import ssl, urllib.request
+        insecure = ssl.create_default_context(); insecure.check_hostname = False; insecure.verify_mode = ssl.CERT_NONE
+        assert urllib.request.urlopen(f"https://127.0.0.1:{tls_port}/health", context=insecure, timeout=10).status == 200
+        cli("down", "-s", "url")
+        assert info("url")["session"]["https_url"] == secure["https_url"]
+        assert json.loads(cli("up", "-s", "url", "--json"))["https_url"] == secure["https_url"]
+        cli("down", "-s", "url")
+        plain = json.loads(cli("up", "-s", "url", "--json", "--url", f"http://localhost:{plain_port}"))
+        assert plain["url"] == f"http://127.0.0.1:{plain_port}" and "https_url" not in plain, plain
+        cli("down", "-s", "url")
+        # A session saved by `omar serve --listen` still restarts, its HTTPS now a URL.
+        launch_file = Path(secure["directory"]) / "launch.json"
+        saved = json.loads(launch_file.read_text())
+        saved.pop("url", None); saved["https"] = {"listen": f"127.0.0.1:{tls_port}"}
+        launch_file.write_text(json.dumps(saved))
+        migrated = json.loads(cli("up", "-s", "url", "--json"))
+        assert migrated["https_url"] == secure["https_url"], migrated
+        assert json.loads(launch_file.read_text())["url"] == secure["https_url"]
+        cli("rm", "-s", "url")
+        # A busy HTTPS port: said in the terminal, and caught before the OMAR agent starts.
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0)); taken.listen()
+            busy = taken.getsockname()[1]
+            fake_bin = root / "busy-bin"; fake_bin.mkdir()
+            (fake_bin / "claude").write_text("#!/bin/sh\necho 'Claude Code ready'\nexec sleep 3600\n")
+            (fake_bin / "claude").chmod(0o700)
+            busy_env = dict(env, PATH=str(fake_bin) + os.pathsep + env["PATH"])
+            error = cli("-a", "claude", "up", "-s", "busy", "--url", f"https://127.0.0.1:{busy}", ok=False, context=busy_env)
+            assert f"cannot listen on 127.0.0.1:{busy}: port {busy} is already in use" in error, error
+            assert "Address already in use" in error and "CAP_NET_BIND_SERVICE" not in error, error
+            log = re.search(r"Full log: (\S+)", error)[1]
+            assert "Starting manager agent" not in Path(log).read_text(), Path(log).read_text()
+        cli("rm", "-s", "busy")
+        sessions.remove(secure)
+        # Foreground up honours --json for its startup record.
+        foreground = subprocess.Popen([str(BIN), "--json", "up", "-s", "fg", "--fg", "--no-ea"], cwd=root, env=env,
                                       text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         lines = []
         for line in foreground.stdout:
@@ -269,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         cli("--session", "outer", "stop", run_a)
         wait_status("outer", run_a, "stopped")
         assert info("outer")["session"]["state"] == "ready"
-        # Assistants receive the owned HTTP/MCP context, including newly added EAs.
+        # Assistants receive the owned HTTP/MCP context, including newly added OMAR agents.
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
         fake = fake_bin / "claude"
@@ -291,8 +345,8 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         terminal, master = terminal_attach("assistants")
         try:
             terminal_expect(master, "OMAR assistants")
-            # A fresh dashboard opens EA 0, whatever other clients targeted before.
-            terminal_expect(master, "Executive Assistant (Default)")
+            # A fresh dashboard opens OMAR agent 0, whatever other clients targeted before.
+            terminal_expect(master, "OMAR Agent (Default)")
             os.write(master, b"z")
             assert terminal_exit(terminal, master) == 0
         finally:

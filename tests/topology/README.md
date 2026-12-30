@@ -33,7 +33,7 @@ Coverage:
   times and wiring the instances into a feedback ring.
 - `SameAgentSerial.omar`: same-agent serialization and same-tag fan-in.
 - `SuperdenseTime.omar`: `(timestamp, microstep)` tags, fixed action delay,
-  additive connection delay, and chronological delivery.
+  a delayed port connection, and chronological delivery.
 - `HR.omar`: the heterogeneous hiring example using Claude and Codex.
 - `HRCodex.omar`: the original hiring example using Codex for every role.
 - `Cadence.omar`: one-shot timers opening three rounds and a deadline, with a
@@ -110,8 +110,6 @@ The following environment variables adjust local execution:
 
 - `OMAR_TEST_CASE_TIMEOUT_SECONDS`: whole-case backstop timeout; default
   `3000`. Each program's own deadline normally ends it first.
-- `OMAR_TEST_INVOCATION_TIMEOUT_SECONDS`: timeout for one agent prompt;
-  default `300`.
 - `OMAR_TEST_CASE`: run only the named case.
 - `OMAR_TEST_BACKEND`: run only the core cases (AllTypes, EffectContracts,
   FanOutFanIn, OrTriggers, SameAgentSerial, Timer), every agent on this

@@ -5,13 +5,13 @@
 //! accepts source, compiles it, supervises the run on a worker thread, and
 //! reports the per-run diagram address back to the caller.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,28 +20,67 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
+use crate::backend::runner::Left;
+use crate::backend::Interrupt;
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
 use crate::ea::EaId;
 use crate::tmux::{DeliveryOptions, TmuxClient};
 use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
+#[path = "serve_admin.rs"]
+mod admin;
+#[path = "serve_recovery.rs"]
+mod recovery;
+use recovery::WorkflowFollowup;
+
 pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 
 /// The diagram server binds early in `run_topology`, so this only covers
 /// compilation and process start-up.
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `ea start` waits for the assistant it launched to take messages.
+const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a message a notice quotes.
+const QUOTED_CHARS: usize = 100;
+/// How long a relaunched assistant has to fail before it counts as started.
+const RELAUNCH_SETTLE: Duration = Duration::from_secs(1);
 const MAX_BODY_BYTES: usize = 512 * 1024;
+/// Where the composer uploads a file. Browsers never expose a picked file's
+/// real path, so the runtime saves a copy the local assistant can open.
+const ATTACHMENT_ROUTE: &str = "/v1/chat/attachments";
+/// Per-file limit shared with the composer.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Where a file the assistant attached to a reply is served from:
+/// `/v1/chat/files/<id>`. The runtime keeps its own copy, so the reply still
+/// downloads after the agent's file is moved or deleted.
+const CHAT_FILE_ROUTE: &str = "/v1/chat/files";
+/// Largest file a reply may attach, or the artifacts panel downloads. Both are
+/// read whole into memory to answer.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Relayed diagram routes: `/v1/runs/{id}` + this + the diagram server's path.
 const DIAGRAM_RELAY: &str = "/diagram";
 
 /// Which listener a request arrived on. The view listener may be public and
-/// is unauthenticated, so it answers reads only.
+/// is unauthenticated, so it answers reads only. A full-access listener gives
+/// `View` too, to a request that asks for no more (`OMAR-View`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Full,
     View,
+}
+
+/// What a full-access request came in through. Socket and Https requests are
+/// relayed to a loopback listener of their own and taken as HTTPS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    Loopback,
+    /// `--http-socket`: a local proxy's.
+    Socket,
+    /// `--url https://...`: may be any address.
+    Https,
 }
 const TERMINAL_PREFIX: &str = "/v1/agents/";
 const TERMINAL_SUFFIX: &str = "/terminal";
@@ -49,9 +88,11 @@ const TERMINAL_SUFFIX: &str = "/terminal";
 const CONNECT_PREFIX: &str = "/v1/backends/";
 /// How long the relay waits on each side before checking the other.
 const TERMINAL_POLL: Duration = Duration::from_millis(25);
+/// How often a watched terminal's screen is read.
+const WATCH_POLL: Duration = Duration::from_millis(250);
 /// A selection names diagram components, and a diagram the operator can click
 /// through is far smaller than this. The cap is here because the names are
-/// echoed into the EA's pane, not because a real selection approaches it.
+/// echoed into the OMAR agent's pane, not because a real selection approaches it.
 const MAX_SELECTION: usize = 64;
 const MAX_SELECTION_NAME: usize = 128;
 /// Messages a stalled chat subscriber may fall behind by before it is dropped.
@@ -162,7 +203,7 @@ pub enum MutationStatus {
     Failed,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct StartRunRequest {
     program: String,
     /// The source's file name, which names a program without a named `main`.
@@ -187,8 +228,10 @@ struct StartRunRequest {
     /// replaced rather than treated as a conflict.
     #[serde(default = "default_replace")]
     replace: bool,
-    #[serde(default = "default_timeout_seconds")]
-    timeout_seconds: u64,
+    /// How long an agent may leave an invocation unanswered before it is
+    /// retried.
+    #[serde(default = "default_retry_seconds")]
+    retry_seconds: u64,
     /// Run the logical clock as fast as the work allows. Per run rather than
     /// per daemon, so one client asking for a quick run does not change what
     /// a delay means for everyone else's.
@@ -201,13 +244,23 @@ struct StartRunRequest {
     /// Keep the instances' workspaces when the run ends; off, they go with it.
     #[serde(default)]
     keep_workspaces: bool,
+    /// Run the teams in Docker Sandboxes, as `omar run --sandbox`.
+    #[serde(default)]
+    sandbox: bool,
+    /// Docker Sandbox template for this run; the runtime's configured one
+    /// otherwise.
+    #[serde(default)]
+    sandbox_template: Option<String>,
+    /// Run the teams on the host even where the config enables sandboxes.
+    #[serde(default)]
+    no_sandbox: bool,
 }
 
 fn default_replace() -> bool {
     true
 }
 
-fn default_timeout_seconds() -> u64 {
+fn default_retry_seconds() -> u64 {
     300
 }
 
@@ -221,6 +274,7 @@ type Inboxes = Arc<Mutex<BTreeMap<String, Arc<topology::Inbox>>>>;
 #[serde(rename_all = "snake_case")]
 pub enum ChatRole {
     Operator,
+    #[serde(alias = "runtime")]
     Assistant,
 }
 
@@ -247,6 +301,9 @@ pub enum RunStatus {
     Pausing,
     Paused,
     Failed,
+    /// Ended by an operator's hard stop, mid-tag if need be: the tag in
+    /// flight was abandoned and its writes dropped.
+    HardStopped,
 }
 
 impl RunStatus {
@@ -271,7 +328,7 @@ impl RunStatus {
     }
 }
 
-/// One entry in the operator/EA conversation. `design` is set only on
+/// One entry in the operator/OMAR agent conversation. `design` is set only on
 /// proposals, and carries a program the operator has *not* yet approved.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
@@ -280,11 +337,63 @@ pub struct ChatMessage {
     pub text: String,
     /// Commentary while working, rather than something awaiting an answer.
     pub progress: bool,
+    /// Runtime guidance does not finish or interrupt an assistant turn.
+    /// An optional field keeps saved chats readable by older runtimes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub runtime: bool,
+    /// A runtime notice that ends the assistant's turn: it cannot answer,
+    /// or the operator stopped waiting. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub ends_turn: bool,
+    /// The operator interrupted the turn (Esc). Shown as a red status line.
+    /// Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub interrupted: bool,
+    /// The assistant's process ended with the turn, so restarting it is the
+    /// way on: Mission Control offers that under the message. Optional, like
+    /// `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub restart: bool,
+    /// The assistant asked the operator something and waits on the answer.
+    /// Optional, like `runtime`, so older saved chats still load.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub question: bool,
     pub design: Option<ProposedDesign>,
     /// Diagram components the operator had selected when they sent this.
     /// "this one" is unresolvable in text; a selection says which.
     #[serde(default)]
     pub selection: Vec<String>,
+    /// Files the assistant attached to this reply, for the operator to download.
+    /// Optional, like `runtime`, so older saved chats still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, type = "Array<ChatFile>")]
+    pub files: Vec<ChatFile>,
+    /// The assistant's last event (`backend::events`) when this message was
+    /// added, so Mission Control can show the assistant's own actions
+    /// between the messages they came between. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub agent_seq: Option<u64>,
+    /// When it was added, in milliseconds like the chat's timestamps; set by
+    /// `History::append_to`. Messages saved before it existed have none.
+    /// The admin activity metrics place messages in time by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub at: Option<u64>,
+}
+
+/// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ChatFile {
+    pub id: String,
+    pub name: String,
+    #[ts(type = "number")]
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -316,6 +425,11 @@ struct AgentReply {
     text: String,
     #[serde(default)]
     progress: bool,
+    #[serde(default)]
+    question: bool,
+    /// Absolute paths of files to attach.
+    #[serde(default)]
+    files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,9 +477,16 @@ struct Chat {
     needs_context: bool,
     needs_relaunch: bool,
     owned: bool,
+    pending_followup: Option<WorkflowFollowup>,
+    announced: BTreeSet<String>,
+    /// A [`TurnWatch`] is watching the assistant's pane for this turn.
+    watching: bool,
+    /// Messages the assistant could not be given, in the chat unanswered,
+    /// since it last took one.
+    undelivered: usize,
 }
 
-/// A chat owns one EA; only the durable archive is shared between workspaces.
+/// A chat owns one OMAR agent; only the durable archive is shared between workspaces.
 struct Workspaces {
     history: Arc<Mutex<History>>,
     contexts: Mutex<BTreeMap<String, Arc<Context_>>>,
@@ -373,11 +494,19 @@ struct Workspaces {
     selection: Mutex<()>,
     editors: Mutex<crate::editor::Editors>,
     presence: Mutex<Presence>,
-    launch_ea: AtomicBool,
+    launch_ea: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Who may use this daemon once root has a password: see `crate::login`.
+    login: Arc<crate::login::Login>,
+    /// Runs a backend API key's test prompt; tests swap in a fake.
+    key_check: Mutex<crate::grants::KeyChecker>,
+    /// The administrator's policy (`crate::managed`); unset is none.
+    managed: std::sync::OnceLock<crate::managed::Managed>,
+    /// When this daemon started, for its uptime.
+    started: Instant,
 }
 
-/// Session configuration is independent of any EA's live context.
+/// Session configuration is independent of any OMAR agent's live context.
 struct Settings {
     omar_dir: PathBuf,
     session_prefix: String,
@@ -385,16 +514,23 @@ struct Settings {
     health_idle_warning: i64,
     command: String,
     address: SocketAddr,
+    sandbox: crate::sandbox::Config,
 }
 
 struct Context_ {
     history: Arc<Mutex<History>>,
     conversation_id: String,
+    /// The main chat's: its assistant gets the tools that read other chats
+    /// and start new ones, and only it may call their endpoints.
+    main: bool,
+    /// The session's `Workspaces::launch_ea`: false under `--no-ea`.
+    launch_ea: Arc<AtomicBool>,
     omar_dir: PathBuf,
     ea_id: EaId,
     session_prefix: String,
     default_workdir: String,
     health_idle_warning: i64,
+    sandbox: crate::sandbox::Config,
     runs: Runs,
     /// Where each run's web-backed invocations are answered. Absent for a run
     /// whose program has no `Web` agent, which is what makes the panel routes
@@ -408,19 +544,92 @@ struct Context_ {
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
     chat: Arc<Mutex<Chat>>,
-    /// Authenticates the EA's MCP sidecar on the agent-only endpoints.
+    /// Authenticates the OMAR agent's MCP sidecar on the agent-only endpoints.
     agent_token: Mutex<String>,
-    /// Serialize sends, replies and backend changes within this EA.
+    /// Serialize sends, replies and backend changes within this OMAR agent.
     chat_operation: Mutex<()>,
+    /// Serialize what reaches the assistant's process: relaunches, stops and
+    /// deliveries. Taken after `chat_operation` when both are held, never
+    /// before. A send publishes and takes its ticket under `chat_operation`,
+    /// then releases that lock before waiting its turn, so deliveries keep
+    /// publish order while a slow start blocks neither the next publish nor
+    /// the assistant's replies.
+    assistant: Turns,
     /// The command the assistant runs, and where to reach this server when it
     /// is relaunched on a different backend.
     command: Arc<Mutex<String>>,
     address: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    /// What runs read `env` grants and backend keys from.
+    vault: Arc<crate::vault::Holder>,
+}
+
+/// A lock granted in the order it was asked for, like a ticket lock: a
+/// holder of another lock can take its place here, release that lock, and
+/// only then wait.
+#[derive(Default)]
+struct Turns {
+    /// Tickets issued, and the ticket being served.
+    state: Mutex<(u64, u64)>,
+    served: Condvar,
+}
+
+/// A place in the queue of `Turns`.
+struct Ticket<'a> {
+    turns: &'a Turns,
+    number: u64,
+}
+
+/// Holding the lock; dropping it serves the next ticket.
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn ticket(&self) -> Ticket<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        state.0 += 1;
+        Ticket {
+            turns: self,
+            number: state.0 - 1,
+        }
+    }
+
+    fn wait(&self) -> Turn<'_> {
+        self.ticket().wait()
+    }
+
+    fn take(&self, number: u64) -> Turn<'_> {
+        let mut state = self.state.lock().expect("turns poisoned");
+        while state.1 != number {
+            state = self.served.wait(state).expect("turns poisoned");
+        }
+        Turn(self)
+    }
+}
+
+impl<'a> Ticket<'a> {
+    fn wait(self) -> Turn<'a> {
+        let (turns, number) = (self.turns, self.number);
+        std::mem::forget(self);
+        turns.take(number)
+    }
+}
+
+/// An unused ticket still takes its turn, or every later one would wait forever.
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        drop(self.turns.take(self.number));
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("turns poisoned").1 += 1;
+        self.0.served.notify_all();
+    }
 }
 
 impl Context_ {
-    /// Hold this while serving the EA so its deletion waits for the work.
+    /// Hold this while serving the OMAR agent so its deletion waits for the work.
     fn admit(&self) -> Result<crate::ea_lifecycle::Admission> {
         crate::ea_lifecycle::Admission::acquire(&self.omar_dir, self.ea_id)
     }
@@ -443,25 +652,155 @@ impl Context_ {
         design: Option<ProposedDesign>,
         selection: Vec<String>,
     ) -> Result<ChatMessage> {
+        self.publish_message(ChatMessage {
+            sequence: 0,
+            role,
+            text,
+            progress,
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            restart: false,
+            question: false,
+            design,
+            selection,
+            files: Vec::new(),
+            agent_seq: None,
+            at: None,
+        })
+    }
+
+    fn publish_runtime(&self, text: String) -> Result<ChatMessage> {
+        self.publish_notice(text, false)
+    }
+
+    /// Ends a turn the assistant will not finish, saying why. Says nothing
+    /// when no turn is waiting.
+    fn end_turn(&self, text: String) -> Result<bool> {
+        if !self.chat.lock().expect("serve chat poisoned").busy {
+            return Ok(false);
+        }
+        self.publish_notice(text, true)?;
+        Ok(true)
+    }
+
+    fn publish_notice(&self, text: String, ends_turn: bool) -> Result<ChatMessage> {
+        self.publish_status(text, ends_turn, false)
+    }
+
+    /// The assistant's process is gone, and the turn it was on with it. What
+    /// waited behind it, its next launch answers.
+    fn publish_stopped(&self, why: &Stopped, left: &Left) -> Result<ChatMessage> {
+        let why = match why {
+            Stopped::Reason(reason) => format!("**The assistant stopped before it finished:** {reason}"),
+            // Quoted: among them may be lines of the reply it was writing.
+            Stopped::Exited(lines) => format!(
+                "**The assistant stopped before it finished.** Its terminal last showed:\n\n```\n{}\n```",
+                lines.replace("```", "'''")
+            ),
+        };
+        let next = match (&left.waiting, self.unanswered(left)) {
+            (None, _) => {
+                "Restart it, then send your message again if you still need an answer.".into()
+            }
+            (Some(_), None) => {
+                "Restart it, and it answers what is still waiting. You do not need to send anything again.".into()
+            }
+            (Some(_), Some(messages)) => format!(
+                "Restart it, and it answers what is still waiting. Send again only what it was working on, if you still need an answer:\n\n{messages}"
+            ),
+        };
+        let mut notice = status_message(format!("{why}\n\n{next}"), true, false);
+        notice.restart = true;
+        self.publish_message(notice)
+    }
+
+    /// The start of each of the operator's messages whose turn was cut short,
+    /// but those the chat has an answer to, or was told are over.
+    fn unanswered(&self, left: &Left) -> Option<String> {
+        let history = self.history.lock().expect("history poisoned");
+        let chat = history.conversation(&self.conversation_id);
+        let quote = |(delivered, _): &(String, u64)| {
+            let Some(message) = chat.delivered_as(delivered) else {
+                return "> (a follow-up OMAR sent, or a message typed in the terminal)".into();
+            };
+            let words: Vec<_> = message.text.split_whitespace().collect();
+            let words = words.join(" ");
+            match words.char_indices().nth(QUOTED_CHARS) {
+                Some((end, _)) => format!("> {}…", &words[..end]),
+                None => format!("> {words}"),
+            }
+        };
+        let quotes: Vec<String> = left
+            .cut_short
+            .iter()
+            .filter(|(_, since)| !chat.turn_ended_since(*since))
+            .map(quote)
+            .collect();
+        (!quotes.is_empty()).then(|| quotes.join("\n>\n"))
+    }
+
+    fn publish_status(
+        &self,
+        text: String,
+        ends_turn: bool,
+        interrupted: bool,
+    ) -> Result<ChatMessage> {
+        self.publish_message(status_message(text, ends_turn, interrupted))
+    }
+
+    fn publish_message(&self, mut draft: ChatMessage) -> Result<ChatMessage> {
         let _admission = self.admit()?;
+        draft.agent_seq = crate::backend::events::last(&crate::backend::events::log_path(
+            &self.omar_dir,
+            &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
+        ));
+        // The turn is over, but the assistant goes on to what waited behind it.
+        let goes_on = draft.is_answer()
+            && peek_waiting(self).waiting.is_some()
+            && runs_inbox(&crate::ea::ea_manager_session(
+                self.ea_id,
+                &self.session_prefix,
+            ));
         let mut chat = self.chat.lock().expect("serve chat poisoned");
-        let message = self.history.lock().expect("history poisoned").append_to(
-            &self.conversation_id,
-            ChatMessage {
-                sequence: 0,
-                role,
-                text,
-                progress,
-                design,
-                selection,
-            },
-        )?;
-        if role == ChatRole::Assistant && !progress {
-            chat.busy = false;
+        let message = self
+            .history
+            .lock()
+            .expect("history poisoned")
+            .append_to(&self.conversation_id, draft)?;
+        if message.is_answer() || message.ends_turn {
+            chat.busy &= goes_on;
         }
         chat.subscribers
             .retain(|subscriber| subscriber.try_send(message.clone()).is_ok());
         Ok(message)
+    }
+}
+
+impl ChatMessage {
+    /// An assistant's answer, which ends its turn.
+    pub(crate) fn is_answer(&self) -> bool {
+        self.role == ChatRole::Assistant && !self.progress && !self.runtime
+    }
+}
+
+/// A runtime notice in the chat.
+fn status_message(text: String, ends_turn: bool, interrupted: bool) -> ChatMessage {
+    ChatMessage {
+        sequence: 0,
+        role: ChatRole::Assistant,
+        text,
+        progress: false,
+        runtime: true,
+        ends_turn,
+        interrupted,
+        restart: false,
+        question: false,
+        design: None,
+        selection: Vec::new(),
+        files: Vec::new(),
+        agent_seq: None,
+        at: None,
     }
 }
 
@@ -471,18 +810,23 @@ pub enum AttachEa {
     /// or propose designs.
     AlreadyRunningWithoutServe(String),
     /// Launched, but the context its MCP sidecar will read does not carry this
-    /// server. The EA will follow instructions to use `omar_reply` and find no
+    /// server. The OMAR agent will follow instructions to use `omar_reply` and find no
     /// such tool, answering into a terminal nobody reads.
     LaunchedWithoutServe {
         session: String,
         reason: String,
     },
+    /// Not launched: its CLI is not installed. Mission Control says so, and
+    /// the next message, or a switch to an installed backend, launches it.
+    NotInstalled(String),
 }
 
 pub struct Serve {
     ea_id: EaId,
     address: SocketAddr,
     agent_token: String,
+    /// Whether the chat this started with is the main chat.
+    main: bool,
     running: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     /// The state the request handlers share. Kept only so a test can seed a
@@ -491,6 +835,8 @@ pub struct Serve {
     #[cfg(test)]
     context: Arc<Context_>,
     workspaces: Arc<Workspaces>,
+    /// Locked until `omar unlock`; see `crate::vault::Holder`.
+    vault: Arc<crate::vault::Holder>,
 }
 
 impl Serve {
@@ -535,7 +881,7 @@ impl Serve {
                 }
                 crate::ea_lifecycle::wait_until(
                     40,
-                    "EA deletion is fenced; waiting for topology termination timed out; retry deletion",
+                    "OMAR agent deletion is fenced; waiting for topology termination timed out; retry deletion",
                     || {
                         !contexts.iter().any(|context| {
                             context
@@ -636,21 +982,29 @@ impl Serve {
         );
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         let context = self.workspaces.get(&id)?;
-        let _operation = context.chat_operation.lock().unwrap();
         let name = crate::ea::ea_manager_session(ea, &context.session_prefix);
         let client = TmuxClient::new("");
-        if !client.has_session(&name)? {
-            // The EA's `assistant-command` file is its explicit override
-            // (`ea create --agent` writes it); a start honours its current content.
-            let command = {
-                let mut current = context.command.lock().unwrap();
-                let chosen = assistant_command(&context.omar_dir, ea, &current);
-                *current = chosen.clone();
-                chosen
-            };
-            relaunch_ea(&context, &command)?;
+        {
+            let _operation = context.chat_operation.lock().unwrap();
+            let _assistant = context.assistant.wait();
+            // A held pane whose process exited is relaunched, like none.
+            if !client.session_has_live_pane(&name)? {
+                // The OMAR agent's `assistant-command` file is its explicit override
+                // (`ea create --agent` writes it); a start honours its current content.
+                let command = {
+                    let mut current = context.command.lock().unwrap();
+                    let chosen = assistant_command(&context.omar_dir, ea, &current);
+                    *current = chosen.clone();
+                    chosen
+                };
+                relaunch_ea(&context, &command, false)?;
+            }
+            context.chat.lock().unwrap().needs_relaunch = false;
         }
-        context.chat.lock().unwrap().needs_relaunch = false;
+        // `ea start` returns once the assistant's delivery socket, if it has
+        // one, accepts connections, so a caller can reach it at once. Waited
+        // for outside the chat's locks: sends and replies go on.
+        client.wait_backend_ready(&name, MANAGER_START_READY_TIMEOUT)?;
         Ok(json!({"session": name, "ea_id":ea}))
     }
 
@@ -730,6 +1084,13 @@ impl Serve {
         Ok(value)
     }
 
+    pub(crate) fn session_hard_stop(&self, ea: EaId, selector: &str) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let (status, value) = hard_stop_run(&context, &id);
+        anyhow::ensure!(status < 400, "{}", value["error"]);
+        Ok(value)
+    }
+
     pub(crate) fn session_pause(&self, ea: EaId, selector: &str) -> Result<Value> {
         let (context, id) = self.session_find(ea, selector, |run| run.status.is_active())?;
         let (status, value) = pause_run(&context, &id);
@@ -786,8 +1147,8 @@ impl Serve {
     ) -> Result<(Arc<Context_>, String)> {
         let _admission =
             crate::ea_lifecycle::Admission::acquire(&self.workspaces.settings.omar_dir, ea)?;
-        // The EA's chat context is where its parked runs are offered again
-        // after a restart; it exists once something asks for the EA.
+        // The OMAR agent's chat context is where its parked runs are offered again
+        // after a restart; it exists once something asks for the OMAR agent.
         let id = self.workspaces.history.lock().unwrap().chat_for_ea(ea)?;
         self.workspaces.get(&id)?;
         let contexts = self
@@ -908,8 +1269,10 @@ impl Serve {
         }
         legacy.sort();
         history.import_histories(&legacy)?;
+        history.ensure_main()?;
         let has_history = history.active().has_saved_context();
         let conversation_id = history.active_id.clone();
+        let main = history.active().main;
         let workspace_ea = match history.active().ea_id {
             Some(id) => id,
             None if !history
@@ -936,14 +1299,23 @@ impl Serve {
             .values()
             .max_by_key(|run| (run.status.holds_team(), run.started_at))
             .map(|run| run.run_id.clone());
+        let vault = Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
+            &vault_home(omar_dir),
+        )));
+        // Where the agents this process starts get the user's own keys.
+        crate::credential::use_vault(vault.clone());
+        let launch_ea = Arc::new(AtomicBool::new(false));
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
+            main,
+            launch_ea: launch_ea.clone(),
             omar_dir: omar_dir.to_path_buf(),
             ea_id: workspace_ea,
             session_prefix: config.dashboard.session_prefix.clone(),
             default_workdir: config.agent.default_workdir.clone(),
             health_idle_warning: config.health.idle_warning,
+            sandbox: config.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
             inboxes: Inboxes::default(),
@@ -955,9 +1327,14 @@ impl Serve {
                 needs_context: has_history,
                 needs_relaunch: has_history,
                 owned: false,
+                pending_followup: None,
+                announced: BTreeSet::new(),
+                watching: false,
+                undelivered: 0,
             })),
             agent_token: Mutex::new(agent_token.clone()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 omar_dir,
                 workspace_ea,
@@ -965,6 +1342,7 @@ impl Serve {
             ))),
             address,
             shutdown: shutdown.clone(),
+            vault: vault.clone(),
         });
         let workspaces = Arc::new(Workspaces {
             history,
@@ -976,14 +1354,20 @@ impl Serve {
                 health_idle_warning: config.health.idle_warning,
                 command: config.agent.default_command.clone(),
                 address,
+                sandbox: config.sandbox.clone(),
             },
             selection: Mutex::new(()),
             editors: Mutex::new(crate::editor::Editors::default()),
             presence: Mutex::new(Presence::default()),
-            launch_ea: AtomicBool::new(false),
+            launch_ea,
             shutdown,
+            login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
+            key_check: Mutex::new(crate::backend::connection::check_key),
+            managed: std::sync::OnceLock::new(),
+            started: Instant::now(),
         });
         let shared_workspaces = workspaces.clone();
+        let vault = workspaces.login.vault().clone();
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
@@ -995,7 +1379,8 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::Full);
+                            let _ =
+                                handle_client(stream, workspaces, Access::Full, Listener::Loopback);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1014,11 +1399,13 @@ impl Serve {
             ea_id: workspace_ea,
             address,
             agent_token,
+            main,
             running,
             thread: Some(thread),
             #[cfg(test)]
             context: shared,
             workspaces: shared_workspaces,
+            vault,
         };
         // Before this returns, so that everything downstream of "the server
         // started" can rely on the context being there. It names this server,
@@ -1033,13 +1420,87 @@ impl Serve {
         self.address
     }
 
+    pub(crate) fn vault(&self) -> &crate::vault::Holder {
+        &self.vault
+    }
+
     /// Serve Mission Control read-only on a second address. It may be public:
     /// it answers reads only, so nothing on it needs a credential. It stops
     /// with this server.
     pub fn start_viewer(&self, address: SocketAddr) -> Result<SocketAddr> {
         let listener = TcpListener::bind(address)
-            .with_context(|| format!("failed to bind the view port at {address}"))?;
+            .map_err(|e| crate::tls::bind_error(address, e).context("the view port"))?;
         let address = listener.local_addr()?;
+        self.accept(listener, Access::View, Listener::Loopback)?;
+        Ok(address)
+    }
+
+    /// Serve Mission Control over HTTPS on `listen`, which may be any
+    /// address. TLS ends in this process; each connection is handed on,
+    /// decrypted, to a loopback listener of its own, whose requests are taken
+    /// as HTTPS ones (same-origin means `https://<Host>`). From then on every
+    /// request needs a sign-in or the local token, even if the vault goes.
+    /// Stops with this server.
+    pub fn serve_https(&self, listen: SocketAddr, tls: crate::tls::Source) -> Result<SocketAddr> {
+        self.workspaces.login.set_public();
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, Listener::Https)?;
+        crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// Serve Mission Control on the Unix socket `path` (`crate::http_socket`)
+    /// until this stops or the returned guard drops.
+    ///
+    /// Taken like `serve_https`: relayed to a loopback listener of its own, as
+    /// HTTPS, since the proxy in front terminates it. Same-origin is then
+    /// `https://<Host>` (the proxy passes Host on), so the CSRF and WebSocket
+    /// Origin checks hold a page to the proxy's origin and the cookie's
+    /// `Secure` holds. Sign-in always: reaching the socket (the proxy's
+    /// group) is not being this user.
+    pub fn serve_unix(
+        &self,
+        path: &Path,
+        group: Option<&str>,
+    ) -> Result<crate::http_socket::HttpSocket> {
+        self.workspaces.login.set_public();
+        let (listener, socket) = crate::http_socket::HttpSocket::bind(path, group)?;
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, Listener::Socket)?;
+        listener.set_nonblocking(true)?;
+        let running = self.running.clone();
+        thread::spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        thread::spawn(move || crate::http_socket::relay(client, inner_address));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        thread::sleep(WINDOW_POLL)
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(socket)
+    }
+
+    /// Apply the administrator's policy (`crate::managed`). Once only.
+    pub fn manage(&self, managed: crate::managed::Managed) {
+        if managed.require_password {
+            self.workspaces.login.set_public();
+        }
+        let _ = self.workspaces.managed.set(managed);
+    }
+
+    /// Answer `listener`'s connections, each on a thread, until this stops.
+    fn accept(&self, listener: TcpListener, access: Access, kind: Listener) -> Result<()> {
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         let workspaces = self.workspaces.clone();
@@ -1049,7 +1510,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::View);
+                            let _ = handle_client(stream, workspaces, access, kind);
                         });
                     }
                     Err(error)
@@ -1064,10 +1525,10 @@ impl Serve {
                 }
             }
         });
-        Ok(address)
+        Ok(())
     }
 
-    /// Record this server in the EA's MCP context.
+    /// Record this server in the OMAR agent's MCP context.
     ///
     /// Written whether or not an assistant is launched: it names this server,
     /// so a harness can act as the assistant without an agent process existing.
@@ -1085,18 +1546,19 @@ impl Serve {
             serve: Some(crate::manager::ServeMcpContext {
                 endpoint: self.address.to_string(),
                 token: self.agent_token.clone(),
+                main: self.main,
             }),
         };
         crate::manager::materialize_mcp_context_file(&context);
     }
 
-    /// Launch the executive assistant with a serve context, so it can converse
+    /// Launch the OMAR agent with a serve context, so it can converse
     /// with the operator and propose designs.
     ///
-    /// The context is baked into the EA's MCP config at launch, so an already
-    /// running EA cannot gain these tools without being restarted. A saved
+    /// The context is baked into the OMAR agent's MCP config at launch, so an already
+    /// running OMAR agent cannot gain these tools without being restarted. A saved
     /// Mission Control chat resumes its native conversation with the new MCP
-    /// context. An unrelated terminal EA still requires explicit replacement.
+    /// context. An unrelated terminal OMAR agent still requires explicit replacement.
     pub fn attach_ea(
         &self,
         config: &Config,
@@ -1118,6 +1580,7 @@ impl Serve {
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        let _assistant = context.assistant.wait();
         let ea_id = self.ea_id;
         let name = crate::ea::load_registry(omar_dir)
             .into_iter()
@@ -1135,10 +1598,17 @@ impl Serve {
         }
 
         let existing = crate::ea::ea_manager_session(ea_id, &config.dashboard.session_prefix);
-        if client.has_session(&existing)? {
-            if !restart && !context.chat.lock().expect("chat poisoned").needs_context {
-                return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
-            }
+        let running = client.has_session(&existing)?;
+        if running && !restart && !context.chat.lock().expect("chat poisoned").needs_context {
+            return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
+        }
+        // Checked before a running assistant is stopped for a CLI not there.
+        let command = context.command.lock().expect("command poisoned").clone();
+        if let Some(reason) = crate::backend::not_installed(&command) {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
+            return Ok(AttachEa::NotInstalled(reason));
+        }
+        if running {
             // Not `ensure_session_not_attached`: that resolves through the
             // prefix-filtered session list, and the manager session is named
             // `<prefix>ea-<id>`, which never matches the agent prefix. Kill it
@@ -1146,9 +1616,10 @@ impl Serve {
             stop_assistant(context)?;
         }
         context.chat.lock().expect("chat poisoned").owned = true;
+        let left = left_waiting(context, false);
         let (session, _) = crate::manager::ensure_manager_session(
             &client,
-            &context.command.lock().expect("command poisoned").clone(),
+            &command,
             ea_id,
             &name,
             omar_dir,
@@ -1159,15 +1630,27 @@ impl Serve {
                 serve: Some(crate::manager::ServeMcpContext {
                     endpoint: self.address.to_string(),
                     token: self.agent_token.clone(),
+                    main: context.main,
                 }),
             },
         )?;
+        // `omar up` fails with the reason if the assistant dies at startup.
+        // No client can connect yet, so holding the chat's locks costs none.
+        if let Err(error) = client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT) {
+            // It took them up all the same, so the next launch will not know.
+            report_dropped(context, left.1);
+            return Err(error);
+        }
         {
             let mut chat = context.chat.lock().expect("chat poisoned");
             chat.needs_relaunch = false;
         }
+        took_up(context, &session, left);
         match self.verify_ea_context(omar_dir, ea_id) {
-            Ok(()) => Ok(AttachEa::Attached(session)),
+            Ok(()) => {
+                recovery::revisit(context);
+                Ok(AttachEa::Attached(session))
+            }
             Err(reason) => Ok(AttachEa::LaunchedWithoutServe {
                 session,
                 reason: reason.to_string(),
@@ -1175,10 +1658,10 @@ impl Serve {
         }
     }
 
-    /// Read back what the EA's MCP sidecar will actually load.
+    /// Read back what the OMAR agent's MCP sidecar will actually load.
     ///
     /// A stale `omar` on PATH writes a context without this field and exposes
-    /// no operator tools, and nothing downstream notices: the EA simply answers
+    /// no operator tools, and nothing downstream notices: the OMAR agent simply answers
     /// where no one is looking. Catch it at startup instead.
     fn verify_ea_context(&self, omar_dir: &Path, ea_id: EaId) -> Result<()> {
         let path = crate::manager::ea_mcp_context_path(omar_dir, ea_id);
@@ -1239,6 +1722,28 @@ pub fn is_running(address: SocketAddr) -> bool {
         .is_some_and(|body| {
             body["status"] == "ok" && body["protocol_version"] == SERVE_PROTOCOL_VERSION
         })
+}
+
+/// An artifact's name and bytes, for `GET /v1/workspaces/<id>/raw?path=…`
+/// (`&snapshot=<id>` for a saved version). Only this chat's workspaces.
+fn workspace_file(context: &Context_, id: &str, query: &str) -> Result<(String, Vec<u8>)> {
+    let root = &context.omar_dir;
+    let ws = crate::workspace::Workspace::load(root, id)?;
+    anyhow::ensure!(
+        ws.ea_id == context.ea_id,
+        "workspace belongs to another chat"
+    );
+    let selection = crate::artifacts::Selection {
+        path: query_value(query, "path").unwrap_or_default(),
+        snapshot: query_value(query, "snapshot").filter(|snapshot| !snapshot.is_empty()),
+    };
+    let bytes = crate::artifacts::raw(&ws, root, &selection, MAX_FILE_BYTES)?;
+    let name = Path::new(&selection.path)
+        .file_name()
+        .context("select a file")?
+        .to_string_lossy()
+        .into_owned();
+    Ok((name, bytes))
 }
 
 fn workspace_request(
@@ -1456,7 +1961,25 @@ fn workspace_request(
     }
 }
 
-fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Access) -> Result<()> {
+/// Where the vault lives: `~/.omar`, shared by every session. Unit tests keep
+/// theirs in the test's own directory, so a developer's vault never turns on
+/// the login for them.
+fn vault_home(omar_dir: &Path) -> PathBuf {
+    if cfg!(test) {
+        omar_dir.to_path_buf()
+    } else {
+        crate::sessions::home_root()
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    workspaces: Arc<Workspaces>,
+    access: Access,
+    listener: Listener,
+) -> Result<()> {
+    let mut access = access;
+    let https = listener != Listener::Loopback;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1468,18 +1991,38 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     let mut path = parts.next().unwrap_or("").to_string();
 
     let mut content_length = 0usize;
+    let mut attachment_extension = String::new();
     let mut host = None;
     let mut origin = None;
     let mut origin_header = None;
     let mut websocket_key = None;
+    let mut if_none_match = None;
+    // Credentials: the login cookie, or the local token. Taken from the
+    // original line, as they are case-sensitive.
+    let mut cookie = None;
+    let mut bearer = None;
+    // `Authorization: OMAR-View <local token>`: the read-only view, with what
+    // the public view port leaves out. A scheme of its own, so a build that
+    // predates it finds no credential rather than full access.
+    let mut view_token = None;
+    let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
         }
         let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("x-attachment-extension:") {
+            attachment_extension = value.trim().to_owned();
+        }
         if let Some(value) = lower.strip_prefix("host:") {
             host = Some(value.trim().to_owned());
+        }
+        if let Some(value) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+        {
+            if_none_match = Some(value.1.trim().to_owned());
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
@@ -1497,10 +2040,51 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .split_once(':')
                 .map(|(_, value)| value.trim().to_string());
         }
+        if lower.starts_with("cookie:") {
+            cookie = line.split_once(':').and_then(|(_, value)| {
+                value.split(';').find_map(|pair| {
+                    let (key, value) = pair.trim().split_once('=')?;
+                    (key == cookie_name).then(|| Zeroizing::new(value.to_string()))
+                })
+            });
+        }
+        if lower.starts_with("authorization: bearer ") {
+            bearer = Some(Zeroizing::new(
+                line["authorization: bearer ".len()..].trim().to_string(),
+            ));
+        }
+        if let Some((_, value)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            let value = value.trim();
+            let (scheme, token) = value
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .unwrap_or((value, ""));
+            if scheme.eq_ignore_ascii_case("omar-view") {
+                view_token = Some(Zeroizing::new(token.trim().to_string()));
+            }
+        }
+    }
+    // Over HTTPS the page's own origin is the one it was served from; the
+    // certificate already ties that name to this server.
+    if https {
+        origin = origin_header.clone().filter(|value| {
+            host.as_ref()
+                .is_some_and(|host| *value == format!("https://{host}"))
+        });
     }
     let origin = origin.as_deref();
+    // A browser always sends Origin on a POST: it must be this page's (or,
+    // on loopback, another loopback page's, as for CORS).
+    let same_origin = origin_header.is_none() || origin.is_some();
 
-    if content_length > MAX_BODY_BYTES {
+    let limit = if path.ends_with(ATTACHMENT_ROUTE) {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_length > limit {
         return write_json(
             &mut stream,
             413,
@@ -1510,6 +2094,103 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    // Before anything that grants access: whatever else the request carries,
+    // it gets the view or nothing.
+    let mut credentialed = false;
+    if let Some(token) = view_token.filter(|_| access == Access::Full) {
+        if !workspaces.login.is_local(&token) {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+        access = Access::View;
+        credentialed = true;
+    }
+    let admin_route = path.split('?').next().unwrap_or("");
+    if admin::is_admin(admin_route) {
+        let login = &workspaces.login;
+        let signed_in = bearer.as_deref().is_some_and(|token| login.is_local(token))
+            || cookie.as_deref().is_some_and(|token| login.resolve(token));
+        return admin::handle(
+            &mut stream,
+            &workspaces,
+            access,
+            listener,
+            &method,
+            &path,
+            signed_in,
+        );
+    }
+    if access == Access::Full {
+        if let Some(route) = path.strip_prefix("/auth/") {
+            // May hold the password: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            return auth(
+                &mut stream,
+                &workspaces.login,
+                workspaces.managed().notice.as_deref(),
+                &method,
+                route,
+                &body,
+                cookie.as_deref().map(String::as_str),
+                &cookie_name,
+                same_origin,
+            );
+        }
+        let login = &workspaces.login;
+        let route = path.split('?').next().unwrap_or("");
+        // Open to all: the page itself (which shows the login screen), the
+        // health check, CORS preflight, and the assistant's own endpoints,
+        // which check its token in the body.
+        let open = method == "OPTIONS"
+            || route == "/health"
+            || (method == "GET"
+                && !route.starts_with("/v1/")
+                && !route.starts_with("/chats/")
+                && crate::web_assets::lookup(route).is_some())
+            || is_agent_route(route);
+        if !open
+            && login.required()
+            && !bearer.as_deref().is_some_and(|token| login.is_local(token))
+            && !cookie.as_deref().is_some_and(|token| login.resolve(token))
+        {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+        // The vault is the session's, not a chat's: a chat-scoped page
+        // (`/chats/<id>/v1/secrets`) reaches the same one.
+        let unscoped = route
+            .strip_prefix("/chats/")
+            .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
+            .unwrap_or(route);
+        if let Some(rest) = unscoped
+            .strip_prefix("/v1/secrets")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            if method == "POST" && !same_origin {
+                return write_json(&mut stream, 403, &json!({"error": "origin rejected"}), None);
+            }
+            // Holds values and passwords: wiped on drop.
+            let body = Zeroizing::new(raw_body);
+            let check = *workspaces.key_check.lock().unwrap();
+            return match crate::vault::web::handle(
+                login,
+                &method,
+                rest,
+                &body,
+                || saved_workflows(&workspaces),
+                check,
+            ) {
+                crate::vault::web::Reply::Json(status, value) => {
+                    write_json(&mut stream, status, &value, origin)
+                }
+                crate::vault::web::Reply::SignedIn(value, token) => write_json_with(
+                    &mut stream,
+                    200,
+                    &value,
+                    origin,
+                    &login_cookie(&cookie_name, &token),
+                ),
+            };
+        }
+    }
     let scoped_id = if let Some(rest) = path.strip_prefix("/chats/") {
         let Some((id, route)) = rest.split_once('/') else {
             return write_json(&mut stream, 404, &json!({"error": "not found"}), origin);
@@ -1521,14 +2202,26 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         None
     };
     if access == Access::View {
-        if let Some(reason) = view_refusal(&method, &path) {
+        if let Some(reason) = view_refusal(&method, &path, credentialed) {
             return write_json(&mut stream, 403, &json!({"error": reason}), None);
         }
+        // Only the credentialed view gets here with it, and only to list.
+        if path.split('?').next() == Some("/v1/secrets") {
+            let check = *workspaces.key_check.lock().unwrap();
+            let crate::vault::web::Reply::Json(status, value) = crate::vault::web::handle(
+                &workspaces.login,
+                "GET",
+                "",
+                &[],
+                || saved_workflows(&workspaces),
+                check,
+            ) else {
+                unreachable!("listing signs nobody in");
+            };
+            return write_json(&mut stream, status, &value, origin);
+        }
     }
-    let context = if path == "/v1/agent/reply"
-        || path == "/v1/agent/proposals"
-        || path == "/v1/agent/properties"
-    {
+    let context = if is_agent_route(&path) {
         let body: Value = match serde_json::from_slice(&raw_body) {
             Ok(body) => body,
             Err(error) => {
@@ -1596,40 +2289,86 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     };
 
-    // History mutations apply the same origin
-    // checks as workspace editing before accepting a simple cross-site POST.
+    // History mutations and uploads apply the same origin checks as
+    // workspace editing before accepting a simple cross-site POST.
     if method == "POST"
-        && path.starts_with("/v1/chats/")
-        && ["/remove", "/archive", "/restore", "/delete"]
-            .iter()
-            .any(|action| path.ends_with(action))
+        && (path == ATTACHMENT_ROUTE
+            || path.starts_with("/v1/chats/")
+                && ["/remove", "/archive", "/restore", "/delete"]
+                    .iter()
+                    .any(|action| path.ends_with(action)))
     {
         let local_hosts = [
             context.address.to_string(),
             format!("localhost:{}", context.address.port()),
         ];
-        if !host.as_ref().is_some_and(|h| local_hosts.contains(h))
-            || (origin_header.is_some() && origin.is_none())
-        {
+        if !(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
     }
 
-    if path == "/v1/workflow" || path == "/v1/workspaces" || path.starts_with("/v1/workspaces/") {
+    if path == "/v1/memory"
+        || path == "/v1/workflow"
+        || path == "/v1/workspaces"
+        || path.starts_with("/v1/workspaces/")
+    {
         // Workspace reads expose host files; editor launch grants shell access.
         // Reject cross-site requests, including simple POSTs, rather than only
-        // withholding CORS headers after executing the operation.
+        // withholding CORS headers after executing the operation. The view
+        // port is public by design and answers its own Host; it gets here
+        // only to read the workflow (`view_refusal` already turned the rest away).
         let local_hosts = [
             context.address.to_string(),
             format!("localhost:{}", context.address.port()),
         ];
-        if !host.as_ref().is_some_and(|h| local_hosts.contains(h))
-            || (origin_header.is_some() && origin.is_none())
+        if access == Access::Full
+            && (!(https || host.as_ref().is_some_and(|h| local_hosts.contains(h))) || !same_origin)
         {
             return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
         }
         if method == "OPTIONS" {
             return write_json(&mut stream, 204, &Value::Null, origin);
+        }
+        if path == "/v1/memory" {
+            if access != Access::Full || method != "POST" {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error":"full operator access required"}),
+                    origin,
+                );
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({"error":"invalid memory request"}),
+                    origin,
+                );
+            };
+            if crate::knowledge::authenticated(
+                &context.omar_dir,
+                body["key"].as_str().unwrap_or(""),
+            )
+            .is_err()
+            {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error":"operator key required"}),
+                    origin,
+                );
+            }
+            let result = serde_json::from_value(body["request"].clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|action| {
+                    crate::knowledge::operator(&context.omar_dir, context.ea_id, action)
+                });
+            let (status, value) = match result {
+                Ok(value) => (200, value),
+                Err(error) => (400, json!({"error":error.to_string()})),
+            };
+            return write_json(&mut stream, status, &value, origin);
         }
         if path == "/v1/workflow" {
             let _operation = (method == "POST").then(|| {
@@ -1663,6 +2402,28 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             }
             return write_json(&mut stream, status, &body, origin);
         }
+        // A whole artifact, to save or open, answered as bytes.
+        if let Some((id, query)) = (method == "GET")
+            .then(|| path.strip_prefix("/v1/workspaces/")?.split_once("/raw?"))
+            .flatten()
+        {
+            return match workspace_file(&context, id, query) {
+                Ok((name, bytes)) => write_file(
+                    &mut stream,
+                    &name,
+                    query_value(query, "download").is_some(),
+                    "no-store",
+                    &bytes,
+                    origin,
+                ),
+                Err(error) => write_json(
+                    &mut stream,
+                    400,
+                    &json!({"error":format!("{error:#}")}),
+                    origin,
+                ),
+            };
+        }
         let response = workspace_request(&workspaces, &context, &method, &path, &raw_body);
         let (status, body) = match response {
             Ok(body) => (200, body),
@@ -1695,9 +2456,10 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // A backend's sign-in, started by `POST /v1/backends/<name>/connect`.
@@ -1722,9 +2484,10 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // The assistant is not one of the agents: its session is named
@@ -1750,9 +2513,10 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             stream,
             &session,
             websocket_key.as_deref(),
-            origin_header.as_deref(),
+            same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
 
@@ -1765,17 +2529,32 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     // shadow one, and only for GET: the API owns the verbs.
     if method == "GET" && !path.starts_with("/v1/") && path != "/health" {
         if let Some(asset) = crate::web_assets::lookup(&path) {
-            return write_asset(&mut stream, asset);
+            return write_asset(&mut stream, asset, if_none_match.as_deref());
         }
     }
 
     // A viewer watches without counting as an operator window, and without
     // waking the assistant the way an operator's arrival does.
-    if access == Access::View && method == "GET" && path == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission);
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    // `?tail=N` replays only the newest N messages; older ones are paged in
+    // from `/v1/chat/messages` as the operator scrolls up.
+    let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    // `?after=<sequence>`: a reconnect, which replays every message after the
+    // last one it holds rather than only the tail.
+    let after = query_value(query, "after").and_then(|after| after.parse::<u64>().ok());
+    // `agent=1`, or `agent_after=<seq>` to resume: the stream carries the
+    // assistant's own events too, so a tab holds one connection, not two.
+    let follow = match query_value(query, "agent_after").and_then(|after| after.parse().ok()) {
+        Some(after) => Some(Some(after)),
+        None => query_value(query, "agent")
+            .filter(|v| v == "1")
+            .map(|_| None),
+    };
+    if access == Access::View && method == "GET" && route == "/v1/chat/events" {
+        return stream_chat(stream, &context, None, admission, tail, after, follow);
     }
     // Streams for as long as the operator keeps Mission Control open.
-    if method == "GET" && path == "/v1/chat/events" {
+    if method == "GET" && route == "/v1/chat/events" {
         {
             workspaces
                 .presence
@@ -1787,23 +2566,25 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         if workspaces.launch_ea.load(Ordering::Relaxed) {
             let context = context.clone();
             thread::spawn(move || {
-                let _operation = context
-                    .chat_operation
-                    .lock()
-                    .expect("chat operation poisoned");
+                // Not the operation lock: a send published meanwhile is shown
+                // at once and delivered once this start is done.
+                let _assistant = context.assistant.wait();
                 let Ok(_admission) = context.admit() else {
                     return;
                 };
                 if context.chat.lock().expect("chat poisoned").needs_relaunch {
                     let command = context.command.lock().expect("command poisoned").clone();
-                    match relaunch_ea(&context, &command) {
-                        Ok(_) => context.chat.lock().expect("chat poisoned").needs_relaunch = false,
+                    match relaunch_ea(&context, &command, false) {
+                        Ok(_) => {
+                            context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+                            recovery::revisit(&context);
+                        }
                         Err(error) => eprintln!("Could not resume assistant: {error:#}"),
                     }
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission);
+        return stream_chat(stream, &context, origin, admission, tail, after, follow);
     }
 
     if method == "GET" {
@@ -1830,11 +2611,62 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         }
     }
 
+    // A file attached earlier, shown in the transcript. Answered here
+    // because it is bytes, not JSON.
+    if method == "GET" {
+        if let Some(name) = path
+            .split_once('?')
+            .map_or(path.as_str(), |(route, _)| route)
+            .strip_prefix(ATTACHMENT_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return match attachment_file(&context, name) {
+                Some((file, content_type)) => match fs::read(file) {
+                    Ok(bytes) => write_attachment(&mut stream, content_type, &bytes, origin),
+                    Err(_) => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+                },
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
+    // A file the assistant attached to a reply; `?download=1` saves it rather
+    // than opening it. Held to the Host and origin rules of workspace reads.
+    if method == "GET" {
+        let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+        if let Some(id) = route
+            .strip_prefix(CHAT_FILE_ROUTE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let local_hosts = [
+                context.address.to_string(),
+                format!("localhost:{}", context.address.port()),
+            ];
+            if access == Access::Full
+                && (!(https || host.as_ref().is_some_and(|h| local_hosts.contains(h)))
+                    || !same_origin)
+            {
+                return write_json(&mut stream, 403, &json!({"error":"origin rejected"}), None);
+            }
+            return match chat_file(&context, id)
+                .and_then(|(file, name)| Some((fs::read(file).ok()?, name)))
+            {
+                Some((bytes, name)) => write_file(
+                    &mut stream,
+                    &name,
+                    query_value(query, "download").is_some(),
+                    "private, max-age=31536000, immutable",
+                    &bytes,
+                    origin,
+                ),
+                None => write_json(&mut stream, 404, &json!({"error": "not found"}), origin),
+            };
+        }
+    }
+
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
-    if content_length > MAX_BODY_BYTES
-        && (path.starts_with("/v1/chats") || path == "/v1/agent/reply")
-    {
+    if content_length > MAX_BODY_BYTES && (path.starts_with("/v1/chats") || is_agent_route(&path)) {
         return write_json(
             &mut stream,
             413,
@@ -1843,18 +2675,75 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
         );
     }
 
+    // An agent's event log and its controls: `/v1/agent/<op>` for the
+    // chat's assistant, `/v1/agents/<name>/<op>` for an agent the terminal
+    // route reaches the same way.
+    if let Some((agent, op)) = agent_route(route) {
+        let session = agent_session(&context, agent);
+        match (method.as_str(), op) {
+            ("GET", "events") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &crate::agent_stream::history(&log, query),
+                    origin,
+                );
+            }
+            ("GET", "events/stream") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                let after = query_value(query, "after").and_then(|after| after.parse().ok());
+                drop(admission);
+                return crate::agent_stream::stream(
+                    stream,
+                    &log,
+                    after,
+                    &crate::diagram::cors_origin_header(origin),
+                );
+            }
+            ("POST", "message" | "interrupt" | "approval") => {
+                if !same_origin {
+                    return write_json(
+                        &mut stream,
+                        403,
+                        &json!({"error": "origin refused"}),
+                        origin,
+                    );
+                }
+                let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                let reply = crate::agent_stream::request(op, &body).and_then(|request| {
+                    let socket = agent_socket(&context, &session)
+                        .context("this agent does not run under OMAR's protocol runner")?;
+                    crate::backend::managed::request(&socket, &request)
+                });
+                let (status, body) = match reply {
+                    Ok(reply) if reply.get("error").is_some() => (409, reply),
+                    Ok(reply) => (200, reply),
+                    Err(error) => (409, json!({"error": format!("{error:#}")})),
+                };
+                return write_json(&mut stream, status, &body, origin);
+            }
+            _ => {}
+        }
+    }
+
+    // Which credentials agents use, beyond what the public view port says.
+    let shows_credentials = access == Access::Full || credentialed;
     let (status, body) = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => (
-            200,
-            json!({
+        ("GET", "/health") => {
+            let mut health = json!({
                 "status": "ok",
                 "protocol_version": SERVE_PROTOCOL_VERSION,
                 "access": match access {
                     Access::Full => "full",
                     Access::View => "view",
                 },
-            }),
-        ),
+            });
+            if credentialed {
+                health["credentialed"] = json!(true);
+            }
+            (200, health)
+        }
         ("POST", "/v1/runs") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -1873,14 +2762,55 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
             let history = context.history.lock().expect("history poisoned");
             (200, json!(history.conversation(&context.conversation_id)))
         }
+        ("GET", route) if route.split('?').next() == Some("/v1/chat/messages") => chat_page(
+            &context,
+            route.split_once('?').map_or("", |(_, query)| query),
+        ),
+        ("GET", "/v1/chat/files") => {
+            let history = context.history.lock().expect("history poisoned");
+            let files: Vec<_> = history
+                .conversation(&context.conversation_id)
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Assistant)
+                .flat_map(|message| &message.files)
+                .collect();
+            (200, json!({ "files": files }))
+        }
+        ("POST", "/v1/chat/approve") => {
+            let presence = workspaces.presence.lock().expect("presence poisoned");
+            if let Some(refusal) = presence.refusal() {
+                (503, json!({"error":refusal}))
+            } else {
+                approve_chat_proposal(&context, &read_body(content_length)?)
+            }
+        }
+        ("POST", "/v1/chat/stop") => stop_waiting(&context),
+        ("POST", ATTACHMENT_ROUTE) => {
+            save_attachment(&context, &read_body(content_length)?, &attachment_extension)
+        }
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
+            } else if let Some(reason) = workspaces
+                .launch_ea
+                .load(Ordering::Relaxed)
+                .then(|| assistant_not_installed(&context))
+                .flatten()
+            {
+                // Refused before it is shown: it could reach no assistant.
+                // Without one (`--no-ea`) a message is kept, as before.
+                (409, json!({"error": reason}))
             } else {
                 send_to_ea(&context, &read_body(content_length)?)
             }
         }
         ("GET", "/v1/chats") => (200, workspaces.list()),
+        ("GET", route) if route.split('?').next() == Some("/v1/usage") => {
+            admin::usage(&workspaces, query)
+        }
+        ("GET", "/v1/workflows") => (200, approved_workflows(&workspaces)),
+        ("POST", "/v1/chats/messaging") => messaging_chat(&workspaces, &read_body(content_length)?),
         ("GET", "/v1/chats/removed" | "/v1/chats/archived") => (
             200,
             json!({"conversations": workspaces.history.lock().expect("history poisoned").removed()}),
@@ -1926,31 +2856,89 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .trim_end_matches("/activate");
             select_chat(&workspaces, Some(id))
         }
-        ("GET", "/v1/agent") => (200, describe_agent(&context)),
-        ("GET", "/v1/agent/backends") => (200, backend_connections()),
+        ("GET", "/v1/upgrade") => {
+            let mut info = upgrade_info(&crate::sessions::home_root());
+            if let Err(refusal) = workspaces.managed().check_upgrade() {
+                info["refusal"] = json!(refusal.to_string());
+            }
+            (200, info)
+        }
+        ("POST", "/v1/upgrade") => {
+            let body = read_body(content_length)?;
+            match workspaces.managed().check_upgrade() {
+                Ok(()) => start_upgrade(&crate::sessions::home_root(), &body),
+                Err(refusal) => (403, json!({"error": refusal.to_string()})),
+            }
+        }
+        ("GET", "/v1/agent") => {
+            let mut agent = describe_agent(&context);
+            if shows_credentials {
+                agent["credential"] = chat_credential(&context, agent["backend"].as_str());
+            }
+            (200, agent)
+        }
+        ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
+        ("POST", "/v1/agents/blocked/dismiss") => {
+            dismiss_blocked(&context, &read_body(content_length)?)
+        }
+        ("GET", "/v1/agents") => (200, chat_agents(&context)),
+        ("GET", "/v1/agent/backends" | "/v1/agent/backends?fresh=1") => (
+            200,
+            backend_connections(
+                path.ends_with("?fresh=1"),
+                shows_credentials.then_some(&*context.vault),
+            ),
+        ),
+        ("POST", "/v1/agent/restart") if !same_origin => (403, json!({"error": "origin rejected"})),
+        ("POST", "/v1/agent/restart") => restart_assistant(&context),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/connect") => {
-            let body = read_body(content_length)?;
-            let replace = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|body| body["replace"].as_bool())
-                .unwrap_or(false);
+            #[derive(Deserialize, Default)]
+            struct Request {
+                #[serde(default)]
+                replace: bool,
+                #[serde(default)]
+                sandbox: bool,
+            }
+            let request: Request =
+                serde_json::from_slice(&read_body(content_length)?).unwrap_or_default();
             let name = rest
                 .trim_start_matches(CONNECT_PREFIX)
                 .trim_end_matches("/connect");
-            start_connect(
-                &context,
-                name,
-                "connect",
-                if replace { "--replace" } else { "" },
-            )
+            let flags = [
+                (request.replace, "--replace"),
+                (request.sandbox, "--sandbox"),
+            ]
+            .iter()
+            .filter_map(|(on, flag)| on.then_some(*flag))
+            .collect::<Vec<_>>()
+            .join(" ");
+            start_connect(&context, name, "connect", &flags)
         }
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/disconnect") => {
-            let _ = read_body(content_length)?;
+            #[derive(Deserialize, Default)]
+            struct Request {
+                #[serde(default)]
+                sandbox: bool,
+            }
+            let request: Request =
+                serde_json::from_slice(&read_body(content_length)?).unwrap_or_default();
             let name = rest
                 .trim_start_matches(CONNECT_PREFIX)
                 .trim_end_matches("/disconnect");
-            start_connect(&context, name, "disconnect", "")
+            start_connect(
+                &context,
+                name,
+                "disconnect",
+                if request.sandbox { "--sandbox" } else { "" },
+            )
+        }
+        ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/credential") => {
+            let body = read_body(content_length)?;
+            let name = rest
+                .trim_start_matches(CONNECT_PREFIX)
+                .trim_end_matches("/credential");
+            choose_credential(&context.vault, name, &body)
         }
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/check") => {
             let _ = read_body(content_length)?;
@@ -1959,8 +2947,11 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 .trim_end_matches("/check");
             check_backend(name)
         }
-        // EA-only, authenticated with the token handed to its MCP sidecar.
+        // OMAR-agent-only, authenticated with the token handed to its MCP sidecar.
         ("POST", "/v1/agent/reply") => agent_reply(&context, &read_body(content_length)?),
+        ("POST", AGENT_CHATS_ROUTE | AGENT_CHAT_READ_ROUTE | AGENT_CHAT_START_ROUTE) => {
+            agent_chats(&workspaces, &context, &path, &read_body(content_length)?)
+        }
         ("POST", "/v1/agent/proposals") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -1984,6 +2975,34 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 (413, json!({"error": "program too large"}))
             } else {
                 check_program(&read_body(content_length)?)
+            }
+        }
+        ("GET", "/v1/traces") => (200, json!({"runs": trace_runs(&context)})),
+        ("GET", route) if route.starts_with("/v1/runs/") && route.contains("/trace/") => {
+            let (id, cursor) = route
+                .trim_start_matches("/v1/runs/")
+                .split_once("/trace/")
+                .unwrap();
+            if Uuid::parse_str(id).is_err() {
+                (404, json!({"error": "Unknown run"}))
+            } else {
+                let status = context
+                    .runs
+                    .lock()
+                    .expect("serve runs poisoned")
+                    .get(id)
+                    .map(|record| record.status)
+                    .or_else(|| {
+                        fs::read(run_record_path(&context, id))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+                            .map(|record| record.status)
+                    });
+                crate::trace::read(
+                    &trace_path(&context, id),
+                    cursor,
+                    status == Some(RunStatus::Failed),
+                )
             }
         }
         ("GET", "/v1/runs") => {
@@ -2088,6 +3107,18 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
                 }
             }
         }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/hard-stop") => {
+            let id = rest
+                .trim_start_matches("/v1/runs/")
+                .trim_end_matches("/hard-stop")
+                .to_string();
+            if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "body too large"}))
+            } else {
+                let _ = read_body(content_length)?;
+                hard_stop_run(&context, &id)
+            }
+        }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/stop") => {
             let id = rest
                 .trim_start_matches("/v1/runs/")
@@ -2141,29 +3172,67 @@ fn handle_client(mut stream: TcpStream, workspaces: Arc<Workspaces>, access: Acc
     write_json(&mut stream, status, &body, origin)
 }
 
-/// Relay an operator message into the EA's tmux session.
+/// Relay an operator message into the OMAR agent's tmux session.
 /// Attach a WebSocket to an agent's tmux session.
 ///
 /// Steering an agent means typing into it, which is why this is a socket and
 /// not a stream: keystrokes and screen output share one connection, and closing
 /// it is the detach.
+/// `/v1/agent/<op>` (the assistant: `None`) or `/v1/agents/<name>/<op>`,
+/// for the event-log and control operations.
+fn agent_route(route: &str) -> Option<(Option<&str>, &str)> {
+    const OPS: [&str; 5] = [
+        "events",
+        "events/stream",
+        "message",
+        "interrupt",
+        "approval",
+    ];
+    if let Some(op) = route.strip_prefix("/v1/agent/") {
+        return OPS.contains(&op).then_some((None, op));
+    }
+    let rest = route.strip_prefix(TERMINAL_PREFIX)?;
+    let (name, op) = rest.split_once('/')?;
+    (!name.is_empty() && OPS.contains(&op)).then_some((Some(name), op))
+}
+
+/// The tmux session of the chat's assistant (`None`) or of one of its agents.
+fn agent_session(context: &Context_, agent: Option<&str>) -> String {
+    match agent {
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+            crate::tmux::flatten_agent_name(agent)
+        ),
+    }
+}
+
+/// The inbox socket of the protocol runner in `session`, from the delivery
+/// stamp its launch left.
+fn agent_socket(context: &Context_, session: &str) -> Option<std::path::PathBuf> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    crate::backend::managed::from_stamp(&client.session_delivery(session)?)
+}
+
 fn attach_terminal(
     mut stream: TcpStream,
     session: &str,
     websocket_key: Option<&str>,
-    origin: Option<&str>,
+    same_origin: bool,
     query: &str,
     access: Access,
+    credentialed: bool,
 ) -> Result<()> {
     // Same-origin policy does not cover WebSockets. Without this check any page
     // the operator happens to visit could open a terminal into their agents and
     // type into it, loopback binding notwithstanding. A missing Origin is not a
     // browser, which cannot suppress it. A view terminal takes no input and
-    // shows what the view port already shows anyone, so any origin may watch.
-    if let Some(origin) = origin.filter(|_| access == Access::Full) {
-        if crate::diagram::allowed_origin(Some(origin)).is_none() {
-            return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
-        }
+    // shows what the view port already shows anyone, so any origin may watch;
+    // not the credentialed one, whose credential a proxy may add to whatever
+    // a browser sends it.
+    if (access == Access::Full || credentialed) && !same_origin {
+        return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
     }
     let Some(key) = websocket_key else {
         return write_json(
@@ -2180,16 +3249,17 @@ fn attach_terminal(
             return write_json(&mut stream, 400, &json!({"error": error.to_string()}), None)
         }
     };
-    // A viewer's geometry is ignored: it must not reshape the operator's window.
-    let attachment = match (access, dimensions) {
-        (Access::View, _) => crate::terminal::Attachment::open_session_read_only(session),
-        (Access::Full, Some(size)) => {
-            crate::terminal::Attachment::open_session_sized(session, Some(size))
+    // A viewer watches the window at its own size, whatever it asked for.
+    let terminal = match access {
+        Access::View => crate::terminal::screen(session).map(Terminal::Watched),
+        Access::Full => match dimensions {
+            Some(size) => crate::terminal::Attachment::open_session_sized(session, Some(size)),
+            None => crate::terminal::Attachment::open_session(session),
         }
-        (Access::Full, None) => crate::terminal::Attachment::open_session(session),
+        .map(Terminal::Attached),
     };
-    let attachment = match attachment {
-        Ok(attachment) => attachment,
+    let terminal = match terminal {
+        Ok(terminal) => terminal,
         // The socket has not been upgraded yet, so this can still be an
         // ordinary HTTP error the client can read.
         Err(error) => {
@@ -2211,17 +3281,216 @@ fn attach_terminal(
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
 
-    relay_terminal(stream, attachment, access)
+    match terminal {
+        Terminal::Watched(screen) => watch_terminal(stream, session, screen),
+        Terminal::Attached(attachment) => relay_terminal(stream, attachment),
+    }
 }
 
-/// Why the view port refuses a request, if it does. Anything that is not a
-/// read, plus reads that hand out more than the view shows: host files and
-/// editors under `/v1/workspaces`, and a run's web-agent panel credentials.
-fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
+/// A terminal ready to be served: a viewer's, or an operator's.
+enum Terminal {
+    Watched(crate::terminal::Screen),
+    Attached(crate::terminal::Attachment),
+}
+
+/// The login cookie's name, with the daemon's port appended: cookies are
+/// per host, not per port, so each session on this machine needs its own.
+const COOKIE: &str = "omar_login";
+
+/// `/auth/*`, for the login screen: whether this browser is signed in (or
+/// needs to be), sign-in and sign-out. See `crate::login`. Also the
+/// administrator's notice (`crate::managed`), meant to be read before
+/// signing in.
+#[allow(clippy::too_many_arguments)]
+fn auth(
+    stream: &mut TcpStream,
+    login: &crate::login::Login,
+    notice: Option<&str>,
+    method: &str,
+    route: &str,
+    body: &[u8],
+    cookie: Option<&str>,
+    cookie_name: &str,
+    same_origin: bool,
+) -> Result<()> {
+    use crate::login::SignIn;
+    if method == "POST" && !same_origin {
+        return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
+    }
+    match (method, route) {
+        ("GET", "me") if !login.required() => {
+            write_json(stream, 200, &json!({"user": null, "password": false}), None)
+        }
+        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => write_json(
+            stream,
+            200,
+            &json!({"user": crate::login::user(), "password": true}),
+            None,
+        ),
+        // The name to sign in with, for the login screen to fill in: the
+        // Linux account running this daemon, which its address often shows.
+        ("GET", "me") => write_json(
+            stream,
+            401,
+            &json!({"error": "sign in", "user": crate::login::user()}),
+            None,
+        ),
+        ("GET", "notice") => write_json(stream, 200, &json!({"notice": notice}), None),
+        ("POST", "login") => {
+            /// Borrowed from the wiped body where JSON needs no unescaping.
+            #[derive(Default, Deserialize)]
+            struct Form<'a> {
+                #[serde(borrow, default)]
+                user: std::borrow::Cow<'a, str>,
+                #[serde(borrow, default)]
+                password: std::borrow::Cow<'a, str>,
+            }
+            let Form { user, password } = serde_json::from_slice(body).unwrap_or_default();
+            let password = Zeroizing::new(password.into_owned());
+            match login.sign_in(&user, &password) {
+                Ok(SignIn::Token(token)) => write_json_with(
+                    stream,
+                    200,
+                    &json!({"user": crate::login::user()}),
+                    None,
+                    &login_cookie(cookie_name, &token),
+                ),
+                Ok(SignIn::WrongPassword) => write_json(
+                    stream,
+                    401,
+                    &json!({"error": "wrong username or password"}),
+                    None,
+                ),
+                Ok(SignIn::LockedOut(wait)) => write_json(
+                    stream,
+                    429,
+                    &json!({"error": format!("too many attempts; try again in {}s", wait.as_secs().max(1))}),
+                    None,
+                ),
+                Err(error) => {
+                    write_json(stream, 500, &json!({"error": format!("{error:#}")}), None)
+                }
+            }
+        }
+        ("POST", "logout") => {
+            if let Some(token) = cookie {
+                login.end(token)?;
+            }
+            let cookie = format!(
+                "Set-Cookie: {cookie_name}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0\r\n"
+            );
+            write_json_with(stream, 200, &json!({"ok": true}), None, &cookie)
+        }
+        _ => write_json(stream, 404, &json!({"error": "not found"}), None),
+    }
+}
+
+/// The header lines that keep a sign-in in this browser.
+fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
+        crate::login::LOGIN_SECONDS
+    ))
+}
+
+/// Every saved workflow's program, for the Secrets page: each chat's own
+/// workflow and those it approved, in chats that are not removed.
+fn saved_workflows(workspaces: &Workspaces) -> Vec<crate::vault::web::Workflow> {
+    let history = workspaces.history.lock().expect("history poisoned");
+    let mut workflows = Vec::new();
+    for chat in &history.conversations {
+        if history.is_removed(&chat.id) || history.is_deleted(&chat.id) {
+            continue;
+        }
+        let workflow = |name: &str, program: &str| crate::vault::web::Workflow {
+            name: name.to_string(),
+            chat: chat.id.clone(),
+            chat_title: chat.title.clone(),
+            program: program.to_string(),
+        };
+        if let Some(draft) = &chat.workspace.draft {
+            let name = chat.workspace.name.as_deref().unwrap_or(&chat.title);
+            workflows.push(workflow(name, &draft.design.program));
+        }
+        for (team, request) in &chat.approved_workflows {
+            if let Some(program) = request.get("program").and_then(Value::as_str) {
+                workflows.push(workflow(team, program));
+            }
+        }
+    }
+    workflows
+}
+
+/// The session runtime this server is, which an upgrade restarts. A bare
+/// `omar serve` is not restarted by one, so it cannot follow one through.
+fn upgrade_session() -> Result<crate::sessions::Session> {
+    anyhow::ensure!(
+        crate::sessions::is_managed(),
+        "only a session runtime can be upgraded from Mission Control; run omar upgrade in a terminal"
+    );
+    crate::sessions::resolve(&std::env::var("OMAR_SESSION_ID")?)
+}
+
+/// `GET /v1/upgrade`: the build this server runs, why it cannot be upgraded
+/// from here if it cannot, and the last upgrade, which may still be running.
+fn upgrade_info(home: &Path) -> Value {
+    let session = upgrade_session();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": session
+            .as_ref()
+            .ok()
+            .map(|session| session.build_id.chars().take(12).collect::<String>()),
+        "refusal": match &session {
+            Ok(session) => crate::upgrade::detached_refusal(&session.source_executable),
+            Err(error) => Some(format!("{error:#}")),
+        },
+        "status": crate::upgrade::status(home),
+    })
+}
+
+/// `POST /v1/upgrade {"target": "latest" | "dev" | "0.4.6"}`: start
+/// `omar upgrade` with the omar this session was started from.
+fn start_upgrade(home: &Path, body: &[u8]) -> (u16, Value) {
+    match upgrade_session() {
+        Ok(session) => start_upgrade_with(home, &session.source_executable, body),
+        Err(error) => (409, json!({"error": format!("{error:#}")})),
+    }
+}
+
+fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Value) {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let target = body["target"].as_str().unwrap_or("latest").trim();
+    match crate::upgrade::start_detached(home, executable, target) {
+        Ok(status) => (202, json!(status)),
+        Err(crate::upgrade::Refused::Busy(status)) => (
+            409,
+            json!({"error": "an upgrade is already in progress", "status": status}),
+        ),
+        Err(crate::upgrade::Refused::Invalid(error)) => (400, json!({"error": error})),
+    }
+}
+
+/// Why a view refuses a request, if it does. Anything that is not a read,
+/// plus reads that hand out more than the view shows: host files and editors
+/// under `/v1/workspaces`, operator memory, and a run's web-agent panel
+/// credentials. A `credentialed` view also reads usage and the list of
+/// secrets, which the public view port does not; it has no use for a
+/// backend's sign-in terminal.
+fn view_refusal(method: &str, path: &str, credentialed: bool) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
-    (method != "GET" || panel || workspaces).then_some("read-only view")
+    (method != "GET"
+        || panel
+        || workspaces
+        || route == "/v1/workflows"
+        || route == "/v1/memory"
+        || admin::is_admin(route)
+        || (route == "/v1/usage" && !credentialed)
+        || (route.starts_with("/v1/secrets") && !(credentialed && route == "/v1/secrets"))
+        || (credentialed && route.starts_with(CONNECT_PREFIX) && route.ends_with(TERMINAL_SUFFIX)))
+    .then_some("read-only view")
 }
 
 /// Forward one read to a run's diagram server, which binds loopback only, and
@@ -2284,12 +3553,70 @@ struct Resize {
     rows: u16,
 }
 
-/// Pump bytes between the socket and the pseudo-terminal until either ends.
-fn relay_terminal(
+/// Tell the page its terminal is over because the session is.
+fn close_ended(socket: &mut tungstenite::WebSocket<TcpStream>) {
+    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: "ended".into(),
+    }));
+    let _ = socket.flush();
+}
+
+/// Show a viewer the session's screen as it changes, until either ends. The
+/// screen is read on its own clock, never sooner for what the viewer sends,
+/// all of which is dropped.
+fn watch_terminal(
     stream: TcpStream,
-    mut attachment: crate::terminal::Attachment,
-    access: Access,
+    session: &str,
+    mut screen: crate::terminal::Screen,
 ) -> Result<()> {
+    use tungstenite::{Message, WebSocket};
+
+    stream.set_read_timeout(Some(TERMINAL_POLL))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut socket = WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+
+    let mut size = None;
+    let mut frame = None;
+    loop {
+        let shown = Instant::now();
+        if size != Some((screen.cols, screen.rows)) {
+            size = Some((screen.cols, screen.rows));
+            let message = json!({"cols": screen.cols, "rows": screen.rows}).to_string();
+            if socket.send(Message::Text(message)).is_err() {
+                return Ok(());
+            }
+        }
+        if frame.as_ref() != Some(&screen.frame) {
+            if socket.send(Message::Binary(screen.frame.clone())).is_err() {
+                return Ok(());
+            }
+            frame = Some(screen.frame);
+        }
+        while shown.elapsed() < WATCH_POLL {
+            match socket.read() {
+                Ok(Message::Close(_)) => return Ok(()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        screen = match crate::terminal::screen(session) {
+            Ok(screen) => screen,
+            Err(_) => {
+                close_ended(&mut socket);
+                return Ok(());
+            }
+        };
+    }
+}
+
+/// Pump bytes between the socket and the pseudo-terminal until either ends.
+fn relay_terminal(stream: TcpStream, mut attachment: crate::terminal::Attachment) -> Result<()> {
     use tungstenite::{Message, WebSocket};
 
     // Reads have to give up regularly so the other direction gets a turn; this
@@ -2308,8 +3635,6 @@ fn relay_terminal(
     loop {
         // Keystrokes travelling to the agent.
         match socket.read() {
-            // A viewer's keystrokes and resizes go nowhere.
-            Ok(Message::Binary(_) | Message::Text(_)) if access == Access::View => {}
             Ok(Message::Binary(bytes)) => attachment.write(&bytes)?,
             // Text is the control channel: the viewer says what shape it is and
             // the session reflows to match, the way a terminal does when its
@@ -2345,11 +3670,7 @@ fn relay_terminal(
         // The session is gone, with all it drew sent: say so, so a page
         // waiting on a sign-in knows it finished.
         if ended {
-            let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
-                reason: "ended".into(),
-            }));
-            let _ = socket.flush();
+            close_ended(&mut socket);
             break;
         }
         if socket.flush().is_err() {
@@ -2375,18 +3696,317 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
             .find(|kind| crate::backend::of(*kind).default_command() == command)
             .map(crate::backend::Kind::name),
         "available": crate::backend::assistant_names(),
+        // The CLI the assistant runs, when it is not installed: Mission
+        // Control says so instead of showing an assistant that never answers.
+        "missing": crate::backend::missing_program(&command),
+        // What a run that says nothing does, so Mission Control's deploy
+        // dialog starts from it, and whether sbx is here to offer at all.
+        "sandbox": {
+            "default": context.sandbox.on_by_default(),
+            "installed": crate::sandbox::installed(),
+        },
     })
 }
 
-/// Whether each backend is installed and signed in. Asked on demand: the
-/// answer comes from each CLI and takes up to a few seconds.
-fn backend_connections() -> Value {
-    use crate::backend::connection;
-    let backends: Vec<Value> = connection::assistants()
+/// The chat's assistant and agents that wait on a prompt in their terminal,
+/// which only the operator can answer, each with the screen it shows.
+/// `tmux::prompt::PromptWatch` records them; this only reads.
+fn blocked_agents(context: &Context_) -> Value {
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let client = TmuxClient::new(&prefix);
+    let assistant = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    let agents: Vec<Value> = client
+        .list_sessions()
+        .unwrap_or_default()
         .into_iter()
-        .map(|(backend, status)| connection::describe(backend, &status))
+        .filter_map(|session| {
+            let prompt = client.blocked_on_prompt(&session.name)?;
+            let agent = session.name.strip_prefix(&prefix)?;
+            Some(json!({"agent": agent, "prompt": prompt}))
+        })
         .collect();
-    json!({ "backends": backends })
+    json!({"assistant": client.blocked_on_prompt(&assistant), "agents": agents})
+}
+
+/// The operator dismissed an agent's notice, or the assistant's (`agent`
+/// null): it waits on nobody until its backend says so again, for every
+/// viewer and for the OMAR agent's `list_agents` alike. The prompt watch
+/// clears its record at its next look.
+fn dismiss_blocked(context: &Context_, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Request {
+        agent: Option<String>,
+    }
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let session = match &request.agent {
+        Some(agent) => format!("{prefix}{agent}"),
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+    };
+    let client = TmuxClient::new(&prefix);
+    if !client.has_session(&session).unwrap_or(false) {
+        return (404, json!({"error": "no such agent"}));
+    }
+    match client.operator_saw(&session) {
+        Ok(()) => (200, json!({})),
+        Err(error) => (500, json!({"error": error.to_string()})),
+    }
+}
+
+/// The agents this chat's OMAR agent spawned, as `list_agents` and
+/// `get_agent_summary` describe them to it. Only its own sessions: another
+/// OMAR agent's never carry this prefix, and a workflow run's agents have no
+/// spawned task. Each is attached through `/v1/agents/<name>/terminal`.
+fn chat_agents(context: &Context_) -> Value {
+    let prefix = crate::ea::ea_prefix(context.ea_id, &context.session_prefix);
+    let client = TmuxClient::new(&prefix);
+    let state_dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir);
+    let assignments = crate::memory::load_worker_tasks_from(&state_dir);
+    let projects = crate::memory::load_agent_projects_from(&state_dir);
+    let project_names: BTreeMap<usize, String> = crate::projects::load_projects_from(&state_dir)
+        .into_iter()
+        .map(|project| (project.id, project.name))
+        .collect();
+    let parents = crate::memory::load_agent_parents_from(&state_dir);
+    let tasks = crate::supervision::tasks_of(&context.omar_dir, context.ea_id).unwrap_or_default();
+    let agents: Vec<Value> = client
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|session| {
+            let assignment = assignments.get(&session.name)?;
+            let name = session.name.strip_prefix(&prefix)?;
+            // A name reused after a kill keeps its old, finished task too.
+            let task = tasks
+                .iter()
+                .filter(|task| task.session == session.name)
+                .min_by_key(|task| task.status.terminal());
+            let output = crate::mcp::clean_human_output(
+                &client
+                    .capture_pane_plain(&session.name, 50)
+                    .unwrap_or_default(),
+            );
+            let (health, prompt) =
+                crate::mcp::agent_health(&client, &session.name, context.health_idle_warning);
+            let project = projects
+                .get(&session.name)
+                .map(|id| json!({"id": id, "name": project_names.get(id)}));
+            // Absent when the OMAR agent itself spawned it.
+            let parent = parents
+                .get(&session.name)
+                .and_then(|parent| parent.strip_prefix(&prefix));
+            Some(json!({
+                "name": name,
+                "backend": client.session_backend(&session.name),
+                "health": health,
+                "prompt": prompt,
+                "status": task.map(|task| &task.status),
+                "task": assignment,
+                "project": project,
+                "parent": parent,
+                "started": client.session_created(&session.name),
+                "last_output": crate::mcp::last_output_line(&output),
+            }))
+        })
+        .collect();
+    json!({ "agents": agents })
+}
+
+/// Backend status as last asked of each CLI. Asking takes seconds (every
+/// CLI, some reaching their vendor), so the composer's menu reads this and
+/// opens at once; it is machine-wide, so one copy serves every chat.
+struct BackendStatus {
+    asked: Instant,
+    listing: Value,
+    connections: BTreeMap<&'static str, crate::backend::connection::Connection>,
+}
+
+static BACKEND_STATUS: Mutex<Option<BackendStatus>> = Mutex::new(None);
+static BACKEND_STATUS_REFRESHING: AtomicBool = AtomicBool::new(false);
+/// Past this a cached status is refreshed, and a switch asks again.
+const BACKEND_STATUS_FRESH: Duration = Duration::from_secs(30);
+
+/// Whether each backend is installed and signed in. Cached unless `fresh`:
+/// the menu gets the last answer at once, and a stale one is refreshed in
+/// the background for its next open. The Backends page asks `fresh`, to see
+/// a sign-in land. With the `vault`, it says what workflow agents use.
+fn backend_connections(fresh: bool, vault: Option<&crate::vault::Holder>) -> Value {
+    let cached = (!fresh)
+        .then(|| {
+            let cached = BACKEND_STATUS.lock().expect("backend status poisoned");
+            let cached = cached.as_ref()?;
+            if cached.asked.elapsed() >= BACKEND_STATUS_FRESH {
+                refresh_backend_status_in_background();
+            }
+            Some(cached.listing.clone())
+        })
+        .flatten();
+    with_credentials(cached.unwrap_or_else(ask_backend_status), vault)
+}
+
+/// Each backend in `listing` with its credentials (`crate::credential`),
+/// read now: a choice just made shows at once, without asking every CLI.
+fn with_credentials(mut listing: Value, vault: Option<&crate::vault::Holder>) -> Value {
+    if let Some(backends) = listing["backends"].as_array_mut() {
+        for item in backends {
+            let Some(backend) = item["name"].as_str().and_then(crate::backend::by_name) else {
+                continue;
+            };
+            let signed_in = item["status"] == "connected";
+            item["credentials"] = describe_credentials(backend, signed_in, vault);
+        }
+    }
+    listing
+}
+
+/// `backend`'s credentials as the Backends page shows them, with what a
+/// workflow run on this host would give its agents. A run needs the vault
+/// open once it holds the backend's key, whatever is chosen
+/// (`grants::vault_reads`).
+fn describe_credentials(
+    backend: &dyn crate::backend::Backend,
+    signed_in: bool,
+    vault: Option<&crate::vault::Holder>,
+) -> Value {
+    let mut credentials = crate::credential::describe(backend, signed_in);
+    let Some(vault) = vault else {
+        return credentials;
+    };
+    // Before asking whether the vault is open: reading a key finds out that
+    // its password changed.
+    let next = crate::credential::next(backend, signed_in);
+    let entry = crate::grants::backend_vault_id(backend.kind().name());
+    let locked = !vault.is_unlocked() && vault.names().is_ok_and(|names| names.contains(&entry));
+    credentials["workflows"] = if locked {
+        json!({"state": "locked", "source": crate::credential::Source::OwnKey, "last4": null})
+    } else {
+        json!({
+            "state": if next.available { "ready" } else { "missing" },
+            "source": next.source,
+            "last4": next.last4,
+        })
+    };
+    credentials
+}
+
+/// What the chat's assistant runs on: what it was launched with while it is
+/// `live`, else what its next start would use. The source is null when
+/// nothing says, as for one an older build launched.
+fn chat_credential(context: &Context_, backend: Option<&str>) -> Value {
+    let client = TmuxClient::new("");
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    let live = client.session_has_live_pane(&session).unwrap_or(false);
+    let backend = backend.and_then(crate::backend::by_name);
+    let signed_in = backend.is_some_and(|backend| {
+        // However old: asking its CLI now would hold the page up.
+        let known = BACKEND_STATUS.lock().expect("backend status poisoned");
+        matches!(
+            known
+                .as_ref()
+                .and_then(|known| known.connections.get(backend.kind().name())),
+            Some(crate::backend::connection::Connection::Connected { .. })
+        )
+    });
+    let credential = if live {
+        client.session_credential(&session)
+    } else {
+        backend.map(|backend| crate::credential::next(backend, signed_in))
+    };
+    let Some(mut credential) = credential else {
+        return json!({"source": null, "available": false, "last4": null, "live": live});
+    };
+    if credential.source == crate::credential::Source::Subscription {
+        credential.available = signed_in;
+    }
+    // As the vault itself: no hint of a key while it is locked. Reading
+    // nothing finds out that its password changed; `is_unlocked` would not.
+    if credential.last4.is_some() && context.vault.read(&[]).is_err() {
+        credential.last4 = None;
+    }
+    json!({
+        "source": credential.source,
+        "available": credential.available,
+        "last4": credential.last4,
+        "live": live,
+    })
+}
+
+/// Keep which credential `name`'s agents run on, and answer with its
+/// credentials as the Backends page shows them.
+fn choose_credential(vault: &crate::vault::Holder, name: &str, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Request {
+        choice: crate::credential::Choice,
+    }
+    let Some(backend) = connectable(name) else {
+        return (
+            404,
+            json!({"error": format!("'{name}' is not an assistant backend")}),
+        );
+    };
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    if let Err(error) = crate::credential::set_choice(backend, request.choice) {
+        return (500, json!({"error": format!("{error:#}")}));
+    }
+    let signed_in = matches!(
+        cached_connection(backend),
+        Some(crate::backend::connection::Connection::Connected { .. })
+    );
+    (200, describe_credentials(backend, signed_in, Some(vault)))
+}
+
+/// Ask every backend now, and keep the answer.
+fn ask_backend_status() -> Value {
+    use crate::backend::connection;
+    let (statuses, sandboxes) = connection::assistants_and_sandboxes();
+    let backends: Vec<Value> = statuses
+        .iter()
+        .zip(&sandboxes)
+        .map(|((backend, status), sandbox)| {
+            connection::describe_with_sandbox(*backend, status, sandbox)
+        })
+        .collect();
+    // Keys provided where this OMAR runs, by name, for Mission Control to
+    // list at a glance.
+    let listing = json!({ "backends": backends, "provided": crate::provided::describe() });
+    *BACKEND_STATUS.lock().expect("backend status poisoned") = Some(BackendStatus {
+        asked: Instant::now(),
+        listing: listing.clone(),
+        connections: statuses
+            .into_iter()
+            .map(|(backend, status)| (backend.kind().name(), status))
+            .collect(),
+    });
+    listing
+}
+
+/// One refresh at a time; a caller never waits for it.
+pub(crate) fn refresh_backend_status_in_background() {
+    if BACKEND_STATUS_REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(|| {
+        ask_backend_status();
+        BACKEND_STATUS_REFRESHING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// `backend`'s cached status, while still fresh.
+fn cached_connection(
+    backend: &dyn crate::backend::Backend,
+) -> Option<crate::backend::connection::Connection> {
+    BACKEND_STATUS
+        .lock()
+        .expect("backend status poisoned")
+        .as_ref()
+        .filter(|cached| cached.asked.elapsed() < BACKEND_STATUS_FRESH)
+        .and_then(|cached| cached.connections.get(backend.kind().name()).cloned())
 }
 
 /// Relaunch the assistant on a different backend.
@@ -2395,21 +4015,6 @@ fn backend_connections() -> Value {
 /// process. Each backend resumes its own saved conversation when available;
 /// the durable OMAR transcript supplies context across backend changes.
 fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let _operation = context
-        .chat_operation
-        .lock()
-        .expect("chat operation poisoned");
-    if context
-        .history
-        .lock()
-        .expect("history poisoned")
-        .is_removed(&context.conversation_id)
-    {
-        return (
-            409,
-            json!({"error": "Restore this workflow before continuing."}),
-        );
-    }
     #[derive(Deserialize)]
     struct Request {
         backend: String,
@@ -2429,24 +4034,47 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         );
     }
     // Asked before the running assistant is touched, and before the chat
-    // lock: a status check can take seconds.
-    let status = crate::backend::connection::connection(backend);
+    // lock: a status check can take seconds. A fresh "connected" from the
+    // cache is trusted; anything else is asked again.
+    let status = cached_connection(backend)
+        .filter(|status| {
+            matches!(
+                status,
+                crate::backend::connection::Connection::Connected { .. }
+            )
+        })
+        .unwrap_or_else(|| crate::backend::connection::connection(backend));
     if let Some(reason) = unusable(backend, &status) {
         return (409, json!({"error": reason, "status": status}));
     }
+    // Taken once: `chat_operation` is not reentrant, and taking it twice
+    // here hung every switch, and every chat send after it.
     let _operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    if context
+        .history
+        .lock()
+        .expect("history poisoned")
+        .is_removed(&context.conversation_id)
+    {
+        return (
+            409,
+            json!({"error": "Restore this workflow before continuing."}),
+        );
+    }
+    let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
-    match relaunch_ea(context, &command) {
+    match relaunch_ea(context, &command, false) {
         Ok(session) => {
             *context.command.lock().expect("serve command poisoned") = command;
-            let mut chat = context.chat.lock().expect("serve chat poisoned");
-            chat.needs_context = true;
-            chat.needs_relaunch = false;
-            chat.busy = false;
+            context
+                .chat
+                .lock()
+                .expect("serve chat poisoned")
+                .needs_relaunch = false;
             (200, json!({"backend": request.backend, "session": session}))
         }
         Err(error) => (502, json!({"error": format!("{error:#}")})),
@@ -2471,9 +4099,10 @@ fn connect_session(context: &Context_, backend: &dyn crate::backend::Backend) ->
 }
 
 /// Run `omar connect <backend>` (install, then the CLI's own sign-in), with
-/// `--replace` to sign in again, or `omar disconnect <backend>`, in a session
-/// Mission Control attaches a terminal to. One already running is reused, so
-/// a second click shows the same sign-in.
+/// `--replace` to sign in again or `--sandbox` for sandboxes, or `omar
+/// disconnect <backend>`, in a session Mission Control attaches a terminal
+/// to. One already running is reused, so a second click shows the same
+/// sign-in.
 fn start_connect(context: &Context_, name: &str, verb: &str, flags: &str) -> (u16, Value) {
     let Some(backend) = connectable(name) else {
         return (
@@ -2496,6 +4125,7 @@ fn start_connect(context: &Context_, name: &str, verb: &str, flags: &str) -> (u1
     match sign_in_session(
         &client,
         &session,
+        backend,
         format!("{verb} {flags}").trim(),
         &command,
     ) {
@@ -2513,8 +4143,16 @@ const SIGN_IN_ACTION_VAR: &str = "OMAR_SIGN_IN_ACTION";
 /// Start `command` in `session`, or leave the one there running: reopening
 /// the page reattaches to a sign-in under way. One started for another
 /// action, say a replace closed midway before a disconnect, is ended first;
-/// its terminal would otherwise stand in for the new one.
-fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &str) -> Result<()> {
+/// its terminal would otherwise stand in for the new one. It runs without
+/// `backend`'s credential variables, so the sign-in it makes, checks or
+/// ends is the CLI's own, never a key provided where this OMAR runs.
+fn sign_in_session(
+    client: &TmuxClient,
+    session: &str,
+    backend: &dyn crate::backend::Backend,
+    action: &str,
+    command: &str,
+) -> Result<()> {
     if client.has_session(session).unwrap_or(false) {
         if client.session_env(session, SIGN_IN_ACTION_VAR).as_deref() == Some(action) {
             return Ok(());
@@ -2527,6 +4165,10 @@ fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &s
         None,
         None,
         &[(SIGN_IN_ACTION_VAR.to_string(), action.to_string())],
+        &crate::tmux::Granted {
+            set: Vec::new(),
+            remove: backend.credential_vars().to_vec(),
+        },
     )
 }
 
@@ -2560,6 +4202,9 @@ fn unusable(
     let name = backend.kind().name();
     let state = match status {
         Connection::NotInstalled => "not installed",
+        // Its agents can still run on a key provided where OMAR runs, or the
+        // user's own from the vault (`crate::credential`).
+        Connection::SignedOut if crate::credential::usable(backend, false) => return None,
         Connection::SignedOut => "not signed in",
         Connection::Connected { .. } | Connection::Unknown { .. } => return None,
     };
@@ -2618,11 +4263,17 @@ fn stop_assistant(context: &Context_) -> Result<()> {
     ))
 }
 
-fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
+/// `interrupts`: the caller says that the turn in progress ended.
+fn relaunch_ea(context: &Arc<Context_>, command: &str, interrupts: bool) -> Result<String> {
     anyhow::ensure!(
         !context.shutdown.load(Ordering::SeqCst),
         "runtime is shutting down"
     );
+    // Checked first: a CLI that is not there would only exit at once, after
+    // the working assistant was stopped for it.
+    if let Some(reason) = crate::backend::not_installed(command) {
+        bail!(reason);
+    }
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let existing = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
     if client.has_session(&existing)? {
@@ -2634,6 +4285,7 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
         .map(|ea| ea.name)
         .unwrap_or_else(|| format!("ea-{}", context.ea_id));
     context.chat.lock().expect("chat poisoned").owned = true;
+    let left = left_waiting(context, interrupts);
     let (session, _) = crate::manager::ensure_manager_session(
         &client,
         command,
@@ -2652,13 +4304,212 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
                     .lock()
                     .expect("agent token poisoned")
                     .clone(),
+                main: context.main,
             }),
         },
     )?;
+    // Its native conversation may be gone or behind, so the next message
+    // brings the saved one.
+    context.chat.lock().expect("chat poisoned").needs_context = true;
+    took_up(context, &session, left);
     Ok(session)
 }
 
+/// What the assistant's next launch would find in its inbox.
+fn peek_waiting(context: &Context_) -> Left {
+    crate::backend::runner::left_waiting(&crate::manager::assistant_inbox(
+        &context.omar_dir,
+        context.ea_id,
+    ))
+}
+
+/// For the launch about to happen, asked while none runs, since it marks what
+/// it begins: whether the operator's messages wait for it, and what to tell the
+/// chat it will not run. `interrupts`: the caller says so of the turn in
+/// progress. Its conversation may lack the chat (another backend's does), so
+/// the first message waiting brings that, as a sent one would.
+fn left_waiting(context: &Context_, interrupts: bool) -> (bool, Vec<String>) {
+    let left = peek_waiting(context);
+    if let Some(waiting) = &left.waiting {
+        let history = {
+            let history = context.history.lock().expect("history poisoned");
+            let sent = history
+                .conversation(&context.conversation_id)
+                .delivered_as(waiting)
+                .map_or(u64::MAX, |message| message.sequence);
+            history.resume_before(&context.conversation_id, sent)
+        };
+        let inbox = crate::manager::assistant_inbox(&context.omar_dir, context.ea_id);
+        if let Err(error) =
+            history.and_then(|history| crate::backend::runner::give_history(&inbox, history))
+        {
+            eprintln!("Could not give a waiting message the saved chat: {error:#}");
+        }
+    }
+    let cut_short = context.unanswered(&left).filter(|_| !interrupts).map(|messages| {
+        format!("**The assistant stopped while it was working on this.** Send it again if you still need an answer:\n\n{messages}")
+    });
+    let given_up = left.given_up.iter().map(|event| {
+        format!("The assistant stopped each time it handled this event, so it will not be tried again:\n\n{event}")
+    });
+    let dropped = cut_short.into_iter().chain(given_up).collect();
+    (left.waiting.is_some(), dropped)
+}
+
+/// Whether the assistant in `session` runs under the protocol runner, and so
+/// has an inbox.
+fn runs_inbox(session: &str) -> bool {
+    TmuxClient::new("")
+        .session_delivery(session)
+        .is_some_and(|stamp| crate::backend::managed::from_stamp(&stamp).is_some())
+}
+
+/// The assistant launched in `session` has what the last one left: the chat
+/// waits on it if that includes the operator's messages, and is told of what it
+/// will not get.
+fn took_up(context: &Arc<Context_>, session: &str, (asked, dropped): (bool, Vec<String>)) {
+    // The terminal fallback has no inbox: what waits stays for a runner.
+    if !runs_inbox(session) {
+        context.chat.lock().expect("chat poisoned").busy = false;
+        return;
+    }
+    context.chat.lock().expect("chat poisoned").busy = asked;
+    if asked {
+        if let Some(watch) = TurnWatch::start(context) {
+            watch.spawn(context.clone());
+        }
+    }
+    report_dropped(context, dropped);
+}
+
+fn report_dropped(context: &Context_, dropped: Vec<String>) {
+    for text in dropped {
+        if let Err(error) = context.publish_notice(text, false) {
+            eprintln!("Could not report what the assistant dropped: {error:#}");
+        }
+    }
+}
+
+/// Wait until a relaunched assistant takes messages, or fail with what its
+/// terminal showed. A runner opens its inbox before its CLI has got anywhere,
+/// and a message put there dies with a CLI that cannot start, so one gets a
+/// moment to fail first. One that fails later is found by the turn's
+/// `TurnWatch`, so its pane is still held here, to be read.
+fn wait_relaunched(session: &str) -> Result<()> {
+    thread::sleep(RELAUNCH_SETTLE);
+    TmuxClient::new("").wait_backend_ready_held(session, MANAGER_START_READY_TIMEOUT)
+}
+
+/// Whether this chat's assistant is the daemon's to start: always, except
+/// under `--no-ea`, where only `ea start` or a reopened chat starts one.
+fn launches_assistant(context: &Context_) -> bool {
+    context.launch_ea.load(Ordering::Relaxed) || context.chat.lock().expect("chat poisoned").owned
+}
+
+/// Whether the assistant must be launched before a message can reach it:
+/// flagged so, or its terminal went away while this daemon ran (session
+/// closed, tmux server gone, or a pane held after its process exited).
+fn assistant_lost(context: &Context_) -> Result<bool> {
+    if context.chat.lock().expect("chat poisoned").needs_relaunch {
+        return Ok(true);
+    }
+    Ok(launches_assistant(context) && !assistant_live(context)?)
+}
+
+fn assistant_live(context: &Context_) -> Result<bool> {
+    TmuxClient::new("").session_has_live_pane(&crate::ea::ea_manager_session(
+        context.ea_id,
+        &context.session_prefix,
+    ))
+}
+
+/// The operator restarts the chat's assistant, gone or stuck, in its saved
+/// conversation. A turn in progress ends as interrupted; Mission Control asks
+/// first. The chat, its runs and its other agents are left as they are.
+fn restart_assistant(context: &Arc<Context_>) -> (u16, Value) {
+    let session = {
+        let _operation = context
+            .chat_operation
+            .lock()
+            .expect("chat operation poisoned");
+        if context
+            .history
+            .lock()
+            .expect("history poisoned")
+            .is_removed(&context.conversation_id)
+        {
+            return (
+                409,
+                json!({"error": "Restore this workflow before continuing."}),
+            );
+        }
+        if !launches_assistant(context) {
+            return (409, json!({"error": no_assistant(context)}));
+        }
+        let _assistant = context.assistant.wait();
+        let command = context.command.lock().expect("command poisoned").clone();
+        let interrupts = context.chat.lock().expect("chat poisoned").busy;
+        let relaunched = relaunch_ea(context, &command, interrupts);
+        // A refused restart leaves the assistant, and its turn, running.
+        if interrupts && (relaunched.is_ok() || matches!(assistant_live(context), Ok(false))) {
+            // Messages that waited behind the turn are being answered now.
+            let waits = relaunched.is_ok() && context.chat.lock().expect("chat poisoned").busy;
+            let text = "Interrupted · the assistant was restarted".into();
+            if let Err(error) = context.publish_status(text, true, true) {
+                eprintln!("Could not end the interrupted turn: {error:#}");
+            }
+            context.chat.lock().expect("chat poisoned").busy = waits;
+        }
+        match relaunched {
+            Ok(session) => {
+                // Launched, so a send meanwhile must not launch it again; one
+                // that fails to start is found gone by the next.
+                context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+                session
+            }
+            Err(error) => return (502, json!({"error": launch_failure(&error)})),
+        }
+    };
+    // Outside the chat's locks, as for `ea start`: sends and replies go on.
+    match wait_relaunched(&session) {
+        Ok(()) => {
+            let (busy, undelivered) = {
+                let mut chat = context.chat.lock().expect("chat poisoned");
+                // A turn's watch holds the pane itself, and lets it go.
+                if !chat.watching {
+                    TmuxClient::new("").hold_on_exit(&session, false);
+                }
+                (chat.busy, std::mem::take(&mut chat.undelivered))
+            };
+            // Said rather than sent: one may have been sent again since.
+            let told = match undelivered {
+                0 => None,
+                1 => Some("The assistant is back, but it did not get your last message. Send it again if you still need an answer.".into()),
+                n => Some(format!("The assistant is back, but it did not get your last {n} messages. Send them again if you still need an answer.")),
+            };
+            if let Some(Err(error)) = told.map(|text| context.publish_notice(text, false)) {
+                eprintln!("Could not report an undelivered message: {error:#}");
+            }
+            recovery::kick(context);
+            (200, json!({"session": session, "busy": busy}))
+        }
+        Err(error) => (502, json!({"error": launch_failure(&error)})),
+    }
+}
+
+/// Why a message reaches nobody in a session started with `--no-ea`.
+fn no_assistant(context: &Context_) -> String {
+    format!(
+        "this session was started without an assistant; start one with `omar ea start {}`",
+        context.ea_id
+    )
+}
+
 impl Workspaces {
+    fn managed(&self) -> crate::managed::Managed {
+        self.managed.get().cloned().unwrap_or_default()
+    }
+
     fn shutdown_if_idle(&self) -> bool {
         if crate::sessions::is_managed() {
             return false;
@@ -2692,6 +4543,7 @@ impl Workspaces {
                 .chat_operation
                 .lock()
                 .expect("chat operation poisoned");
+            let _assistant = context.assistant.wait();
             if !context.chat.lock().expect("chat poisoned").owned {
                 continue;
             }
@@ -2733,6 +4585,7 @@ impl Workspaces {
             .find(|chat| chat.id == id)
             .context("unknown chat")?;
         let has_history = saved.has_saved_context();
+        let main = saved.main;
         let ea_id = match saved.ea_id {
             Some(ea_id) => ea_id,
             None => {
@@ -2747,7 +4600,7 @@ impl Workspaces {
             }
         };
         let _admission = crate::ea_lifecycle::Admission::acquire(&self.settings.omar_dir, ea_id)?;
-        // The EA's parked runs, unless a chat already offers them.
+        // The OMAR agent's parked runs, unless a chat already offers them.
         let mut parked = paused_runs(&self.settings.omar_dir, ea_id);
         for other in contexts.values() {
             let held = other.runs.lock().expect("runs poisoned");
@@ -2760,11 +4613,14 @@ impl Workspaces {
         let context = Arc::new(Context_ {
             history: self.history.clone(),
             conversation_id: id.to_string(),
+            main,
+            launch_ea: self.launch_ea.clone(),
             omar_dir: self.settings.omar_dir.clone(),
             ea_id,
             session_prefix: self.settings.session_prefix.clone(),
             default_workdir: self.settings.default_workdir.clone(),
             health_idle_warning: self.settings.health_idle_warning,
+            sandbox: self.settings.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
             inboxes: Inboxes::default(),
@@ -2776,9 +4632,14 @@ impl Workspaces {
                 needs_context: has_history,
                 needs_relaunch: true,
                 owned: false,
+                pending_followup: None,
+                announced: BTreeSet::new(),
+                watching: false,
+                undelivered: 0,
             })),
             agent_token: Mutex::new(Uuid::new_v4().to_string()),
             chat_operation: Mutex::new(()),
+            assistant: Turns::default(),
             command: Arc::new(Mutex::new(assistant_command(
                 &self.settings.omar_dir,
                 ea_id,
@@ -2786,6 +4647,7 @@ impl Workspaces {
             ))),
             address: self.settings.address,
             shutdown: self.shutdown.clone(),
+            vault: self.login.vault().clone(),
         });
         contexts.insert(id.to_string(), context.clone());
         Ok(context)
@@ -2816,7 +4678,11 @@ impl Workspaces {
     fn list(&self) -> Value {
         let contexts = self.contexts.lock().expect("workspaces poisoned").clone();
         let (active_id, mut conversations, removed_ids) = {
-            let history = self.history.lock().expect("history poisoned");
+            let mut history = self.history.lock().expect("history poisoned");
+            // Added here too, so a main chat lost with its OMAR agent returns.
+            if let Err(error) = history.ensure_main() {
+                eprintln!("Could not add the main chat: {error:#}");
+            }
             (
                 history.active_id.clone(),
                 history.list(),
@@ -2835,11 +4701,7 @@ impl Workspaces {
             }
             update_recency(conversation);
         }
-        conversations.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        crate::chat_history::sort_chats(&mut conversations);
         json!({"active_id": active_id, "conversations": conversations, "removed_ids": removed_ids})
     }
 }
@@ -2883,6 +4745,17 @@ fn update_recency(summary: &mut ConversationSummary) {
 /// operation lock. A stale tab cannot admit a run after its workflow is hidden.
 fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool) -> (u16, Value) {
     let _selection = workspaces.selection.lock().expect("selection poisoned");
+    if workspaces
+        .history
+        .lock()
+        .expect("history poisoned")
+        .is_main(id)
+    {
+        return (
+            409,
+            json!({"error": "The main chat cannot be archived or deleted."}),
+        );
+    }
     if !workspaces
         .history
         .lock()
@@ -2913,6 +4786,8 @@ fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool)
             .chat_operation
             .lock()
             .expect("chat operation poisoned");
+        // A send still delivering is not yet `busy`; wait for it.
+        let _assistant = context.assistant.wait();
         if context.chat.lock().expect("chat poisoned").busy {
             return (
                 409,
@@ -2959,6 +4834,12 @@ fn delete_archived_chat(workspaces: &Arc<Workspaces>, id: &str) -> (u16, Value) 
         if !history.conversations.iter().any(|chat| chat.id == id) {
             return (404, json!({"error": "unknown chat"}));
         }
+        if history.is_main(id) {
+            return (
+                409,
+                json!({"error": "The main chat cannot be archived or deleted."}),
+            );
+        }
         if !history.is_removed(id) {
             return (
                 409,
@@ -3004,7 +4885,81 @@ fn delete_archived_chat(workspaces: &Arc<Workspaces>, id: &str) -> (u16, Value) 
     }
 }
 
-/// Selection remembers where to open next, without touching another EA.
+/// Runtime-owned source of truth for approved builder workflows, shared by
+/// messaging adapters. Names remain stable across connector/runtime restarts.
+fn approved_workflows(workspaces: &Arc<Workspaces>) -> Value {
+    let history = workspaces.history.lock().expect("history poisoned");
+    let mut entries = Vec::new();
+    for chat in &history.conversations {
+        if history.is_removed(&chat.id) || history.is_deleted(&chat.id) {
+            continue;
+        }
+        let Some(ea) = chat.ea_id else {
+            continue;
+        };
+        if crate::ea_lifecycle::fenced(&workspaces.settings.omar_dir, ea) {
+            continue;
+        }
+        for (team, request) in &chat.approved_workflows {
+            let mut request = request.clone();
+            request["conversation_id"] = json!(chat.id);
+            entries.push(json!({
+                "name":format!("web-{team}-{ea}"),
+                "request":request,
+                "outputPort":""
+            }));
+        }
+    }
+    json!(entries)
+}
+
+/// Selection remembers where to open next, without touching another OMAR agent.
+fn messaging_chat(workspaces: &Arc<Workspaces>, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Request {
+        platform: String,
+        account_id: String,
+        #[serde(default)]
+        fresh: bool,
+    }
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return (400, json!({"error":"Expected platform and accountId"})),
+    };
+    if !matches!(request.platform.as_str(), "slack" | "discord")
+        || request.account_id.is_empty()
+        || request.account_id.len() > 128
+        || !request
+            .account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return (400, json!({"error":"Invalid messaging identity"}));
+    }
+    // Serialize find/create with browser chat creation and OMAR agent allocation.
+    let _selection = workspaces.selection.lock().expect("selection poisoned");
+    let key = format!("{}:{}", request.platform, request.account_id);
+    let title = if request.platform == "slack" {
+        "Slack"
+    } else {
+        "Discord"
+    };
+    let id = match workspaces
+        .history
+        .lock()
+        .expect("history poisoned")
+        .select_messaging_chat(&key, title, request.fresh)
+    {
+        Ok(id) => id,
+        Err(error) => return (500, json!({"error":error.to_string()})),
+    };
+    if let Err(error) = workspaces.get(&id) {
+        return (500, json!({"error":error.to_string()}));
+    }
+    (200, json!({"id":id}))
+}
+
 fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
     let _selection = workspaces.selection.lock().expect("selection poisoned");
     let selected = {
@@ -3021,7 +4976,7 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
                 .ea_id
                 .is_some_and(|ea| crate::ea_lifecycle::fenced(omar_dir, ea))
             {
-                return (410, json!({"error":"EA is deleting or deleted"}));
+                return (410, json!({"error":"OMAR agent is deleting or deleted"}));
             }
         }
         if let Err(error) = history.select(id) {
@@ -3043,8 +4998,18 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
     (200, json!(summary))
 }
 
+/// Why the assistant, not running, cannot be launched for a message: its
+/// CLI is not installed.
+fn assistant_not_installed(context: &Context_) -> Option<String> {
+    // tmux not answering is reported by the send itself.
+    if !assistant_lost(context).unwrap_or(false) {
+        return None;
+    }
+    crate::backend::not_installed(&context.command.lock().expect("command poisoned"))
+}
+
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
-    let _operation = context
+    let operation = context
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
@@ -3069,7 +5034,7 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if request.text.trim().is_empty() {
         return (400, json!({"error": "message is empty"}));
     }
-    // The selection is echoed into the EA's pane, so it is untrusted input of
+    // The selection is echoed into the OMAR agent's pane, so it is untrusted input of
     // unbounded size unless bounded here.
     if request.selection.len() > MAX_SELECTION {
         return (
@@ -3087,55 +5052,20 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let (resume, relaunch) = {
-        let chat = context.chat.lock().expect("serve chat poisoned");
-        if request
-            .conversation_id
-            .as_ref()
-            .is_some_and(|id| id != &context.conversation_id)
-        {
-            return (
-                409,
-                json!({"error": "The active chat changed. Reopen it before sending."}),
-            );
-        }
-        if chat.busy {
-            return (409, json!({"error": "The assistant is still replying."}));
-        }
-        let resume = if chat.needs_context {
-            match context
-                .history
-                .lock()
-                .expect("history poisoned")
-                .conversation(&context.conversation_id)
-                .resume_context()
-            {
-                Ok(context) => context,
-                Err(error) => return (500, json!({"error": error.to_string()})),
-            }
-        } else {
-            String::new()
-        };
-        (resume, chat.needs_relaunch)
-    };
-    if relaunch {
-        let command = context
-            .command
-            .lock()
-            .expect("serve command poisoned")
-            .clone();
-        if let Err(error) = relaunch_ea(context, &command) {
-            return (
-                502,
-                json!({"error": format!("could not resume assistant: {error:#}")}),
-            );
-        }
-        context
-            .chat
-            .lock()
-            .expect("serve chat poisoned")
-            .needs_relaunch = false;
+    if request
+        .conversation_id
+        .as_ref()
+        .is_some_and(|id| id != &context.conversation_id)
+    {
+        return (
+            409,
+            json!({"error": "The active chat changed. Reopen it before sending."}),
+        );
     }
+    // A message sent mid-turn is delivered anyway: every backend's
+    // delivery channel queues it behind the running turn.
+    // Shown to the operator before the assistant is started or reached:
+    // only delivery waits for it.
     let message = match context.publish_with_selection(
         ChatRole::Operator,
         request.text.clone(),
@@ -3146,35 +5076,335 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Ok(message) => message,
         Err(error) => return (500, json!({"error": format!("{error:#}")})),
     };
+    // Taken before the operation lock is released, so an earlier send is
+    // delivered first, and archiving, approval and backend changes, which
+    // take both locks, wait for this delivery as they waited for the send.
+    let ticket = context.assistant.ticket();
+    drop(operation);
+    let _assistant = ticket.wait();
+    // Asked now, not at publish: an earlier send or the chat's opening may
+    // have relaunched the assistant or given it the context meanwhile.
+    let ready = assistant_lost(context).and_then(|lost| {
+        if lost {
+            // A turn it was on ended with it, whether or not it comes back.
+            context.chat.lock().expect("chat poisoned").busy = false;
+            let command = context.command.lock().expect("command poisoned").clone();
+            wait_relaunched(&relaunch_ea(context, &command, false)?)?;
+            context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+        }
+        Ok(())
+    });
+    if let Err(error) = ready {
+        context.chat.lock().expect("chat poisoned").undelivered += 1;
+        let why = launch_failure(&error);
+        return (
+            502,
+            json!({"error": format!("could not resume assistant: {why}"), "restart": true}),
+        );
+    }
+    let (needs_context, was_busy) = {
+        let chat = context.chat.lock().expect("serve chat poisoned");
+        (chat.needs_context, chat.busy)
+    };
+    let resume = if needs_context {
+        let history = context.history.lock().expect("history poisoned");
+        match history.resume_before(&context.conversation_id, message.sequence) {
+            Ok(resume) => resume,
+            Err(error) => return (500, json!({"error": error.to_string()})),
+        }
+    } else {
+        String::new()
+    };
     context.chat.lock().expect("serve chat poisoned").busy = true;
+    // Counted before delivery: the sign-in can fail as soon as it arrives.
+    let watch = TurnWatch::start(context);
     match deliver_to_ea(
         context,
         &format!("{resume}{}", request.text),
         &request.selection,
     ) {
         Ok(()) => {
-            context
-                .chat
-                .lock()
-                .expect("serve chat poisoned")
-                .needs_context = false;
+            {
+                let mut chat = context.chat.lock().expect("serve chat poisoned");
+                chat.needs_context = false;
+                chat.undelivered = 0;
+            }
+            if let Some(watch) = watch {
+                watch.spawn(context.clone());
+            }
             (202, json!(message))
         }
         Err(error) => {
-            context.chat.lock().expect("serve chat poisoned").busy = false;
-            (502, json!({"error": format!("{error:#}")}))
+            // A failed queued message leaves the turn it queued behind running.
+            let watching = {
+                let mut chat = context.chat.lock().expect("serve chat poisoned");
+                chat.busy = was_busy;
+                chat.undelivered += 1;
+                chat.watching
+            };
+            let client = TmuxClient::new("");
+            let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+            // It may have stopped just now, and then its pane says why.
+            let why = match client.check_launch_alive(&session) {
+                Err(stopped) if launches_assistant(context) => launch_failure(&stopped),
+                _ => format!("{error:#}"),
+            };
+            if !watching {
+                client.hold_on_exit(&session, false);
+            }
+            (
+                502,
+                json!({"error": why, "restart": launches_assistant(context)}),
+            )
         }
     }
 }
 
-/// Mark the message so the EA knows where it came from and how to answer.
+/// An image's extension, judged by its leading bytes rather than a header the
+/// sender chose. Only recognized images get inline previews.
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Save a file the operator attached into this chat's state directory and
+/// answer with its absolute path, which the composer appends to the message.
+/// The name is random, so an upload never overwrites anything.
+fn save_attachment(
+    context: &Arc<Context_>,
+    body: &[u8],
+    requested_extension: &str,
+) -> (u16, Value) {
+    let extension = image_extension(body).unwrap_or_else(|| {
+        if valid_attachment_extension(requested_extension)
+            && !matches!(requested_extension, "png" | "jpg" | "gif" | "webp")
+        {
+            requested_extension
+        } else {
+            "bin"
+        }
+    });
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("attachments");
+    let path = dir.join(format!("{}.{extension}", Uuid::new_v4()));
+    match fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&path, body))
+        .and_then(|()| std::path::absolute(&path))
+    {
+        Ok(path) => (201, json!({ "path": path })),
+        Err(error) => (
+            500,
+            json!({"error": format!("could not save file: {error}")}),
+        ),
+    }
+}
+
+fn valid_attachment_extension(extension: &str) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 20
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Where a saved attachment lives, and its type, for a name exactly as
+/// `save_attachment` makes them: `<uuid>.<extension>`. Any other name,
+/// a path or `..` included, names nothing, so only that directory is served.
+fn attachment_file(context: &Context_, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (stem, extension) = name.split_once('.')?;
+    let content_type = match extension {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ if valid_attachment_extension(extension) => "application/octet-stream",
+        _ => return None,
+    };
+    let uuid = Uuid::parse_str(stem).ok()?;
+    (uuid.hyphenated().to_string() == stem).then(|| {
+        (
+            crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+                .join("attachments")
+                .join(name),
+            content_type,
+        )
+    })
+}
+
+/// Copy the files a reply attaches into this chat's state directory, each as
+/// `files/<uuid>/<name>`, so the operator downloads what was sent even after the
+/// agent moves or edits the original. Only regular files up to
+/// `MAX_FILE_BYTES` are taken; on any refusal nothing is kept.
+fn keep_files(context: &Context_, paths: &[PathBuf]) -> Result<Vec<ChatFile>> {
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("files");
+    let mut kept: Vec<ChatFile> = Vec::new();
+    let result = paths.iter().try_for_each(|path| {
+        let file =
+            keep_file(&dir, path).with_context(|| format!("cannot attach {}", path.display()))?;
+        kept.push(file);
+        Ok(())
+    });
+    if let Err(error) = result {
+        for file in &kept {
+            let _ = fs::remove_dir_all(dir.join(&file.id));
+        }
+        return Err(error);
+    }
+    Ok(kept)
+}
+
+fn keep_file(dir: &Path, path: &Path) -> Result<ChatFile> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(path.is_absolute(), "give an absolute path");
+    let name = path
+        .file_name()
+        .context("the path names no file")?
+        .to_string_lossy()
+        .into_owned();
+    // NONBLOCK: a FIFO in the file's place must not hang the reply.
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = source.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "not a regular file");
+    anyhow::ensure!(
+        metadata.len() <= MAX_FILE_BYTES,
+        "{} bytes is over the {MAX_FILE_BYTES}-byte limit",
+        metadata.len()
+    );
+    let id = Uuid::new_v4().hyphenated().to_string();
+    let target = dir.join(&id);
+    fs::create_dir_all(&target)?;
+    let copied = fs::File::create_new(target.join(&name))
+        .and_then(|mut copy| std::io::copy(&mut source.take(MAX_FILE_BYTES + 1), &mut copy));
+    match copied {
+        Ok(size) if size <= MAX_FILE_BYTES => Ok(ChatFile { id, name, size }),
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&target);
+            bail!("the file grew past the {MAX_FILE_BYTES}-byte limit")
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(error.into())
+        }
+    }
+}
+
+/// A kept reply file, by the id `keep_files` gave it. Any other id, a path or
+/// `..` included, names nothing, so only that directory is served.
+fn chat_file(context: &Context_, id: &str) -> Option<(PathBuf, String)> {
+    let uuid = Uuid::parse_str(id).ok()?;
+    if uuid.hyphenated().to_string() != id {
+        return None;
+    }
+    let dir = crate::ea::ea_state_dir(context.ea_id, &context.omar_dir)
+        .join("files")
+        .join(id);
+    let entry = fs::read_dir(&dir).ok()?.next()?.ok()?;
+    entry.file_type().ok()?.is_file().then(|| {
+        (
+            entry.path(),
+            entry.file_name().to_string_lossy().into_owned(),
+        )
+    })
+}
+
+/// The type a downloaded file is served as, judged by its name, and whether a
+/// browser may show it in place. Only types that cannot run script on this
+/// origin are shown inline; everything else, HTML and SVG included, is
+/// `application/octet-stream` and only ever saved.
+fn download_type(name: &str) -> (&'static str, bool) {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "pdf" => ("application/pdf", true),
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        "txt" | "md" | "csv" | "log" | "json" => ("text/plain; charset=utf-8", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
+/// `Content-Disposition` for `name`: inline to open in the browser, else
+/// attachment to save. RFC 6266: an ASCII fallback, and the exact name as
+/// UTF-8 in `filename*`.
+fn content_disposition(name: &str, inline: bool) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!(
+        "{}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
+        if inline { "inline" } else { "attachment" }
+    )
+}
+
+/// Percent-decode one query value (`+` is a space, as forms send it).
+fn query_value(query: &str, key: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .find_map(|field| field.strip_prefix(key)?.strip_prefix('='))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                at += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                at += 1;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Mark the message so the OMAR agent knows where it came from and how to answer.
 ///
 /// The system prompt alone is not enough: delivered into a pane, an operator
-/// message is indistinguishable from any other, and the EA answers in the
+/// message is indistinguishable from any other, and the OMAR agent answers in the
 /// terminal where nobody is looking. Topology agents get an `OMAR INVOCATION`
 /// envelope for the same reason.
 fn mission_control_envelope(text: &str, selection: &[String], live: Option<&LiveRun>) -> String {
-    // Named on their own line so the EA can tell the operator's words from the
+    // Named on their own line so the OMAR agent can tell the operator's words from the
     // components they had highlighted while writing them.
     let selected = if selection.is_empty() {
         String::new()
@@ -3191,13 +5421,27 @@ fn mission_control_envelope(text: &str, selection: &[String], live: Option<&Live
          Your backend may list it as `omar__omar_reply` or `mcp__omar__omar_reply`. \
          It is an MCP tool call, NOT a shell command: there is no `omar_reply` \
          executable, and the `omar` CLI cannot send it. Do not search your PATH for it.\n\
-         The operator is in Mission Control and cannot see this terminal, so text you \
-         print here reaches nobody. Every question, status update, and answer must go \
-         through `omar_reply`.\n\
+         The operator is in Mission Control and can inspect this terminal. Every \
+         question, status update, and answer must also go through `omar_reply`. \
+         Be proactive: explain the next action, expected output and manual handoffs. \
+         For a runtime failure, announce that you are trying to solve it, inspect \
+         the evidence, attempt safe repairs, and report verified results and next steps. \
+         For setup guidance, distinguish what is verified fixed from the current blocker. \
+         Give one primary action, its exact location, and the check that proves it worked. \
+         Use only available controls; do not invent setup buttons or ask for secrets in chat. \
+         If terminal setup is necessary, identify the actual shell and runtime session, \
+         give concrete instructions, and explain persistence and restart effects.\n\
          To offer a workflow, call the MCP tool `omar_propose_design` with a complete \
          OMAR program. Include companion files in `files`, keyed by their relative paths \
          (for example schemas/decision.json), so imported types compile. The entry \
-         source is program.omar. The operator approves and runs it; you do not.\n\n\
+         source is program.omar. Prefer optional // @title and // @desc comments directly above each task or reaction. The operator approves and runs it; you do not.\n\n\
+         When asked how to get started, invite the operator to describe a workflow \
+         they want to automate, from development to marketing and beyond. Lead with \
+         concrete developer examples: a GitHub issue into a tested pull request, \
+         fixing failing CI builds; then a product release into launch emails and \
+         social posts. Explain that you will work out the steps and agents and \
+         propose an implementation to review and run. Ask focused questions only \
+         where needed; do not require a full workflow checklist up front.\n\n\
          {live}{selected}{text}",
         live = live.map(ToString::to_string).unwrap_or_default(),
     )
@@ -3256,19 +5500,483 @@ fn live_run(context: &Context_) -> Option<LiveRun> {
     })
 }
 
+/// How much of the assistant's pane a [`TurnWatch`] reads.
+const SIGN_IN_SCROLLBACK: i32 = 500;
+/// How often a [`TurnWatch`] looks at it.
+const TURN_POLL: Duration = Duration::from_secs(2);
+
+/// Watches a waiting turn for an assistant that can no longer answer, which
+/// the chat would otherwise wait on forever: its process ended (its terminal
+/// closed, or its CLI could not start after all), or its CLI lost its sign-in
+/// and sits on its login prompt. Of signed-out lines only those that appear
+/// after delivery count: an old error still on screen says nothing about
+/// this turn.
+struct TurnWatch {
+    client: TmuxClient,
+    session: String,
+    /// The backend, if it reports a lost sign-in.
+    backend: Option<&'static dyn crate::backend::Backend>,
+    /// How many signed-out lines the pane showed when last read.
+    seen: usize,
+}
+
+impl TurnWatch {
+    /// `None` when the assistant is not running.
+    pub(super) fn start(context: &Context_) -> Option<Self> {
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        let command = context.command.lock().expect("command poisoned").clone();
+        let backend = client
+            .session_backend(&session)
+            .as_deref()
+            .and_then(crate::backend::by_name)
+            .or_else(|| crate::backend::detect(&command))
+            .filter(|backend| backend.reports_signed_out());
+        let mut watch = Self {
+            client,
+            session,
+            backend,
+            seen: 0,
+        };
+        watch.seen = watch.count()?;
+        Some(watch)
+    }
+
+    /// Signed-out lines on the pane now; `None` once the pane is gone.
+    fn count(&self) -> Option<usize> {
+        let screen = self
+            .client
+            .capture_pane_plain(&self.session, SIGN_IN_SCROLLBACK)
+            .ok()?;
+        let signed_out = |line: &&str| self.backend.is_some_and(|b| b.signed_out_line(line));
+        Some(screen.lines().filter(signed_out).count())
+    }
+
+    /// The backend whose signed-out line appeared since the last read. Fewer
+    /// than before means old ones scrolled out of reach; the count restarts
+    /// there.
+    fn signed_out(&mut self) -> Option<&'static dyn crate::backend::Backend> {
+        let now = self.count()?;
+        let appeared = now > self.seen;
+        self.seen = now;
+        self.backend.filter(|_| appeared)
+    }
+
+    /// Ends the turn if the assistant's process has ended.
+    fn end_if_stopped(&self, context: &Context_) -> Result<()> {
+        if !matches!(assistant_live(context), Ok(false)) {
+            return Ok(());
+        }
+        // Asked again once nobody is starting or stopping it.
+        let _assistant = context.assistant.wait();
+        if !context.chat.lock().expect("chat poisoned").busy || assistant_live(context)? {
+            return Ok(());
+        }
+        let why = match self.client.check_launch_alive(&self.session) {
+            Err(error) => stopped(&error),
+            // tmux answers for a session that is gone as for a running one.
+            Ok(()) => Stopped::Reason("its terminal closed".into()),
+        };
+        context
+            .publish_stopped(&why, &peek_waiting(context))
+            .map(drop)
+    }
+
+    /// Watches the pane until the turn ends, ending it if the assistant
+    /// cannot. One watch per chat: a message sent mid-turn joins the running
+    /// one.
+    pub(super) fn spawn(mut self, context: Arc<Context_>) {
+        {
+            let mut chat = context.chat.lock().expect("chat poisoned");
+            if chat.watching {
+                return;
+            }
+            chat.watching = true;
+        }
+        thread::spawn(move || {
+            loop {
+                // Each time: a relaunch meanwhile has a pane of its own.
+                self.client.hold_on_exit(&self.session, true);
+                thread::sleep(TURN_POLL);
+                {
+                    // Under the lock a send marks the chat busy with, so its
+                    // turn is watched by this watch or by a new one.
+                    let mut chat = context.chat.lock().expect("chat poisoned");
+                    if context.shutdown.load(Ordering::SeqCst) || !chat.busy {
+                        chat.watching = false;
+                        break;
+                    }
+                }
+                let ended = match self.signed_out() {
+                    Some(backend) => context.end_turn(signed_out_notice(backend)).map(drop),
+                    None => self.end_if_stopped(&context),
+                };
+                if let Err(error) = ended {
+                    eprintln!("Could not end a turn the assistant cannot: {error:#}");
+                }
+            }
+            self.client.hold_on_exit(&self.session, false);
+        });
+    }
+}
+
+/// Lines of a stopped assistant's terminal shown as why it stopped.
+const FAILURE_LINES: usize = 5;
+
+/// Why an assistant is not running.
+enum Stopped {
+    /// What it reported, or how it could not be launched.
+    Reason(String),
+    /// Its CLI exited, saying at most this, which its terminal last showed.
+    Exited(String),
+}
+
+/// Why the assistant is not running. A turn or launch that failed ends the
+/// protocol runner with the reason; when that is only that the CLI exited, the
+/// CLI's own last lines say more.
+fn stopped(error: &anyhow::Error) -> Stopped {
+    let Some(exited) = error.downcast_ref::<crate::tmux::Exited>() else {
+        return Stopped::Reason(format!("{error:#}"));
+    };
+    let Some((status, output)) = &exited.held else {
+        return Stopped::Reason("its terminal closed".into());
+    };
+    const ENDED: &str = " protocol session ended: ";
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let ended = lines
+        .iter()
+        .position(|line| line.starts_with("OMAR ") && line.contains(ENDED));
+    let reason = ended
+        .and_then(|at| lines[at].split_once(ENDED))
+        .map(|e| e.1);
+    let exited = |reason: &str| reason.contains(" exited") || reason.contains("stream closed");
+    // Since the last turn that ended well. The CLI may speak before the
+    // runner says it is ready.
+    let said = &lines[..ended.unwrap_or(lines.len())];
+    let turns = said
+        .iter()
+        .rposition(|line| line.starts_with("[OMAR turn complete"));
+    let said: Vec<_> = said[turns.map_or(0, |at| at + 1)..]
+        .iter()
+        .copied()
+        .filter(|line| !(line.starts_with("OMAR ") && line.contains(" protocol session ready")))
+        .collect();
+    match reason {
+        Some(reason) if said.is_empty() || !exited(reason) => {
+            return Stopped::Reason(reason.into())
+        }
+        None if said.is_empty() => {
+            return Stopped::Reason(format!("it exited (status {status}) without a word"))
+        }
+        _ => {}
+    }
+    let last = said[said.len().saturating_sub(FAILURE_LINES)..].join("\n");
+    Stopped::Exited(format!("{last} (status {status})"))
+}
+
+/// `stopped` as one text, cause first.
+fn launch_failure(error: &anyhow::Error) -> String {
+    match stopped(error) {
+        Stopped::Reason(text) | Stopped::Exited(text) => text,
+    }
+}
+
+/// What the operator is told when the assistant's sign-in is lost mid-turn.
+fn signed_out_notice(backend: &dyn crate::backend::Backend) -> String {
+    let name = backend.kind().name();
+    format!(
+        "**The assistant is signed out of {name}**, so it cannot answer. \
+         Sign it in again: run `omar connect {name} --replace`, or open its \
+         terminal (Inspect terminal, beside the message box) and sign in there. Or choose another \
+         connected assistant from the backend menu. Then send your message again."
+    )
+}
+
+/// The operator pressed Esc on a waiting turn: interrupt the assistant, as
+/// Esc does in Claude Code, so it stops working instead of replying later,
+/// and end the turn with an "Interrupted" line. Quiet when no turn waits.
+fn stop_waiting(context: &Arc<Context_>) -> (u16, Value) {
+    let _operation = context
+        .chat_operation
+        .lock()
+        .expect("chat operation poisoned");
+    if !context.chat.lock().expect("serve chat poisoned").busy {
+        return (200, json!({"busy": false}));
+    }
+    let text = match interrupt_assistant(context) {
+        Ok((_, Interrupt::Stopped | Interrupt::Keys(_) | Interrupt::Idle)) => "Interrupted".into(),
+        Ok((name, Interrupt::Unsupported)) => {
+            format!("Interrupted · {name} has no interrupt OMAR can send, so it may still reply")
+        }
+        Err(error) => {
+            eprintln!("Could not interrupt the assistant: {error:#}");
+            format!("Interrupted · could not stop the assistant ({error:#}), so it may still reply")
+        }
+    };
+    match context.publish_status(text, true, true) {
+        Ok(_) => (200, json!({"busy": false})),
+        Err(error) => (500, json!({"error": format!("{error:#}")})),
+    }
+}
+
+/// Interrupt the assistant's running turn through its backend: a key its
+/// pane offers, or the backend's own channel. Says which backend it was.
+fn interrupt_assistant(context: &Context_) -> Result<(&'static str, Interrupt)> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    if !client.has_session(&session)? {
+        return Ok(("the assistant", Interrupt::Idle));
+    }
+    let command = context.command.lock().expect("command poisoned").clone();
+    let Some(backend) = client
+        .session_backend(&session)
+        .as_deref()
+        .and_then(crate::backend::by_name)
+        .or_else(|| crate::backend::detect(&command))
+    else {
+        return Ok(("the assistant", Interrupt::Unsupported));
+    };
+    let stamp = client.session_delivery(&session);
+    let target = crate::backend::Target {
+        name: &session,
+        pane_pid: client.get_pane_pid(&session)?,
+        stamp: stamp.as_deref(),
+    };
+    let screen = client.capture_viewport(&session).unwrap_or_default();
+    let interrupt = backend.interrupt(&target, &screen)?;
+    if let Interrupt::Keys(keys) = interrupt {
+        client.send_keys(&session, keys)?;
+    }
+    Ok((backend.kind().name(), interrupt))
+}
+
 fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> Result<()> {
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
-    anyhow::ensure!(
-        client.has_session(&session)?,
-        "the executive assistant is not running; start it with `omar` first"
-    );
-    client.deliver_prompt(
-        &session,
-        &mission_control_envelope(text, selection, live_run(context).as_ref()),
-        &DeliveryOptions::default(),
-    )?;
+    if !client.has_session(&session)? {
+        if launches_assistant(context) {
+            bail!("the assistant's terminal closed before it got the message");
+        }
+        bail!(no_assistant(context));
+    }
+    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    // Under the protocol runner the operator's message is marked as theirs,
+    // and joins a running turn when the backend can take it mid-turn.
+    if let Some(socket) = client
+        .session_delivery(&session)
+        .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
+        .filter(|socket| socket.exists())
+    {
+        return crate::backend::managed::deliver(&socket, &envelope, true);
+    }
+    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
+}
+
+/// The main chat's assistant's view of the other chats, and how it starts
+/// new ones (`omar_list_chats`, `omar_read_chat`, `omar_start_chat`). Only
+/// the main chat's token reaches these; nothing here sends to, runs or
+/// stops an existing chat.
+fn agent_chats(
+    workspaces: &Arc<Workspaces>,
+    context: &Arc<Context_>,
+    route: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    if !context.main {
+        return (
+            403,
+            json!({"error": "Only the main chat can read or start other chats."}),
+        );
+    }
+    let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match route {
+        AGENT_CHATS_ROUTE => {
+            let listing = workspaces.list();
+            let contexts = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .clone();
+            let chats: Vec<Value> = listing["conversations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|chat| chat["main"] != true)
+                .map(|chat| {
+                    let id = chat["id"].as_str().unwrap_or_default();
+                    let blocked = contexts.get(id).map_or(0, |context| blocked_count(context));
+                    agent_chat_summary(chat, blocked)
+                })
+                .collect();
+            (200, json!({"chats": chats}))
+        }
+        AGENT_CHAT_READ_ROUTE => {
+            let Some(id) = body["id"].as_str() else {
+                return (400, json!({"error": "id is required"}));
+            };
+            let limit = body["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+            let history = workspaces.history.lock().expect("history poisoned");
+            let Some(chat) = history
+                .conversations
+                .iter()
+                .find(|chat| chat.id == id && !chat.main)
+                .filter(|chat| !history.is_removed(&chat.id) && !history.is_deleted(&chat.id))
+            else {
+                return (
+                    404,
+                    json!({"error": "unknown chat; list chats for their ids"}),
+                );
+            };
+            let (page, more) = chat.page(None, limit);
+            let messages: Vec<Value> = page
+                .iter()
+                .map(|message| {
+                    let text: String = message.text.chars().take(4000).collect();
+                    json!({
+                        "role": message.role,
+                        "text": text,
+                        "progress": message.progress,
+                        "question": message.question,
+                        "proposed_design": message.design.is_some(),
+                    })
+                })
+                .collect();
+            let mut summary = chat.summary();
+            drop(history);
+            if let Some(context) = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+            {
+                context.live_summary(&mut summary);
+            }
+            let blocked = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+                .cloned()
+                .map_or(0, |context| blocked_count(&context));
+            let mut answer = agent_chat_summary(&json!(summary), blocked);
+            answer["messages"] = json!(messages);
+            answer["older_messages"] = json!(more);
+            (200, answer)
+        }
+        AGENT_CHAT_START_ROUTE => {
+            let Some(request) = body["request"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
+                return (400, json!({"error": "request is required"}));
+            };
+            let name = body["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            if name.is_some_and(|name| name.chars().count() > 120) {
+                return (400, json!({"error": "Enter a name of 1–120 characters."}));
+            }
+            if context.shutdown.load(Ordering::SeqCst) {
+                return (503, json!({"error": "runtime is shutting down"}));
+            }
+            let id = {
+                let _selection = workspaces.selection.lock().expect("selection poisoned");
+                let mut history = workspaces.history.lock().expect("history poisoned");
+                match history.create(name) {
+                    Ok(id) => id,
+                    Err(error) => return (500, json!({"error": format!("{error:#}")})),
+                }
+            };
+            let link = chat_link(&id);
+            let chat = match workspaces.get(&id) {
+                Ok(chat) => chat,
+                Err(error) => return (500, json!({"error": format!("{error:#}")})),
+            };
+            // The request is the new chat's first message, as if the operator
+            // had sent it there, and starts that chat's own assistant.
+            let message = json!({"text": request}).to_string();
+            match send_to_ea(&chat, message.as_bytes()) {
+                (status, _) if status < 400 => (
+                    200,
+                    json!({"id": id, "name": name.unwrap_or(request), "link": link}),
+                ),
+                (status, answer) => (
+                    status,
+                    json!({"error": format!(
+                        "Created chat {link}, but its assistant did not get the request: {}. \
+                         The operator can open it and send the request again.",
+                        answer["error"].as_str().unwrap_or("unknown error")
+                    ), "id": id, "link": link}),
+                ),
+            }
+        }
+        _ => (404, json!({"error": "not found"})),
+    }
+}
+
+const AGENT_CHATS_ROUTE: &str = "/v1/agent/chats";
+const AGENT_CHAT_READ_ROUTE: &str = "/v1/agent/chats/read";
+const AGENT_CHAT_START_ROUTE: &str = "/v1/agent/chats/start";
+
+/// Routes only an OMAR agent calls, authenticated by the token in the body.
+fn is_agent_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/v1/agent/reply"
+            | "/v1/agent/proposals"
+            | "/v1/agent/properties"
+            | AGENT_CHATS_ROUTE
+            | AGENT_CHAT_READ_ROUTE
+            | AGENT_CHAT_START_ROUTE
+    )
+}
+
+/// How many of a chat's agents, its assistant included, wait on a prompt.
+fn blocked_count(context: &Context_) -> usize {
+    let blocked = blocked_agents(context);
+    blocked["agents"].as_array().map_or(0, Vec::len) + usize::from(!blocked["assistant"].is_null())
+}
+
+/// Where Mission Control opens a chat: a link relative to the page.
+fn chat_link(id: &str) -> String {
+    format!("?chat={id}")
+}
+
+/// One chat as the main chat's assistant sees it: what it is, how it stands,
+/// and whether it waits on the operator.
+fn agent_chat_summary(chat: &Value, blocked: usize) -> Value {
+    let id = chat["id"].as_str().unwrap_or_default();
+    let run = &chat["run"];
+    let status = if !run.is_null() {
+        run["status"].as_str().unwrap_or("unknown").to_string()
+    } else if chat["busy"] == true {
+        "thinking".into()
+    } else if chat["awaiting_input"] == true {
+        "input_needed".into()
+    } else {
+        "draft".into()
+    };
+    let needs_operator = chat["awaiting_input"] == true || status == "failed" || blocked > 0;
+    json!({
+        "id": id,
+        "name": chat["workflow_name"].as_str().or(chat["title"].as_str()),
+        "status": status,
+        "needs_operator": needs_operator,
+        "awaiting_answer": chat["awaiting_input"],
+        "blocked_prompts": blocked,
+        "run": if run.is_null() { Value::Null } else {
+            json!({"team": run["team"], "status": run["status"], "error": run["error"]})
+        },
+        "last_activity_ms": chat["updated_at"],
+        "message_count": chat["message_count"],
+        "link": chat_link(id),
+    })
 }
 
 fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
@@ -3283,8 +5991,34 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.token != *context.agent_token.lock().expect("agent token poisoned") {
         return (403, json!({"error": "forbidden"}));
     }
-    match context.publish(ChatRole::Assistant, reply.text, reply.progress, None) {
-        Ok(_) => (202, json!({"status": "delivered"})),
+    let files = match keep_files(context, &reply.files) {
+        Ok(files) => files,
+        Err(error) => return (400, json!({"error": format!("{error:#}")})),
+    };
+    // A question ends the turn: it is never a note in passing.
+    let question = reply.question && !reply.progress;
+    match context.publish_message(ChatMessage {
+        sequence: 0,
+        role: ChatRole::Assistant,
+        text: reply.text,
+        progress: reply.progress,
+        runtime: false,
+        ends_turn: false,
+        interrupted: false,
+        restart: false,
+        question,
+        design: None,
+        selection: Vec::new(),
+        files,
+        agent_seq: None,
+        at: None,
+    }) {
+        Ok(_) => {
+            if !reply.progress {
+                recovery::kick(context);
+            }
+            (202, json!({"status": "delivered"}))
+        }
         Err(error) => (500, json!({"error": format!("{error:#}")})),
     }
 }
@@ -3304,7 +6038,7 @@ fn agent_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         return (403, json!({"error": "forbidden"}));
     }
     // Compile before publishing. The operator never sees an unbuildable
-    // program, and the EA gets the compiler's diagnostic back as its tool
+    // program, and the OMAR agent gets the compiler's diagnostic back as its tool
     // result, so it can correct the program itself.
     let state = match compile_preview(&proposal.program, &proposal.files) {
         Ok(state) => state,
@@ -3340,6 +6074,7 @@ fn agent_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     ) {
         return (500, json!({"error": format!("{error:#}")}));
     }
+    recovery::kick(context);
     (202, json!({"status": "proposed"}))
 }
 
@@ -3390,12 +6125,29 @@ fn compile_preview(program: &str, files: &BTreeMap<String, String>) -> Result<Vm
     staged.finish(outcome).map_err(anyhow::Error::msg)
 }
 
+/// The most messages a reconnecting stream replays to catch up.
+const CHAT_RESUME: usize = 200;
+
 fn stream_chat(
     mut stream: TcpStream,
     context: &Arc<Context_>,
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
+    tail: Option<usize>,
+    after: Option<u64>,
+    // The assistant's events: from now on (`Some(None)`), or after a seq.
+    follow: Option<Option<u64>>,
 ) -> Result<()> {
+    // Where the live tail starts, before anything is sent: a record written
+    // while the opening is on its way is then sent, not lost.
+    let mut assistant = follow.map(|after| {
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let tail = crate::agent_stream::Tail::at_end(&log);
+        (log, tail, after)
+    });
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Vary: Origin\r\n\r\n",
@@ -3407,8 +6159,22 @@ fn stream_chat(
         chat.subscribers.push(sender);
         let history = context.history.lock().expect("history poisoned");
         let saved = history.conversation(&context.conversation_id);
-        (saved.summary(), saved.messages.clone())
+        let mut tail = tail.unwrap_or(usize::MAX);
+        if let Some(after) = after {
+            let all = saved.page(None, usize::MAX).0;
+            let since = all.len() - all.partition_point(|message| message.sequence <= after);
+            // Beyond that the client opens on the tail and pages in, as on opening.
+            if since <= CHAT_RESUME {
+                tail = tail.max(since);
+            }
+        }
+        let proposal = saved.proposal_before_tail(tail).cloned();
+        (
+            saved.summary(),
+            (proposal, saved.page(None, tail).0.to_vec()),
+        )
     };
+    let (proposal, backlog) = backlog;
     context.live_summary(&mut conversation);
     drop(admission);
     writeln!(
@@ -3418,6 +6184,15 @@ fn stream_chat(
     )?;
     // Replay so a reload does not lose the conversation.
     stream.write_all(b": connected\n\n")?;
+    // Restores the proposal on screen without its place in the transcript,
+    // which the client pages in like any other message.
+    if let Some(message) = proposal {
+        writeln!(
+            stream,
+            "event: latest_proposal\ndata: {}\n",
+            crate::redact::text(&serde_json::to_string(&message)?)
+        )?;
+    }
     for message in backlog {
         write_chat_event(&mut stream, &message)?;
     }
@@ -3426,6 +6201,11 @@ fn stream_chat(
         "event: chat_state\ndata: {}\n",
         serde_json::to_string(&conversation)?
     )?;
+    if let Some((log, _, Some(after))) = &assistant {
+        for record in crate::backend::events::after(log, *after) {
+            crate::agent_stream::send(&mut stream, &record)?;
+        }
+    }
     stream.flush()?;
     // A read-side EOF notices a browser close immediately; write-side
     // keepalives alone can miss the FIN until a subsequent write.
@@ -3441,6 +6221,20 @@ fn stream_chat(
                 ) => {}
             Err(_) => break,
             Ok(_) => {}
+        }
+        if let Some((_, tail, _)) = &mut assistant {
+            let records = tail.read();
+            if !records.is_empty() {
+                if records
+                    .iter()
+                    .try_for_each(|record| crate::agent_stream::send(&mut stream, record))
+                    .and_then(|_| stream.flush().map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+                heartbeat = Instant::now();
+            }
         }
         match receiver.recv_timeout(WINDOW_POLL) {
             Ok(message) => {
@@ -3470,6 +6264,37 @@ fn stream_chat(
     Ok(())
 }
 
+/// Messages a client pages in as the operator scrolls up the transcript.
+const CHAT_PAGE: usize = 50;
+const CHAT_PAGE_MAX: usize = 500;
+
+/// `GET /v1/chat/messages?before=<sequence>&limit=<n>`: the newest `limit`
+/// messages before `before`, oldest first, redacted as the stream is.
+fn chat_page(context: &Context_, query: &str) -> (u16, Value) {
+    let number = |key| {
+        query_value(query, key)
+            .map(|v| v.parse::<u64>())
+            .transpose()
+    };
+    let (Ok(before), Ok(limit)) = (number("before"), number("limit")) else {
+        return (400, json!({"error": "before and limit must be numbers"}));
+    };
+    let limit = limit.map_or(CHAT_PAGE, |limit| (limit as usize).clamp(1, CHAT_PAGE_MAX));
+    let history = context.history.lock().expect("history poisoned");
+    let (messages, more) = history
+        .conversation(&context.conversation_id)
+        .page(before, limit);
+    let body = json!({
+        "conversation_id": context.conversation_id,
+        "messages": messages,
+        "more": more,
+    });
+    match serde_json::from_str(&crate::redact::text(&body.to_string())) {
+        Ok(body) => (200, body),
+        Err(_) => (500, json!({"error": "could not redact the page"})),
+    }
+}
+
 fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()> {
     let kind = if message.design.is_some() {
         "design_proposed"
@@ -3481,9 +6306,67 @@ fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()>
         "id: {}\nevent: {}\ndata: {}\n",
         message.sequence,
         kind,
-        serde_json::to_string(message)?
+        crate::redact::text(&serde_json::to_string(message)?)
     )?;
     Ok(())
+}
+
+/// Approve the exact saved version, never source supplied by a button/client.
+fn approve_chat_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Approval {
+        sequence: u64,
+    }
+    let approval: Approval = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return (400, json!({"error":"Expected proposal sequence"})),
+    };
+    let _admission = match context.admit() {
+        Ok(lease) => lease,
+        Err(error) => return (410, json!({"error":error.to_string()})),
+    };
+    let _operation = context
+        .chat_operation
+        .lock()
+        .expect("chat operation poisoned");
+    // A send still delivering is not yet `busy`; wait for it.
+    let _assistant = context.assistant.wait();
+    if context.chat.lock().expect("chat poisoned").busy {
+        return (
+            409,
+            json!({"error":"The assistant is still replying; wait for the updated proposal"}),
+        );
+    }
+    let design = {
+        let mut history = context.history.lock().expect("history poisoned");
+        let chat = history.conversation(&context.conversation_id);
+        let Some(message) = chat
+            .messages
+            .iter()
+            .find(|m| m.sequence == approval.sequence && m.design.is_some())
+        else {
+            return (409, json!({"error":"Proposal is unavailable"}));
+        };
+        if chat.messages.iter().any(|m| {
+            m.sequence > approval.sequence && (m.role == ChatRole::Operator || m.design.is_some())
+        }) {
+            return (
+                409,
+                json!({"error":"Proposal has changed; review the latest version"}),
+            );
+        }
+        let design = message.design.clone().unwrap();
+        if let Err(error) = history.consume_proposal(&context.conversation_id, approval.sequence) {
+            return (409, json!({"error":error.to_string()}));
+        }
+        design
+    };
+    let body = json!({"program":design.program,"files":design.files,"inputs":design.inputs,"conversation_id":context.conversation_id});
+    start_run_locked(
+        context,
+        &serde_json::to_vec(&body).expect("serializable proposal"),
+    )
 }
 
 fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
@@ -3495,6 +6378,11 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
+    start_run_locked(context, body)
+}
+
+/// Caller holds chat_operation and an OMAR agent admission lease.
+fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if context
         .history
         .lock()
@@ -3506,7 +6394,7 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": "Restore this workflow before continuing."}),
         );
     }
-    let request: StartRunRequest = match serde_json::from_slice(body) {
+    let mut request: StartRunRequest = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
     };
@@ -3579,6 +6467,57 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         if let Some(active) = find_active_run(&runs, &state.team) {
             return (409, team_held_error(active));
         }
+        if let Err(error) = clear_stale_hard_stop(context, &state.team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
+    }
+    let backends: Vec<&str> = state.agents.values().map(|a| a.backend.as_str()).collect();
+    let notes;
+    (request.sandbox_template, notes) = match crate::sandbox::select(
+        request.sandbox,
+        request.sandbox_template.as_deref(),
+        request.no_sandbox,
+        &context.sandbox,
+        &backends,
+    ) {
+        Ok(template) => template,
+        Err(error) => return (400, json!({"error": format!("{error:#}")})),
+    };
+    // What the program reads from the vault, read now: a locked vault or a
+    // missing entry refuses the run before anything starts.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = secrets.resolve(&context.vault, &state, request.sandbox_template.is_some())
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
+
+    // Only a submitted design is published to messaging: catalog runs and
+    // unapproved drafts must not create or replace builder entries.
+    {
+        let mut history = context.history.lock().expect("history poisoned");
+        let proposed = history
+            .conversation(&context.conversation_id)
+            .messages
+            .iter()
+            .any(|m| {
+                m.design
+                    .as_ref()
+                    .is_some_and(|d| d.program == request.program && d.files == request.files)
+            });
+        if proposed {
+            let bundle = match serde_json::to_value(&request) {
+                Ok(bundle) => bundle,
+                Err(error) => return (500, json!({"error":error.to_string()})),
+            };
+            if let Err(error) =
+                history.approve_workflow(&context.conversation_id, &state.team, bundle)
+            {
+                return (
+                    500,
+                    json!({"error":format!("could not save approved workflow: {error}")}),
+                );
+            }
+        }
     }
 
     // The verified bytecode beside the source: a later timeline projection
@@ -3621,6 +6560,7 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         program_path,
         inputs,
         &request,
+        secrets,
         ready_sender,
     );
 
@@ -3634,7 +6574,12 @@ fn start_run(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
                     record.activity_at = activity_now();
                     persist_run(context, record);
                 }
-                return (201, json!(record));
+                // What getting sandboxes ready did, for the caller to say.
+                let mut started = json!(record);
+                if !notes.is_empty() {
+                    started["notes"] = json!(notes);
+                }
+                return (201, started);
             }
             (500, json!({"error": "run vanished"}))
         }
@@ -3897,10 +6842,13 @@ fn panel_status(context: &Arc<Context_>, run_id: &str) -> (u16, Value) {
         Err(response) => return response,
     };
     match topology::panel_pending(&access, &team) {
-        Ok(pending) => (
-            200,
-            json!({"run_id": run_id, "team": team, "pending": pending}),
-        ),
+        Ok(pending) => {
+            recovery::manual_steps(context, run_id, &pending);
+            (
+                200,
+                json!({"run_id": run_id, "team": team, "pending": pending}),
+            )
+        }
         Err(error) => (502, json!({"error": format!("{error:#}")})),
     }
 }
@@ -3959,6 +6907,7 @@ fn panel_answer(context: &Arc<Context_>, run_id: &str, body: &[u8]) -> (u16, Val
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_run_thread(
     context: &Arc<Context_>,
     run_id: &str,
@@ -3966,28 +6915,31 @@ fn spawn_run_thread(
     program_path: std::path::PathBuf,
     inputs: Vec<String>,
     request: &StartRunRequest,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
     // that has a web agent. Stored as they come rather than waited for: a run
     // with none would otherwise hold up admission for nothing.
-    let (panel_sender, panel_receiver) = mpsc::channel();
+    let (panel_sender, panel_receiver) = mpsc::channel::<topology::PanelAccess>();
     {
         let panels = context.panels.clone();
+        let context = context.clone();
         let id = run_id.to_string();
         thread::spawn(move || {
             if let Ok(access) = panel_receiver.recv() {
                 panels
                     .lock()
                     .expect("serve panels poisoned")
-                    .insert(id, access);
+                    .insert(id.clone(), access.clone());
+                recovery::watch_panel(context, id, access);
             }
         });
     }
     let context = context.clone();
     let run_id = run_id.to_string();
     let replace = request.replace;
-    let timeout = Duration::from_secs(request.timeout_seconds);
+    let retry = Duration::from_secs(request.retry_seconds.max(1));
     let pace = if request.fast {
         topology::Pace::Fast
     } else {
@@ -4000,6 +6952,7 @@ fn spawn_run_thread(
         .and_then(|period| crate::checkpoint::parse_policy(period).ok());
     let keep_workspaces = request.keep_workspaces;
     let inbox = register_inbox(&context, &run_id);
+    let sandbox_template = request.sandbox_template.clone();
     thread::spawn(move || {
         let diagram_address: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
         let outcome = topology::run_topology(
@@ -4010,17 +6963,21 @@ fn spawn_run_thread(
                 generated: &topology::generated_dir(&program_path),
                 base_prefix: &context.session_prefix,
                 health_idle_warning: context.health_idle_warning,
+                sandbox_template: sandbox_template.as_deref(),
                 inputs: &inputs,
                 replace,
-                timeout,
+                retry,
                 pace,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy,
                 keep_workspaces,
                 program_path: Some(&program_path),
                 inbox: Some(inbox),
+                secrets,
+                run_id: Some(run_id.clone()),
             },
         );
         finish_run(&context, &run_id, outcome);
@@ -4071,17 +7028,30 @@ fn team_held_error(active: &RunRecord) -> Value {
     json!({ "error": error, "run_id": active.run_id })
 }
 
+/// Remove a hard stop left from an earlier run of `team`, before a new run
+/// (or a resume) of it is published. Called under the runs lock, with the
+/// team free: `hard_stop_run` writes under that lock and only for a run
+/// still holding the team, so whatever is on disk now belongs to no run that
+/// is still going, and a request for the new run can only come after it.
+/// The runner itself never clears one at start: one it finds was asked of it
+/// while it was starting.
+fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
+    crate::deploy::clear_hard_stop(&crate::deploy::dir_for(
+        &context.omar_dir,
+        context.ea_id,
+        team,
+    ))
+}
+
 /// Ask a run to stop at its next tag boundary.
 ///
 /// The same request `omar stop` makes: a control file the running loop reads
 /// between tags, so no invocation is cut mid-contract and teardown persists
 /// state, logs and outputs before the sessions go.
 ///
-/// Graceful only. `omar kill` exists for a runner that has stopped answering,
-/// and that case cannot arise here -- the runner is this daemon, so a request
-/// that reaches this function is served by the very process being asked to
-/// stop. A force path from the UI would be a harder action sitting one click
-/// from deploy, and it has nothing to fix that this does not.
+/// Graceful only. A run whose tag will never close -- an agent out of credits
+/// or hung mid-invocation -- never reaches that boundary; `hard_stop_run` is
+/// for that, and the UI puts it behind a confirmation.
 ///
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
@@ -4125,6 +7095,44 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             record.activity_at = activity_now();
             persist_run(context, record);
             (202, json!(record))
+        }
+        Some(record) => (200, json!(record)),
+        None => (404, json!({"error": "unknown run"})),
+    }
+}
+
+/// End a run now, without waiting for the tag in flight: `omar stop --hard`.
+///
+/// For a run a graceful stop cannot reach, because the tag in flight will
+/// never close. It escalates a pending stop or pause. The runner abandons
+/// every waiting invocation, kills running bodies and the agents' sessions
+/// (their panes kept as logs), drops the cut tag's port and state writes so
+/// the run ends as of its last completed tag, and records it `hard_stopped`.
+/// Files agents already wrote in their workspaces are not rolled back; they
+/// are kept or removed with the workspace as for any other ending.
+///
+/// 202 with the record marked stopping until the runner answers; a paused run
+/// has nothing in flight, so it is given up as `stop_run` gives it up.
+fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
+    // The request names no run, only the team's directory, so it is written
+    // under the runs lock while this run still holds the team: it cannot end
+    // and a later run of the team cannot be admitted in between, and a stale
+    // one is cleared at that admission (`clear_stale_hard_stop`).
+    let mut runs = context.runs.lock().expect("serve runs poisoned");
+    match runs.get_mut(id) {
+        Some(record) if record.status.is_active() => {
+            let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+            if let Err(error) = crate::deploy::request_hard_stop(&dir) {
+                return (500, json!({"error": format!("{error:#}")}));
+            }
+            record.status = RunStatus::Stopping;
+            record.activity_at = activity_now();
+            persist_run(context, record);
+            (202, json!(record))
+        }
+        Some(record) if record.status == RunStatus::Paused => {
+            drop(runs);
+            stop_run(context, id)
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
@@ -4204,7 +7212,7 @@ fn lineage_team(context: &Arc<Context_>, id: &str) -> Result<String, (u16, Value
 
 /// The workspaces one run owns, for the file viewer: its instances' current
 /// ones, the ones its checkpoints keep, and copies restored from any of them.
-/// Not the whole EA's history.
+/// Not the whole OMAR agent's history.
 fn run_workspaces(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     let team = match lineage_team(context, id) {
         Ok(team) => team,
@@ -4481,6 +7489,24 @@ fn mutate_run(context: &Arc<Context_>, id: &str, body: &[u8]) -> (u16, Value) {
         Ok(bytecode) => bytecode,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // A grant the vault cannot answer would leave the run paused: refused
+    // before it pauses. The values are read when it resumes.
+    if !request.dry_run {
+        let sandboxed = crate::deploy::DeploymentRecord::load(&crate::deploy::dir_for(
+            &context.omar_dir,
+            context.ea_id,
+            &team,
+        ))
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.sandbox_template.is_some());
+        if let Err(error) = topology::verify(&bytecode)
+            .and_then(|state| crate::grants::check(&context.vault, &state, sandboxed))
+        {
+            let _ = fs::remove_dir_all(&staged);
+            return (409, json!({"error": format!("{error:#}")}));
+        }
+    }
     // The program the run would continue with: a paused run's resume point
     // holds its source, a running one is executing what was last staged.
     // The compiler plans the change from it.
@@ -4713,6 +7739,14 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             json!({"error": format!("the run's program is no longer staged in {}", run_dir.display())}),
         );
     };
+    // Read again: a paused run let go of its values. Refused here, the run
+    // stays paused, to resume once the vault is unlocked.
+    let secrets = Arc::new(crate::grants::Secrets::default());
+    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
+        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
+    {
+        return (409, json!({"error": format!("{error:#}")}));
+    }
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -4721,6 +7755,10 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         let Some(record) = runs.get_mut(id) else {
             return (404, json!({"error": "unknown run"}));
         };
+        // See `clear_stale_hard_stop`.
+        if let Err(error) = clear_stale_hard_stop(context, &team) {
+            return (500, json!({"error": format!("{error:#}")}));
+        }
         record.status = RunStatus::Starting;
         record.activity_at = activity_now();
         record.diagram_address = None;
@@ -4730,7 +7768,7 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, ready_sender);
+    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -4765,6 +7803,42 @@ fn staged_program(run_dir: &Path) -> Option<std::path::PathBuf> {
         .find(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "omar"))
 }
 
+fn trace_dir(context: &Context_) -> std::path::PathBuf {
+    crate::ea::ea_state_dir(context.ea_id, &context.omar_dir).join("traces")
+}
+
+fn trace_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
+    trace_dir(context).join(format!("{run_id}.jsonl"))
+}
+
+/// Recovery restores only the latest controllable run per team. Older recordings
+/// are still inspectable without putting those runs back into the control plane.
+fn trace_runs(context: &Context_) -> Vec<RunRecord> {
+    let mut runs = context.runs.lock().expect("serve runs poisoned").clone();
+    if let Ok(files) = fs::read_dir(trace_dir(context)) {
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "jsonl")
+                || Uuid::parse_str(id).is_err()
+                || runs.contains_key(id)
+            {
+                continue;
+            }
+            if let Some(mut record) = fs::read(run_record_path(context, id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+            {
+                record.diagram_address = None;
+                runs.insert(id.to_owned(), record);
+            }
+        }
+    }
+    runs.into_values().collect()
+}
+
 /// A run's record on disk, beside its staged program. Written whenever the
 /// run parks or ends, so a paused run outlives the daemon that paused it.
 fn run_record_path(context: &Context_, run_id: &str) -> std::path::PathBuf {
@@ -4793,8 +7867,8 @@ fn persist_run(context: &Context_, record: &RunRecord) {
 /// status; a restart settles it (see `paused_runs`).
 pub fn stored_runs(omar_dir: &Path) -> Vec<Value> {
     let mut found = Vec::new();
-    // Every EA directory, registered or not: a session started with
-    // `--no-ea` still runs topologies under EA 0.
+    // Every OMAR agent directory, registered or not: a session started with
+    // `--no-ea` still runs topologies under OMAR agent 0.
     let ea_ids: Vec<EaId> = fs::read_dir(omar_dir.join("ea"))
         .map(|entries| {
             entries
@@ -4838,7 +7912,7 @@ pub fn stored_runs(omar_dir: &Path) -> Vec<Value> {
     found
 }
 
-/// The runs an EA's staging holds that a daemon starting over must offer
+/// The runs an OMAR agent's staging holds that a daemon starting over must offer
 /// again under their own ids. Each team's latest run is the one that can
 /// hold it. It counts as paused when its record says so, or when the daemon
 /// died between the deployment parking and the record saying so, which the
@@ -4870,14 +7944,19 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
             let deployment = crate::deploy::DeploymentRecord::load(&dir).ok().flatten();
             let state = deployment.as_ref().map(|d| d.state);
             let parked = state == Some(crate::deploy::DeploymentState::Paused);
-            let unfinished = state.is_some_and(|state| !state.is_terminal());
             match record.status {
+                RunStatus::Failed | RunStatus::Completed => {
+                    // Finished runs can still owe their assistant a result handoff.
+                    record.diagram_address = None;
+                }
                 RunStatus::Paused if deployment.is_none() || parked => {}
                 RunStatus::Starting | RunStatus::Running | RunStatus::Pausing if parked => {
                     record.status = RunStatus::Paused;
                     record.finished_at = Some(now_unix());
                 }
-                status if status.is_active() && unfinished => {
+                // Unfinished, or ended (hard stopped, say) just before the
+                // daemon could record it: the deployment says how.
+                status if status.is_active() => {
                     let mut deployment = deployment?;
                     if deployment.started_at < record.started_at {
                         // The deployment predates this run: it never got as
@@ -4902,7 +7981,6 @@ fn paused_runs(omar_dir: &Path, ea_id: EaId) -> BTreeMap<String, RunRecord> {
                         .join("run.json");
                     let _ = topology::write_json_atomic(&path, &record);
                 }
-                RunStatus::Failed | RunStatus::Completed => {}
                 _ => return None,
             }
             Some((record.run_id.clone(), record))
@@ -5090,7 +8168,15 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
+                    topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
+                // A hard stop accepted after the runner settled on pausing:
+                // the run is given up, as one asked of a paused run is.
+                let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
+                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                    record.status = RunStatus::Stopped;
+                    let _ = crate::deploy::clear_hard_stop(&dir);
+                }
                 record.outputs = outcome.outputs;
                 record.state = outcome.state;
                 if let (topology::RunEnd::Paused, Some(diagram)) = (outcome.end, &outcome.diagram) {
@@ -5106,8 +8192,24 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
         }
         persist_run(context, record);
     }
+    let finished = runs.get(run_id).cloned();
     drop(runs);
     complete_mutation(context, run_id);
+    if let Some(record) = finished {
+        // A mutation owns its pause and immediately resumes it; do not tell
+        // the operator to resume a run that is already continuing.
+        if record.status == RunStatus::Paused
+            && context
+                .runs
+                .lock()
+                .expect("serve runs poisoned")
+                .get(run_id)
+                .is_some_and(|current| current.status != RunStatus::Paused)
+        {
+            return;
+        }
+        recovery::finished(context, &record);
+    }
 }
 
 fn spawn_resume_thread(
@@ -5115,20 +8217,23 @@ fn spawn_resume_thread(
     run_id: &str,
     team: &str,
     program_path: std::path::PathBuf,
+    secrets: Arc<crate::grants::Secrets>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
     // arrive on their own channel, stored as they come, as on a fresh start.
-    let (panel_sender, panel_receiver) = mpsc::channel();
+    let (panel_sender, panel_receiver) = mpsc::channel::<topology::PanelAccess>();
     {
         let panels = context.panels.clone();
+        let context = context.clone();
         let id = run_id.to_string();
         thread::spawn(move || {
             if let Ok(access) = panel_receiver.recv() {
                 panels
                     .lock()
                     .expect("serve panels poisoned")
-                    .insert(id, access);
+                    .insert(id.clone(), access.clone());
+                recovery::watch_panel(context, id, access);
             }
         });
     }
@@ -5146,17 +8251,23 @@ fn spawn_resume_thread(
                 generated: &generated,
                 base_prefix: &context.session_prefix,
                 health_idle_warning: context.health_idle_warning,
+                // The paused run's recorded template wins.
+                sandbox_template: None,
                 inputs: &[],
                 replace: true,
-                timeout: Duration::from_secs(default_timeout_seconds()),
+                // The paused run's recorded retry period wins.
+                retry: Duration::from_secs(default_retry_seconds()),
                 pace: topology::Pace::RealTime,
                 diagram_address: Some(diagram_address),
                 diagram_ready: Some(ready_sender),
+                trace_path: Some(trace_path(&context, &run_id)),
                 panel_ready: Some(panel_sender),
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: Some(&program_path),
                 inbox: Some(inbox),
+                secrets,
+                run_id: Some(run_id.clone()),
             },
             &team,
         );
@@ -5173,7 +8284,21 @@ fn recovered_status(
     match record.state {
         DeploymentState::Paused => (RunStatus::Paused, None),
         DeploymentState::Failed => (RunStatus::Failed, record.error.clone()),
-        DeploymentState::Cancelled => (RunStatus::Stopped, None),
+        DeploymentState::Cancelled => {
+            let hard = record
+                .history
+                .last()
+                .and_then(|event| event.detail.as_deref())
+                .is_some_and(|detail| detail.starts_with(topology::HARD_STOPPED));
+            (
+                if hard {
+                    RunStatus::HardStopped
+                } else {
+                    RunStatus::Stopped
+                },
+                None,
+            )
+        }
         DeploymentState::Terminated => {
             let stopped = record
                 .history
@@ -5250,27 +8375,43 @@ fn write_json(
     body: &Value,
     origin: Option<&str>,
 ) -> Result<()> {
+    write_json_with(stream, status, body, origin, "")
+}
+
+/// `write_json` with extra header lines, each ending in CRLF.
+fn write_json_with(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &Value,
+    origin: Option<&str>,
+    extra: &str,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     };
+    // Everything Mission Control is answered with shows a run's vault
+    // values as `[secret NAME]`.
     let payload = if status == 204 {
         Vec::new()
     } else {
-        serde_json::to_vec(body)?
+        crate::redact::bytes(&serde_json::to_vec(body)?).into_owned()
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{extra}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, x-attachment-extension\r\nVary: Origin\r\nConnection: close\r\n\r\n",
         payload.len(),
         crate::diagram::cors_origin_header(origin)
     )?;
@@ -5279,16 +8420,78 @@ fn write_json(
     Ok(())
 }
 
+/// A file to download or open: a reply's file, or an artifact. `nosniff` keeps
+/// the browser to the type `download_type` chose. Redacted like every JSON
+/// answer, so a vault value in a file reads `[secret NAME]` here too.
+fn write_file(
+    stream: &mut TcpStream,
+    name: &str,
+    download: bool,
+    cache: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let (content_type, inline) = download_type(name);
+    let bytes = crate::redact::bytes(bytes);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: {cache}\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        content_disposition(name, inline && !download),
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// An attachment's bytes. `nosniff` keeps the browser to the type named, and
+/// a name is never reused, so the file can be cached for good.
+fn write_attachment(
+    stream: &mut TcpStream,
+    content_type: &str,
+    bytes: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let disposition = if content_type == "application/octet-stream" {
+        "Content-Disposition: attachment\r\n"
+    } else {
+        ""
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{disposition}X-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=31536000, immutable\r\n{}Vary: Origin\r\nConnection: close\r\n\r\n",
+        bytes.len(),
+        crate::diagram::cors_origin_header(origin)
+    )?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 /// Hands out an embedded Mission Control file.
 ///
 /// Stored gzipped and sent gzipped: the bundle is 2.2MB raw and 0.65MB
-/// compressed, and this only ever answers loopback, where every client
-/// understands the encoding. `no-store` because the bundle changes whenever the
-/// binary does and the two carry no version between them.
-fn write_asset(stream: &mut TcpStream, asset: &crate::web_assets::Asset) -> Result<()> {
+/// compressed, and every browser understands the encoding. `no-cache` with
+/// an ETag rather than `no-store`: the browser keeps its copy but asks before
+/// each use, so a reload costs a bodiless 304 per file instead of the whole
+/// bundle (seconds on a phone), and a new build is still fetched at once.
+fn write_asset(
+    stream: &mut TcpStream,
+    asset: &crate::web_assets::Asset,
+    if_none_match: Option<&str>,
+) -> Result<()> {
+    let etag = crate::web_assets::etag(asset);
+    if if_none_match.is_some_and(|tags| crate::web_assets::matches(tags, etag)) {
+        write!(
+            stream,
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )?;
+        return Ok(stream.flush()?);
+    }
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         asset.content_type,
         asset.gzipped.len()
     )?;
@@ -5300,6 +8503,315 @@ fn write_asset(stream: &mut TcpStream, asset: &crate::web_assets::Asset) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires omarc; CI runs ignored tests after building the compiler"]
+    async fn proposed_workflow_is_registered_only_after_approval_and_runs_through_messaging() {
+        use crate::messaging::runtime::{OmarRuntime, Runtime};
+        let server = test_server();
+        let source = r#"type Decision from "schemas/decision.json"
+        team Echo { input request : Decision output result : Decision request -> result after 0 }
+        main ApprovedDemo { run = Echo() }"#;
+        let files =
+            json!({"schemas/decision.json":r#"{"type":"string","enum":["approved","review"]}"#});
+        let proposal = json!({"token":server.agent_token,"program":source,"files":files,"summary":"echo","inputs":{"run.request":"approved"}});
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/agent/proposals",
+            Some(&proposal.to_string()),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let runtime = OmarRuntime::new(format!(
+            "http://{}/chats/{}",
+            server.address(),
+            server.context.conversation_id
+        ))
+        .unwrap();
+        assert!(runtime.approved().await.unwrap().is_empty());
+        let body = json!({"program":source,"files":files,"inputs":{"run.request":"approved"} });
+        let mut invalid = body.clone();
+        invalid["inputs"]["run.request"] = json!("not-allowed");
+        assert!(runtime.start(&invalid).await.is_err());
+        assert!(runtime.approved().await.unwrap().is_empty());
+        let first = runtime.start(&body).await.unwrap();
+        assert_eq!(
+            runtime.wait(first).await.unwrap().outputs["run.result"],
+            "approved"
+        );
+        let entries = runtime.approved().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].name.starts_with("web-ApprovedDemo-"));
+        // A connector bound to another chat must still execute and monitor the
+        // approval in its owning chat, including that chat's active-run guard.
+        let other = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .select_messaging_chat("discord:test", "Discord", false)
+            .unwrap();
+        server.workspaces.get(&other).unwrap();
+        let connector =
+            OmarRuntime::new(format!("http://{}/chats/{other}", server.address())).unwrap();
+        let held = record("ApprovedDemo", RunStatus::Paused);
+        let held_id = held.run_id.clone();
+        server
+            .context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(held_id.clone(), held);
+        let error = connector.start(&entries[0].request).await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::messaging::runtime::RuntimeError>()
+                .unwrap()
+                .status,
+            409
+        );
+        server.context.runs.lock().unwrap().remove(&held_id);
+        let second = connector.start(&entries[0].request).await.unwrap();
+        let finished = connector.wait(second).await.unwrap();
+        assert_eq!(finished.outputs["run.result"], "approved");
+        assert!(server
+            .workspaces
+            .get(&other)
+            .unwrap()
+            .runs
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(runtime.approved().await.unwrap().len(), 1);
+        // Discord approval submits only a version number. Source, schemas and
+        // inputs are resolved by the runtime, and replay cannot execute again.
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/agent/proposals",
+            Some(&proposal.to_string()),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let sequence = server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .conversation(&server.context.conversation_id)
+            .messages
+            .last()
+            .unwrap()
+            .sequence;
+        let approval =
+            json!({"conversation_id":server.context.conversation_id,"proposal_sequence":sequence});
+        let run = connector.start(&approval).await.unwrap();
+        assert_eq!(
+            connector.wait(run).await.unwrap().outputs["run.result"],
+            "approved"
+        );
+        assert_eq!(
+            connector
+                .start(&approval)
+                .await
+                .unwrap_err()
+                .downcast_ref::<crate::messaging::runtime::RuntimeError>()
+                .unwrap()
+                .status,
+            409
+        );
+        let persisted = History::load_session(&server.context.omar_dir).unwrap();
+        assert!(persisted
+            .conversation(&server.context.conversation_id)
+            .consumed_proposals
+            .contains(&sequence));
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/agent/proposals",
+            Some(&proposal.to_string()),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"));
+        let sequence = server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .conversation(&server.context.conversation_id)
+            .messages
+            .last()
+            .unwrap()
+            .sequence;
+        server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .append_to(
+                &server.context.conversation_id,
+                ChatMessage {
+                    sequence: 0,
+                    role: ChatRole::Operator,
+                    text: "change the workflow".into(),
+                    runtime: false,
+                    ends_turn: false,
+                    interrupted: false,
+                    restart: false,
+                    question: false,
+                    progress: false,
+                    design: None,
+                    selection: vec![],
+                    files: Vec::new(),
+                    agent_seq: None,
+                    at: None,
+                },
+            )
+            .unwrap();
+        let stale =
+            json!({"conversation_id":server.context.conversation_id,"proposal_sequence":sequence});
+        assert_eq!(
+            connector
+                .start(&stale)
+                .await
+                .unwrap_err()
+                .downcast_ref::<crate::messaging::runtime::RuntimeError>()
+                .unwrap()
+                .status,
+            409
+        );
+        // Both platforms execute through the same saved source/schema pipeline;
+        // Slack selects a thread chat rather than reusing the source chat.
+        let slack = OmarRuntime::new(format!("http://{}", server.address()))
+            .unwrap()
+            .for_messaging("slack".into(), "T1".into());
+        let prepared = slack
+            .prepare_request("channel-C1-thread-100-1", &body)
+            .await
+            .unwrap();
+        assert_ne!(prepared["conversation_id"], server.context.conversation_id);
+        let run = slack.start(&prepared).await.unwrap();
+        assert_eq!(
+            slack.wait(run).await.unwrap().outputs["run.result"],
+            "approved"
+        );
+        let restarted = OmarRuntime::new(format!("http://{}", server.address()))
+            .unwrap()
+            .for_messaging("slack".into(), "T1".into());
+        let resumed = restarted
+            .prepare_request("channel-C1-thread-100-1", &body)
+            .await
+            .unwrap();
+        assert_eq!(resumed["conversation_id"], prepared["conversation_id"]);
+    }
+
+    #[test]
+    fn approved_workflow_catalog_excludes_drafts_and_preserves_chat_scope_and_inputs() {
+        let server = test_server();
+        assert_eq!(approved_workflows(&server.workspaces), json!([]));
+        let id = server.context.conversation_id.clone();
+        let mut message = ChatMessage {
+            sequence: 0,
+            role: ChatRole::Assistant,
+            text: "draft".into(),
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            restart: false,
+            question: false,
+            progress: false,
+            design: None,
+            selection: vec![],
+            files: Vec::new(),
+            agent_seq: None,
+            at: None,
+        };
+        // Ordinary assistant text and unapproved designs are not registrations.
+        server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .append_to(&id, message.clone())
+            .unwrap();
+        assert_eq!(approved_workflows(&server.workspaces), json!([]));
+        message.text = "still a draft".into();
+        let bundle = json!({"program":"approved source", "files":{"schema.json":"schema"}, "inputs":{"run.request":"fixed"} });
+        server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .approve_workflow(&id, "News", bundle)
+            .unwrap();
+        let entries = approved_workflows(&server.workspaces);
+        assert_eq!(entries[0]["request"]["conversation_id"], id);
+        assert_eq!(entries[0]["request"]["inputs"]["run.request"], "fixed");
+        assert_eq!(entries[0]["request"]["files"]["schema.json"], "schema");
+        let response = request(server.address(), "GET", "/v1/workflows", None);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("web-News-"));
+        assert!(view_refusal("GET", "/v1/workflows", false).is_some());
+        server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .set_removed(&id, true)
+            .unwrap();
+        assert_eq!(approved_workflows(&server.workspaces), json!([]));
+        server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .set_removed(&id, false)
+            .unwrap();
+        assert_eq!(
+            approved_workflows(&server.workspaces)
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_messaging_chat_requests_create_one_background_chat() {
+        let server = test_server();
+        let active = server.workspaces.history.lock().unwrap().active_id.clone();
+        let address = server.address();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let response = request(
+                        address,
+                        "POST",
+                        "/v1/chats/messaging",
+                        Some(r#"{"platform":"slack","accountId":"T1"}"#),
+                    );
+                    assert!(response.contains(" 200 "), "{response}");
+                    let value: Value =
+                        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    value["id"].as_str().unwrap().to_string()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        let history = server.workspaces.history.lock().unwrap();
+        assert_eq!(history.active_id, active);
+        // The active chat, the main chat and Slack's.
+        assert_eq!(history.conversations.len(), 3);
+        assert_eq!(history.conversation(&ids[0]).title, "Slack");
+        drop(history);
+        for body in [
+            r#"{"platform":"other","accountId":"T1"}"#,
+            r#"{"platform":"slack","accountId":""}"#,
+            r#"{"platform":"slack","accountId":"../bad"}"#,
+            r#"{"platform":"slack","accountId":"T1","title":"spoof"}"#,
+        ] {
+            assert!(request(address, "POST", "/v1/chats/messaging", Some(body)).contains(" 400 "));
+        }
+    }
 
     #[test]
     fn a_checked_program_brings_the_schemas_it_imports() {
@@ -5476,6 +8988,9 @@ mod tests {
                 AgentState {
                     backend: "codex".to_string(),
                     instance: String::new(),
+                    lifetime: None,
+                    model: None,
+                    env: Vec::new(),
                 },
             )]),
             ports: BTreeMap::from([
@@ -5545,6 +9060,27 @@ mod tests {
             0,
         )
         .expect("server starts")
+    }
+
+    #[test]
+    fn trace_history_keeps_recorded_runs_outside_the_control_plane() {
+        let server = test_server();
+        let context = &server.context;
+        let mut archived = record("Example", RunStatus::Completed);
+        archived.run_id = Uuid::new_v4().to_string();
+        persist_run(context, &archived);
+        fs::create_dir_all(trace_dir(context)).unwrap();
+        fs::write(trace_path(context, &archived.run_id), b"").unwrap();
+        let other = record("Other", RunStatus::Running);
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(other.run_id.clone(), other);
+        let history = trace_runs(context);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|r| r.run_id == archived.run_id));
+        assert!(!context.runs.lock().unwrap().contains_key(&archived.run_id));
     }
 
     #[test]
@@ -5649,9 +9185,14 @@ mod tests {
         assert!(compile_preview(program, &BTreeMap::new()).is_err());
         let escaped = BTreeMap::from([("../decision.json".into(), "{}".into())]);
         assert!(compile_preview(program, &escaped).is_err());
+        let object = BTreeMap::from([(
+            "schemas/decision.json".into(),
+            "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}".into(),
+        )]);
+        assert!(compile_preview(program, &object).is_ok());
         let invalid = BTreeMap::from([(
             "schemas/decision.json".into(),
-            "{\"type\":\"object\"}".into(),
+            "{\"type\":\"unsupported\"}".into(),
         )]);
         assert!(compile_preview(program, &invalid).is_err());
     }
@@ -5864,6 +9405,217 @@ mod tests {
         assert!(!is_running(server.address()));
     }
 
+    fn page_message(text: &str, design: Option<ProposedDesign>) -> ChatMessage {
+        ChatMessage {
+            sequence: 0,
+            role: ChatRole::Assistant,
+            text: text.into(),
+            progress: false,
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            restart: false,
+            question: false,
+            design,
+            selection: vec![],
+            files: Vec::new(),
+            agent_seq: None,
+            at: None,
+        }
+    }
+
+    fn page_sequences(server: &Serve, query: &str) -> (Vec<u64>, bool) {
+        let response = request(
+            server.address(),
+            "GET",
+            &format!("/v1/chat/messages{query}"),
+            None,
+        );
+        assert!(response.contains(" 200 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["conversation_id"],
+            json!(server.context.conversation_id)
+        );
+        let sequences = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["sequence"].as_u64().unwrap())
+            .collect();
+        (sequences, body["more"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn chat_history_pages_back_by_sequence_while_new_messages_arrive() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let append = |text: &str| {
+            server
+                .context
+                .history
+                .lock()
+                .unwrap()
+                .append_to(&id, page_message(text, None))
+                .unwrap();
+        };
+        // Empty history: one empty page, nothing older.
+        assert_eq!(page_sequences(&server, ""), (vec![], false));
+        for n in 1..=120 {
+            append(&format!("message {n}"));
+        }
+        // The newest page, oldest first.
+        let (newest, more) = page_sequences(&server, "");
+        assert_eq!(newest, (71..=120).collect::<Vec<_>>());
+        assert!(more);
+        // Messages sent between page fetches do not shift the older pages.
+        for n in 121..=130 {
+            append(&format!("message {n}"));
+        }
+        let (older, more) = page_sequences(&server, "?before=71");
+        assert_eq!(older, (21..=70).collect::<Vec<_>>());
+        assert!(more);
+        // The start of history: a short last page, then nothing.
+        let (oldest, more) = page_sequences(&server, "?before=21&limit=50");
+        assert_eq!(oldest, (1..=20).collect::<Vec<_>>());
+        assert!(!more);
+        assert_eq!(page_sequences(&server, "?before=1"), (vec![], false));
+        // Limits are bounded either way; a bad cursor is refused.
+        assert_eq!(page_sequences(&server, "?before=11&limit=0").0, vec![10]);
+        assert_eq!(page_sequences(&server, "?limit=100000").0.len(), 130);
+        assert!(
+            request(server.address(), "GET", "/v1/chat/messages?before=x", None).contains(" 400 ")
+        );
+        // The full history stays available to existing clients.
+        let full = request(server.address(), "GET", "/v1/chat", None);
+        assert!(full.contains("message 1\"") && full.contains("message 130\""));
+    }
+
+    #[test]
+    fn the_chat_stream_carries_the_assistants_events_when_asked() {
+        let server = test_server();
+        let context = &server.context;
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let mut events = crate::backend::events::Log::open(&log).unwrap();
+        events.push(crate::backend::events::Event::status("busy", None));
+        events.flush();
+        let open = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            browser
+        };
+        let read_until = |browser: &mut TcpStream, needle: &str| {
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains(needle) {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        // Resuming: what came after the seq the tab saw, then what follows.
+        let mut resumed = open("?agent_after=0");
+        let replay = read_until(&mut resumed, "\"state\":\"busy\"");
+        assert!(replay.contains("event: agent_event\nid: 1\n"), "{replay}");
+        // `agent=1`: only what happens from now on.
+        let mut live = open("?agent=1");
+        let start = read_until(&mut live, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+        events.push(crate::backend::events::Event::status("idle", None));
+        events.flush();
+        let next = read_until(&mut live, "\"state\":\"idle\"");
+        assert!(next.contains("event: agent_event\nid: 2\n"), "{next}");
+        // Without either, no assistant events, as before.
+        let mut plain = open("");
+        let start = read_until(&mut plain, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+    }
+
+    #[test]
+    fn chat_stream_tail_replays_the_newest_messages_and_the_latest_proposal() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let proposal = ProposedDesign {
+            files: BTreeMap::new(),
+            program: include_str!("../web/tests/fixtures/review-flow.omar").into(),
+            inputs: BTreeMap::new(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-snapshot.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        {
+            let mut history = server.context.history.lock().unwrap();
+            history
+                .append_to(&id, page_message("old proposal", Some(proposal)))
+                .unwrap();
+            for n in 2..=10 {
+                history
+                    .append_to(&id, page_message(&format!("message {n}"), None))
+                    .unwrap();
+            }
+        }
+        let replay = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains("event: chat_state") {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        let tail = replay("?tail=3");
+        let ids: Vec<&str> = tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .collect();
+        assert_eq!(ids, ["8", "9", "10"], "{tail}");
+        assert!(tail.contains("event: latest_proposal") && tail.contains("old proposal"));
+        // Once the proposal is in the tail, it is replayed in place only.
+        let within = replay("?tail=10");
+        assert!(!within.contains("event: latest_proposal"));
+        assert!(within.contains("event: design_proposed") && within.contains("id: 1\n"));
+        // A reconnect holding up to 5 catches up on everything since,
+        // however far past the tail; one already current gets the tail.
+        let ids = |seen: &str| -> Vec<String> {
+            seen.lines()
+                .filter_map(|line| line.strip_prefix("id: ").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&replay("?tail=3&after=5")), ["6", "7", "8", "9", "10"]);
+        assert_eq!(ids(&replay("?tail=3&after=10")), ["8", "9", "10"]);
+        // Without `tail`, the whole history, as before.
+        let all = replay("");
+        assert_eq!(
+            all.matches("\nid: ").count() + usize::from(all.starts_with("id: ")),
+            10
+        );
+        assert!(!all.contains("event: latest_proposal"));
+    }
+
     #[test]
     fn chat_history_routes_reopen_only_the_selected_conversation() {
         let server = test_server();
@@ -6012,6 +9764,116 @@ mod tests {
             .is_empty());
         // The hidden ID remains in the list for stale tabs to leave this chat.
         assert!(request(server.address(), "GET", "/v1/chats", None).contains(&id));
+    }
+
+    #[test]
+    fn an_operator_message_is_published_before_the_assistant_finishes_relaunching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("sendfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        // Exits at once; no real assistant is started.
+        *context.command.lock().unwrap() = "true".into();
+        context.chat.lock().unwrap().needs_relaunch = true;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // The relaunch reads the agent token, so holding it keeps the
+        // relaunch from finishing: a slow assistant start.
+        let starting = context.agent_token.lock().unwrap();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Hello"}"#)
+        });
+        let broadcast = received.recv_timeout(Duration::from_secs(10));
+        let saved = context
+            .history
+            .lock()
+            .unwrap()
+            .conversation(&context.conversation_id)
+            .messages
+            .iter()
+            .any(|message| message.role == ChatRole::Operator && message.text == "Hello");
+        drop(starting);
+        let (status, _) = send.join().unwrap();
+        let _ = TmuxClient::new("").kill_session(&session);
+        let broadcast = broadcast.expect("message broadcast while the assistant was starting");
+        assert_eq!(broadcast.role, ChatRole::Operator);
+        assert_eq!(broadcast.text, "Hello");
+        assert!(saved, "message saved while the assistant was starting");
+        // `true` is no assistant: the failed delivery is still reported.
+        assert_eq!(status, 502);
+    }
+
+    #[test]
+    fn turns_are_served_in_ticket_order_and_an_unused_ticket_does_not_stall_them() {
+        let turns = Arc::new(Turns::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = turns.wait();
+        let first = turns.ticket();
+        let unused = turns.ticket();
+        let second = turns.ticket();
+        let waiters: Vec<_> = [(second, "second"), (first, "first")]
+            .into_iter()
+            .map(|(ticket, name)| {
+                // Tickets borrow `turns`; move a number across the thread instead.
+                let number = ticket.number;
+                std::mem::forget(ticket);
+                let (turns, order) = (turns.clone(), order.clone());
+                thread::spawn(move || {
+                    let _turn = turns.take(number);
+                    order.lock().unwrap().push(name);
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        assert!(order.lock().unwrap().is_empty(), "nothing runs while held");
+        drop(held);
+        drop(unused);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    #[test]
+    fn publishing_and_replies_do_not_wait_for_the_assistant_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        // No session of this name exists, so delivery fails without reaching
+        // any assistant.
+        config.dashboard.session_prefix = format!("replyfirst-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        context.chat.lock().unwrap().needs_relaunch = false;
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        // An assistant still starting, as the chat's opening relaunch holds it.
+        let starting = context.assistant.wait();
+        let send = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"First"}"#)
+        });
+        let first = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first.text, "First");
+        // The next send is shown too, queued behind the first's delivery.
+        let next = thread::spawn({
+            let context = context.clone();
+            move || send_to_ea(&context, br#"{"text":"Second"}"#)
+        });
+        let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(second.text, "Second");
+        let reply = json!({"token": server.agent_token, "text": "Answer", "progress": true});
+        assert_eq!(
+            agent_reply(&context, reply.to_string().as_bytes()).0,
+            202,
+            "a reply is published while the assistant is starting"
+        );
+        assert_eq!(received.try_recv().unwrap().text, "Answer");
+        drop(starting);
+        send.join().unwrap();
+        next.join().unwrap();
     }
 
     #[test]
@@ -6172,8 +10034,16 @@ mod tests {
                 role: ChatRole::Operator,
                 text: "Keep this across harnesses".into(),
                 progress: false,
+                runtime: false,
+                ends_turn: false,
+                interrupted: false,
+                restart: false,
+                question: false,
                 design: None,
                 selection: vec![],
+                files: Vec::new(),
+                agent_seq: None,
+                at: None,
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -6263,7 +10133,7 @@ mod tests {
         mid.run_id = "mid-pause".to_string();
         mid.started_at = 2;
         persist_run(&server.context, &mid);
-        let mut deployment = crate::deploy::DeploymentRecord::create("Mid", BTreeMap::new(), 1);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Mid", BTreeMap::new());
         for state in [
             crate::deploy::DeploymentState::Deploying,
             crate::deploy::DeploymentState::Running,
@@ -6289,13 +10159,86 @@ mod tests {
         let mid = request(resumed.address(), "GET", "/v1/runs/mid-pause", None);
         assert!(mid.contains("\"status\":\"paused\""), "{mid}");
         assert_eq!(resumed.session_runs(Some(0)).len(), 2);
-        // A second chat on the same EA does not offer the runs twice.
+        // A second chat on the same OMAR agent does not offer the runs twice.
         assert!(request(resumed.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
         assert_eq!(resumed.session_runs(None).len(), 2);
     }
 
+    /// A hard stop accepted while the runner settled on pausing is not lost
+    /// to the pause: the run is given up, as one asked of a paused run is.
+    #[test]
+    fn a_hard_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut running = record("Racer", RunStatus::Running);
+        running.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(running.run_id.clone(), running);
+        assert_eq!(hard_stop_run(context, "racer").0, 202);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        assert!(crate::deploy::hard_stop_requested(&dir));
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+        // A stale request is gone before the team's next run is published.
+        crate::deploy::request_hard_stop(&dir).unwrap();
+        clear_stale_hard_stop(context, "Racer").unwrap();
+        assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// The daemon died after the runner recorded a hard stop and before the
+    /// run record said so: the deployment settles it on restart, rather than
+    /// the run vanishing.
+    #[test]
+    fn a_hard_stop_the_daemon_never_recorded_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let mut cut = record("Cut", RunStatus::Stopping);
+        cut.run_id = "cut".to_string();
+        persist_run(&server.context, &cut);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cut", BTreeMap::new());
+        deployment
+            .advance(crate::deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        deployment
+            .advance(crate::deploy::DeploymentState::Running, None)
+            .unwrap();
+        deployment
+            .advance(
+                crate::deploy::DeploymentState::Cancelled,
+                Some(&format!("{} at tag (0, 0)", topology::HARD_STOPPED)),
+            )
+            .unwrap();
+        let cut_dir = crate::deploy::dir_for(dir.path(), 0, "Cut");
+        fs::create_dir_all(&cut_dir).unwrap();
+        deployment.save(&cut_dir).unwrap();
+        drop(server);
+        let resumed = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let response = request(resumed.address(), "GET", "/v1/runs/cut", None);
+        assert!(
+            response.contains(" 200 ") && response.contains("\"status\":\"hard_stopped\""),
+            "{response}"
+        );
+    }
+
     /// The file viewer sees one run's workspaces, not every workspace the
-    /// EA ever had: the deployment's own, plus copies restored from them.
+    /// OMAR agent ever had: the deployment's own, plus copies restored from them.
     #[test]
     fn a_run_lists_only_its_own_workspaces() {
         let server = test_server();
@@ -6305,7 +10248,7 @@ mod tests {
         let _earlier = crate::workspace::Workspace::create(root, 0, "d0", "leader", None).unwrap();
         let snapshot = mine.snapshot(root, "v").unwrap();
         let copy = mine.restore(root, &snapshot.id).unwrap();
-        let mut deployment = crate::deploy::DeploymentRecord::create("Cadence", BTreeMap::new(), 1);
+        let mut deployment = crate::deploy::DeploymentRecord::create("Cadence", BTreeMap::new());
         deployment
             .workspaces
             .insert("leader".into(), mine.id.clone());
@@ -6332,7 +10275,7 @@ mod tests {
             [mine.id.as_str(), copy.id.as_str()].into_iter().collect()
         );
         assert!(request(address, "GET", "/v1/runs/nobody/workspaces", None).contains(" 404 "));
-        // Still every workspace for the EA-wide listing the CLI uses.
+        // Still every workspace for the OMAR-agent-wide listing the CLI uses.
         assert_eq!(crate::workspace::list(root, 0).unwrap().len(), 3);
     }
 
@@ -6382,6 +10325,246 @@ mod tests {
     }
 
     #[test]
+    fn the_main_chat_is_added_once_listed_first_and_cannot_be_archived_or_deleted() {
+        let server = test_server();
+        let address = server.address();
+        // As after its OMAR agent was deleted: concurrent lists add it back once.
+        server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .retain(|chat| !chat.main);
+        let lists: Vec<_> = (0..8)
+            .map(|_| thread::spawn(move || request(address, "GET", "/v1/chats", None)))
+            .collect();
+        for list in lists {
+            assert!(list.join().unwrap().contains(" 200 "));
+        }
+        let main = {
+            let history = server.workspaces.history.lock().unwrap();
+            let mains: Vec<_> = history.conversations.iter().filter(|c| c.main).collect();
+            assert_eq!(mains.len(), 1);
+            mains[0].id.clone()
+        };
+        let listing = request(address, "GET", "/v1/chats", None);
+        let listing: Value =
+            serde_json::from_str(listing.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(listing["conversations"][0]["id"], main.as_str());
+        assert_eq!(listing["conversations"][0]["main"], true);
+        assert_eq!(listing["conversations"][1]["main"], false);
+        let archive = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/archive"),
+            Some("{}"),
+        );
+        assert!(
+            archive.contains(" 409 ") && archive.contains("main chat"),
+            "{archive}"
+        );
+        let delete = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/delete"),
+            Some(r#"{"confirm":true}"#),
+        );
+        assert!(delete.contains(" 409 "), "{delete}");
+        assert!(!server.workspaces.history.lock().unwrap().is_removed(&main));
+    }
+
+    #[test]
+    fn only_the_main_chats_assistant_reads_other_chats_and_starts_new_ones() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.txt");
+        let mut config = Config::default();
+        let prefix = format!("omar-main-chat-test-{}-", Uuid::new_v4());
+        config.dashboard.session_prefix = prefix.clone();
+        config.agent.default_workdir = dir.path().display().to_string();
+        // A recorder stands in for Claude Code's terminal UI: no real model.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
+        let recorder = dir.path().join("claude");
+        fs::write(
+            &recorder,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
+spool = output.with_suffix('.queue.' + os.environ['TMUX_PANE'].lstrip('%'))
+subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
+                'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
+print('Claude Code\n❯ ', flush=True)
+while True:
+    claimed = spool.with_suffix('.draining')
+    try:
+        spool.rename(claimed)
+    except FileNotFoundError:
+        time.sleep(0.025)
+        continue
+    with output.open('a') as sink:
+        for line in claimed.read_text().splitlines():
+            sink.write(json.loads(line)['text'] + '\n')
+    claimed.unlink()
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+        config.agent.default_command = format!("'{}' '{}'", recorder.display(), captured.display());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let listed = crate::tmux::tmux_command()
+                    .args(["list-sessions", "-F", "#{session_name}"])
+                    .output();
+                for name in listed
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|name| name.starts_with(&self.0))
+                {
+                    let _ = crate::tmux::tmux_command()
+                        .args(["kill-session", "-t", &format!("={name}")])
+                        .output();
+                }
+            }
+        }
+        let _cleanup = Cleanup(prefix);
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let address = server.address();
+        let workflow = server.context.conversation_id.clone();
+        server
+            .context
+            .publish(
+                ChatRole::Operator,
+                "Summarise the sales pipeline".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        server
+            .context
+            .publish(
+                ChatRole::Assistant,
+                "Which region first?".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let main_id = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .main_chat()
+            .unwrap()
+            .id
+            .clone();
+        let main = server.workspaces.get(&main_id).unwrap();
+        assert!(main.main && !server.context.main);
+        let main_token = main.agent_token.lock().unwrap().clone();
+        let call = |token: &str, route: &str, extra: Value| {
+            let mut body = json!({"token": token});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request(address, "POST", route, Some(&body.to_string()))
+        };
+        let answer = |response: String| -> Value {
+            assert!(response.contains(" 200 "), "{response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        // Another chat's assistant reaches none of them.
+        for route in [
+            AGENT_CHATS_ROUTE,
+            AGENT_CHAT_READ_ROUTE,
+            AGENT_CHAT_START_ROUTE,
+        ] {
+            let refused = call(
+                &server.agent_token,
+                route,
+                json!({"id": main_id, "request": "x"}),
+            );
+            assert!(refused.contains(" 403 "), "{route}: {refused}");
+        }
+        // A refused start leaves no chat behind.
+        let count = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .len();
+        let refused = call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "x", "name": "n".repeat(121)}),
+        );
+        assert!(refused.contains(" 400 "), "{refused}");
+        assert_eq!(
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            count
+        );
+        let listed = answer(call(&main_token, AGENT_CHATS_ROUTE, json!({})));
+        let chats = listed["chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1, "{listed}");
+        assert_eq!(chats[0]["id"], workflow.as_str());
+        assert_eq!(chats[0]["name"], "Summarise the sales pipeline");
+        assert_eq!(chats[0]["needs_operator"], false);
+        assert_eq!(chats[0]["link"], format!("?chat={workflow}"));
+        let read = answer(call(
+            &main_token,
+            AGENT_CHAT_READ_ROUTE,
+            json!({"id": workflow}),
+        ));
+        assert_eq!(read["messages"][1]["text"], "Which region first?");
+        assert!(call(&main_token, AGENT_CHAT_READ_ROUTE, json!({"id": main_id})).contains(" 404 "));
+
+        let started = answer(call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "Draft a weekly digest of new issues", "name": "Weekly digest"}),
+        ));
+        let id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["link"], format!("?chat={id}"));
+        let listing = request(address, "GET", "/v1/chats", None);
+        assert!(
+            listing.contains(&id) && listing.contains("Weekly digest"),
+            "{listing}"
+        );
+        // The request is the new chat's first message, delivered to its own assistant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !fs::read_to_string(&captured)
+            .unwrap_or_default()
+            .contains("Draft a weekly digest of new issues")
+        {
+            assert!(std::time::Instant::now() < deadline, "never delivered");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let history = server.workspaces.history.lock().unwrap();
+        let chat = history.conversation(&id);
+        assert_eq!(chat.messages[0].role, ChatRole::Operator);
+        assert_eq!(chat.messages[0].text, "Draft a weekly digest of new issues");
+        assert_ne!(chat.ea_id, Some(main.ea_id));
+        // The main chat's selection and transcript are untouched.
+        assert!(history.conversation(&main_id).messages.is_empty());
+    }
+
+    #[test]
     fn restarting_restores_proposals_and_supplies_context_to_a_fresh_assistant() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
             eprintln!("skipping: tmux is not installed");
@@ -6394,12 +10577,18 @@ mod tests {
         config.agent.default_workdir = dir.path().display().to_string();
         // A recording backend drains its side-channel queue. No TTY input,
         // real Claude installation, or model credentials are involved.
+        // The recorder stands in for Claude Code's terminal UI, the fallback.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
         let recorder = dir.path().join("claude");
         fs::write(
             &recorder,
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue')
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
@@ -7137,7 +11326,7 @@ while True:
 
     #[test]
     fn an_unbuildable_proposal_never_reaches_the_operator() {
-        // The EA gets the compiler diagnostic back as its tool result, so it
+        // The OMAR agent gets the compiler diagnostic back as its tool result, so it
         // can correct the program rather than the operator seeing a broken one.
         let server = test_server();
         let body = json!({
@@ -7157,7 +11346,7 @@ while True:
     #[test]
     fn the_manager_session_is_not_under_the_agent_prefix() {
         // `TmuxClient` resolves most lookups through a prefix-filtered session
-        // list, but the EA is named `<base>ea-<id>` while agents are
+        // list, but the OMAR agent is named `<base>ea-<id>` while agents are
         // `<base><id>-<name>`. Anything reaching for the manager session must
         // use an exact tmux query, or it silently reports "not found".
         let prefix = crate::ea::ea_prefix(0, "omar-agent-");
@@ -7217,6 +11406,156 @@ while True:
         assert!(stub.contains("not an assistant backend"), "{stub}");
     }
 
+    /// Codex as connected, asked just now. Every test seeds the same value,
+    /// so tests running at once cannot disagree about it.
+    fn seed_backend_status() {
+        use crate::backend::connection::Connection;
+        *BACKEND_STATUS.lock().unwrap() = Some(BackendStatus {
+            asked: Instant::now(),
+            listing: json!({"backends": [{"name": "codex", "status": "connected", "via": "seeded"}]}),
+            connections: BTreeMap::from([("codex", Connection::connected("seeded"))]),
+        });
+    }
+
+    #[test]
+    fn the_backend_menu_reads_status_from_the_cache_without_asking_each_cli() {
+        seed_backend_status();
+        let server = test_server();
+
+        let started = Instant::now();
+        let response = request(server.address(), "GET", "/v1/agent/backends", None);
+
+        // Asking every CLI takes seconds and would not say "seeded".
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"via\":\"seeded\""), "{response}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_provided_key_is_reported_by_name_and_its_value_is_never_served() {
+        use crate::backend::connection::{self, Connection};
+        let _env = crate::test_env_lock();
+        let value = "sk-ant-provided-never-served-0123456789";
+        std::env::set_var("ANTHROPIC_API_KEY", value);
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        // As the listing describes Claude signed in with that key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let described = connection::describe(
+            claude,
+            &Connection::connected("API key (ANTHROPIC_API_KEY)"),
+        );
+        let codex = connection::describe(
+            crate::backend::by_name("codex").unwrap(),
+            &Connection::SignedOut,
+        );
+        let provided = crate::provided::describe();
+        let state = tempfile::tempdir().unwrap();
+        let previous_state = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", state.path());
+        let server = test_server();
+        // Signed out, on the admin's key alone: the assistant may move there.
+        let switchable = unusable(claude, &Connection::SignedOut);
+        // The user picks their own sign-in for Claude, then a backend that
+        // is no assistant.
+        let chose = request(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            Some(r#"{"choice": "subscription"}"#),
+        );
+        let refused = request(
+            server.address(),
+            "POST",
+            "/v1/backends/stub/credential",
+            Some(r#"{"choice": "provided"}"#),
+        );
+        let mut responses: Vec<String> = [
+            "/",
+            "/health",
+            "/v1/agent",
+            "/v1/agent/backends",
+            "/v1/agents",
+            "/v1/chats",
+            "/v1/secrets",
+            "/v1/workflows",
+        ]
+        .iter()
+        .map(|path| request(server.address(), "GET", path, None))
+        .collect();
+        let kept = crate::credential::choice(claude);
+        // Their own sign-in, which it lacks: no longer.
+        let unswitchable = unusable(claude, &Connection::SignedOut);
+        // The listing says so too, read at once rather than cached.
+        let listing = with_credentials(
+            json!({
+                "backends": [{"name": "claude", "status": "signed_out"}]
+            }),
+            Some(server.vault()),
+        )
+        .to_string();
+        responses.push(chose.clone());
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match previous_state {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert!(chose.starts_with("HTTP/1.1 200"), "{chose}");
+        assert!(chose.contains(r#""choice":"subscription""#), "{chose}");
+        assert!(chose.contains(r#""active":"subscription""#), "{chose}");
+        assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
+        assert_eq!(kept, crate::credential::Choice::Subscription);
+        assert_eq!(switchable, None);
+        assert!(unswitchable.is_some());
+        assert!(
+            listing.contains(r#""choice":"subscription""#)
+                && listing.contains(r#""provided":true"#),
+            "{listing}"
+        );
+        assert_eq!(described["provided"], json!(["ANTHROPIC_API_KEY"]));
+        assert!(codex.get("provided").is_none(), "{codex}");
+        assert_eq!(
+            provided,
+            json!([{"var": "ANTHROPIC_API_KEY", "provider": "Anthropic"}])
+        );
+        for text in [described.to_string(), provided.to_string()]
+            .iter()
+            .chain(&responses)
+        {
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_backend_switch_answers_and_leaves_the_chat_free() {
+        // It took `chat_operation` twice, which is not reentrant: Restart
+        // hung for good, and every chat send after it.
+        seed_backend_status();
+        let server = test_server();
+        let context = server.context.clone();
+        // Stops the relaunch before it reaches tmux and the real assistant.
+        context.shutdown.store(true, Ordering::SeqCst);
+
+        let (answered, answer) = mpsc::channel();
+        let switching = context.clone();
+        thread::spawn(move || {
+            let body = json!({"backend": "codex"}).to_string();
+            let _ = answered.send(switch_backend(&switching, body.as_bytes()));
+        });
+        let (status, body) = answer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a switch answers rather than hanging");
+
+        // Past the status check and the chat lock, into the relaunch.
+        assert_eq!(status, 502, "{body}");
+        assert!(body.to_string().contains("shutting down"), "{body}");
+        assert!(context.chat_operation.try_lock().is_ok());
+    }
+
     #[test]
     fn only_an_assistant_backend_has_a_sign_in_to_start() {
         let server = test_server();
@@ -7266,7 +11605,7 @@ while True:
 
     #[test]
     fn operator_messages_are_labelled_with_how_to_answer() {
-        // Without this the EA answers in its pane, where nobody is looking.
+        // Without this the OMAR agent answers in its pane, where nobody is looking.
         let envelope = mission_control_envelope("review the release plan", &[], None);
         assert!(envelope.starts_with("OMAR MISSION CONTROL"));
         assert!(envelope.contains("omar_reply"));
@@ -7282,7 +11621,7 @@ while True:
     #[test]
     fn a_selection_tells_the_ea_what_this_refers_to() {
         // The operator writes "make this one retry" with two nodes highlighted.
-        // Without the selection the EA cannot resolve "this one" at all.
+        // Without the selection the OMAR agent cannot resolve "this one" at all.
         let envelope = mission_control_envelope(
             "give this one a retry",
             &["n1.agent".to_string(), "n1.out".to_string()],
@@ -7330,7 +11669,7 @@ while True:
 
     #[test]
     fn an_oversized_selection_is_refused() {
-        // It is echoed into the EA's pane, so it is bounded input.
+        // It is echoed into the OMAR agent's pane, so it is bounded input.
         let server = test_server();
         let selection: Vec<String> = (0..MAX_SELECTION + 1).map(|i| format!("p{i}")).collect();
         let body = json!({"text": "hi", "selection": selection}).to_string();
@@ -7378,7 +11717,7 @@ while True:
         let path = crate::manager::ea_mcp_context_path(&omar_dir, 0);
         std::fs::create_dir_all(path.parent().expect("context dir")).expect("dir");
 
-        // What a runtime older than the EA tools writes: no `serve` at all.
+        // What a runtime older than the OMAR agent tools writes: no `serve` at all.
         std::fs::write(&path, r#"{"ea_id":0,"topology":null}"#).expect("write");
         let error = server
             .verify_ea_context(&omar_dir, 0)
@@ -7436,6 +11775,46 @@ while True:
     }
 
     #[test]
+    fn a_question_marks_the_chat_as_needing_input_until_the_operator_replies() {
+        let server = test_server();
+        let awaiting = |server: &Serve| {
+            request(server.address(), "GET", "/v1/chats", None).contains("\"awaiting_input\":true")
+        };
+        assert!(!awaiting(&server));
+        let body = json!({
+            "token": server.agent_token,
+            "text": "Which reviewer model?",
+            "question": true,
+        })
+        .to_string();
+        let posted = request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(posted.starts_with("HTTP/1.1 202 Accepted"), "{posted}");
+        assert!(request(server.address(), "GET", "/v1/chat", None).contains("\"question\":true"));
+        assert!(awaiting(&server));
+        assert!(!server.context.chat.lock().unwrap().busy);
+
+        // The operator's message clears it, even before the assistant answers.
+        request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"the default one"}"#),
+        );
+        assert!(!awaiting(&server));
+
+        // A progress note is never a question: it does not end the turn.
+        let body = json!({
+            "token": server.agent_token,
+            "text": "looking",
+            "progress": true,
+            "question": true,
+        })
+        .to_string();
+        request(server.address(), "POST", "/v1/agent/reply", Some(&body));
+        assert!(!awaiting(&server));
+    }
+
+    #[test]
     fn chat_rejects_an_empty_message() {
         let server = test_server();
         let response = request(
@@ -7448,6 +11827,658 @@ while True:
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
         );
+    }
+
+    #[test]
+    fn a_turn_ends_with_a_sign_in_notice_once_the_assistant_is_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("signedout-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        // A shell stands in for Claude Code; the command names the backend.
+        *context.command.lock().unwrap() = "claude".into();
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        client.new_session(&session, "sh", None).unwrap();
+        // Typed split, so only the output carries the line, not the command.
+        let print_error = || {
+            client
+                .send_keys_literal(
+                    &session,
+                    "printf '⏺ Login reached its time limit · Please run /%s\\n' login",
+                )
+                .unwrap();
+            client.send_keys(&session, "Enter").unwrap();
+        };
+        let shows = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let screen = client.capture_pane_plain(&session, 100).unwrap_or_default();
+                if screen.matches("⏺ Login reached").count() >= count {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the pane never showed the signed-out line {count} times");
+        };
+        // An error from before this turn is already on screen.
+        print_error();
+        shows(1);
+        let (subscriber, received) = mpsc::sync_channel(8);
+        context.chat.lock().unwrap().subscribers.push(subscriber);
+        context.chat.lock().unwrap().busy = true;
+        TurnWatch::start(&context)
+            .expect("Claude has a signed-out line")
+            .spawn(context.clone());
+        thread::sleep(TURN_POLL * 2);
+        assert!(
+            context.chat.lock().unwrap().busy,
+            "an old error does not end the turn"
+        );
+
+        print_error();
+        let notice = received
+            .recv_timeout(TURN_POLL * 5)
+            .expect("the turn ends with a notice");
+        let _ = client.kill_session(&session);
+        assert!(notice.runtime && notice.ends_turn, "{notice:?}");
+        assert!(
+            notice.text.contains("signed out of claude"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("omar connect claude --replace"),
+            "{}",
+            notice.text
+        );
+        assert!(!context.chat.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn a_failed_launch_leads_with_what_the_cli_said() {
+        let failure = |session: &str, held: Option<(&str, &str)>| {
+            launch_failure(&anyhow::Error::from(crate::tmux::Exited {
+                session: session.into(),
+                held: held.map(|(status, output)| (status.into(), output.into())),
+            }))
+        };
+        let ready = "OMAR claude protocol session ready. Type an operator message, or send one through OMAR.";
+        let ended = "OMAR claude protocol session ended: backend protocol exited\nError: backend protocol exited";
+        assert_eq!(
+            failure(
+                "s",
+                Some(("1", &format!("Error: signed out\n{ready}\n{ended}")))
+            ),
+            "Error: signed out (status 1)"
+        );
+        assert_eq!(
+            failure(
+                "s",
+                Some((
+                    "1",
+                    &format!("{ready}\nold\n[OMAR turn complete: 1]\n{ended}")
+                ))
+            ),
+            "backend protocol exited"
+        );
+        let failed = "OMAR opencode protocol session ended: OpenCode turn failed: no credit";
+        assert_eq!(
+            failure(
+                "s",
+                Some(("1", &format!("{ready}\nHere is\n{failed}\nError: x")))
+            ),
+            "OpenCode turn failed: no credit"
+        );
+        assert_eq!(failure("s", None), "its terminal closed");
+    }
+
+    #[test]
+    fn stop_interrupts_the_assistant_and_ends_the_turn_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("interrupt-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let context = server.context.clone();
+        // A pane stands in for Claude Code mid-turn: its footer offers Esc,
+        // and `cat -v` shows the key that arrives as `^[`.
+        *context.command.lock().unwrap() = "claude".into();
+        let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+        let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+        client
+            .new_session(
+                &session,
+                "printf 'working\\n  esc to interrupt\\n'; exec cat -v",
+                None,
+            )
+            .unwrap();
+        let shows = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if client
+                    .capture_viewport(&session)
+                    .unwrap_or_default()
+                    .contains(text)
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(shows("esc to interrupt"));
+        let stop = || request(server.address(), "POST", "/v1/chat/stop", Some("{}"));
+        let interrupted = || {
+            context
+                .history
+                .lock()
+                .unwrap()
+                .active()
+                .messages
+                .iter()
+                .filter(|message| message.interrupted && message.ends_turn)
+                .map(|message| message.text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        context.chat.lock().unwrap().busy = true;
+        let stopped = stop();
+        let escaped = shows("^[");
+        let _ = client.kill_session(&session);
+        assert!(stopped.starts_with("HTTP/1.1 200 OK"), "{stopped}");
+        assert!(escaped, "Esc reached the assistant's pane");
+        assert!(!context.chat.lock().unwrap().busy);
+        assert_eq!(interrupted(), vec!["Interrupted".to_string()]);
+        // Nothing waits: nothing more is sent or said.
+        assert!(stop().starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(interrupted().len(), 1);
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_delivered_not_refused() {
+        let server = test_server();
+        server.context.chat.lock().unwrap().busy = true;
+        let response = request(
+            server.address(),
+            "POST",
+            "/v1/chat",
+            Some(r#"{"text":"and also this"}"#),
+        );
+        // No assistant runs in the test server, so delivery itself fails; the
+        // point is that a busy chat no longer turns the message away.
+        assert!(!response.contains(" 409 "), "{response}");
+        assert!(
+            response.contains("started without an assistant"),
+            "{response}"
+        );
+        let history = server.context.history.lock().unwrap();
+        assert!(history
+            .active()
+            .messages
+            .iter()
+            .any(|message| message.text == "and also this"));
+        // The turn the message queued behind is still running.
+        assert!(server.context.chat.lock().unwrap().busy);
+    }
+
+    fn upload(address: SocketAddr, headers: &str, body: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("request");
+        stream.write_all(body).expect("body");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn an_attached_image_is_saved_where_the_assistant_can_read_it() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "Content-Type: image/png\r\n", png);
+        assert!(response.contains(" 201 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.extension().unwrap(), "png");
+        assert!(path.starts_with(
+            std::path::absolute(
+                crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                    .join("attachments")
+            )
+            .unwrap()
+        ));
+        assert_eq!(fs::read(&path).unwrap(), png);
+    }
+
+    fn get_bytes(address: SocketAddr, path: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    /// A reload revalidates the bundle instead of downloading it again.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn mission_control_revalidates_with_a_304() {
+        let server = test_server();
+        let first = get_bytes(server.address(), "/app.js");
+        let (head, body) = split_response(&first);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Cache-Control: no-cache"), "{head}");
+        assert!(!body.is_empty());
+        let etag = head
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .expect("an ETag")
+            .to_owned();
+        let again = |tag: &str| {
+            let mut stream = TcpStream::connect(server.address()).unwrap();
+            write!(
+                stream,
+                "GET /app.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        };
+        let current = again(&etag);
+        let (head, body) = split_response(&current);
+        assert!(head.starts_with("HTTP/1.1 304"), "{head}");
+        assert!(head.contains(&format!("ETag: {etag}")), "{head}");
+        assert!(body.is_empty());
+        // Another build's copy is replaced.
+        let stale = again("\"0000\"");
+        assert!(split_response(&stale).0.starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn an_attached_image_is_served_back_for_the_transcript() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\nnot really pixels";
+        let response = upload(server.address(), "", png);
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let path = PathBuf::from(body["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+        let split = served.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&served[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(&served[split + 4..], png);
+        // Scoped to its chat, as Mission Control asks for it.
+        let scoped = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/attachments/{name}",
+                server.context.conversation_id
+            ),
+        );
+        assert!(scoped.ends_with(png));
+    }
+
+    #[test]
+    fn only_saved_attachments_are_served() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(state.join("attachments")).unwrap();
+        fs::write(state.join("secret.png"), b"\x89PNG\r\n\x1a\nsecret").unwrap();
+        let id = Uuid::new_v4();
+        // A saved-looking name in another format, or no file at all.
+        fs::write(
+            state.join("attachments").join(format!("{id}.bad.ext")),
+            b"text",
+        )
+        .unwrap();
+        for name in [
+            "../secret.png".to_string(),
+            "..%2Fsecret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "/etc/passwd".to_string(),
+            format!("{id}.bad.ext"),
+            format!("{id}.png"),
+            format!("{}.png", id.simple()),
+            format!("{{{id}}}.png"),
+            format!("{id}.png/../../secret.png"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+    }
+
+    #[test]
+    fn attachments_round_trip_as_downloads() {
+        let server = test_server();
+        for (extension, expected) in [
+            ("pdf", "pdf"),
+            ("../bad", "bin"),
+            ("png", "bin"),
+            ("", "bin"),
+        ] {
+            let bytes = b"%PDF-1.4\n\x00\xff";
+            let response = upload(
+                server.address(),
+                &format!("X-Attachment-Extension: {extension}\r\n"),
+                bytes,
+            );
+            assert!(response.contains(" 201 "), "{response}");
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let path = PathBuf::from(body["path"].as_str().unwrap());
+            assert_eq!(path.extension().unwrap(), expected);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let served = get_bytes(server.address(), &format!("/v1/chat/attachments/{name}"));
+            let (head, data) = split_response(&served);
+            assert!(head.contains("Content-Type: application/octet-stream"));
+            assert!(head.contains("Content-Disposition: attachment"));
+            assert_eq!(data, bytes);
+        }
+    }
+
+    #[test]
+    fn attachments_must_be_small_and_same_site() {
+        let server = test_server();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let cross_site = upload(server.address(), "Origin: https://evil.example\r\n", png);
+        assert!(cross_site.contains(" 403 "), "{cross_site}");
+        let mut stream = TcpStream::connect(server.address()).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/attachments HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address(),
+            MAX_ATTACHMENT_BYTES + 1
+        )
+        .expect("request");
+        let mut too_large = String::new();
+        stream.read_to_string(&mut too_large).expect("response");
+        assert!(too_large.contains(" 413 "), "{too_large}");
+        assert!(
+            !crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir)
+                .join("attachments")
+                .exists()
+        );
+    }
+
+    /// Header and body of a byte response.
+    fn split_response(response: &[u8]) -> (String, &[u8]) {
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            &response[split + 4..],
+        )
+    }
+
+    fn reply_with_files(server: &Serve, files: &[&Path]) -> String {
+        let token = server.context.agent_token.lock().unwrap().clone();
+        let reply = json!({"token": token, "text": "The plan", "files": files}).to_string();
+        request(server.address(), "POST", "/v1/agent/reply", Some(&reply))
+    }
+
+    #[test]
+    fn a_reply_attaches_a_file_the_operator_downloads_or_opens() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("iOS plan.pdf");
+        let bytes = b"%PDF-1.4\n\x00\xffnot really a document";
+        fs::write(&pdf, bytes).unwrap();
+        let response = reply_with_files(&server, &[&pdf]);
+        assert!(response.contains(" 202 "), "{response}");
+        let file = {
+            let history = server.context.history.lock().unwrap();
+            let message = history.active().messages.last().unwrap().clone();
+            assert_eq!(message.text, "The plan");
+            message.files[0].clone()
+        };
+        assert_eq!(file.name, "iOS plan.pdf");
+        assert_eq!(file.size, bytes.len() as u64);
+        // A copy: the reply still downloads after the agent's file is gone.
+        fs::remove_file(&pdf).unwrap();
+
+        let opened = get_bytes(server.address(), &format!("/v1/chat/files/{}", file.id));
+        let (head, body) = split_response(&opened);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: application/pdf"), "{head}");
+        assert!(
+            head.contains(
+                r#"Content-Disposition: inline; filename="iOS plan.pdf"; filename*=UTF-8''iOS%20plan.pdf"#
+            ),
+            "{head}"
+        );
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert_eq!(body, bytes);
+
+        let saved = get_bytes(
+            server.address(),
+            &format!(
+                "/chats/{}/v1/chat/files/{}?download=1",
+                server.context.conversation_id, file.id
+            ),
+        );
+        let (head, body) = split_response(&saved);
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+        assert_eq!(body, bytes);
+    }
+
+    #[test]
+    fn reply_files_must_be_small_regular_files_named_by_absolute_path() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        fs::write(&good, "fine").unwrap();
+        let large = dir.path().join("large.bin");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let fifo = dir.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let missing = dir.path().join("missing.pdf");
+        for files in [
+            vec![Path::new("good.txt")],
+            vec![dir.path()],
+            vec![missing.as_path()],
+            vec![fifo.as_path()],
+            vec![large.as_path()],
+            // One refusal keeps none of the reply's files.
+            vec![good.as_path(), large.as_path()],
+        ] {
+            let response = reply_with_files(&server, &files);
+            assert!(response.contains(" 400 "), "{files:?}: {response}");
+        }
+        assert!(server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .active()
+            .messages
+            .is_empty());
+        let kept =
+            crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir).join("files");
+        assert_eq!(fs::read_dir(&kept).map_or(0, |dir| dir.count()), 0);
+    }
+
+    #[test]
+    fn only_kept_reply_files_are_served_and_only_to_this_site() {
+        let server = test_server();
+        let state = crate::ea::ea_state_dir(server.context.ea_id, &server.context.omar_dir);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("secret.pdf"), b"secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page.html");
+        fs::write(&page, "<script>alert(1)</script>").unwrap();
+        assert!(reply_with_files(&server, &[&page]).contains(" 202 "));
+        let id = server.context.history.lock().unwrap().active().messages[0].files[0]
+            .id
+            .clone();
+        // Active content is only ever saved, never shown on this origin.
+        let (head, _) = split_response(&get_bytes(
+            server.address(),
+            &format!("/v1/chat/files/{id}"),
+        ));
+        assert!(
+            head.contains("Content-Type: application/octet-stream"),
+            "{head}"
+        );
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+
+        let unknown = Uuid::new_v4();
+        for name in [
+            "../secret.pdf".to_string(),
+            "..%2Fsecret.pdf".to_string(),
+            "/etc/passwd".to_string(),
+            unknown.to_string(),
+            id.to_uppercase(),
+            format!("{id}/page.html"),
+            format!("{id}/../../secret.pdf"),
+            String::new(),
+        ] {
+            let response = get_bytes(server.address(), &format!("/v1/chat/files/{name}"));
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 404"), "{name}: {response}");
+            assert!(!response.contains("secret"), "{name}: {response}");
+        }
+
+        let route = format!("/v1/chat/files/{id}");
+        let cross_site = request_with(
+            server.address(),
+            "GET",
+            &route,
+            "Origin: https://attacker.example\r\n",
+            "",
+        );
+        assert_eq!(status(&cross_site), 403, "{cross_site}");
+        // A rebound name reaches the loopback port under another Host.
+        let mut stream = TcpStream::connect(server.address()).unwrap();
+        write!(
+            stream,
+            "GET {route} HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut rebound = String::new();
+        stream.read_to_string(&mut rebound).unwrap();
+        assert_eq!(status(&rebound), 403, "{rebound}");
+
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        assert_eq!(status(&request(server.address(), "GET", &route, None)), 401);
+    }
+
+    #[test]
+    fn an_artifact_downloads_whole_from_this_chats_workspaces_only() {
+        let server = test_server();
+        let root = &server.context.omar_dir;
+        let ws =
+            crate::workspace::Workspace::create(root, server.context.ea_id, "run", "writer", None)
+                .unwrap();
+        let tree = ws.worktree(root);
+        fs::create_dir(tree.join("out")).unwrap();
+        // Binary, and over the 512 KiB preview limit.
+        let mut pdf = b"%PDF-1.4\n\x00".to_vec();
+        pdf.resize(600 * 1024, 7);
+        fs::write(tree.join("out/my plan.pdf"), &pdf).unwrap();
+        let snapshot = ws.snapshot(root, "saved").unwrap().id;
+        fs::write(tree.join("out/my plan.pdf"), b"%PDF-1.4 changed").unwrap();
+
+        let raw = |query: &str| {
+            get_bytes(
+                server.address(),
+                &format!("/v1/workspaces/{}/raw?{query}", ws.id),
+            )
+        };
+        let current = raw("path=out%2Fmy%20plan.pdf");
+        let (head, body) = split_response(&current);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: application/pdf"), "{head}");
+        assert!(head.contains(r#"inline; filename="my plan.pdf""#), "{head}");
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        assert_eq!(body, b"%PDF-1.4 changed");
+        let saved = raw(&format!(
+            "path=out/my+plan.pdf&snapshot={snapshot}&download=1"
+        ));
+        let (head, body) = split_response(&saved);
+        assert!(head.contains("Content-Disposition: attachment;"), "{head}");
+        assert_eq!(body, pdf.as_slice());
+
+        std::os::unix::fs::symlink("/etc/passwd", tree.join("link")).unwrap();
+        for query in [
+            "path=..%2F..%2Fetc%2Fpasswd",
+            "path=%2Fetc%2Fpasswd",
+            "path=link",
+            "path=out",
+            "path=.git%2Fconfig",
+            "path=%ZZ",
+            "",
+        ] {
+            let response = String::from_utf8_lossy(&raw(query)).into_owned();
+            assert_eq!(status(&response), 400, "{query}: {response}");
+            assert!(!response.contains("root:"), "{query}: {response}");
+        }
+        let other = crate::workspace::Workspace::create(
+            root,
+            server.context.ea_id + 1,
+            "run",
+            "other",
+            None,
+        )
+        .unwrap();
+        fs::write(other.worktree(root).join("x.txt"), "other chat").unwrap();
+        let denied = get_bytes(
+            server.address(),
+            &format!("/v1/workspaces/{}/raw?path=x.txt", other.id),
+        );
+        let denied = String::from_utf8_lossy(&denied);
+        assert!(
+            denied.contains("workspace belongs to another chat"),
+            "{denied}"
+        );
+        let cross_site = request_with(
+            server.address(),
+            "GET",
+            &format!("/v1/workspaces/{}/raw?path=x.txt", ws.id),
+            "Origin: https://attacker.example\r\n",
+            "",
+        );
+        assert_eq!(status(&cross_site), 403, "{cross_site}");
+    }
+
+    #[test]
+    fn download_names_are_quoted_and_query_values_decoded() {
+        assert_eq!(
+            content_disposition("a\"b\\c ü.pdf", false),
+            r#"attachment; filename="a_b_c _.pdf"; filename*=UTF-8''a%22b%5Cc%20%C3%BC.pdf"#
+        );
+        assert_eq!(download_type("Plan.PDF"), ("application/pdf", true));
+        assert_eq!(download_type("x.svg"), ("application/octet-stream", false));
+        assert_eq!(download_type("x.html"), ("application/octet-stream", false));
+        assert_eq!(
+            query_value("path=a%2Fb+c&download=1", "path").as_deref(),
+            Some("a/b c")
+        );
+        assert_eq!(query_value("xpath=a", "path"), None);
+        assert_eq!(query_value("path=%2", "path"), None);
     }
 
     #[test]
@@ -7545,6 +12576,67 @@ while True:
     }
 
     #[test]
+    fn discarding_a_proposal_survives_a_reload_and_keeps_the_transcript() {
+        let server = test_server();
+        let design = ProposedDesign {
+            program: "main Proposed {}".into(),
+            files: Default::default(),
+            inputs: Default::default(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-grand-test.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        let sequence = server
+            .context
+            .history
+            .lock()
+            .unwrap()
+            .append_to(
+                &server.context.conversation_id,
+                ChatMessage {
+                    sequence: 0,
+                    role: ChatRole::Assistant,
+                    text: "Here is a design".into(),
+                    progress: false,
+                    runtime: false,
+                    ends_turn: false,
+                    interrupted: false,
+                    restart: false,
+                    question: false,
+                    design: Some(design),
+                    selection: Vec::new(),
+                    files: Vec::new(),
+                    agent_seq: None,
+                    at: None,
+                },
+            )
+            .unwrap()
+            .sequence;
+        let body = |value: Value| value.to_string();
+        let post =
+            |value: Value| request(server.address(), "POST", "/v1/workflow", Some(&body(value)));
+        // A stale tab cannot discard a proposal it has not seen.
+        let stale = post(json!({"revision": 0, "discard_proposal": sequence + 1}));
+        assert!(stale.contains(" 409 "), "{stale}");
+        let response = post(json!({"revision": 0, "discard_proposal": sequence}));
+        assert!(response.contains(" 200 "), "{response}");
+
+        // What a reloaded studio reads back.
+        let saved = request(server.address(), "GET", "/v1/workflow", None);
+        let saved: Value = serde_json::from_str(saved.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(saved["discarded_proposal"], json!(sequence));
+        assert_eq!(saved["draft"], Value::Null);
+        let chat = request(server.address(), "GET", "/v1/chat", None);
+        assert!(
+            chat.contains("main Proposed {}"),
+            "the transcript keeps the proposal"
+        );
+    }
+
+    #[test]
     fn the_view_port_answers_reads_and_refuses_writes() {
         let server = test_server();
         let view = server
@@ -7552,7 +12644,13 @@ while True:
             .expect("view port binds");
         assert!(request(server.address(), "GET", "/health", None).contains(r#""access":"full""#));
         assert!(request(view, "GET", "/health", None).contains(r#""access":"view""#));
-        for path in ["/v1/chats", "/v1/chat", "/v1/runs", "/v1/agent"] {
+        for path in [
+            "/v1/chats",
+            "/v1/chat",
+            "/v1/runs",
+            "/v1/agent",
+            "/v1/workflow",
+        ] {
             let response = request(view, "GET", path, None);
             assert!(response.contains(" 200 "), "{path}: {response}");
         }
@@ -7564,10 +12662,14 @@ while True:
             ("POST", "/v1/runs"),
             ("POST", "/v1/runs/r/stop"),
             ("POST", "/v1/agent/backend"),
+            ("POST", "/v1/agent/restart"),
             ("DELETE", "/v1/runs/r"),
             ("GET", "/v1/workspaces"),
             ("GET", "/v1/workspaces/w/preview"),
             ("GET", "/v1/runs/r/panel"),
+            ("POST", "/v1/workflow"),
+            ("GET", "/v1/memory"),
+            ("POST", "/v1/upgrade"),
         ] {
             let response = request(view, method, path, Some("{}"));
             assert!(
@@ -7575,13 +12677,48 @@ while True:
                 "{method} {path}: {response}"
             );
         }
-        // Refused before anything ran: the full port still has one chat.
+        // Refused before anything ran: the full port still has one chat
+        // beside the main chat.
         let listing = request(server.address(), "GET", "/v1/chats", None);
         let body: Value = serde_json::from_str(listing.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body["conversations"].as_array().unwrap().len(), 1);
-        // A viewer can't conjure a chat (or the EA one would be given).
+        assert_eq!(body["conversations"].as_array().unwrap().len(), 2);
+        // A viewer can't conjure a chat (or the OMAR agent one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
+    }
+
+    #[test]
+    fn the_upgrade_api_reports_this_build() {
+        let server = test_server();
+        let response = request(server.address(), "GET", "/v1/upgrade", None);
+        assert_eq!(status(&response), 200, "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert!(body.get("status").is_some() && body.get("refusal").is_some());
+    }
+
+    #[test]
+    fn an_upgrade_starts_once_and_a_second_is_refused_while_it_runs() {
+        let home = std::env::temp_dir().join(format!("omar-serve-upgrade-{}", Uuid::new_v4()));
+        fs::create_dir_all(home.join("bin")).unwrap();
+        // Stands in for omar: runs long enough to be the upgrade in progress.
+        let omar = home.join("bin/omar");
+        fs::write(&omar, "#!/bin/sh\nsleep 3\n").unwrap();
+        fs::set_permissions(&omar, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (code, body) = start_upgrade_with(&home, &omar, br#"{"target":"next week"}"#);
+        assert_eq!(
+            (code, body["error"].as_str().unwrap()),
+            (400, "not a version: next week")
+        );
+        let (code, started) = start_upgrade_with(&home, &omar, br#"{"target":"dev"}"#);
+        assert_eq!(code, 202, "{started}");
+        assert_eq!(
+            (started["target"].as_str(), started["stage"].as_str()),
+            (Some("dev"), Some("resolving"))
+        );
+        let (code, refused) = start_upgrade_with(&home, &omar, b"{}");
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["status"]["id"], started["id"]);
     }
 
     #[test]
@@ -7620,80 +12757,726 @@ while True:
         assert!(request(view, "GET", "/v1/runs/nobody/diagram/v1/events", None).contains(" 404 "));
     }
 
-    #[test]
-    fn a_view_terminal_shows_the_screen_but_takes_no_keystrokes_or_resizes() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux is not installed");
-            return;
+    /// A tmux session of the test server's, killed when dropped.
+    struct Pane(String);
+
+    impl Pane {
+        fn new(session: &str, cols: &str, rows: &str, command: &str) -> Self {
+            let pane = Self(session.to_owned());
+            pane.tmux(&["kill-session", "-t", &format!("={session}")]);
+            pane.tmux(&[
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                cols,
+                "-y",
+                rows,
+                command,
+            ]);
+            pane
         }
-        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
-        let session = format!("{prefix}wsview");
-        let tmux = |args: &[&str]| {
+
+        fn tmux(&self, args: &[&str]) -> String {
             crate::tmux::tmux_command()
                 .args(args)
                 .output()
                 .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
                 .unwrap_or_default()
-        };
-        tmux(&["kill-session", "-t", &session]);
-        tmux(&[
-            "new-session",
-            "-d",
-            "-s",
-            &session,
-            "-x",
-            "120",
-            "-y",
-            "40",
-            "sh",
-        ]);
+        }
 
-        let server = test_server();
-        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
-        // Any origin may watch: the view port is public by design.
-        let mut handshake = tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "ws://{view}/v1/agents/wsview/terminal?cols=93&rows=31"
-        ))
-        .unwrap();
-        handshake
-            .headers_mut()
-            .insert("Origin", "https://display.example".parse().unwrap());
-        let (mut socket, _) = tungstenite::connect(handshake).expect("view terminal connects");
-        let size: Value =
-            serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(size["cols"], json!(120), "the viewer's geometry is ignored");
+        fn size(&self) -> (u16, u16) {
+            let size = crate::terminal::window_size(&self.0).expect("window");
+            (size.cols, size.rows)
+        }
+    }
 
-        socket
-            .send(tungstenite::Message::Binary(
-                b"echo omar-view-typed\n".to_vec(),
-            ))
-            .unwrap();
-        socket
-            .send(tungstenite::Message::Text(
-                r#"{"cols":50,"rows":10}"#.into(),
-            ))
-            .unwrap();
-        // The operator's own typing still shows up for the viewer.
-        tmux(&["send-keys", "-t", &session, "echo omar-view-shown", "Enter"]);
-        let mut seen = String::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !seen.contains("omar-view-shown") && std::time::Instant::now() < deadline {
-            if let Ok(tungstenite::Message::Binary(bytes)) = socket.read() {
-                seen.push_str(&String::from_utf8_lossy(&bytes));
+    impl Drop for Pane {
+        fn drop(&mut self) {
+            self.tmux(&["kill-session", "-t", &format!("={}", self.0)]);
+        }
+    }
+
+    type ViewSocket =
+        tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+    /// Open a terminal's socket with these extra headers.
+    fn watch(url: &str, headers: &[(&'static str, &str)]) -> Result<ViewSocket, u16> {
+        let mut handshake =
+            tungstenite::client::IntoClientRequest::into_client_request(url).unwrap();
+        for (name, value) in headers {
+            handshake
+                .headers_mut()
+                .insert(*name, value.parse().unwrap());
+        }
+        match tungstenite::connect(handshake) {
+            Ok((socket, _)) => Ok(socket),
+            Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("{url}: {error}"),
+        }
+    }
+
+    /// Read a watched terminal until `done` of its text frames and of its
+    /// newest screen, or panic after a while.
+    fn watch_until(
+        socket: &mut ViewSocket,
+        done: impl Fn(&[Value], &str) -> bool,
+    ) -> (Vec<Value>, String) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut sizes, mut screen) = (Vec::new(), String::new());
+        while !done(&sizes, &screen) {
+            assert!(Instant::now() < deadline, "{sizes:?}\n{screen}");
+            match socket.read().expect("a frame") {
+                tungstenite::Message::Binary(bytes) => {
+                    screen = String::from_utf8_lossy(&bytes).into_owned()
+                }
+                tungstenite::Message::Text(text) => {
+                    sizes.push(serde_json::from_str(&text).unwrap())
+                }
+                _ => {}
             }
         }
-        let pane = tmux(&["capture-pane", "-p", "-t", &session]);
-        let window = crate::terminal::window_size(&session);
-        tmux(&["kill-session", "-t", &session]);
-        assert!(
-            seen.contains("omar-view-shown"),
-            "pane: {pane}\ngot: {seen}"
+        (sizes, screen)
+    }
+
+    fn omar_view(server: &Serve) -> String {
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        format!("OMAR-View {}", token.as_str())
+    }
+
+    #[test]
+    fn a_viewers_terminal_never_resizes_the_window_nor_types_into_it() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        // Any origin may watch the view port: it is public by design.
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            let pane = Pane::new(&format!("{prefix}wsview"), "120", "40", "sh");
+            let options = || pane.tmux(&["show-options", "-t", &format!("={}:", pane.0)]);
+            let set = options();
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal?cols=50&rows=10"),
+                &[header],
+            )
+            .expect("a viewer's terminal");
+            let (sizes, _) = watch_until(&mut socket, |_, screen| !screen.is_empty());
+            assert_eq!(sizes, [json!({"cols": 120, "rows": 40})]);
+            for message in [
+                tungstenite::Message::Text(r#"{"cols":50,"rows":10}"#.into()),
+                tungstenite::Message::Binary(b"echo omar-view-typed\n".to_vec()),
+                tungstenite::Message::Text("echo omar-view-typed\n".into()),
+            ] {
+                socket.send(message).unwrap();
+            }
+            // The operator's own typing still shows up for the viewer.
+            pane.tmux(&[
+                "send-keys",
+                "-t",
+                &pane.0,
+                "echo omar-view-$((40 + 2))",
+                "Enter",
+            ]);
+            let (sizes, _) = watch_until(&mut socket, |_, screen| screen.contains("omar-view-42"));
+            assert_eq!(sizes, [] as [Value; 0], "a resize was acknowledged");
+            assert_eq!(pane.size(), (120, 40), "while a viewer watches");
+            assert_eq!(pane.tmux(&["list-clients"]), "");
+            assert_eq!(options(), set, "watching sets no option");
+            let shown = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+            assert!(
+                !shown.contains("omar-view-typed"),
+                "a viewer typed: {shown}"
+            );
+
+            // The window's own resize reaches the viewer.
+            pane.tmux(&["resize-window", "-t", &pane.0, "-x", "100", "-y", "30"]);
+            watch_until(&mut socket, |sizes, _| {
+                sizes.contains(&json!({"cols": 100, "rows": 30}))
+            });
+            drop(socket);
+            thread::sleep(WATCH_POLL * 2);
+            assert_eq!(pane.size(), (100, 30), "after the viewer left");
+
+            // The session ends, and says so.
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal"),
+                &[header],
+            )
+            .unwrap();
+            drop(pane);
+            let close = loop {
+                if let tungstenite::Message::Close(close) = socket.read().unwrap() {
+                    break close.expect("a reason");
+                }
+            };
+            assert_eq!((u16::from(close.code), &*close.reason), (1000, "ended"));
+            // One that is not there, and a size that makes no sense, are
+            // refused before the upgrade.
+            for (query, status) in [("", 404), ("?cols=1&rows=10", 400)] {
+                let url = format!("ws://{address}/v1/agents/wsview/terminal{query}");
+                assert_eq!(watch(&url, &[header]).err(), Some(status), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_value_wrapped_across_rows_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let value = "FAKE-wrapped-vault-value-0123456789-abcdefghij";
+        let _registration = crate::redact::register([("WRAPPED_KEY", value)]);
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let pane = Pane::new(
+            &format!("{prefix}wswrap"),
+            "40",
+            "10",
+            &format!("printf 'the key is {value} ok\\n'; sleep 60"),
         );
-        assert!(!pane.contains("omar-view-typed"), "a viewer typed: {pane}");
+        let server = test_server();
+        let mut socket = watch(
+            &format!("ws://{}/v1/agents/wswrap/terminal", server.address()),
+            &[("Authorization", &omar_view(&server))],
+        )
+        .unwrap();
+        let (_, screen) = watch_until(&mut socket, |_, screen| screen.contains(" ok"));
+        // The pane does show it on two rows, so neither holds it whole.
+        let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+        assert!(
+            !rows.contains(value) && rows.contains("FAKE-wrapped"),
+            "{rows}"
+        );
+        assert!(
+            screen.contains("the key is [secret WRAPPED_KEY] ok"),
+            "{screen}"
+        );
+        assert!(!screen.contains("FAKE-wrapped"), "{screen}");
+    }
+
+    #[test]
+    fn a_vault_value_cut_by_scrolling_or_half_printed_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        // Three rows of the pane, red, printed in two pieces.
+        let (half, rest) = (
+            "FAKE-Qw7Zp2Lx9Vb4Nm6Rt8Ky3Hj5Gd1Sf0AcUeIoXqWz",
+            "PlMkJnBhVgYtFrDcEsRaT-Tg5Yh7Uj9Ik2Ol4Pz6Xs8Cd",
+        );
+        let value = format!("{half}{rest}");
+        let _registration = crate::redact::register([("SCROLLED_KEY", value.as_str())]);
+        let leaks = |screen: &str| {
+            value
+                .as_bytes()
+                .windows(crate::redact::MIN)
+                .any(|piece| screen.contains(std::str::from_utf8(piece).unwrap()))
+        };
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            // Each Enter prints the next piece.
+            let pane = Pane::new(
+                &format!("{prefix}wsscroll"),
+                "40",
+                "10",
+                &format!(
+                    "stty -echo; echo ready; read x; printf 'k=\\033[31m{half}'; read x; \
+                     printf '{rest}\\033[0m ok\\n'; n=0; \
+                     while read x; do n=$((n+1)); echo line$n.; done"
+                ),
+            );
+            let open = || {
+                let url = format!("ws://{address}/v1/agents/wsscroll/terminal");
+                watch(&url, &[header]).unwrap()
+            };
+            // Every frame is checked, not only the one waited for.
+            let until = |socket: &mut ViewSocket, wanted: &str| {
+                watch_until(socket, |_, screen| {
+                    assert!(!leaks(screen), "{address}, before {wanted:?}: {screen}");
+                    screen.contains(wanted)
+                })
+                .1
+            };
+            let mut early = open();
+            until(&mut early, "ready");
+            let mut cut = 0;
+            for step in 0..14 {
+                pane.tmux(&["send-keys", "-t", &pane.0, "Enter"]);
+                let wanted = match step {
+                    0 => "[secret SCROLLED_KEY]".to_string(),
+                    1 => " ok".to_string(),
+                    _ => format!("line{}.", step - 1),
+                };
+                until(&mut early, &wanted);
+                until(&mut open(), &wanted);
+                let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+                if leaks(&rows) && !rows.contains("k=") {
+                    cut += 1;
+                }
+            }
+            assert_eq!(cut, 2, "the screen started at the value's 2nd and 3rd rows");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_terminal_refuses_an_origin_it_does_not_know() {
+        let server = test_server();
+        let credential = omar_view(&server);
+        let open = |origin: &str| {
+            watch(
+                &format!("ws://{}/v1/agents/nobody/terminal", server.address()),
+                &[("Authorization", &credential), ("Origin", origin)],
+            )
+            .err()
+        };
+        assert_eq!(open("https://evil.example"), Some(403));
+        // Its own page gets as far as the missing session.
+        assert_eq!(open(&format!("http://{}", server.address())), Some(404));
+    }
+
+    #[test]
+    fn an_omar_view_credential_gets_the_view_or_nothing() {
+        let server = test_server();
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let path = dir.path().join("mc.sock");
+        let _socket = server.serve_unix(&path, None).unwrap();
+        let send = |method: &str, route: &str, headers: &str| {
+            let response = unix_request(&path, method, route, headers, "");
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            (
+                status(&response),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            )
+        };
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let signed_in = unix_request(
+            &path,
+            "POST",
+            "/auth/login",
+            "Origin: https://omar.example.com\r\n",
+            &json!({"user": crate::login::user(), "password": "pw"}).to_string(),
+        );
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .and_then(|rest| rest.split(';').next())
+            .map(|cookie| format!("Cookie: {cookie}\r\n"))
+            .expect("a login cookie");
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let token = token.as_str();
+        let bearer = format!("Authorization: Bearer {token}\r\n");
+        let view = format!("Authorization: OMAR-View {token}\r\n");
+
+        let health =
+            json!({"status": "ok", "protocol_version": 1, "access": "view", "credentialed": true});
+        for headers in [
+            view.clone(),
+            format!("authorization:  omar-VIEW   {token} \r\n"),
+            format!("{bearer}{view}{cookie}"),
+            format!("{view}{bearer}"),
+        ] {
+            assert_eq!(send("GET", "/health", &headers), (200, health.clone()));
+            assert_eq!(send("GET", "/v1/chats", &headers).0, 200);
+            let refused = (403, json!({"error": "read-only view"}));
+            assert_eq!(send("POST", "/v1/chats", &headers), refused, "{headers}");
+        }
         assert_eq!(
-            window.expect("window").cols,
-            120,
-            "a viewer resized the window"
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            2
+        );
+        // A wrong one never falls back to what came beside it.
+        for wrong in [
+            "OMAR-View forged".to_string(),
+            "OMAR-View".to_string(),
+            format!("OMAR-View {}", token.to_uppercase()),
+            format!("OMAR-View {token}x"),
+        ] {
+            for beside in ["", &bearer, &cookie] {
+                for route in ["/health", "/", "/v1/chats", "/auth/me", "/v1/admin/status"] {
+                    let headers = format!("{beside}Authorization: {wrong}\r\n");
+                    assert_eq!(
+                        send("GET", route, &headers),
+                        (401, json!({"error": "sign in"})),
+                        "{route} {wrong}"
+                    );
+                }
+            }
+        }
+        // Without one, nothing changes.
+        let full = json!({"status": "ok", "protocol_version": 1, "access": "full"});
+        assert_eq!(send("GET", "/health", &bearer), (200, full));
+        assert_eq!(send("GET", "/v1/chats", &cookie).0, 200);
+    }
+
+    /// Every route a view treats apart, on both views, at the root and under
+    /// a chat.
+    #[test]
+    fn the_credentialed_view_also_reads_usage_and_secrets_and_the_view_port_does_not() {
+        seed_backend_status();
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The view port takes no notice of the credential.
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        let chat = format!("/chats/{}", server.context.conversation_id);
+        // What each answers: the view port, then the credentialed view.
+        for (method, path, public, credentialed) in [
+            ("GET", "/v1/usage", 403, 200),
+            ("GET", "/v1/usage?group_by=day", 403, 200),
+            ("GET", "/v1/secrets", 403, 200),
+            ("GET", "/v1/secrets?x=1", 403, 200),
+            ("POST", "/v1/usage", 403, 403),
+            ("POST", "/v1/secrets", 403, 403),
+            ("DELETE", "/v1/secrets", 403, 403),
+            ("OPTIONS", "/v1/secrets", 403, 403),
+            ("GET", "/v1/secrets/", 403, 403),
+            ("GET", "/v1/secrets/password", 403, 403),
+            ("GET", "/v1/secretsx", 403, 403),
+            ("POST", "/v1/secrets/password", 403, 403),
+            ("POST", "/v1/secrets/remove", 403, 403),
+            ("POST", "/v1/secrets/backend", 403, 403),
+            ("GET", "/v1/workspaces", 403, 403),
+            ("GET", "/v1/workspaces/w/raw?path=x", 403, 403),
+            ("GET", "/v1/memory", 403, 403),
+            ("GET", "/v1/workflows", 403, 403),
+            ("GET", "/v1/runs/r/panel", 403, 403),
+            ("GET", "/v1/admin/status", 403, 403),
+            ("GET", "/v1/admin/chats", 403, 403),
+            ("GET", "/v1/backends/claude/terminal", 400, 403),
+            ("POST", "/v1/backends/claude/connect", 403, 403),
+            ("POST", "/v1/backends/claude/credential", 403, 403),
+            ("POST", "/v1/agent/restart", 403, 403),
+            ("POST", "/v1/chat", 403, 403),
+            ("POST", "/v1/runs", 403, 403),
+            ("POST", "/v1/upgrade", 403, 403),
+            ("GET", "/v1/chats", 200, 200),
+            ("GET", "/v1/chat", 200, 200),
+            ("GET", "/v1/runs", 200, 200),
+            ("GET", "/v1/agent", 200, 200),
+            ("GET", "/v1/agent/backends", 200, 200),
+            ("GET", "/v1/workflow", 200, 200),
+            ("GET", "/v1/agents/worker/terminal", 400, 400),
+        ] {
+            for (address, expected) in [(view, public), (server.address(), credentialed)] {
+                for prefix in ["", chat.as_str()] {
+                    let response =
+                        request_with(address, method, &format!("{prefix}{path}"), &header, "");
+                    assert_eq!(
+                        status(&response),
+                        expected,
+                        "{method} {prefix}{path} on the {} view: {response}",
+                        if address == view {
+                            "public"
+                        } else {
+                            "credentialed"
+                        }
+                    );
+                    if expected == 403 && !(prefix.is_empty() && path.contains("/admin/")) {
+                        assert!(
+                            response.contains(r#"{"error":"read-only view"}"#),
+                            "{response}"
+                        );
+                    }
+                    if address == view && expected == 200 {
+                        for field in ["credentialed", "\"credential\"", "workflows", "last4"] {
+                            assert!(!response.contains(field), "{path} has {field}: {response}");
+                        }
+                    }
+                }
+            }
+        }
+        let health = request_with(view, "GET", "/health", &header, "");
+        assert!(!health.contains("credentialed"), "{health}");
+        // The same answers do name the credentials for the other view.
+        let own = |path| request_with(server.address(), "GET", path, &header, "");
+        assert!(own("/v1/agent").contains(r#""credential":{"#));
+        assert!(own("/v1/agent/backends").contains(r#""workflows":{"#));
+    }
+
+    #[test]
+    fn the_credentialed_view_never_carries_a_vault_value() {
+        let _env = crate::test_env_lock();
+        seed_backend_status();
+        let server = test_server();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        // Endings no random id has.
+        let (value, key) = ("FAKE-view-secret-value-wxyz", "sk-FAKE-view-codex-key-qrst");
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("stripe/api_key", value.as_bytes())
+            .unwrap();
+        server
+            .vault()
+            .set("backends/codex", key.as_bytes())
+            .unwrap();
+        let answers = || -> Vec<String> {
+            [
+                "/",
+                "/health",
+                "/v1/secrets",
+                "/v1/usage",
+                "/v1/agent",
+                "/v1/agent/backends",
+                "/v1/chats",
+                "/v1/chat",
+            ]
+            .iter()
+            .map(|path| request_with(server.address(), "GET", path, &header, ""))
+            .collect()
+        };
+        let unlocked = answers();
+        assert!(unlocked[2].contains(r#""last4":"wxyz""#), "{}", unlocked[2]);
+        assert!(unlocked[5].contains(r#""last4":"qrst""#), "{}", unlocked[5]);
+        // The password changed elsewhere: this daemon is locked out.
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let locked = answers();
+        assert!(locked[2].contains(r#""unlocked":false"#), "{}", locked[2]);
+        for answer in &locked {
+            assert!(
+                !answer.contains("wxyz") && !answer.contains("qrst"),
+                "{answer}"
+            );
+        }
+        for answer in unlocked.iter().chain(&locked) {
+            assert!(!answer.contains(value) && !answer.contains(key), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_viewers_event_stream_is_no_operator_window() {
+        let server = test_server();
+        let context = &server.context;
+        // As a restarted daemon is, before any operator arrives.
+        server.workspaces.launch_ea.store(true, Ordering::Relaxed);
+        context.chat.lock().unwrap().needs_relaunch = true;
+        *context.command.lock().unwrap() = "omar-view-must-not-launch".into();
+        let mut browser = TcpStream::connect(server.address()).unwrap();
+        write!(
+            browser,
+            "GET /v1/chat/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n\r\n",
+            omar_view(&server)
+        )
+        .unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0; 4096];
+        while !seen.contains("event: chat_state") {
+            let read = browser.read(&mut buffer).unwrap();
+            assert!(read > 0, "{seen}");
+            seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        let presence = server.workspaces.presence.lock().unwrap();
+        assert_eq!((presence.clients, presence.seen), (0, false));
+        drop(presence);
+        assert!(context.chat.lock().unwrap().needs_relaunch);
+        assert!(!context.chat.lock().unwrap().owned, "nothing was launched");
+    }
+
+    /// The chat keeps what it was launched with; what workflows use follows
+    /// the vault and the choice.
+    #[test]
+    fn the_chats_credential_is_the_one_it_was_launched_with() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        use crate::credential::{set_choice, Choice};
+        /// Puts the environment back, a failed assertion included.
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _env = crate::test_env_lock();
+        let _restore = Restore(
+            ["OMAR_HOME", "ANTHROPIC_API_KEY", crate::provided::VAR]
+                .map(|name| (name, std::env::var_os(name)))
+                .into(),
+        );
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("OMAR_HOME", home.path());
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var(crate::provided::VAR);
+
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("omar-stamp-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, home.path(), 0).unwrap();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
+        *server.context.command.lock().unwrap() = claude.default_command().to_string();
+        let session = crate::ea::ea_manager_session(0, &config.dashboard.session_prefix);
+        let client = TmuxClient::new("");
+        struct Killed(String);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = TmuxClient::new("").kill_session(&self.0);
+            }
+        }
+        let _killed = Killed(session.clone());
+        let launch = || {
+            let _ = client.kill_session(&session);
+            client
+                .launch_session(&session, "sleep 60", None, Some("claude"))
+                .unwrap();
+        };
+        let bearer = format!(
+            "Authorization: Bearer {}\r\n",
+            crate::login::local_token(home.path()).unwrap().as_str()
+        );
+        let chat = || {
+            // Claude signed out, whatever a real check found meanwhile.
+            seed_backend_status();
+            let response = request_with(server.address(), "GET", "/v1/agent", &bearer, "");
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["credential"].clone()
+        };
+        let workflows =
+            || describe_credentials(claude, false, Some(server.vault()))["workflows"].clone();
+        let credential = |source: &str, available: bool, last4: Value, live: bool| json!({"source": source, "available": available, "last4": last4, "live": live});
+        let runs = |state: &str, source: &str, last4: Value| json!({"state": state, "source": source, "last4": last4});
+        let null = Value::Null;
+
+        // Not running, with nothing to run on: a sign-in it lacks.
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), false)
+        );
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+        launch();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+
+        // A key saved now is for the next launch: this chat goes on without.
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+        assert_eq!(workflows(), runs("ready", "own_key", json!("1234")));
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        client.kill_session(&session).unwrap();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), false));
+
+        // tmux takes a trailing `;` for the end of a command.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-ab1;")
+            .unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("ab1;"), true));
+
+        // Too short to hint at.
+        server.vault().set("backends/claude", b"FAKE123").unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+
+        set_choice(claude, Choice::Subscription).unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+
+        // Locked: a chat still running on a key gives no hint of it, though
+        // its stamp has one, and a run is refused whatever the choice.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        set_choice(claude, Choice::OwnKey).unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        set_choice(claude, Choice::Subscription).unwrap();
+        crate::vault::Vault::at(home.path())
+            .change_password("root", "pw", "new")
+            .unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        set_choice(claude, Choice::OwnKey).unwrap();
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("own_key", false, null.clone(), true));
+
+        // The admin's key, chosen while there is none, then provided.
+        crate::vault::Vault::at(home.path())
+            .remove("backends/claude")
+            .unwrap();
+        set_choice(claude, Choice::Provided).unwrap();
+        assert_eq!(workflows(), runs("missing", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", false, null.clone(), true));
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-FAKE-provided-9999");
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        assert_eq!(workflows(), runs("ready", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", true, null.clone(), true));
+
+        // The choice's own answer says it too, as the page shows that answer.
+        let chosen = request_with(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            &bearer,
+            r#"{"choice": "provided"}"#,
+        );
+        assert!(
+            chosen.contains(r#""workflows":{"last4":null,"source":"provided","state":"ready"}"#),
+            "{chosen}"
+        );
+
+        // One an older build launched says nothing.
+        client.kill_session(&session).unwrap();
+        crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &session, "sleep 60"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chat(),
+            json!({"source": null, "available": false, "last4": null, "live": true})
         );
     }
 
@@ -7840,14 +13623,15 @@ while True:
         let session = format!("{prefix}signinaction");
         let _ = client.kill_session(&session);
         let pid = || client.get_pane_pid(&session).unwrap();
+        let claude = crate::backend::by_name("claude").unwrap();
 
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         let replacing = pid();
         // The page reopened: the same sign-in, still under way.
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         assert_eq!(pid(), replacing);
         // Closed midway, then a disconnect: that one runs instead.
-        sign_in_session(&client, &session, "disconnect", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "disconnect", "sleep 30").unwrap();
         let disconnecting = pid();
         assert_ne!(disconnecting, replacing);
         assert_eq!(
@@ -7855,6 +13639,184 @@ while True:
             Some("disconnect")
         );
         let _ = client.kill_session(&session);
+    }
+
+    #[test]
+    fn agents_blocked_on_a_prompt_are_listed_with_its_screen() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let server = test_server();
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let client = TmuxClient::new(prefix.clone());
+        let blocked = format!("{prefix}promptwaits-{}", std::process::id());
+        let working = format!("{prefix}promptworks-{}", std::process::id());
+        for session in [&blocked, &working] {
+            client.new_session(session, "sleep 30", None).unwrap();
+        }
+        client
+            .set_blocked_on_prompt(&blocked, Some("Update now?\n❯ 1. Yes\n  2. No"))
+            .unwrap();
+
+        let response = request(server.address(), "GET", "/v1/agents/blocked", None);
+        for session in [&blocked, &working] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let agents = body["agents"].as_array().unwrap();
+        let name = blocked.strip_prefix(&prefix).unwrap();
+        assert!(
+            agents.contains(&json!({"agent": name, "prompt": "Update now?\n❯ 1. Yes\n  2. No"}))
+        );
+        let working = working.strip_prefix(&prefix).unwrap();
+        assert!(
+            !agents.iter().any(|agent| agent["agent"] == working),
+            "{body}"
+        );
+    }
+
+    /// Mission Control's × clears what OMAR holds, not only what one page
+    /// shows: the hook's mark, and a launch still unconfirmed.
+    #[test]
+    fn dismissing_a_blocked_agent_clears_its_mark_for_everyone() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        // A prefix of its own, so its assistant is no other test's.
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("omar-dismiss-{}-", std::process::id());
+        let omar_dir = std::env::temp_dir().join(format!("omar-serve-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&omar_dir).unwrap();
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, &omar_dir, 0).unwrap();
+        let base = &config.dashboard.session_prefix;
+        let prefix = crate::ea::ea_prefix(0, base);
+        let client = TmuxClient::new(prefix.clone());
+        let session = format!("{prefix}worker");
+        let assistant = crate::ea::ea_manager_session(0, base);
+        for session in [&session, &assistant] {
+            client.new_session(session, "sleep 30", None).unwrap();
+            client
+                .set_waiting_mark(session, Some("Do you want to proceed?"))
+                .unwrap();
+            crate::tmux::tmux_command()
+                .args(["set-option", "-t", session, "@omar_launch_since", "1"])
+                .output()
+                .unwrap();
+        }
+
+        let dismiss = |body: &str| {
+            request(
+                server.address(),
+                "POST",
+                "/v1/agents/blocked/dismiss",
+                Some(body),
+            )
+        };
+        let marks = |session: &str| (client.waiting_mark(session), client.launch_since(session));
+        let unknown = dismiss(r#"{"agent":"nobody-here"}"#);
+        let worker = dismiss(r#"{"agent":"worker"}"#);
+        let after_worker = (marks(&session), marks(&assistant));
+        let assistant_dismissed = dismiss(r#"{"agent":null}"#);
+        let after_assistant = marks(&assistant);
+        for session in [&session, &assistant] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        assert!(worker.starts_with("HTTP/1.1 200"), "{worker}");
+        // Each its own: the assistant's holds until it is dismissed.
+        assert_eq!(
+            after_worker,
+            (
+                (None, None),
+                (Some("Do you want to proceed?".into()), Some(1))
+            )
+        );
+        assert!(
+            assistant_dismissed.starts_with("HTTP/1.1 200"),
+            "{assistant_dismissed}"
+        );
+        assert_eq!(after_assistant, (None, None));
+    }
+
+    #[test]
+    fn agents_lists_only_what_this_chats_omar_agent_spawned() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let server = test_server();
+        let omar_dir = server.context.omar_dir.clone();
+        let base = Config::default().dashboard.session_prefix;
+        let ours = crate::ea::ea_prefix(0, &base);
+        let theirs = crate::ea::ea_prefix(1, &base);
+        let client = TmuxClient::new("");
+        let pid = std::process::id();
+        let spawned = format!("{ours}listed-{pid}");
+        let run_agent = format!("{ours}flow_planner-{pid}");
+        let other = format!("{theirs}elsewhere-{pid}");
+        for session in [&spawned, &run_agent, &other] {
+            client
+                .new_session(session, "echo compiling crate; sleep 30", None)
+                .unwrap();
+        }
+        let state = crate::ea::ea_state_dir(0, &omar_dir);
+        let project = crate::projects::add_project_in(&state, "Bug fixes").unwrap();
+        crate::memory::save_worker_task_in(&state, &spawned, "Fix the flaky test");
+        crate::memory::save_agent_project_in(&state, &spawned, project);
+        crate::supervision::register(
+            &omar_dir,
+            crate::supervision::Task {
+                id: String::new(),
+                ea_id: 0,
+                agent: format!("listed-{pid}"),
+                session: spawned.clone(),
+                parent: "ea".into(),
+                parent_task_id: None,
+                project_id: project,
+                assignment: "Fix the flaky test".into(),
+                status: crate::supervision::Status::Completed,
+                result: None,
+                result_revision: 0,
+                acknowledged: false,
+                retired: false,
+                held_until_ms: 0,
+            },
+        )
+        .unwrap();
+        // Another OMAR agent's worker, recorded in its own state.
+        let elsewhere = crate::ea::ea_state_dir(1, &omar_dir);
+        crate::memory::save_worker_task_in(&elsewhere, &other, "Not this chat's");
+        thread::sleep(Duration::from_millis(300));
+
+        let response = request(server.address(), "GET", "/v1/agents", None);
+        for session in [&spawned, &run_agent, &other] {
+            let _ = client.kill_session(session);
+        }
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let agents = body["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1, "{body}");
+        let agent = &agents[0];
+        assert_eq!(agent["name"], format!("listed-{pid}"));
+        assert_eq!(agent["task"], "Fix the flaky test");
+        assert_eq!(agent["status"], "completed");
+        assert_eq!(
+            agent["project"],
+            json!({"id": project, "name": "Bug fixes"})
+        );
+        assert_eq!(agent["parent"], Value::Null);
+        assert_eq!(agent["last_output"], "compiling crate");
+        assert!(agent["started"].as_i64().unwrap() > 0, "{body}");
+        assert!(
+            matches!(agent["health"].as_str(), Some("running" | "idle")),
+            "{body}"
+        );
     }
 
     #[test]
@@ -7904,6 +13866,605 @@ while True:
         stream.read_to_string(&mut response).expect("response");
         response
     }
+    /// One request with extra header lines (each ending in CRLF).
+    fn request_with(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+    ) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    fn status(response: &str) -> u16 {
+        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn once_root_has_a_password_the_api_needs_a_sign_in_or_the_local_token() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let get = |headers: &str| status(&request_with(address, "GET", "/v1/chats", headers, ""));
+        // No password: as before, and the login screen says so.
+        assert_eq!(get(""), 200);
+        assert!(request(address, "GET", "/auth/me", None).contains(r#""password":false"#));
+
+        crate::vault::Vault::at(&home).create("pw").unwrap();
+        assert_eq!(get(""), 401);
+        let me = request(address, "GET", "/auth/me", None);
+        assert_eq!(status(&me), 401);
+        // Signed out, it tells the name to sign in with, and nothing else.
+        let user = crate::login::user();
+        let body: Value = serde_json::from_str(me.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"error": "sign in", "user": user}));
+        assert_eq!(status(&request(address, "GET", "/health", None)), 200);
+        // The assistant's own endpoint checks its token, as before.
+        let reply = json!({"token": "forged", "text": "hi"}).to_string();
+        assert_eq!(
+            status(&request(address, "POST", "/v1/agent/reply", Some(&reply))),
+            403
+        );
+
+        // Local tools: the token in the session's directory.
+        let token = crate::login::local_token(&home).unwrap();
+        assert_eq!(
+            get(&format!("Authorization: Bearer {}\r\n", token.as_str())),
+            200
+        );
+        assert_eq!(get("Authorization: Bearer forged\r\n"), 401);
+
+        // Browsers: sign in, from this page only.
+        let login_as = |user: &str, origin: &str, password: &str| {
+            request_with(
+                address,
+                "POST",
+                "/auth/login",
+                origin,
+                &json!({"user": user, "password": password}).to_string(),
+            )
+        };
+        let login = |origin: &str, password: &str| login_as(user, origin, password);
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(status(&login(evil, "pw")), 403);
+        let own = format!("Origin: http://{address}\r\n");
+        assert_eq!(status(&login(&own, "wrong")), 401);
+        assert_eq!(status(&login_as("admin", &own, "pw")), 401);
+        // `root` is not a name for another account.
+        if user != "root" {
+            assert_eq!(status(&login_as("root", &own, "pw")), 401);
+        }
+        let signed_in = login(&own, "pw");
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", address.port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        assert!(signed_in.contains("HttpOnly; Secure; SameSite=Strict; Max-Age=1209600"));
+        assert!(server.vault().is_unlocked(), "signing in unlocks the vault");
+        let with_cookie = format!("Cookie: other=1; {name}={cookie}\r\n");
+        assert_eq!(get(&with_cookie), 200);
+        assert!(request_with(address, "GET", "/auth/me", &with_cookie, "")
+            .contains(&format!(r#""user":"{user}""#)));
+        // Another port's cookie (another session on this host) is not this one's.
+        assert_eq!(get(&format!("Cookie: omar_login_1={cookie}\r\n")), 401);
+        // Signing out ends it.
+        let out = request_with(
+            address,
+            "POST",
+            "/auth/logout",
+            &format!("{with_cookie}{own}"),
+            "",
+        );
+        assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
+        assert_eq!(get(&with_cookie), 401);
+    }
+
+    #[test]
+    fn the_secrets_api_takes_values_in_and_never_gives_them_back() {
+        let server = test_server();
+        let address = server.address();
+        let home = server.workspaces.settings.omar_dir.clone();
+        let own = format!("Origin: http://{address}\r\n");
+        let values = [
+            "sk_test_FAKE_first_value_1234",
+            "sk_test_FAKE_rotated_value_9876",
+            "sk-ant-FAKE-backend-key-5555",
+        ];
+        let mut responses = Vec::new();
+        let mut call = |method: &str, path: &str, headers: &str, body: Value| {
+            let body = if method == "GET" {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let response = request_with(address, method, path, headers, &body);
+            responses.push(response.clone());
+            let json = response
+                .split_once("\r\n\r\n")
+                .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+                .unwrap_or(Value::Null);
+            (status(&response), json, response)
+        };
+
+        // No password: the page offers to set one; nothing can be stored yet.
+        let (code, list, _) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(list["password"], false);
+        assert_eq!(list["secrets"], json!([]));
+        let add = |name: &str, value: &str, replace: bool| json!({"name": name, "value": value, "replace": replace});
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 409);
+        let evil = "Origin: https://evil.example\r\n";
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            evil,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 403);
+        assert!(!server.vault().has_password());
+
+        // Setting it names the user, unlocks, and signs this browser in.
+        let (code, set, raw) = call(
+            "POST",
+            "/v1/secrets/password",
+            &own,
+            json!({"password": "pw"}),
+        );
+        assert_eq!(code, 200, "{raw}");
+        assert!(set["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("username {}", crate::login::user())));
+        assert!(server.vault().is_unlocked());
+        let name = format!("omar_login_{}", address.port());
+        let cookie = raw
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let signed_in = format!("Cookie: {name}={cookie}\r\n{own}");
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/password",
+            &signed_in,
+            json!({"password": "x"}),
+        );
+        assert_eq!(code, 409, "only the first password is set here");
+
+        // From now on the API needs the sign-in.
+        let (code, ..) = call("GET", "/v1/secrets", "", Value::Null);
+        assert_eq!(code, 401);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &own,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 401);
+
+        // Add, and the list shows only the last four.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[0], false),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], false),
+        );
+        assert_eq!(code, 409, "adding never overwrites");
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["unlocked"], true);
+        let secret = &list["secrets"][0];
+        assert_eq!(secret["name"], "stripe/api_key");
+        assert_eq!(secret["last4"], "1234");
+        assert!(secret["changed"].as_u64().is_some());
+        assert_eq!(secret["managedBy"], Value::Null);
+        assert_eq!(secret["workflows"], json!([]));
+
+        // A saved workflow that reads it is named.
+        {
+            let mut history = server.workspaces.history.lock().unwrap();
+            let id = history.active_id.clone();
+            history
+                .approve_workflow(
+                    &id,
+                    "Payments",
+                    json!({"program": "team Payments[coder : Claude] {\n  env STRIPE_KEY(coder) = vault(\"stripe/api_key\")\n}"}),
+                )
+                .unwrap();
+        }
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["workflows"][0]["name"], "Payments");
+
+        // Rotate replaces the value; it needs one to replace.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("stripe/api_key", values[1], true),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("missing/key", values[1], true),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"][0]["last4"], "9876");
+        assert_eq!(
+            server.vault().read(&["stripe/api_key"]).unwrap()[0]
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(values[1].as_bytes())
+        );
+
+        // OMAR's own entries are not this page's to change; a backend's key
+        // goes through its own route, to the name the runtime reads.
+        for name in ["backends/claude", "slack/bot_token", "omar/login/root"] {
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets",
+                &signed_in,
+                add(name, values[2], false),
+            );
+            assert_eq!(code, 400, "{name}");
+            let (code, ..) = call(
+                "POST",
+                "/v1/secrets/remove",
+                &signed_in,
+                json!({"name": name}),
+            );
+            assert_eq!(code, 400, "{name}");
+        }
+        // The test prompt, faked: only the key ending 5555 works.
+        fn fake_check(_: &dyn crate::backend::Backend, key: &str) -> crate::backend::KeyCheck {
+            if key.ends_with("5555") {
+                crate::backend::KeyCheck::Works
+            } else {
+                crate::backend::KeyCheck::Failed("Invalid API key · Fix external API key".into())
+            }
+        }
+        *server.workspaces.key_check.lock().unwrap() = fake_check;
+        let backend = |backend: &str| json!({"backend": backend, "value": values[2]});
+        let (code, ..) = call("POST", "/v1/secrets/backend", &signed_in, backend("pi"));
+        assert_eq!(code, 400, "pi has no single key");
+        // A typo fails its test prompt and is not kept.
+        let (code, typo, _) = call(
+            "POST",
+            "/v1/secrets/backend",
+            &signed_in,
+            json!({"backend": "claude", "value": "sk-ant-FAKE-backend-key-555"}),
+        );
+        assert_eq!(code, 422);
+        assert!(
+            typo["error"].as_str().unwrap().contains("Invalid API key"),
+            "{typo}"
+        );
+        assert!(!server
+            .vault()
+            .names()
+            .unwrap()
+            .contains(&"backends/claude".to_string()));
+        let (code, saved, _) = call("POST", "/v1/secrets/backend", &signed_in, backend("claude"));
+        assert_eq!(code, 200);
+        assert_eq!(saved, json!({"saved": "backends/claude"}));
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        let stored = list["secrets"].as_array().unwrap();
+        let claude = stored
+            .iter()
+            .find(|s| s["name"] == "backends/claude")
+            .unwrap();
+        assert_eq!(claude["managedBy"], "backends");
+        assert_eq!(claude["last4"], "5555");
+        assert!(list["backends"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"backend": "claude", "var": "ANTHROPIC_API_KEY"})));
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/backend/remove",
+            &signed_in,
+            json!({"backend": "claude"}),
+        );
+        assert_eq!(code, 200);
+
+        // Delete.
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 200);
+        let (code, ..) = call(
+            "POST",
+            "/v1/secrets/remove",
+            &signed_in,
+            json!({"name": "stripe/api_key"}),
+        );
+        assert_eq!(code, 404);
+        let (_, list, _) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(list["secrets"], json!([]));
+
+        // `omar passwd` signs the browser out and locks this daemon; a local
+        // tool sees the lock, not a crash.
+        call(
+            "POST",
+            "/v1/secrets",
+            &signed_in,
+            add("kept/key", values[0], false),
+        );
+        crate::vault::Vault::at(&home)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let (code, ..) = call("GET", "/v1/secrets", &signed_in, Value::Null);
+        assert_eq!(code, 401);
+        let token = crate::login::local_token(&home).unwrap();
+        let local = format!("Authorization: Bearer {}\r\n", token.as_str());
+        let (code, list, _) = call("GET", "/v1/secrets", &local, Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(
+            (list["password"].clone(), list["unlocked"].clone()),
+            (json!(true), json!(false))
+        );
+        let (code, locked, _) = call(
+            "POST",
+            "/v1/secrets",
+            &local,
+            add("other/key", values[0], false),
+        );
+        assert_eq!((code, locked["locked"].clone()), (423, json!(true)));
+
+        // A chat-scoped page reaches the same vault.
+        let (code, list, _) = call("GET", "/chats/any/v1/secrets", &local, Value::Null);
+        assert_eq!((code, list["password"].clone()), (200, json!(true)));
+
+        // The read-only view never has them.
+        assert!(view_refusal("GET", "/v1/secrets", false).is_some());
+
+        for response in &responses {
+            for value in values {
+                assert!(!response.contains(value), "a value came back: {response}");
+            }
+        }
+    }
+
+    #[test]
+    fn over_https_the_page_is_its_own_origin_and_sign_in_is_always_required() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["omar.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+        let https = server
+            .serve_https(
+                "127.0.0.1:0".parse().unwrap(),
+                crate::tls::Source::SelfSigned {
+                    host: "omar.test".into(),
+                    dir: dir.path().into(),
+                },
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let send = |method: &str, path: &str, headers: &str, body: &str| {
+            let connection =
+                rustls::ClientConnection::new(config.clone(), "omar.test".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, TcpStream::connect(https).unwrap());
+            write!(
+                tls,
+                "{method} {path} HTTP/1.1\r\nHost: omar.test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            let _ = tls.read_to_string(&mut response);
+            status(&response)
+        };
+        // No password yet, but served beyond loopback: nothing without one.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://evil.example\r\n",
+                &body
+            ),
+            403
+        );
+        assert_eq!(
+            send("POST", "/auth/login", "Origin: http://omar.test\r\n", &body),
+            403
+        );
+        assert_eq!(
+            send(
+                "POST",
+                "/auth/login",
+                "Origin: https://omar.test\r\n",
+                &body
+            ),
+            200
+        );
+    }
+
+    /// One request over a Unix socket, as a proxy in front would relay it.
+    fn unix_request(socket: &Path, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: omar.example.com\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn on_a_unix_socket_sign_in_is_always_required_and_the_page_is_its_https_origin() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let server = test_server();
+        // Not in the shared temp directory: no ancestor may be sticky.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("mc.sock");
+        let socket = server.serve_unix(&path, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        let send = |method: &str, route: &str, headers: &str, body: &str| {
+            status(&unix_request(&path, method, route, headers, body))
+        };
+        // No password: still nothing without a sign-in, but the page and
+        // its login screen load.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        assert_eq!(send("GET", "/auth/me", "", ""), 401);
+        // The loopback listener, which this Unix user's tools use, too.
+        assert_eq!(
+            status(&request(server.address(), "GET", "/v1/chats", None)),
+            401
+        );
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(send("GET", "/v1/chats", &bearer, ""), 200);
+
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
+        // The proxy serves https://<Host>: a page anywhere else, or the
+        // same host over plain HTTP, is another origin.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(send("POST", "/auth/login", evil, &body), 403);
+        let plain = "Origin: http://omar.example.com\r\n";
+        assert_eq!(send("POST", "/auth/login", plain, &body), 403);
+        let own = "Origin: https://omar.example.com\r\n";
+        let signed_in = unix_request(&path, "POST", "/auth/login", own, &body);
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", server.address().port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let with_cookie = format!("Cookie: {name}={cookie}\r\n");
+        assert_eq!(send("GET", "/v1/chats", &with_cookie, ""), 200);
+        // Signed in, an origin-checked POST from another site is refused.
+        let forged = format!("{with_cookie}{evil}");
+        assert_eq!(send("POST", "/v1/secrets/root", &forged, "{}"), 403);
+        drop(socket);
+        assert!(!path.exists(), "the socket goes with its guard");
+    }
+
+    #[test]
+    fn a_policy_that_requires_a_password_asks_for_a_sign_in_even_without_one() {
+        let server = test_server();
+        let address = server.address();
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 200);
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(
+            status(&request_with(address, "GET", "/v1/chats", &bearer, "")),
+            200
+        );
+    }
+
+    #[test]
+    fn without_self_upgrade_the_upgrade_api_refuses_and_says_why() {
+        let server = test_server();
+        let address = server.address();
+        server.manage(crate::managed::Managed {
+            self_upgrade: false,
+            ..Default::default()
+        });
+        let info = request(address, "GET", "/v1/upgrade", None);
+        let body: Value = serde_json::from_str(info.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["refusal"], crate::managed::UPGRADE_REFUSAL);
+        let refused = request(address, "POST", "/v1/upgrade", Some(r#"{"target":"dev"}"#));
+        assert_eq!(status(&refused), 403);
+        assert!(
+            refused.contains(crate::managed::UPGRADE_REFUSAL),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_administrators_notice_is_served_before_sign_in() {
+        let server = test_server();
+        let address = server.address();
+        let notice = |response: String| -> Value {
+            assert_eq!(status(&response), 200, "{response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+                ["notice"]
+                .clone()
+        };
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            Value::Null
+        );
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            notice: Some("The administrator of this server can read your chats.".into()),
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            "The administrator of this server can read your chats."
+        );
+    }
+
     #[test]
     fn recent_activity_includes_run_and_resume_times_without_polling_changes() {
         let server = test_server();

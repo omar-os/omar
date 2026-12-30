@@ -1,7 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
 
-/** Fixed so the app can be launched pointing at it before any test runs. */
-export const FAKE_SERVE_PORT = 7399;
+/** Fixed so the app can be launched pointing at it before any test runs.
+ * Both ports can be moved when another checkout's tests hold them. */
+export const FAKE_SERVE_PORT = Number(process.env.E2E_FAKE_SERVE_PORT ?? 7399);
+const APP_PORT = Number(process.env.E2E_APP_PORT ?? 3100);
+export const APP_URL = `http://127.0.0.1:${APP_PORT}`;
 export const FAKE_SERVE_URL = `http://127.0.0.1:${FAKE_SERVE_PORT}`;
 
 /**
@@ -18,13 +21,13 @@ export default defineConfig({
   reporter: process.env.CI ? "line" : "list",
   timeout: 60_000,
   use: {
-    baseURL: "http://127.0.0.1:3100",
+    baseURL: APP_URL,
     trace: "retain-on-failure",
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
-    command: "npm run start -- --port 3100",
-    url: "http://127.0.0.1:3100",
+    command: `npm run start -- --port ${APP_PORT}`,
+    url: APP_URL,
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
     // Mode is a launch flag, so the app must be started pointing at the fake

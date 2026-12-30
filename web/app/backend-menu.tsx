@@ -7,6 +7,8 @@ import {
   switchBackend,
   type BackendStatus,
 } from "./lib/runtime-client";
+import { WorkflowIcon } from "./workflow-icon";
+import { useT, type Translate } from "./lib/i18n";
 
 /** How each backend is written for a human. */
 const LABELS: Record<string, string> = {
@@ -23,17 +25,17 @@ export function backendLabel(backend: string): string {
 }
 
 /** One line on how a backend is signed in, or what it still needs. */
-function note(status: BackendStatus | undefined): ReactNode {
+function note(status: BackendStatus | undefined, t: Translate): ReactNode {
   switch (status?.status) {
     case "connected":
-      return status.via ?? "signed in";
+      return status.via ?? t("backend.signedIn");
     case "signed_out":
     case "not_installed": {
       const state =
-        status.status === "signed_out" ? "not signed in" : "not installed";
+        status.status === "signed_out" ? t("backend.notSignedIn") : t("backend.notInstalled");
       return status.login ? (
         <>
-          {state} · run <code>{status.login}</code>
+          {state} · {t("backend.run")} <code>{status.login}</code>
         </>
       ) : (
         state
@@ -60,15 +62,24 @@ export function BackendMenu({
   serveUrl,
   live,
   onConnectMore,
+  onSwitched,
+  onRestart,
 }: {
   serveUrl: string;
   live: boolean;
   /** Opens the Backends page, offered while some backend is not connected. */
   onConnectMore?: () => void;
+  /** Called once the assistant has moved to another backend. */
+  onSwitched?: () => void;
+  /** Asks to restart the assistant on the backend it has. */
+  onRestart?: () => void;
 }) {
+  const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
   const [available, setAvailable] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
+  // The room above the button, which the menu opens into.
+  const [room, setRoom] = useState(0);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [statuses, setStatuses] = useState<Record<string, BackendStatus>>({});
@@ -97,9 +108,11 @@ export function BackendMenu({
     };
   }, [serveUrl, live]);
 
-  // Asked each time the menu opens: a sign-in may have happened meanwhile.
+  // Asked on load, so the menu opens on an answer, and again on each open,
+  // quietly: the runtime answers from its cache, refreshed in the background,
+  // and the menu keeps what it shows until a new answer replaces it.
   useEffect(() => {
-    if (!open) return;
+    if (!live) return;
     let cancelled = false;
     fetchBackendStatus(serveUrl)
       .then((list) => {
@@ -114,7 +127,7 @@ export function BackendMenu({
     return () => {
       cancelled = true;
     };
-  }, [serveUrl, open, asked]);
+  }, [serveUrl, live, open, asked]);
 
   /** Whether `backend` cannot be switched to as status stands. */
   function blocked(backend: string): boolean {
@@ -147,6 +160,7 @@ export function BackendMenu({
     try {
       await switchBackend(serveUrl, backend);
       setCurrent(backend);
+      onSwitched?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -154,9 +168,8 @@ export function BackendMenu({
     setOpen(false);
   }
 
-  if (!live || available.length === 0) {
-    return <span className="composer-status">Draft mode</span>;
-  }
+  // Nothing to switch between: offline, a demo, or the list still loading.
+  if (!live || available.length === 0) return null;
 
   return (
     <div className="backend-menu" ref={rootRef}>
@@ -165,24 +178,26 @@ export function BackendMenu({
         className="backend-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => {
-          // Status is asked afresh on each open; nothing switches until then.
-          if (!open) setStatusState("loading");
+        aria-label={t("backend.assistantLabel", { name: current ? backendLabel(current) : t("backend.unknown") })}
+        title={current ? backendLabel(current) : t("backend.assistant")}
+        onClick={(event) => {
+          // From what the menu hangs off, as the agents popover's is measured.
+          const anchor = event.currentTarget.offsetParent ?? event.currentTarget;
+          setRoom(anchor.getBoundingClientRect().top - 16);
           setOpen(!open);
         }}
       >
-        {current ? backendLabel(current) : "Assistant"}
+        <WorkflowIcon name="robot" size={18} />
         <span aria-hidden="true">{open ? "▾" : "▴"}</span>
       </button>
 
       {open ? (
-        <div className="backend-options" role="menu">
+        <div className="backend-options" role="menu" style={{ maxHeight: room }}>
           {pending ? (
             <div className="backend-confirm">
               {/* Worth saying plainly: the running assistant is discarded. */}
               <p>
-                Restart the assistant on {backendLabel(pending)}? Its current
-                session is lost.
+                {t("backend.restartQuestion", { name: backendLabel(pending) })}
               </p>
               <span>
                 <button
@@ -190,10 +205,10 @@ export function BackendMenu({
                   disabled={blocked(pending)}
                   onClick={() => void choose(pending)}
                 >
-                  Restart
+                  {t("backend.restart")}
                 </button>
                 <button type="button" onClick={() => setPending(null)}>
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </span>
             </div>
@@ -201,7 +216,7 @@ export function BackendMenu({
             <>
               {statusState === "failed" ? (
                 <div className="backend-status-failed" role="alert">
-                  Couldn&apos;t check backends.
+                  {t("backend.checkFailed")}
                   <button
                     type="button"
                     onClick={() => {
@@ -209,17 +224,19 @@ export function BackendMenu({
                       setAsked((count) => count + 1);
                     }}
                   >
-                    Retry
+                    {t("common.retry")}
                   </button>
                 </div>
               ) : null}
               {/* Only what can run is offered; the rest are connected on the
-                  Backends page. Without status, every backend is listed. */}
+                  Backends page. Before the first answer only the current one
+                  is, so nothing appears and vanishes; a runtime without
+                  status lists every backend. */}
               {available
                 .filter(
                   (backend) =>
                     backend === current ||
-                    statusState !== "ready" ||
+                    statusState === "unavailable" ||
                     statuses[backend]?.status === "connected",
                 )
                 .map((backend) => {
@@ -240,8 +257,8 @@ export function BackendMenu({
                     >
                       <span className="backend-name">
                         {backendLabel(backend)}
-                        {status && note(status) ? (
-                          <small className="backend-note">{note(status)}</small>
+                        {status && note(status, t) ? (
+                          <small className="backend-note">{note(status, t)}</small>
                         ) : null}
                       </span>
                       {backend === current ? (
@@ -250,6 +267,19 @@ export function BackendMenu({
                     </button>
                   );
                 })}
+              {onRestart ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="backend-action"
+                  onClick={() => {
+                    setOpen(false);
+                    onRestart();
+                  }}
+                >
+                  {t("backend.restartAssistant")}
+                </button>
+              ) : null}
               {onConnectMore &&
               statusState === "ready" &&
               available.some(
@@ -258,13 +288,13 @@ export function BackendMenu({
                 <button
                   type="button"
                   role="menuitem"
-                  className="backend-connect-more"
+                  className="backend-action"
                   onClick={() => {
                     setOpen(false);
                     onConnectMore();
                   }}
                 >
-                  Connect more backends…
+                  {t("backend.connectMore")}
                 </button>
               ) : null}
             </>
@@ -273,6 +303,68 @@ export function BackendMenu({
       ) : null}
 
       {error ? <span className="backend-error">{error}</span> : null}
+    </div>
+  );
+}
+
+/**
+ * Said in the conversation when the assistant's CLI is not installed, so the
+ * runtime could not start it: in its place, what to do. Asked again whenever
+ * `asked` changes, e.g. once the Backends page closes or the backend changes.
+ */
+export function MissingBackend({
+  serveUrl,
+  live,
+  asked,
+  onOpenBackends,
+}: {
+  serveUrl: string;
+  live: boolean;
+  asked: number;
+  onOpenBackends?: () => void;
+}) {
+  const t = useT();
+  const [missing, setMissing] = useState<{
+    backend: string | null;
+    program: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!live) return;
+    let cancelled = false;
+    fetchBackends(serveUrl)
+      .then((backends) => {
+        if (cancelled) return;
+        setMissing(
+          backends.missing
+            ? { backend: backends.backend, program: backends.missing }
+            : null,
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [serveUrl, live, asked]);
+
+  if (!live || !missing) return null;
+  return (
+    <div className="backend-missing" role="alert">
+      <p>
+        <strong>
+          {t("backend.missing", {
+            name: missing.backend
+              ? backendLabel(missing.backend)
+              : missing.program,
+          })}
+        </strong>{" "}
+        {t("backend.missingFix")}
+      </p>
+      {onOpenBackends ? (
+        <button type="button" onClick={onOpenBackends}>
+          {t("backend.openBackends")}
+        </button>
+      ) : null}
     </div>
   );
 }
