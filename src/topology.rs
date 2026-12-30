@@ -6494,6 +6494,8 @@ struct InboxState {
     /// Set while a loop runs and accepts; `None` before it starts, after it
     /// ends, and from the moment a pause or stop is decided.
     open: Option<OpenInbox>,
+    /// An operator's stop was acknowledged: closed for good.
+    stopped: bool,
     /// Accepted and tagged, not yet in the loop's queue.
     pending: Vec<(Tag, String, Value)>,
     /// The latest tag started: every event lands after it.
@@ -6591,6 +6593,9 @@ impl Inbox {
                 *last = (*last).max(*tag);
             }
         }
+        if inner.stopped {
+            return;
+        }
         inner.open = Some(OpenInbox {
             ports,
             origin,
@@ -6598,18 +6603,16 @@ impl Inbox {
         });
     }
 
-    /// Accepting events for `state`, as while its run executes.
+    /// Accept events for `state`, as its run does once it executes.
     #[cfg(test)]
-    pub(crate) fn accepting(state: &VmState) -> Self {
-        let inbox = Self::default();
-        inbox.open(
+    pub(crate) fn begin(&self, state: &VmState) {
+        self.open(
             state,
             Instant::now(),
             Duration::ZERO,
             None,
             &BTreeMap::new(),
         );
-        inbox
     }
 
     /// What was accepted, in order.
@@ -6624,6 +6627,19 @@ impl Inbox {
 
     fn close(&self) {
         self.inner.lock().expect("inbox poisoned").open = None;
+    }
+
+    /// The operator's stop is being acknowledged: from here every event is
+    /// refused, also if the run has yet to start its loop, which then ends at
+    /// its first boundary.
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        inner.open = None;
+        inner.stopped = true;
+    }
+
+    fn stopped(&self) -> bool {
+        self.inner.lock().expect("inbox poisoned").stopped
     }
 
     /// The program asked to stop: refuse events, and drop those accepted and
@@ -7091,9 +7107,16 @@ fn settle_boundary(
     snapshot: &dyn Fn() -> ExecutionState,
     inbox: Option<&Inbox>,
 ) -> Result<Boundary> {
+    // An acknowledged stop holds even if its request is gone: a run clears
+    // the requests it finds while starting. Read before the hard stop, which
+    // is requested before the inbox is stopped, so that it is never missed.
+    let stopped = inbox.is_some_and(Inbox::stopped);
     // Outranks every request, a stop or pause waiting here included.
     if deployment_dir.is_some_and(deploy::hard_stop_requested) {
         return Ok(Boundary::Cut);
+    }
+    if stopped {
+        return Ok(Boundary::Stop);
     }
     let request = deployment_dir.and_then(deploy::pending_request);
     // A stop or pause refuses events from the moment it is decided, so none
@@ -8771,6 +8794,46 @@ mod tests {
         );
         let (timestamp, microstep) = inbox.accept("w.ping", json!(5)).unwrap();
         assert!(timestamp >= 20_000_000_000 && microstep == 0);
+    }
+
+    /// A stop acknowledged before the loop starts, while a run starts or
+    /// resumes: it accepts nothing, runs nothing and ends as stopped, though
+    /// the request is gone (a starting run clears it).
+    #[test]
+    fn a_run_stopped_before_its_loop_starts_never_accepts_an_event() {
+        let state = verify(&physical_bytecode("")).unwrap();
+        let resumed = LoopStart::Resume(ExecutionState {
+            version: checkpoint::FORMAT,
+            completed_tag: Some((5, 0)),
+            queue: vec![QueuedTag {
+                timestamp: 6,
+                microstep: 0,
+                events: BTreeMap::from([("w.ping".into(), json!(1))]),
+            }],
+            outputs: BTreeMap::new(),
+            state_vars: BTreeMap::new(),
+            elapsed_ns: 5,
+        });
+        for start in [LoopStart::Fresh(BTreeMap::new()), resumed] {
+            let dir = tempfile::tempdir().unwrap();
+            let inbox = Inbox::default();
+            inbox.stop();
+            inbox.begin(&state);
+            assert_eq!(inbox.accept("w.ping", json!(1)), Err(Refusal::NotRunning));
+            let echo = Echo::default();
+            let end = run_event_loop_with_inbox(
+                &state,
+                start,
+                &echo,
+                &NoopTopologyObserver,
+                Pace::RealTime,
+                Some(dir.path()),
+                None,
+                Some(&inbox),
+            );
+            assert!(matches!(end.unwrap(), LoopEnd::Stopped(_)));
+            assert!(echo.seen.lock().unwrap().is_empty());
+        }
     }
 
     /// `request_stop()` ends a run with a physical action: what is queued never

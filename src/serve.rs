@@ -1206,6 +1206,11 @@ impl Serve {
                         context.ea_id,
                         &run.team,
                     ))?;
+                    if let Some(record) = context.runs.lock().unwrap().get_mut(&run.run_id) {
+                        if record.status.is_active() {
+                            acknowledge_stop(&context, record);
+                        }
+                    }
                 }
             }
         }
@@ -7087,6 +7092,9 @@ fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
 /// finishing, and the outcome is the same either way.
+///
+/// The answer also ends the run's hearing from outside: see
+/// `acknowledge_stop`.
 fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     let team = {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -7122,14 +7130,30 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         // Re-checked because the run may have ended while the request was being
         // written, and a finished status must not be walked back to stopping.
         Some(record) if record.status.is_active() => {
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
     }
+}
+
+/// Record that an active run was asked to stop, and refuse it events from
+/// here: one accepted before it reaches its boundary would be dropped. Called
+/// under the runs lock with the request written, so a run that has yet to
+/// register its inbox finds itself stopping (`register_live`).
+fn acknowledge_stop(context: &Context_, record: &mut RunRecord) {
+    if let Some(live) = context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .get(&record.run_id)
+    {
+        live.inbox.stop();
+    }
+    record.status = RunStatus::Stopping;
+    record.activity_at = activity_now();
+    persist_run(context, record);
 }
 
 /// End a run now, without waiting for the tag in flight: `omar stop --hard`.
@@ -7156,9 +7180,7 @@ fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             if let Err(error) = crate::deploy::request_hard_stop(&dir) {
                 return (500, json!({"error": format!("{error:#}")}));
             }
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) if record.status == RunStatus::Paused => {
@@ -8104,6 +8126,7 @@ fn run_program(context: &Arc<Context_>, id: &str) -> (u16, Value) {
 
 /// Make a run that is about to start or resume reachable from outside. Its
 /// loop opens the inbox once its clock starts; until then events are refused.
+/// Never, for a run already asked to stop.
 fn register_live(context: &Arc<Context_>, run_id: &str, state: &VmState) -> Arc<topology::Inbox> {
     let inbox = Arc::new(topology::Inbox::default());
     let live = Live {
@@ -8115,6 +8138,14 @@ fn register_live(context: &Arc<Context_>, run_id: &str, state: &VmState) -> Arc<
             .map(|(name, port)| (name.clone(), port.hooks().collect()))
             .collect(),
     };
+    // Held, so that a stop lands before this, and shows, or after it.
+    let runs = context.runs.lock().expect("serve runs poisoned");
+    if runs
+        .get(run_id)
+        .is_some_and(|record| record.status == RunStatus::Stopping)
+    {
+        inbox.stop();
+    }
     context
         .live
         .lock()
@@ -12743,13 +12774,13 @@ while True:
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
     }
 
-    /// A run `id` of `W` in progress on `server`, accepting events.
-    fn live_run(server: &Serve, id: &str) -> Arc<topology::Inbox> {
+    /// `W`, with physical actions from several sources.
+    fn hook_state() -> VmState {
         let action = |name: &str, ty: &str, sources: Value| {
             json!({"op":"define_port","instance":"w","kind":"action","name":name,"type":ty,
                    "physical":true,"sources":sources})
         };
-        let state = topology::verify(
+        topology::verify(
             &serde_json::from_value(json!({"version":5,"team":"W","instructions":[
                 {"op":"begin_plan","team":"W"},
                 {"op":"declare_instance","name":"w","parent":"","team":"W"},
@@ -12762,14 +12793,18 @@ while True:
                 {"op":"commit_plan"}]}))
             .unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A run `id` of `W` in progress on `server`, accepting events.
+    fn live_run(server: &Serve, id: &str) -> Arc<topology::Inbox> {
+        let state = hook_state();
         let context = &server.context;
         let mut run = record("W", RunStatus::Running);
         run.run_id = id.into();
         context.runs.lock().unwrap().insert(id.into(), run);
-        register_live(context, id, &state);
-        let inbox = Arc::new(topology::Inbox::accepting(&state));
-        context.live.lock().unwrap().get_mut(id).unwrap().inbox = inbox.clone();
+        let inbox = register_live(context, id, &state);
+        inbox.begin(&state);
         inbox
     }
 
@@ -12943,6 +12978,70 @@ while True:
         assert_eq!(locked.0, 503);
         assert!(locked.1["error"].as_str().unwrap().contains("locked"));
         assert_eq!(deliver(address, "/hooks/none", "", "7"), locked);
+    }
+
+    /// From the answer to a stop on, no event is accepted only to be dropped,
+    /// however the run is stopped and whatever the event comes by.
+    #[test]
+    fn no_event_is_accepted_once_a_stop_is_acknowledged() {
+        let server = hook_server();
+        let context = &server.context;
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "W");
+        fs::create_dir_all(&dir).unwrap();
+        type Stop = fn(&Serve, &str) -> Value;
+        let stops: [Stop; 5] = [
+            |server, id| stop_run(&server.context, id).1,
+            |server, id| hard_stop_run(&server.context, id).1,
+            |server, id| server.session_stop(server.context.ea_id, id).unwrap(),
+            |server, id| server.session_hard_stop(server.context.ea_id, id).unwrap(),
+            // Over a pause, which leaves the run accepting until its boundary.
+            |server, id| {
+                assert_eq!(pause_run(&server.context, id).0, 202);
+                assert_eq!(
+                    deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                    202
+                );
+                stop_run(&server.context, id).1
+            },
+        ];
+        for (index, stop) in stops.into_iter().enumerate() {
+            let id = format!("run-{index}");
+            let inbox = live_run(&server, &id);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                202
+            );
+            let before = inbox.accepted().len();
+            assert_eq!(stop(&server, &id)["status"], "stopping", "{index}");
+            let before = before.max(inbox.accepted().len());
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503,
+                "{index}"
+            );
+            let api = schedule_physical(context, &id, "w.inside", b"{}");
+            assert_eq!(api.0, 409, "{index}");
+            assert_eq!(inbox.accepted().len(), before, "{index}");
+            context.live.lock().unwrap().clear();
+            context.runs.lock().unwrap().clear();
+            crate::deploy::clear_stop(&dir).unwrap();
+            crate::deploy::clear_hard_stop(&dir).unwrap();
+        }
+        // Asked while the run starts, before anything could reach it.
+        for stop in [stop_run, hard_stop_run] {
+            let mut starting = record("W", RunStatus::Starting);
+            starting.run_id = "starting".into();
+            let state = hook_state();
+            let runs = || context.runs.lock().unwrap();
+            runs().insert("starting".into(), starting);
+            assert_eq!(stop(context, "starting").0, 202);
+            register_live(context, "starting", &state).begin(&state);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503
+            );
+            runs().clear();
+        }
     }
 
     #[test]
