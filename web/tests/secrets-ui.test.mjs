@@ -258,6 +258,12 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     assert.ok(await dialog.getByRole("alert").filter({ hasText: "already exists" }).isVisible());
     assert.equal(await deliver(first), 503);
 
+    // OMAR's prefix is not part of a name.
+    await form.getByLabel("Token name").fill("webhooks/review-button");
+    await form.getByRole("button", { name: "Generate" }).click();
+    await dialog.getByRole("alert").filter({ hasText: "write it without the prefix, 'review-button'" }).waitFor();
+    assert.equal(await dialog.getByRole("list", { name: "Webhook tokens" }).getByRole("listitem").count(), 1);
+
     // A new token replaces it at once.
     await row.getByRole("button", { name: "Rotate webhooks/review-button" }).click();
     await row.getByRole("button", { name: "Generate a new token for webhooks/review-button" }).click();
