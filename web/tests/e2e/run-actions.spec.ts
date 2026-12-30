@@ -104,6 +104,8 @@ test.describe("phone", () => {
     };
     await fits();
     await tall(bar);
+    // Sources scroll; they do not push the diagram off the screen.
+    expect((await bar.boundingBox())!.height).toBeLessThanOrEqual(844 * 0.35 + 1);
     await bar.getByRole("button", { name: "intake.review" }).click();
     const dialog = page.getByRole("dialog", { name: "intake.review" });
     await fits();

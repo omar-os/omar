@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   deleteWarning,
   describeChanged,
@@ -221,10 +221,7 @@ export function SecretsPage({
               : t("secrets.readBy", { names: [...new Set(secret.workflows.map((use) => use.name))].join(", ") })}
           </small>
           {made?.name === secret.name ? (
-            <div className="hook-made" role="alert">
-              <p>{t("hooks.made", { name: secret.name })}</p>
-              <dl className="hook-setup"><Copyable label={t("hooks.token")} value={made.value} /></dl>
-            </div>
+            <MadeToken key={made.value} name={made.name} value={made.value} />
           ) : null}
           {secret.hook && secrets ? <HookSetup hook={secret.hook} {...hookUrl(secrets.address, serveUrl, secret.hook.path)} /> : null}
           {rotating === secret.name && secret.hook ? (
@@ -372,6 +369,19 @@ export function SecretsPage({
           </>
         )}
       </section>
+    </div>
+  );
+}
+
+/** A token just generated, brought into view: it is not shown again. */
+function MadeToken({ name, value }: { name: string; value: string }) {
+  const t = useT();
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { void box.current?.scrollIntoView({ block: "center" }); }, []);
+  return (
+    <div ref={box} className="hook-made" role="alert">
+      <p>{t("hooks.made", { name })}</p>
+      <dl className="hook-setup"><Copyable label={t("hooks.token")} value={value} /></dl>
     </div>
   );
 }

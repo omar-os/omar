@@ -4882,6 +4882,9 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   align-items: center;
   gap: 8px;
   padding: 10px 24px;
+  /* However many sources, the diagram below keeps most of the pane. */
+  max-height: 35dvh;
+  overflow-y: auto;
   border-bottom: 1px solid var(--line);
 }
 
