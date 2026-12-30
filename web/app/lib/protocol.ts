@@ -37,9 +37,6 @@ export type {
   ReactionStatus,
   RunRecord,
   RunStatus,
-  RunTriggers,
-  TriggerAction,
-  TriggerSource,
 } from "./protocol-generated.ts";
 
 export {

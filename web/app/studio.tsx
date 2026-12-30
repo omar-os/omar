@@ -27,7 +27,7 @@ import { SettingsMenu, useShowTerminal, type Account } from "./settings-menu";
 import { DiagramCanvas } from "./diagram/diagram-canvas";
 import { OmarEditor } from "./omar-source";
 import { PortPanel } from "./port-panel";
-import { RunTriggersBar } from "./run-triggers";
+import { RunActions } from "./run-actions";
 import { WorkflowDraftStore } from "./lib/workflow-state";
 import { coalesce } from "./lib/coalesce";
 import { PropertiesPanel } from "./properties";
@@ -2678,14 +2678,13 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             </div>
             ) : null}
           </div>
-          {!isDemo && run ? (
-            <RunTriggersBar
+          {!isDemo && !readOnly && run ? (
+            <RunActions
               key={`${serveUrl}:${run.run_id}`}
               serveUrl={serveUrl}
               runId={run.run_id}
               status={run.status}
-              revision={run.mutation?.status}
-              readOnly={readOnly}
+              snapshot={snapshot}
               offline={offline}
             />
           ) : null}

@@ -4874,8 +4874,8 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   font-size: 0.82rem;
 }
 
-/* What can trigger a run's physical actions, above the topology they are in. */
-.run-triggers {
+/* A run's physical actions, above the topology they are in. */
+.run-actions {
   display: flex;
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -4885,27 +4885,27 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   border-bottom: 1px solid var(--line);
 }
 
-.run-triggers > button {
+.run-actions > button {
   height: auto;
   min-height: 34px;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 
-.run-triggers > button small {
+.run-actions > button small {
   margin-left: 6px;
   font-weight: 400;
 }
 
-.run-triggers > p {
+.run-actions > p {
   margin: 0;
   color: var(--muted);
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
 }
 
-.run-triggers > p.failed,
-.trigger-warning {
+.run-actions > p.failed,
+.hook-warning {
   color: var(--danger, #d05a5a);
 }
 
@@ -4922,66 +4922,63 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   font: inherit;
 }
 
-.trigger-setup + .trigger-setup {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-}
-
-.trigger-setup h3,
-.trigger-setup h4 {
-  margin: 0 0 6px;
-  overflow-wrap: anywhere;
-}
-
-.trigger-setup h3 small {
-  color: var(--muted);
-  font-weight: 400;
-}
-
-.trigger-setup h4 {
-  margin-top: 14px;
+/* What to enter at a webhook token's caller, in its row on the Secrets page. */
+.hook-setup {
+  margin: 6px 0 0;
   font-size: 0.875rem;
 }
 
-.trigger-setup p,
-.trigger-setup dl {
-  margin: 0 0 8px;
-  font-size: 0.875rem;
-  line-height: 1.5;
-}
-
-.trigger-setup dl > div {
-  display: grid;
-  grid-template-columns: 100px minmax(0, 1fr);
-  gap: 8px;
-  align-items: center;
-  padding: 4px 0;
-}
-
-.trigger-setup dt {
-  color: var(--muted);
-}
-
-.trigger-setup dd {
+.hook-setup > div {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
+  padding: 2px 0;
+}
+
+.hook-setup dt {
+  min-width: 86px;
+  color: var(--text-3);
+}
+
+.hook-setup dd {
   min-width: 0;
   margin: 0;
 }
 
-.trigger-setup code {
-  min-width: 0;
+.hook-setup code,
+.hook-setup a {
   overflow-wrap: anywhere;
 }
 
+.hook-made {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--purple);
+  border-radius: 8px;
+}
+
+.hook-made p,
+.hook-warning {
+  margin: 0;
+}
+
+.secrets-add select {
+  height: 30px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
 @media (max-width: 760px) {
-  .run-triggers { padding: 10px 12px; }
-  .run-triggers > button,
-  .trigger-setup button,
+  .run-actions { padding: 10px 12px; }
+  .run-actions > button,
   .port-panel-close,
-  .port-response-footer > button { min-height: 44px; }
-  .trigger-setup dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .port-response-footer > button,
+  .secrets-panel button { min-height: 44px; }
+  .secrets-add { flex-direction: column; }
+  .secrets-add input,
+  .secrets-add select { flex: none; height: 44px; }
+  .secrets-panel li { flex-wrap: wrap; }
 }

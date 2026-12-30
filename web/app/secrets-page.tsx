@@ -6,7 +6,10 @@ import {
   describeChanged,
   fetchSecrets,
   hint,
+  hookEntry,
+  hookUrl,
   managedNote,
+  newToken,
   removeSecret,
   saveSecret,
   SecretsError,
@@ -14,6 +17,7 @@ import {
   type Secret,
   type Secrets,
 } from "./lib/secrets-client";
+import { copyText } from "./lib/terminal-clipboard";
 import { tr, useT } from "./lib/i18n";
 
 /** Why the page cannot show the vault, from a refusal's status. */
@@ -89,6 +93,7 @@ export function SetPasswordForm({
  * set, and which saved workflows read it through `env NAME(...) = vault(...)`.
  * Entries OMAR owns (backend keys, Slack tokens) are listed read-only with
  * where they are changed, so the operator sees everything the vault holds.
+ * Webhook tokens are generated here, in the browser, and shown that once.
  */
 export function SecretsPage({
   serveUrl,
@@ -111,6 +116,10 @@ export function SecretsPage({
   const [rotating, setRotating] = useState<string | null>(null);
   const [rotated, setRotated] = useState("");
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [caller, setCaller] = useState<"any" | "github">("any");
+  const [hookName, setHookName] = useState("");
+  // A token just generated: the only time its value is on the page.
+  const [made, setMade] = useState<{ name: string; value: string } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -140,6 +149,7 @@ export function SecretsPage({
     setBusy(true);
     setError("");
     setNotice("");
+    setMade(null);
     try {
       await run();
       setNotice(done);
@@ -170,6 +180,16 @@ export function SecretsPage({
     }, t("secrets.rotated", { name: secret }));
   }
 
+  async function generate(entry: string, replace: boolean) {
+    const token = newToken();
+    await act(async () => {
+      await saveSecret(serveUrl, entry, token, replace);
+      setMade({ name: entry, value: token });
+      setHookName("");
+      setRotating(null);
+    }, t(replace ? "secrets.rotated" : "secrets.saved", { name: entry }));
+  }
+
   async function remove(secret: string) {
     await act(async () => {
       await removeSecret(serveUrl, secret);
@@ -177,7 +197,8 @@ export function SecretsPage({
     }, t("secrets.deleted", { name: secret }));
   }
 
-  const own = secrets?.secrets.filter((secret) => secret.managedBy === null) ?? [];
+  const own = secrets?.secrets.filter((secret) => secret.managedBy === null && !secret.hook) ?? [];
+  const hooks = secrets?.secrets.filter((secret) => secret.hook) ?? [];
   const managed = secrets?.secrets.filter((secret) => secret.managedBy !== null) ?? [];
 
   function row(secret: Secret) {
@@ -197,7 +218,16 @@ export function SecretsPage({
               ? note ?? t("secrets.unused")
               : t("secrets.readBy", { names: [...new Set(secret.workflows.map((use) => use.name))].join(", ") })}
           </small>
-          {rotating === secret.name ? (
+          {made?.name === secret.name ? (
+            <div className="hook-made" role="alert">
+              <p>{t("hooks.made", { name: secret.name })}</p>
+              <dl className="hook-setup"><Copyable label={t("hooks.token")} value={made.value} /></dl>
+            </div>
+          ) : null}
+          {secret.hook && secrets ? <HookSetup hook={secret.hook} {...hookUrl(secrets.address, serveUrl, secret.hook.path)} /> : null}
+          {rotating === secret.name && secret.hook ? (
+            <span className="secret-confirm" role="alert">{t("hooks.rotateConfirm", { name: secret.name })}</span>
+          ) : rotating === secret.name ? (
             <form className="secret-inline" aria-label={t("secrets.rotateLabel", { name: secret.name })} onSubmit={(event) => void rotate(event, secret.name)}>
               <input
                 type="password"
@@ -218,6 +248,12 @@ export function SecretsPage({
             </span>
           ) : null}
         </span>
+        {secret.hook && rotating === secret.name ? (
+          <span className="backend-actions">
+            <button type="button" className="secondary-button" onClick={() => setRotating(null)}>{t("common.cancel")}</button>
+            <button type="button" className="danger-button" disabled={busy} aria-label={t("hooks.rotateFor", { name: secret.name })} onClick={() => void generate(secret.name, true)}>{t("hooks.new")}</button>
+          </span>
+        ) : null}
         {secret.managedBy === null && rotating !== secret.name ? (
           <span className="backend-actions">
             {deleting === secret.name ? (
@@ -304,6 +340,27 @@ export function SecretsPage({
             </form>
             {own.length === 0 ? <p className="backends-intro">{t("secrets.none")}</p> : null}
             <ul aria-label={t("secrets.yours")}>{own.map(row)}</ul>
+            <h3 className="secrets-heading">{t("hooks.title")}</h3>
+            <p className="backends-intro">{t("hooks.intro")} <code>physical action go : string from Webhook(&quot;name&quot;)</code>.</p>
+            <form className="secrets-form secrets-add" aria-label={t("hooks.title")} onSubmit={(event) => { event.preventDefault(); void generate(hookEntry(caller, hookName), false); }}>
+              <select aria-label={t("hooks.kind")} disabled={readOnly} value={caller} onChange={(event) => setCaller(event.target.value as "any" | "github")}>
+                <option value="any">{t("hooks.any")}</option>
+                <option value="github">{t("hooks.github")}</option>
+              </select>
+              <input
+                aria-label={caller === "github" ? t("hooks.github") : t("hooks.name")}
+                placeholder={t(caller === "github" ? "hooks.repoPlaceholder" : "hooks.namePlaceholder")}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                disabled={readOnly}
+                value={hookName}
+                onChange={(event) => setHookName(event.target.value)}
+              />
+              <button type="submit" disabled={readOnly || busy || !hookName.trim()}>{t("hooks.generate")}</button>
+            </form>
+            {hooks.length === 0 ? <p className="backends-intro">{t("hooks.none")}</p> : null}
+            <ul aria-label={t("hooks.title")}>{hooks.map(row)}</ul>
             {managed.length > 0 ? (
               <>
                 <h3 className="secrets-heading">{t("secrets.kept")}</h3>
@@ -313,6 +370,41 @@ export function SecretsPage({
           </>
         )}
       </section>
+    </div>
+  );
+}
+
+/** What to enter at a token's caller. */
+function HookSetup({ hook, url, reachable }: { hook: NonNullable<Secret["hook"]>; url: string; reachable: boolean }) {
+  const t = useT();
+  const settings = `https://github.com/${hook.repo}/settings/hooks/new`;
+  return (
+    <>
+      <dl className="hook-setup">
+        {hook.repo ? <div><dt>{t("hooks.where")}</dt><dd><a href={settings} target="_blank" rel="noreferrer">{settings.slice("https://".length)}</a></dd></div> : null}
+        <Copyable label={hook.repo ? "Payload URL" : "URL"} value={url} />
+        {hook.repo ? (
+          <>
+            <div><dt>Content type</dt><dd><code>application/json</code></dd></div>
+            <div><dt>Secret</dt><dd>{t("hooks.tokenHere")}</dd></div>
+          </>
+        ) : <div><dt>Header</dt><dd><code>Authorization: Bearer</code> {t("hooks.tokenHere")}</dd></div>}
+      </dl>
+      {reachable ? null : <small className="hook-warning">{t("hooks.unreachable")} <code>omar up --url https://…</code></small>}
+    </>
+  );
+}
+
+function Copyable({ label, value }: { label: string; value: string }) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd><code>{value}</code></dd>
+      <button type="button" className="secondary-button" aria-label={t("hooks.copyWhat", { what: label })} onClick={() => void copyText(value).then(setCopied)}>
+        {copied ? t("hooks.copied") : t("hooks.copy")}
+      </button>
     </div>
   );
 }

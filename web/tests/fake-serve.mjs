@@ -13,7 +13,7 @@
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 
-/** What the assistant's terminal copies when "c" is pressed in it. */
+/** What the assistant's terminal copies when "c" is scheduled in it. */
 export const SIGN_IN_LINK = "https://omar.example.com/oauth/authorize?code=true&client_id=omar&state=abc123";
 
 /** What tmux copies when a drag in the assistant's terminal is released. */
@@ -68,8 +68,8 @@ export async function startFakeServe({
   liveChatReplayDelayMs = 0,
   host = "127.0.0.1",
   port = 0,
-  /** What `GET /v1/runs/<id>/triggers` lists as every run's physical actions. */
-  triggers = /** @type {object[]} */ ([]),
+  /** Physical actions added to every run's ports: `{name, type, title}`. */
+  actions = /** @type {object[]} */ ([]),
   /** Which captured topology to replay; see tests/fixtures. */
   snapshot: snapshotFile = "diagram-snapshot.v1.json",
   /** Display metadata for exercising new snapshots beside the legacy fixture. */
@@ -98,12 +98,15 @@ export async function startFakeServe({
   const golden = JSON.parse(
     await readFile(new URL(`./fixtures/${snapshotFile}`, import.meta.url), "utf8"),
   );
+  for (const { name, type, title } of actions) {
+    golden.ports.push({ id: `port:${name}`, name, kind: "action", type, delay: null, value: null, last_tag: null, instance: "", physical: true, title });
+  }
   golden.reactions.forEach((reaction, index) => Object.assign(reaction, taskMetadata[index] ?? {}));
 
   /** @type {Map<string, {record: object, snapshot: object, subscribers: Set<import("node:http").ServerResponse>, sequence: number}>} */
   const runs = new Map();
-  /** Trigger buttons the page pressed: `{action, value}`. */
-  const pressed = [];
+  /** Events the page sent to physical actions: `{action, value}`. */
+  const scheduled = [];
   /** @type {{assistant: string | null, agents: Array<{agent: string, prompt: string}>}} */
   let blocked = { assistant: null, agents: [] };
   /** Who the page dismissed, by `POST /v1/agents/blocked/dismiss`: null for the assistant. */
@@ -397,16 +400,13 @@ export async function startFakeServe({
         });
       }
     }
-    const trigger = url.pathname.match(/^\/v1\/runs\/([^/]+)\/(?:triggers|actions\/([^/]+)\/button)$/);
-    if (trigger) {
-      const entry = chat.runs.get(trigger[1]);
+    const action = url.pathname.match(/^\/v1\/runs\/([^/]+)\/actions\/([^/]+)$/);
+    if (action) {
+      const entry = chat.runs.get(action[1]);
       if (!entry) return json(response, 404, { error: "unknown run" });
-      if (!trigger[2]) {
-        return json(response, 200, { run_id: trigger[1], team: entry.snapshot.team, public_url: null, local_url: "http://127.0.0.1:7340", actions: triggers });
-      }
       return readBody(request).then((body) => {
-        if (entry.record.status !== "running") return json(response, 409, { error: "not accepting events" });
-        pressed.push({ action: decodeURIComponent(trigger[2]), value: JSON.parse(body).value });
+        if (entry.record.status !== "running") return json(response, 409, { error: "run is not accepting events now" });
+        scheduled.push({ action: action[2], value: JSON.parse(body).value });
         return json(response, 202, { tag: { timestamp: 5, microstep: 0 } });
       });
     }
@@ -557,10 +557,12 @@ export async function startFakeServe({
         unlocked: true,
         user: "alice",
         secrets: [
-          { name: "backends/claude", last4: "1234", changed: 1_750_000_000, workflows: [], managedBy: "backends" },
-          { name: "stripe/api_key", last4: "9876", changed: 1_750_000_000, workflows: [], managedBy: null },
+          { name: "backends/claude", last4: "1234", changed: 1_750_000_000, workflows: [], managedBy: "backends", hook: null },
+          { name: "stripe/api_key", last4: "9876", changed: 1_750_000_000, workflows: [], managedBy: null, hook: null },
+          { name: "webhooks/review-button", last4: "abcd", changed: 1_750_000_000, workflows: [], managedBy: null, hook: { path: "/hooks/review-button", repo: null } },
         ],
         backends: [{ backend: "claude", var: "ANTHROPIC_API_KEY" }, { backend: "codex", var: "CODEX_API_KEY" }],
+        address: { publicUrl: null, localUrl: "http://127.0.0.1:7340", reachable: false },
       });
     }
     if (credentialed && request.method === "GET" && url.pathname === "/v1/usage") {
@@ -1673,9 +1675,9 @@ export async function startFakeServe({
     failRestart(why) {
       restartFailure = why;
     },
-    /** Trigger buttons the page pressed. */
-    get pressed() {
-      return [...pressed];
+    /** Events the page sent to physical actions. */
+    get scheduled() {
+      return [...scheduled];
     },
     /** What the page posted to agents' controls. */
     get agentControls() {

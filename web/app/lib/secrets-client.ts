@@ -19,7 +19,12 @@ export type Secret = {
   workflows: SecretUse[];
   /** Where an entry OMAR owns is changed; null for the operator's own. */
   managedBy: "backends" | "slack" | "omar" | null;
+  /** For a webhook token: its delivery path, and the repository it is for. */
+  hook: { path: string; repo: string | null } | null;
 };
+
+/** Where this session's delivery paths are, as the daemon knows it. */
+export type HookAddress = { publicUrl: string | null; localUrl: string; reachable: boolean };
 
 export type Secrets = {
   /** Whether root has a password, which the vault needs. */
@@ -28,7 +33,30 @@ export type Secrets = {
   secrets: Secret[];
   /** Backends whose API key the vault can hold, and the variable their agents get. */
   backends: { backend: string; var: string }[];
+  address: HookAddress;
 };
+
+/**
+ * Where a webhook's caller reaches `path`: `omar up --url`, else the HTTPS
+ * address this page itself came from (a proxy the daemon does not know of),
+ * else this machine's own, which nobody on the internet can reach.
+ */
+export function hookUrl(address: HookAddress, serveUrl: string, path: string): { url: string; reachable: boolean } {
+  if (address.publicUrl) return { url: address.publicUrl + path, reachable: address.reachable };
+  if (serveUrl.startsWith("https://")) return { url: new URL(serveUrl).origin + path, reachable: true };
+  return { url: address.localUrl + path, reachable: false };
+}
+
+/** The vault entry of a webhook token, from what the operator typed. */
+export function hookEntry(kind: "any" | "github", name: string): string {
+  return kind === "github" ? `webhooks/github/${name.trim().toLowerCase()}` : `webhooks/${name.trim()}`;
+}
+
+/** A new token, as `omar secret generate` makes one: 256 random bits. Made here, so that no secret leaves the daemon. */
+export function newToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 /** A refusal from the daemon, with its status: 401 means signed out. */
 export class SecretsError extends Error {

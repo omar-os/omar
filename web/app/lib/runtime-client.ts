@@ -13,7 +13,6 @@ import {
   SERVE_PROTOCOL_VERSION,
   type RunRecord,
   type RunRequest,
-  type RunTriggers,
 } from "./protocol.ts";
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
@@ -775,27 +774,14 @@ export async function answerPanel(
   if (!response.ok) throw new Error(await readError(response));
 }
 
-/** What can trigger a run's physical actions. None from a runtime that predates them. */
-export async function fetchTriggers(serveUrl: string, runId: string, signal?: AbortSignal): Promise<RunTriggers | null> {
+/** Send a run's physical action an event, with a value of its type. */
+export async function scheduleAction(serveUrl: string, runId: string, action: string, value: unknown): Promise<void> {
   const base = normalizeRuntimeUrl(serveUrl);
-  const response = await fetch(`${base}/v1/runs/${encodeURIComponent(runId)}/triggers`, { signal });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(await readError(response));
-  const body = (await response.json()) as RunTriggers;
-  return Array.isArray(body.actions) ? body : null;
-}
-
-/** Press a physical action's `button(...)`, with a value of its type. */
-export async function pressTrigger(serveUrl: string, runId: string, action: string, value: unknown): Promise<void> {
-  const base = normalizeRuntimeUrl(serveUrl);
-  const response = await fetch(
-    `${base}/v1/runs/${encodeURIComponent(runId)}/actions/${encodeURIComponent(action)}/button`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ value }),
-    },
-  );
+  const response = await fetch(`${base}/v1/runs/${encodeURIComponent(runId)}/actions/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
   if (!response.ok) throw new Error(await readError(response));
 }
 

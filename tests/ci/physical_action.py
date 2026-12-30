@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""A physical action takes events from outside into one running program.
+"""Events from outside reach physical actions in running programs.
 
-Against a real session, `omarc` and code reactions: a signed GitHub webhook, a
-webhook from any sender, the Mission Control button's route and `omar schedule`
-all reach the same run, handled in arrival order with the reaction's state
-carried across them. Events through a source the action does not declare,
-forged deliveries, wrong types and unknown ports are refused; a program without
-`from`, or whose secret the vault cannot give, does not start. The run waits on
-an empty queue until stopped, a stopped run accepts nothing, and the webhook's
-URL then serves the next run of the same workflow.
+Against a real session, `omarc` and code reactions. OMAR's API (`omar
+schedule`, HTTP) schedules every physical action; a webhook delivery, let in by
+its source's token alone, reaches each action that names the source, in every
+run. A program whose source is unknown, or whose token the vault cannot give,
+does not start, nor does one that hands a webhook token to an agent. Forged and
+misdirected deliveries, a stopped run and a locked vault refuse. The URL and
+token serve the next run unchanged, and the token is in no file, log or trace.
 """
 import hashlib
 import hmac
@@ -26,22 +25,27 @@ REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 
 PROGRAM = """\
-team Intake {
-    physical action pr_event : string from webhook(github, secret = "hooks/github")
-    physical action ci : int from webhook(bearer, secret = "hooks/ci")
-    physical action note : string from button("Add a note"), api
+team Intake(repo : string) {
+    physical action pr_event : string from github(repo)
+    // @title Add a note
+    physical action note : string from Webhook("review-button"), Webhook("mobile-app")
+    physical action build : int from Webhook("ci")
+    physical action other : string from Webhook("review-button")
+    physical action recheck : bool
     output latest : string
     state count : int = 0
 
-    reaction(pr_event, ci, note) -> latest {=
+    reaction(pr_event, note, build, other, recheck) -> latest {=
         self.count += 1;
-        let ci = ci.map(|build| format!("build {build}"));
-        latest = Some(format!("#{} {}", self.count, pr_event.or(note).or(ci).unwrap_or_default()));
+        let build = build.map(|build| format!("build {build}"));
+        let other = other.map(|other| format!("other {other}"));
+        let recheck = recheck.map(|_| "recheck".to_string());
+        latest = Some(format!("#{} {}", self.count, pr_event.or(note).or(build).or(other).or(recheck).unwrap_or_default()));
     =}
 }
 
 main PrIntake {
-    intake = Intake()
+    intake = Intake("Omar-OS/omar")
 }
 """
 
@@ -71,7 +75,6 @@ def main():
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
         (source / "PrIntake.omar").write_text(PROGRAM)
-        github, bearer = "github-hook-secret", "ci-hook-secret"
 
         def omar(*args, check=True, stdin=""):
             result = subprocess.run([str(BIN), *args], cwd=source, env=env, text=True,
@@ -84,62 +87,66 @@ def main():
             result = omar("-s", "phys", *args, check=False)
             assert result.returncode != 0 and why in result.stderr, (args, result.stdout, result.stderr)
 
+        tokens = {}
+
+        def generate(name):
+            """`omar secret generate`: the entry's new token and its URL."""
+            made = json.loads(omar("-s", "phys", "secret", "generate", name, "--json").stdout)
+            assert made["name"] == name and len(made["value"]) == 43 and made["reachable"] is False, made
+            tokens.setdefault(name, []).append(made["value"])
+            return made["value"], made["url"]
+
         try:
             session = json.loads(omar("up", "--no-ea", "-s", "phys", "--json").stdout)
             full = session["url"]
 
-            # What can trigger it must be said, and its secrets be readable.
-            (source / "NoSource.omar").write_text("""\
-team Intake {
-    physical action go
-    output done : string
-    reaction(go) -> done {= done = Some("x".into()); =}
-}
-main NoSource { intake = Intake() }
-""")
-            refused("from", "run", "NoSource.omar")
+            # Refused before it starts: an unknown source, a token as an agent's
+            # environment, no vault, no entry, a locked vault.
+            def program(name, declaration, agents=""):
+                (source / f"{name}.omar").write_text(
+                    f"team Intake{agents} {{\n {declaration}\n output done : string\n"
+                    f' timer tick(1ms, 0)\n reaction(tick) -> done {{= done = Some("x".into()); =}}\n}}\nmain {name} {{ i = Intake() }}\n')
+                return f"{name}.omar"
+            refused("the sources are Webhook(", "run", program("Unknown", 'physical action go from GitLab("a/b")'))
+            refused("is OMAR's own (webhooks/*)", "run",
+                    program("Leak", 'env T(a) = vault("webhooks/ci")', "[a : Claude]"))
             refused("omar passwd", "run", "PrIntake.omar")
             omar("-s", "phys", "passwd", stdin="pw\n")
-            refused("hooks/github", "run", "PrIntake.omar")
+            refused("omar secret generate webhooks/github/omar-os/omar", "run", "PrIntake.omar")
             omar("-s", "phys", "unlock", stdin="pw\n")
-            omar("-s", "phys", "secret", "set", "hooks/github", stdin=github + "\n")
-            omar("-s", "phys", "secret", "set", "hooks/ci", stdin=bearer + "\n")
+            refused("name it webhooks/github/omar-os/omar", "secret", "generate", "webhooks/github/Omar-OS/omar")
+            github, github_url = generate("webhooks/github/omar-os/omar")
+            button, button_url = generate("webhooks/review-button")
+            ci, ci_url = generate("webhooks/ci")
+            assert github_url == f"{full}/hooks/github/omar-os/omar" and button_url == f"{full}/hooks/review-button"
+            # The one still missing, by its exact command.
+            refused("omar secret generate webhooks/mobile-app", "run", "PrIntake.omar")
+            shown = omar("-s", "phys", "secret", "generate", "webhooks/mobile-app").stdout
+            for expected in (f"{full}/hooks/mobile-app", "Authorization: Bearer ", "not reachable from the internet"):
+                assert expected in shown, shown
+            listed = omar("-s", "phys", "secret", "ls").stdout
+            assert "webhooks/ci" in listed and ci not in listed, listed
+
             # With a password set, the API is for a signed-in browser or this
             # user's own tools; a webhook has neither.
-            tokens = list(home.glob(".omar/**/serve.token"))
-            assert len(tokens) == 1, tokens
-            local = {"authorization": f"Bearer {tokens[0].read_text()}"}
+            local_tokens = list(home.glob(".omar/**/serve.token"))
+            assert len(local_tokens) == 1, local_tokens
+            local = {"authorization": f"Bearer {local_tokens[0].read_text()}"}
 
             def api(method, path, body=None):
                 return http(method, f"{full}{path}", body, local)
 
             def start():
+                """A new run, once it accepts events; its first is a recheck."""
                 run_id = json.loads(omar("-s", "phys", "run", "PrIntake.omar").stdout)["run_id"]
-                triggers = json.loads(omar("-s", "phys", "triggers", run_id, "--json").stdout)
-                return run_id, {action["name"]: action.get("webhook_path") for action in triggers["actions"]}
-
-            def note(run_id, text):
-                """Send it once the run's clock has started; refused until then."""
                 end = time.monotonic() + 240
-                while (sent := omar("-s", "phys", "schedule", run_id, "intake.note", text, check=False)).returncode:
+                while (sent := omar("-s", "phys", "schedule", run_id, "intake.recheck", "true", check=False)).returncode:
                     assert "not accepting" in sent.stderr or "not running" in sent.stderr, sent.stderr
                     record = api("GET", f"/v1/runs/{run_id}")[1]
                     assert record["status"] in ("starting", "running"), record
                     assert time.monotonic() < end, f"the run never accepted an event: {sent.stderr}"
                     time.sleep(0.5)
-                return json.loads(sent.stdout)["tag"]
-
-            payload = json.dumps({"action": "synchronize", "number": 359,
-                                  "pull_request": {"number": 359, "head": {"sha": "0a3f7b3"}},
-                                  "repository": {"full_name": "omar-os/omar"}, "sender": {"login": "dev"}}).encode()
-
-            def deliver(event, key=github, path=None, body=payload):
-                signature = "sha256=" + hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
-                return http("POST", full + (path or hooks["intake.pr_event"]), raw=body,
-                            headers={"X-GitHub-Event": event, "X-GitHub-Delivery": "ci-1", "X-Hub-Signature-256": signature})
-
-            def build(body, key=bearer):
-                return http("POST", full + hooks["intake.ci"], raw=body, headers={"authorization": f"Bearer {key}"})
+                return run_id, json.loads(sent.stdout)["tag"]
 
             def stop(run_id):
                 omar("-s", "phys", "stop", run_id)
@@ -149,63 +156,104 @@ main NoSource { intake = Intake() }
                     time.sleep(0.3)
                 return record
 
-            run_id, hooks = start()
-            shown = omar("-s", "phys", "triggers", run_id).stdout
-            for expected in (full + hooks["intake.pr_event"], "application/json", "hooks/github",
-                             'button "Add a note"', f"omar schedule {run_id} intake.note VALUE"):
-                assert expected in shown, shown
+            def payload(repo):
+                return json.dumps({"action": "synchronize", "number": 359,
+                                   "pull_request": {"number": 359, "head": {"sha": "0a3f7b3"}},
+                                   "repository": {"full_name": repo}, "sender": {"login": "dev"}}).encode()
+
+            def deliver(event, key=github, repo="omar-os/omar", body=None):
+                body = body or payload(repo)
+                signature = "sha256=" + hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
+                return http("POST", github_url, raw=body,
+                            headers={"X-GitHub-Event": event, "X-GitHub-Delivery": "ci-1", "X-Hub-Signature-256": signature})
+
+            def send(url, key, body=b"hello"):
+                return http("POST", url, raw=body, headers={"authorization": f"Bearer {key}"})
+
+            assert send(button_url, button)[0] == 503, "no run is there to take it"
+            run_id, first = start()
             actions = f"/v1/runs/{run_id}/actions"
 
-            # Every source feeds the one run, in arrival order.
-            tags = [note(run_id, "from the command line")]
-            for status, answer in (api("POST", f"{actions}/intake.note", {"value": "over HTTP"}),
-                                   api("POST", f"{actions}/intake.note/button", {"value": "pressed"}),
-                                   build(b"17"),
-                                   deliver("pull_request")):
+            # Every source feeds the one run, in arrival order; the API reaches
+            # an action whatever it is `from`.
+            tags = [first]
+            for status, answer in (api("POST", f"{actions}/intake.build", {"value": 17}),
+                                   send(ci_url, ci, b"18")):
                 assert status == 202, answer
-                tags.append(answer["tag"])
+                tags.append(answer["tag"] if "tag" in answer else answer["events"][0]["tag"])
+            tags.append(json.loads(omar("-s", "phys", "schedule", run_id, "intake.pr_event", "by hand").stdout)["tag"])
+            # One delivery, two actions.
+            status, answer = send(button_url, button)
+            assert status == 202 and {event["action"] for event in answer["events"]} == {"intake.note", "intake.other"}, answer
+            assert "refused" not in answer, answer
+            status, answer = deliver("pull_request")
+            assert status == 202 and [event["action"] for event in answer["events"]] == ["intake.pr_event"], answer
+            tags.append(answer["events"][0]["tag"])
             key = [(tag["timestamp"], tag["microstep"]) for tag in tags]
-            assert key == sorted(key) and len(set(key)) == 5, tags
+            assert key == sorted(key) and len(set(key)) == len(key), tags
 
-            # Only through a source the action declares.
-            assert api("POST", f"{actions}/intake.pr_event", {"value": "x"})[0] == 403
-            assert api("POST", f"{actions}/intake.ci/button", {"value": 1})[0] == 403
-            refused("from api", "schedule", run_id, "intake.pr_event", "x")
             refused("not a physical action", "schedule", run_id, "intake.latest", "x")
             assert api("POST", f"{actions}/intake.latest", {"value": "x"})[0] == 404
             assert api("POST", f"{actions}/intake.note", {"value": 5})[0] == 400
-            assert build(b"not a number")[0] == 400
+            assert send(ci_url, ci, b"not a number")[0] == 400
 
-            # A delivery gets in by its secret alone, and that opens nothing else.
+            # A delivery gets in by its source's token alone, and that opens
+            # nothing else; a stranger cannot tell which sources exist.
             assert deliver("ping", body=b'{"zen":"hi"}')[0] == 200
-            assert deliver("pull_request", key="forged")[0] == 401
-            assert build(b"17", key="forged")[0] == 401
-            nowhere = deliver("pull_request", path=hooks["intake.pr_event"].replace("pr_event", "note"))
-            assert nowhere == deliver("pull_request", key="forged"), nowhere
-            assert http("GET", f"{full}/v1/runs/{run_id}", headers={"authorization": f"Bearer {bearer}"})[0] == 401
+            stranger = send(f"{full}/hooks/none", "forged")
+            assert stranger[0] == 401
+            for answer in (deliver("pull_request", key="forged"), send(button_url, "forged"), send(button_url, ci),
+                           send(github_url, github), http("POST", button_url, raw=b"hello")):
+                assert answer == stranger, answer
+            status, answer = deliver("pull_request", repo="omar-os/web")
+            assert status == 403 and "omar-os/omar" in answer["error"], answer
+            assert http("GET", f"{full}/v1/runs/{run_id}", headers={"authorization": f"Bearer {button}"})[0] == 401
 
             # An empty queue is not the end: the run is still there to hear more.
             time.sleep(2)
             assert api("GET", f"/v1/runs/{run_id}")[1]["status"] == "running"
             record = stop(run_id)
-            assert record["state"]["intake.count"] == 5, record
-            number, summary = record["outputs"]["intake.latest"].split(" ", 1)
-            assert number == "#5", record
+            # Seven events: note and other may share a tag, so six or seven.
+            assert record["state"]["intake.count"] in (6, 7), record
+            summary = record["outputs"]["intake.latest"].split(" ", 1)[1]
             assert json.loads(summary) == {"event": "pull_request", "delivery": "ci-1", "action": "synchronize",
                                            "repo": "omar-os/omar", "pr": 359, "sha": "0a3f7b3", "sender": "dev"}
-            refused("not running", "schedule", run_id, "intake.note", "late")
-            assert api("POST", f"{actions}/intake.note/button", {"value": "late"})[0] == 409
-            assert deliver("pull_request")[0] == 401
+            refused("not running", "schedule", run_id, "intake.recheck", "true")
+            assert deliver("pull_request")[0] == 503
 
-            # The sender was set up once: the same URL serves the next run.
-            before = dict(hooks)
-            again, hooks = start()
-            assert again != run_id and hooks == before, (before, hooks)
-            note(again, "up")
+            # The sender was set up once: the same URL and token serve the next run.
+            again, _ = start()
+            assert again != run_id
             assert deliver("pull_request")[0] == 202
-            assert stop(again)["state"]["intake.count"] == 2
-            print("PASS: two webhooks, a button, HTTP and `omar schedule` feed one run in arrival order; undeclared "
-                  "sources, forged deliveries and bad types are refused; the webhook URL serves the next run")
+            # A replaced token counts at once, and the old one no more.
+            new, new_url = generate("webhooks/ci")
+            assert new_url == ci_url and new != ci
+            assert send(ci_url, ci, b"1")[0] == 401 and send(ci_url, new, b"1")[0] == 202
+            # `omar passwd` locks running sessions: later, not never.
+            omar("-s", "phys", "passwd", stdin="pw\npw2\n")
+            status, answer = send(ci_url, new, b"2")
+            assert status == 503 and "locked" in answer["error"], answer
+            # (`omar run` would ask for the password.)
+            locked = (source / program("Locked", 'physical action go : int from Webhook("ci")')).read_text()
+            status, answer = api("POST", "/v1/runs", {"program": locked, "filename": "Locked.omar", "inputs": {}})
+            assert status == 409 and "the vault is locked" in answer["error"], answer
+            omar("-s", "phys", "unlock", stdin="pw2\n")
+            assert send(ci_url, new, b"2")[0] == 202
+            stop(again)
+
+            # No token in what OMAR keeps: bytecode, records, traces, logs.
+            omar("-s", "phys", "secret", "rm", "webhooks/mobile-app")
+            secret = [token.encode() for made in tokens.values() for token in made]
+            read = 0
+            for path in home.rglob("*"):
+                if path.is_file() and not path.is_symlink() and path.stat().st_size < 50_000_000:
+                    data = path.read_bytes()
+                    read += 1
+                    assert not any(token in data for token in secret), f"a webhook token is in {path}"
+            assert read > 10 and list(home.rglob("program.json")), read
+            print("PASS: webhooks, HTTP and `omar schedule` feed one run in arrival order; one delivery reaches two "
+                  "actions; unknown sources, missing tokens and forged or misdirected deliveries are refused; URL and "
+                  "token serve the next run; no token is on disk")
         finally:
             omar("rm", "-s", "phys", check=False)
 
