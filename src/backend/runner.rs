@@ -1141,12 +1141,18 @@ async fn serve(
             }
             outcome?;
             // The reply may finish the task. A refused one is asked for again.
+            let last = refused >= REPLY_RETRIES;
             let again = match (context.topology.clone(), asked, io.reply.take()) {
                 (Some(topology), Some(task), Some(reply)) => {
                     tokio::task::spawn_blocking(move || {
                         crate::topology::finish_by_reply(&topology, task, &reply)
                     })
                     .await?
+                    .filter(|_| !last)
+                }
+                // Claude Code's Stop hook has seen to it.
+                (None, _, Some(reply)) if config.backend != "claude" => {
+                    answer(context, reply, !last).await
                 }
                 _ => None,
             };
@@ -1155,7 +1161,7 @@ async fn serve(
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
             match again {
-                Some(text) if refused < REPLY_RETRIES => {
+                Some(text) => {
                     refused += 1;
                     let id = uuid::Uuid::new_v4().to_string();
                     state.pending.push_front(Message {
@@ -1167,7 +1173,7 @@ async fn serve(
                         joined: Vec::new(),
                     });
                 }
-                _ => refused = 0,
+                None => refused = 0,
             }
             save(&queue.path, &state)?;
             // Here, not while waiting: a turn the backend starts by itself
@@ -1184,6 +1190,48 @@ async fn serve(
         eprintln!("OMAR {} protocol session ended: {error:#}", config.backend);
     }
     result
+}
+
+/// What the operator reads if no answer of the agent's could be read.
+const UNREADABLE: &str = "My answer could not be read. Please ask again.";
+
+/// Give the chat the words the OMAR agent's turn ended with, its answer if it
+/// sent none. While the turn is still in the inbox, which tells `serve` of it.
+/// Returns what to ask the agent about a file that is missing or, if
+/// `ask_again`, an answer that `serve` refused.
+async fn answer(
+    context: &crate::manager::McpLaunchContext,
+    mut words: String,
+    ask_again: bool,
+) -> Option<String> {
+    let serve = context.serve.clone()?;
+    let mut pause = 1;
+    loop {
+        let (to, said) = (serve.clone(), words.clone());
+        let sent = tokio::task::spawn_blocking(move || crate::mcp::close_turn(&to, &said)).await;
+        let error = match sent {
+            Ok(Ok(lacks_file)) => {
+                return lacks_file.map(|error| format!("The operator has your answer, but not its file: {error}\n\nSend the file now with `omar_reply`, by its absolute path in `files`."))
+            }
+            Ok(Err(error)) => error,
+            Err(error) => error.into(),
+        };
+        if error.root_cause().is::<std::io::Error>() {
+            // `serve` may be restarting, and nobody else has the answer.
+            eprintln!("The chat does not have the answer yet: {error:#}");
+            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+            pause = (2 * pause).min(15);
+        } else if ask_again {
+            let ask = crate::mcp::ANSWER_ASK;
+            return Some(format!(
+                "The operator does not have your answer yet: {error:#}\n\n{ask}"
+            ));
+        } else if words == UNREADABLE {
+            return None;
+        } else {
+            words = UNREADABLE.into();
+        }
+    }
 }
 
 /// A runner's surroundings for a driver's test, in `dir`: the launch
@@ -1349,6 +1397,47 @@ mod protocol_tests {
         assert_eq!(io.reply.as_deref(), Some("{}"));
         io.interrupted();
         assert_eq!(io.reply, None);
+    }
+
+    #[tokio::test]
+    async fn a_reply_goes_to_the_chat() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut fake = Fake::new(dir.path(), "codex", String::new());
+        fake.context.serve = serde_json::from_value(json!({
+            "endpoint": chat.local_addr().unwrap().to_string(), "token": "t", "main": false
+        }))
+        .unwrap();
+        let got = std::thread::spawn(move || {
+            // The first time `serve` goes away without a word.
+            chat.accept().unwrap().0.peek(&mut [0]).unwrap();
+            let refused = "400 Bad Request";
+            ["202 Accepted", refused, refused, "202 Accepted"].map(|status| {
+                let (mut stream, _) = chat.accept().unwrap();
+                let (mut request, mut part) = (String::new(), [0; 1024]);
+                while !request.ends_with('}') {
+                    let read = stream.read(&mut part).unwrap();
+                    request.push_str(std::str::from_utf8(&part[..read]).unwrap());
+                }
+                let answer = r#"{"lacks_file":"no such file","error":"no `text`"}"#;
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}", answer.len());
+                write!(stream, "{head}\r\n\r\n{answer}").unwrap();
+                request
+            })
+        });
+        let sent = answer(&fake.context, "It is done.".into(), true).await;
+        assert!(sent.unwrap().contains("no such file"));
+        let refused = answer(&fake.context, "{}".into(), true).await.unwrap();
+        assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
+        // Asked often enough: the operator is told.
+        answer(&fake.context, "{}".into(), false).await;
+        let words = ["It is done.", "{}", "{}", UNREADABLE];
+        for (request, words) in got.join().unwrap().iter().zip(words) {
+            assert!(request.starts_with("POST /v1/agent/reply "), "{request}");
+            let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+            assert_eq!(body, json!({"token": "t", "text": words, "closing": true}));
+        }
     }
 
     #[tokio::test]

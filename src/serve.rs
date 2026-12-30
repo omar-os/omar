@@ -5357,7 +5357,14 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 /// message is indistinguishable from any other, and the OMAR agent answers in the
 /// terminal where nobody is looking. Topology agents get an `OMAR INVOCATION`
 /// envelope for the same reason.
-fn mission_control_envelope(text: &str, selection: &[String], live: Option<&LiveRun>) -> String {
+///
+/// `by_reply` is whether the reply that ends its turn is its answer.
+fn mission_control_envelope(
+    text: &str,
+    selection: &[String],
+    live: Option<&LiveRun>,
+    by_reply: bool,
+) -> String {
     // Named on their own line so the OMAR agent can tell the operator's words from the
     // components they had highlighted while writing them.
     let selected = if selection.is_empty() {
@@ -5369,14 +5376,28 @@ fn mission_control_envelope(text: &str, selection: &[String], live: Option<&Live
             selection.join(", ")
         )
     };
+    let (answer, also, ask) = if by_reply {
+        (
+            "Your final message is your answer, and goes to the chat by itself. For a note on the \
+             way, or a question you cannot go on without, call the MCP tool `omar_reply` on the \
+             MCP server named \"omar\". ",
+            "",
+            format!("\n\n{}", crate::mcp::ANSWER_ASK),
+        )
+    } else {
+        (
+            "Answer by CALLING THE MCP TOOL `omar_reply` on the MCP server named \"omar\". ",
+            "Every question, status update, and answer must also go through `omar_reply`. ",
+            String::new(),
+        )
+    };
     format!(
         "OMAR MISSION CONTROL\n\
-         Answer by CALLING THE MCP TOOL `omar_reply` on the MCP server named \"omar\". \
+         {answer}\
          Your backend may list it as `omar__omar_reply` or `mcp__omar__omar_reply`. \
          It is an MCP tool call, NOT a shell command: there is no `omar_reply` \
          executable, and the `omar` CLI cannot send it. Do not search your PATH for it.\n\
-         The operator is in Mission Control and can inspect this terminal. Every \
-         question, status update, and answer must also go through `omar_reply`. \
+         The operator is in Mission Control and can inspect this terminal. {also}\
          Be proactive: explain the next action, expected output and manual handoffs. \
          For a runtime failure, announce that you are trying to solve it, inspect \
          the evidence, attempt safe repairs, and report verified results and next steps. \
@@ -5396,7 +5417,7 @@ fn mission_control_envelope(text: &str, selection: &[String], live: Option<&Live
          social posts. Explain that you will work out the steps and agents and \
          propose an implementation to review and run. Ask focused questions only \
          where needed; do not require a full workflow checklist up front.\n\n\
-         {live}{selected}{text}",
+         {live}{selected}{text}{ask}",
         live = live.map(ToString::to_string).unwrap_or_default(),
     )
 }
@@ -5716,7 +5737,8 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         }
         bail!(no_assistant(context));
     }
-    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    let live = live_run(context);
+    let envelope = |by_reply| mission_control_envelope(text, selection, live.as_ref(), by_reply);
     // Under the protocol runner the operator's message is marked as theirs,
     // and joins a running turn when the backend can take it mid-turn.
     if let Some(socket) = client
@@ -5724,9 +5746,13 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
         .filter(|socket| socket.exists())
     {
-        return crate::backend::managed::deliver(&socket, &envelope, true);
+        // Codex sends a tool's answer back to the model, which reads the whole
+        // conversation again just to end its turn, and the runner gives the
+        // chat the last message.
+        let by_reply = client.session_backend(&session).as_deref() == Some("codex");
+        return crate::backend::managed::deliver(&socket, &envelope(by_reply), true);
     }
-    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
+    client.deliver_prompt(&session, &envelope(false), &DeliveryOptions::default())?;
     Ok(())
 }
 
@@ -5938,7 +5964,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
-    let reply: AgentReply = match serde_json::from_slice(body) {
+    let mut reply: AgentReply = match serde_json::from_slice(body) {
         Ok(reply) => reply,
         Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
     };
@@ -5948,17 +5974,34 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.closing && !context.awaits_answer() {
         return (200, json!({"status": "answered"}));
     }
-    // The answer ends the turn, so a file it forgot could not follow it.
+    match crate::mcp::answer_in(&reply.text, reply.closing) {
+        Ok(None) => {}
+        Ok(Some((text, files))) => {
+            reply.text = text;
+            reply.files.extend(files);
+        }
+        Err(error) => {
+            return (
+                400,
+                json!({"error": format!("cannot read your answer: {error}")}),
+            );
+        }
+    }
+    // The answer ends the turn, so a file it forgot could not follow it. Words
+    // that ended one already are taken, and the agent is asked for the file.
     let links_a_file = reply.text.contains("](file:") || reply.text.contains("](<file:");
-    if links_a_file && reply.files.is_empty() && !reply.progress && !reply.closing {
-        let error =
-            "the text links a file, but none is attached: give its absolute path in `files`";
+    let (files, lacks_file) = match keep_files(context, &reply.files) {
+        Ok(files) if files.is_empty() && links_a_file && !reply.progress => {
+            let error =
+                "the text links a file, but none is attached: give its absolute path in `files`";
+            (files, Some(error.to_string()))
+        }
+        Ok(files) => (files, None),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
+    if let (Some(error), false) = (&lacks_file, reply.closing) {
         return (400, json!({ "error": error }));
     }
-    let files = match keep_files(context, &reply.files) {
-        Ok(files) => files,
-        Err(error) => return (400, json!({"error": format!("{error:#}")})),
-    };
     // A question ends the turn: it is never a note in passing.
     let question = reply.question && !reply.progress;
     match context.publish_message(ChatMessage {
@@ -5981,7 +6024,10 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             if !reply.progress {
                 recovery::kick(context);
             }
-            (202, json!({"status": "delivered"}))
+            (
+                202,
+                json!({"status": "delivered", "lacks_file": lacks_file}),
+            )
         }
         Err(error) => (500, json!({"error": format!("{error:#}")})),
     }
@@ -9774,6 +9820,21 @@ mod tests {
         assert_eq!(say("I have answered.", false, true), 200);
         assert_eq!(last().as_deref(), Some("Yes."));
 
+        // Of the object that a message asks for, the operator gets the answer.
+        ask("What is 40 + 2?");
+        let said = r#"{"working": "40 + 2", "text": "42", "files": []}"#;
+        let part = r#"Here it is: {"working": "40 + 2"}"#;
+        for unread in [part, &format!("Here it is: {said}")] {
+            assert_eq!(say(unread, false, true), 400);
+        }
+        assert_eq!(say(&format!("```json\n{said}\n```"), false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        assert_eq!(say(r#"{"working": "40 + 2"}"#, false, true), 200);
+        ask("What does it say?");
+        let example = r#"Such as {"working": true, "text": "Hi"}."#;
+        assert_eq!(say(example, false, false), 202);
+        assert_eq!(last().as_deref(), Some(example));
+
         // The operator writes again while a turn runs: its words answer what it
         // took in, whether that waited for a turn of its own or joined it.
         let inbox = crate::manager::assistant_inbox(&context.omar_dir, context.ea_id);
@@ -11532,7 +11593,7 @@ while True:
     #[test]
     fn operator_messages_are_labelled_with_how_to_answer() {
         // Without this the OMAR agent answers in its pane, where nobody is looking.
-        let envelope = mission_control_envelope("review the release plan", &[], None);
+        let envelope = mission_control_envelope("review the release plan", &[], None, false);
         assert!(envelope.starts_with("OMAR MISSION CONTROL"));
         assert!(envelope.contains("omar_reply"));
         assert!(envelope.contains("omar_propose_design"));
@@ -11542,6 +11603,17 @@ while True:
         assert!(envelope.contains("MCP TOOL"));
         assert!(envelope.contains("mcp__omar__omar_reply"));
         assert!(envelope.contains("NOT a shell command"));
+        assert!(envelope.contains("answer must also go through `omar_reply`"));
+
+        // Where a reply reaches the chat, the tool is for the rest.
+        let envelope = mission_control_envelope("review the release plan", &[], None, true);
+        assert!(!envelope.contains("must also go through"), "{envelope}");
+        assert!(envelope.contains("Your final message is your answer"));
+        let asked = envelope
+            .split_once("review the release plan\n\n")
+            .unwrap()
+            .1;
+        assert_eq!(asked, crate::mcp::ANSWER_ASK);
     }
 
     #[test]
@@ -11552,6 +11624,7 @@ while True:
             "give this one a retry",
             &["n1.agent".to_string(), "n1.out".to_string()],
             None,
+            false,
         );
 
         assert!(envelope.contains("n1.agent, n1.out"), "{envelope}");
@@ -11572,7 +11645,7 @@ while True:
             status: "running".into(),
             program: PathBuf::from("/state/serve/run-1/Morph.omar"),
         };
-        let envelope = mission_control_envelope("add a keeper", &[], Some(&live));
+        let envelope = mission_control_envelope("add a keeper", &[], Some(&live), false);
         assert!(envelope.contains("`Morph` is running"), "{envelope}");
         assert!(
             envelope.contains("/state/serve/run-1/Morph.omar"),
@@ -11580,17 +11653,17 @@ while True:
         );
         assert!(envelope.contains("keeping `main Morph`"), "{envelope}");
         assert!(envelope.ends_with("add a keeper"), "{envelope}");
-        assert!(!mission_control_envelope("add a keeper", &[], None).contains("Morph"));
+        assert!(!mission_control_envelope("add a keeper", &[], None, false).contains("Morph"));
     }
 
     #[test]
     fn an_empty_selection_adds_nothing_to_the_envelope() {
         // Most messages have no selection; they should read exactly as before.
         assert_eq!(
-            mission_control_envelope("plain question", &[], None),
-            mission_control_envelope("plain question", &[], None),
+            mission_control_envelope("plain question", &[], None, false),
+            mission_control_envelope("plain question", &[], None, false),
         );
-        assert!(!mission_control_envelope("plain question", &[], None).contains("selected"));
+        assert!(!mission_control_envelope("plain question", &[], None, false).contains("selected"));
     }
 
     #[test]
@@ -12222,6 +12295,17 @@ while True:
             assert_eq!(say(link, true, json!([])).0, 202, "a note in passing");
             assert_eq!(say(link, false, json!([plan])).0, 202);
         }
+
+        // Words that ended a turn are taken, and the runner asks for the file.
+        let context = &server.context;
+        context
+            .publish_with_selection(ChatRole::Operator, "Go on.".into(), false, None, vec![])
+            .unwrap();
+        context.chat.lock().unwrap().busy = true;
+        let words = json!({"token": server.agent_token, "text": "Here is the plan.", "files": [dir.path().join("gone.pdf")], "closing": true});
+        let (status, answer) = agent_reply(context, words.to_string().as_bytes());
+        assert_eq!(status, 202);
+        assert!(answer["lacks_file"].as_str().unwrap().contains("gone.pdf"));
     }
 
     #[test]

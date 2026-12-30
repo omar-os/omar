@@ -2928,7 +2928,7 @@ fn ea_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "omar_reply",
-            "Send a message to the operator in Mission Control. This is the only way they see what you say. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn. Set question=true when you cannot go on without the operator's answer, so the chat shows them it needs their input.",
+            "Send a message to the operator in Mission Control. This is the only way they see what you say, unless a message asks for your answer in your final message. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn. Set question=true when you cannot go on without the operator's answer, so the chat shows them it needs their input.",
             json!({
                 "type":"object",
                 "properties":{
@@ -3041,10 +3041,39 @@ fn post_json(endpoint: &str, path: &str, body: &Value) -> Result<()> {
 }
 
 /// Give the chat the words the OMAR agent's turn ended with. They are its answer
-/// if it sent none with `omar_reply`.
-pub(crate) fn close_turn(serve: &crate::manager::ServeMcpContext, words: &str) -> Result<()> {
+/// if it sent none with `omar_reply`. Returns why a file is missing from them.
+pub(crate) fn close_turn(
+    serve: &crate::manager::ServeMcpContext,
+    words: &str,
+) -> Result<Option<String>> {
     let reply = json!({"token": serve.token, "text": words, "closing": true});
-    post_json(&serve.endpoint, "/v1/agent/reply", &reply)
+    let within = std::time::Duration::from_secs(5);
+    let answer = post_json_within(&serve.endpoint, "/v1/agent/reply", &reply, within)?;
+    Ok(answer["lacks_file"].as_str().map(str::to_string))
+}
+
+/// How a chat message ends when a reply answers it. A model that writes its
+/// answer straight away may state a result before it has worked it out.
+pub(crate) const ANSWER_ASK: &str = "When you are done, make your final message only a JSON object: first `working`, in which you work out every figure and check every fact you are going to state, for yourself; then `text`, your answer to the operator in Markdown; and `files`, the absolute path of each file that goes with it, if any. OMAR puts your answer in the chat from there, so do not send it with `omar_reply`.";
+
+/// The answer and its files in the object that `ANSWER_ASK` asks for, or nothing
+/// if `said` holds no such object. One that cannot be read is an error, for its
+/// `working` is not for the operator. The words a turn is `closing` with were
+/// asked for as this object, so part of it is enough to tell.
+pub(crate) fn answer_in(said: &str, closing: bool) -> Result<Option<(String, Vec<PathBuf>)>> {
+    #[derive(Deserialize)]
+    struct Answer {
+        text: String,
+        files: Option<Vec<PathBuf>>,
+    }
+    let mut after = said.split("\"working\"").skip(1);
+    let has_working = after.any(|rest| rest.trim_start().starts_with(':'));
+    let object = crate::topology::without_fence(said);
+    if !has_working || !(closing || object.starts_with('{')) {
+        return Ok(None);
+    }
+    let answer: Answer = serde_json::from_str(object)?;
+    Ok(Some((answer.text, answer.files.unwrap_or_default())))
 }
 
 /// `post_json`, waiting up to `timeout` for the answer, which it returns.

@@ -1666,6 +1666,8 @@ struct InvocationRecord {
     /// Set while a retry replaces the worker: no call may answer it, so the
     /// old worker cannot slip an answer in before the new one has it.
     restarting: bool,
+    /// Whether its agent was asked to finish it with a reply.
+    by_reply: bool,
 }
 
 /// A task's completion check, and where and until when it runs.
@@ -2166,7 +2168,11 @@ fn release(invocation: &mut InvocationEntry, writes: BTreeMap<String, Value>) ->
     completion
         .send(writes)
         .map_err(|_| anyhow::anyhow!("invocation is no longer active"))?;
-    Ok(json!({"status":"complete"}))
+    let mut answer = json!({"status":"complete"});
+    if invocation.record.by_reply {
+        answer["next_time"] = json!(REPLY_NEXT_TIME);
+    }
+    Ok(answer)
 }
 
 /// Run a task's check with the worker's environment (OMAR's own, as the worker
@@ -2447,6 +2453,16 @@ pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -
     send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
+/// A reply without the code fence some models put JSON in, which may name the
+/// language.
+pub(crate) fn without_fence(reply: &str) -> &str {
+    let reply = reply.trim().trim_matches('`');
+    let label = reply
+        .get(..4)
+        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
+    if label { &reply[4..] } else { reply }.trim()
+}
+
 /// Finish task `task_id`, as `omar_complete` would, if its agent's `reply` is a
 /// JSON object of effects. One that is refused or does not parse returns the
 /// message that says why and asks again. Any other reply leaves the task open,
@@ -2457,12 +2473,7 @@ pub(crate) fn finish_by_reply(
     task_id: u64,
     reply: &str,
 ) -> Option<String> {
-    // Some models put JSON in a code fence, which may name the language.
-    let reply = reply.trim().trim_matches('`');
-    let label = reply
-        .get(..4)
-        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
-    let reply = if label { &reply[4..] } else { reply }.trim();
+    let reply = without_fence(reply);
     if !reply.starts_with('{') {
         return None;
     }
@@ -3124,6 +3135,7 @@ fn invocation_record(team: &str, invocation: &InvocationSpec) -> Result<Invocati
         check: None,
         attempt: None,
         restarting: false,
+        by_reply: false,
     })
 }
 
@@ -3185,6 +3197,7 @@ impl ReactionExecutor for AgentReactionExecutor {
         let mut record = invocation_record(&self.team, &invocation)?;
         record.attempt = attempt.map(|attempt| attempt.key.clone());
         record.check = check;
+        record.by_reply = self.by_reply(&invocation);
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
         let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
@@ -3226,10 +3239,7 @@ impl AgentReactionExecutor {
         // and the registry does not care which kind it is waiting on. Nor is
         // it retried: a person answering it is not stalled.
         let pane = !self.web.contains(&invocation.agent);
-        let by_reply = self
-            .agents
-            .get(&invocation.agent)
-            .is_some_and(|agent| takes_reply(&agent.backend, invocation));
+        let by_reply = self.by_reply(invocation);
         let message = invocation_message(invocation, rendered, by_reply)?;
         let deliver = |text: &str| -> Result<()> {
             let session = self.client.session_for(&invocation.agent);
@@ -3337,6 +3347,13 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Whether the invocation asks its agent for a reply, which finishes it.
+    fn by_reply(&self, invocation: &InvocationSpec) -> bool {
+        self.agents
+            .get(&invocation.agent)
+            .is_some_and(|agent| takes_reply(&agent.backend, invocation))
     }
 
     /// Seconds since the agent's pane last showed output, if that was within
@@ -7525,6 +7542,12 @@ fn next_task_id() -> Result<u64> {
 /// How a task's message ends when a reply finishes it.
 const REPLY_ASK: &str = "When you are done, reply with only a JSON object of the effects you choose and their values (null for a signal), by the names above; leave out the others. That reply finishes the task, so call no tool for it. Any other reply leaves it open.";
 
+/// What `omar_complete` answers besides to an agent that a reply was asked of.
+/// One that calls it for its first task goes on calling it for every other,
+/// and each time the model reads the whole conversation once more.
+const REPLY_NEXT_TIME: &str =
+    "A reply alone finishes a task that asks for one. For the next, send only the reply.";
+
 /// What agents that finish tasks with a reply are told besides `AGENT_PROTOCOL`.
 const REPLY_PROTOCOL: &str =
     " When an invocation asks for a reply, finish it with that reply and no OMAR tool.";
@@ -11661,6 +11684,47 @@ mod tests {
         // Whatever is said after that changes nothing.
         assert_eq!(finish_by_reply(&context, 7, wrong), None);
         server.registry.remove(&7);
+    }
+
+    /// An agent that uses the tool where a reply was asked for is told that
+    /// the reply is enough, and any other just that its task is complete.
+    #[test]
+    fn a_completion_that_needed_no_tool_says_so() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            effect_schemas: Default::default(),
+            attempt: None,
+            run: None,
+        };
+        for (id, by_reply, told) in [
+            (
+                7,
+                true,
+                json!({"status": "complete", "next_time": REPLY_NEXT_TIME}),
+            ),
+            (8, false, json!({"status": "complete"})),
+        ] {
+            let _completion = server
+                .registry
+                .register(InvocationRecord {
+                    id,
+                    team: "Recovery".into(),
+                    agent: "worker".into(),
+                    reaction: "reaction.0".into(),
+                    contract: "count".into(),
+                    allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                    by_reply,
+                    ..Default::default()
+                })
+                .unwrap();
+            let arguments = json!({"task_id": id, "effects": {"count": 7}});
+            assert_eq!(mcp_complete(&context, arguments).unwrap(), told);
+            server.registry.remove(&id);
+        }
     }
 
     /// One call carries the effects and the completion. A refused value stops
