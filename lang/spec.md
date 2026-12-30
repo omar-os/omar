@@ -979,7 +979,7 @@ argument it does not take refuses the program before the run starts.
 - **`Webhook("review-button")`**: any caller that sends the token as
   `Authorization: Bearer <token>`. The request body is the value: text as is
   for `string`, ignored for a signal, otherwise JSON of the action's type. The
-  name is one the vault takes, and does not start with `github/`.
+  name is one the vault takes, and does not start with `github/` or `webhooks/`.
 - **`GitHub("omar-os/omar")`**, on a `string` action: that repository's
   webhook, its name in any letter case. GitHub signs each delivery with the
   token (`X-Hub-Signature-256`). The value is a JSON summary: `event`,

@@ -88,6 +88,15 @@ impl Hook {
             !name.to_ascii_lowercase().starts_with(GITHUB),
             "a webhook cannot be named '{name}': {GITHUB}* names are GitHub repositories'; use GitHub(\"OWNER/REPO\")"
         );
+        let prefixed = name
+            .get(..ENTRIES.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(ENTRIES));
+        ensure!(
+            !prefixed,
+            "a webhook cannot be named '{name}': {ENTRIES} is where the vault keeps every \
+             webhook's token; write it without the prefix, '{}'",
+            &name[ENTRIES.len()..]
+        );
         let hook = Self::Webhook(name.to_string());
         crate::vault::check_name(&hook.entry())?;
         Ok(hook)
@@ -469,6 +478,8 @@ mod tests {
                 "use GitHub(\"OWNER/REPO\")",
             ),
             ("Webhook", &["GitHub/x"], "use GitHub(\"OWNER/REPO\")"),
+            ("Webhook", &["webhooks/x"], "write it without the prefix"),
+            ("Webhook", &["WebHooks/x"], "write it without the prefix"),
             ("GitHub", &["omar"], "write it OWNER/REPO"),
             ("GitHub", &["omar-os/omar/x"], "write it OWNER/REPO"),
             ("GitHub", &["../omar"], "write it OWNER/REPO"),
@@ -483,6 +494,8 @@ mod tests {
             ),
             ("webhooks/github/omar", "write it OWNER/REPO"),
             ("webhooks/", "invalid secret name"),
+            // What the Secrets page sends for the name `webhooks/x`.
+            ("webhooks/webhooks/x", "write it without the prefix"),
         ] {
             let error = Hook::from_entry(entry).unwrap_err().to_string();
             assert!(error.contains(said), "{entry}: {error}");
@@ -533,6 +546,12 @@ mod tests {
                 "{error}"
             );
         }
+        for name in ["webhooks/x", "Webhooks/github/omar-os/omar"] {
+            let error = Hook::from_command(name, false).unwrap_err().to_string();
+            assert!(error.contains("write it without the prefix"), "{error}");
+        }
+        // Someone's repository all the same.
+        assert!(Hook::from_command("webhooks/x", true).is_ok());
         assert!(Hook::from_command("github/x", false).is_err());
         assert!(Hook::from_command("review-button", true).is_err());
         assert!(crate::Cli::try_parse_from(["omar", "secret", "generate", "x"]).is_err());
