@@ -8254,16 +8254,19 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
         record.finished_at = Some(now_unix());
         match outcome {
             Ok(outcome) => {
+                let stopping = record.status == RunStatus::Stopping;
                 record.status = match outcome.end {
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
                     topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
-                // A hard stop accepted after the runner settled on pausing:
+                // A stop accepted after the runner settled on pausing:
                 // the run is given up, as one asked of a paused run is.
                 let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
-                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                if record.status == RunStatus::Paused
+                    && (stopping || crate::deploy::hard_stop_requested(&dir))
+                {
                     record.status = RunStatus::Stopped;
                     let _ = crate::deploy::clear_hard_stop(&dir);
                 }
@@ -10295,6 +10298,40 @@ mod tests {
         crate::deploy::request_hard_stop(&dir).unwrap();
         clear_stale_hard_stop(context, "Racer").unwrap();
         assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// So is a graceful one: also over a mutation's pause, whose resume would
+    /// otherwise have the stopped run accept events again.
+    #[test]
+    fn a_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut pausing = record("Racer", RunStatus::Pausing);
+        pausing.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(pausing.run_id.clone(), pausing);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(stop_run(context, "racer").0, 202);
+        // As the runner does once its pause is captured.
+        crate::deploy::clear_stop(&dir).unwrap();
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
     }
 
     /// The daemon died after the runner recorded a hard stop and before the
