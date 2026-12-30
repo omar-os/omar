@@ -988,11 +988,12 @@ argument it does not take refuses the program before the run starts.
   delivery is refused.
 
 A source's token is a vault entry, `webhooks/review-button` or
-`webhooks/github/omar-os/omar` (lower case). `omar secret generate NAME` makes
-one and prints it once with the delivery URL; Mission Control's Secrets page
-does the same. A run whose vault is locked or lacks the entry does not start.
-No program, agent or sandbox gets the token: `env` cannot name a `webhooks/`
-entry. The token is read at each delivery, so a new one counts at once.
+`webhooks/github/omar-os/omar` (lower case). `omar secret webhook review-button`
+or `omar secret webhook --github omar-os/omar` makes one and prints it once with
+the delivery URL; Mission Control's Secrets page does the same. A run whose
+vault is locked or lacks the entry does not start. No program, agent or sandbox
+gets the token: `env` cannot name a `webhooks/` entry. The token is read at each
+delivery, so a new one counts at once.
 
 A source delivers with `POST /hooks/review-button` or
 `/hooks/github/omar-os/omar` on the session's address, which

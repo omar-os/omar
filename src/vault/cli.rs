@@ -24,14 +24,20 @@ pub enum SecretAction {
         /// e.g. stripe/api_key: letters, digits, '.', '_', '-', segments split by '/'
         name: String,
     },
-    /// Store a new strong random value and print it, once. Replaces the value of a secret that exists
+    /// Make the token a webhook's callers must send, and print it, once
     ///
-    /// For webhooks/NAME and webhooks/github/OWNER/REPO, the tokens of
-    /// `physical action ... from Webhook("NAME")` and `from GitHub("OWNER/REPO")`,
-    /// it also prints the delivery URL and what to enter at the sender.
-    Generate {
-        /// e.g. webhooks/review-button
+    /// For `physical action ... from Webhook("NAME")`, or with --github
+    /// `from GitHub("OWNER/REPO")`. Also prints the delivery URL and what to
+    /// enter at the caller.
+    Webhook {
+        /// The webhook's name, e.g. review-button; with --github the repository, e.g. omar-os/omar
         name: String,
+        /// A GitHub repository's webhook
+        #[arg(long)]
+        github: bool,
+        /// Replace the token if there is one: callers with the old one stop working
+        #[arg(long)]
+        replace: bool,
     },
     /// List the secrets: names, and the last 4 characters of values of 8 or more
     Ls,
@@ -227,18 +233,14 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                 None => println!("Saved secret {name}."),
             }
         }
-        SecretAction::Generate { name } => {
+        SecretAction::Webhook {
+            name,
+            github,
+            replace,
+        } => {
             harden_process();
-            super::check_name(name)?;
-            let hook = crate::webhooks::Hook::from_entry(name)?;
-            if hook.is_none() {
-                if let Some(theirs) = crate::topology::VAULT_RESERVED
-                    .iter()
-                    .find(|prefix| name.starts_with(*prefix))
-                {
-                    bail!("{name}: a random value is no use there; {theirs}* names are OMAR's own");
-                }
-            }
+            let hook = crate::webhooks::Hook::from_command(name, *github)?;
+            let entry = hook.entry();
             if let Some(password) = create_if_missing()? {
                 unlock_session(session, &password)?;
             }
@@ -246,8 +248,12 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
             rpc(
                 session,
                 VaultOp {
-                    op: "secret_set",
-                    name: Some(name),
+                    op: if *replace {
+                        "secret_set"
+                    } else {
+                        "webhook_add"
+                    },
+                    name: Some(&entry),
                     value: Some(&base64(value.as_bytes())),
                     ..VaultOp::default()
                 },
@@ -258,18 +264,17 @@ pub fn secret(session: &Session, action: &SecretAction, json_output: bool) -> Re
                 local: session.url.clone(),
             };
             if json_output {
-                let mut out = json!({"name": name, "value": *value});
-                if let Some(hook) = hook {
-                    out["url"] = json!(format!("{}{}", address.base(), hook.path()));
-                    out["reachable"] = json!(address.reachable());
-                }
+                let out = json!({
+                    "name": entry,
+                    "value": *value,
+                    "url": format!("{}{}", address.base(), hook.path()),
+                    "reachable": address.reachable(),
+                });
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
-            println!("Saved {name}. Its value, shown only now:\n\n  {}\n", *value);
-            if let Some(hook) = hook {
-                print!("{}", hook.setup(&address).replace("TOKEN", &value));
-            }
+            println!("The token of {hook}, shown only now:\n\n  {}\n", *value);
+            print!("{}", hook.setup(&address).replace("TOKEN", &value));
         }
         SecretAction::Rm { name } => {
             let removed = call(json!({"op": "secret_rm", "name": name}))?;
@@ -360,7 +365,13 @@ fn decode(field: Option<&str>, what: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 /// The control-socket operations `control` answers.
-pub const OPERATIONS: [&str; 4] = ["unlock", "secret_set", "secret_ls", "secret_rm"];
+pub const OPERATIONS: [&str; 5] = [
+    "unlock",
+    "secret_set",
+    "webhook_add",
+    "secret_ls",
+    "secret_rm",
+];
 
 /// The runtime's end of a vault operation: `frame` is the whole control
 /// frame, in the caller's wiped buffer; secrets are read from it in place.
@@ -402,6 +413,13 @@ pub fn control(holder: &Holder, frame: &[u8], check: crate::grants::KeyChecker) 
                     }
                 },
             )
+        }
+        "webhook_add" => {
+            let name = name()?;
+            let hook = crate::webhooks::Hook::from_entry(name)?
+                .with_context(|| format!("{name} is not a webhook's token"))?;
+            holder.add_webhook(&hook, &decode(operation.value, "value")?)?;
+            Ok(json!({"saved": name}))
         }
         "secret_ls" => Ok(json!(holder.list()?)),
         "secret_rm" => Ok(json!({"removed": holder.remove(name()?)?})),
@@ -496,6 +514,50 @@ mod tests {
             json!({"saved": "stripe/api_key"})
         );
         assert_eq!(stored("stripe/api_key").as_deref(), Some("sk_test"));
+    }
+
+    /// Of calls at once, one makes the token; the others are refused, saying
+    /// how to replace it, and leave it as it is.
+    #[test]
+    fn a_webhook_gets_a_first_token_once() {
+        let home = tempfile::tempdir().unwrap();
+        Vault::at(home.path()).create("pw").unwrap();
+        // As two sessions share a vault: each its own holder.
+        let add = |name: &str, token: &str| {
+            let holder = Holder::new(Vault::at(home.path()));
+            holder.unlock("pw").unwrap();
+            let operation = frame(VaultOp {
+                op: "webhook_add",
+                name: Some(name),
+                value: Some(&base64(token.as_bytes())),
+                ..VaultOp::default()
+            });
+            control(&holder, &operation, untested)
+                .map(|_| token.to_string())
+                .map_err(|error| format!("{error:#}"))
+        };
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..4)
+                .map(|n| scope.spawn(move || add("webhooks/ci", &format!("token-{n}"))))
+                .collect();
+            calls.into_iter().map(|call| call.join().unwrap()).collect()
+        });
+        let made: Vec<_> = results.iter().flatten().collect();
+        assert_eq!(made.len(), 1, "{results:?}");
+        for refused in results.iter().filter_map(|result| result.as_ref().err()) {
+            assert!(
+                refused.contains("stop its callers from working")
+                    && refused.ends_with("omar secret webhook --replace ci"),
+                "{refused}"
+            );
+        }
+        let holder = Holder::new(Vault::at(home.path()));
+        holder.unlock("pw").unwrap();
+        let stored = holder.read(&["webhooks/ci"]).unwrap().pop().flatten();
+        assert_eq!(stored.unwrap().as_slice(), made[0].as_bytes());
+        assert!(add("stripe/api_key", "x")
+            .unwrap_err()
+            .contains("not a webhook's token"));
     }
 
     #[test]

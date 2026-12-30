@@ -52,7 +52,7 @@ export function hookEntry(kind: "any" | "github", name: string): string {
   return kind === "github" ? `webhooks/github/${name.trim().toLowerCase()}` : `webhooks/${name.trim()}`;
 }
 
-/** A new token, as `omar secret generate` makes one: 256 random bits. Made here, so that no secret leaves the daemon. */
+/** A new token, as `omar secret webhook` makes one: 256 random bits. Made here, so that no secret leaves the daemon. */
 export function newToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

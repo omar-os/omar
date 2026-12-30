@@ -53,6 +53,16 @@ pub enum Hook {
     GitHub(String),
 }
 
+/// As a program spells it.
+impl std::fmt::Display for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Webhook(name) => write!(f, "Webhook(\"{name}\")"),
+            Self::GitHub(repo) => write!(f, "GitHub(\"{repo}\")"),
+        }
+    }
+}
+
 impl Hook {
     pub fn resolve(source: &Source) -> Result<Self> {
         let arg = |what: &str| match source.args.as_slice() {
@@ -87,7 +97,7 @@ impl Hook {
         let hook = Self::GitHub(repo.to_ascii_lowercase());
         ensure!(
             repo.split('/').count() == 2 && crate::vault::check_name(&hook.entry()).is_ok(),
-            "'{repo}' is not a GitHub repository; write it OWNER/REPO, e.g. GitHub(\"omar-os/omar\")"
+            "'{repo}' is not a GitHub repository; write it OWNER/REPO, e.g. omar-os/omar"
         );
         Ok(hook)
     }
@@ -98,6 +108,33 @@ impl Hook {
                 Self::github(&key[GITHUB.len()..])
             }
             _ => Self::webhook(key),
+        }
+    }
+
+    /// The source `omar secret webhook [--github] NAME` makes a token for.
+    pub fn from_command(name: &str, github: bool) -> Result<Self> {
+        if github {
+            return Self::github(name);
+        }
+        let hook = Self::from_key(name)?;
+        ensure!(
+            hook.repo().is_none(),
+            "'{name}' is a GitHub repository's name; use {}",
+            hook.command(false)
+        );
+        Ok(hook)
+    }
+
+    /// The command that makes its token.
+    pub fn command(&self, replace: bool) -> String {
+        let replace = if replace { "--replace " } else { "" };
+        match self {
+            Self::Webhook(name) => {
+                // Such a name would read as an option.
+                let end = if name.starts_with('-') { "-- " } else { "" };
+                format!("omar secret webhook {replace}{end}{name}")
+            }
+            Self::GitHub(repo) => format!("omar secret webhook --github {replace}{repo}"),
         }
     }
 
@@ -450,6 +487,55 @@ mod tests {
             let error = Hook::from_entry(entry).unwrap_err().to_string();
             assert!(error.contains(said), "{entry}: {error}");
         }
+    }
+
+    #[test]
+    fn the_command_that_makes_a_token_leads_back_to_its_source() {
+        use clap::Parser;
+        for (hook, command) in [
+            (
+                Hook::Webhook("review-button".into()),
+                "omar secret webhook review-button",
+            ),
+            (Hook::Webhook("-x".into()), "omar secret webhook -- -x"),
+            (
+                Hook::GitHub("omar-os/omar".into()),
+                "omar secret webhook --github omar-os/omar",
+            ),
+        ] {
+            assert_eq!(hook.command(false), command);
+            for replacing in [false, true] {
+                let args = hook.command(replacing);
+                let cli = crate::Cli::try_parse_from(args.split(' ')).unwrap();
+                let Some(crate::Commands::Secret {
+                    action:
+                        crate::vault::cli::SecretAction::Webhook {
+                            name,
+                            github,
+                            replace,
+                        },
+                }) = cli.command
+                else {
+                    panic!("{args}")
+                };
+                assert_eq!(Hook::from_command(&name, github).unwrap(), hook);
+                assert_eq!(replace, replacing);
+            }
+        }
+        assert_eq!(
+            Hook::from_command("Omar-OS/Omar", true).unwrap().entry(),
+            "webhooks/github/omar-os/omar"
+        );
+        for name in ["github/omar-os/omar", "GitHub/Omar-OS/omar"] {
+            let error = Hook::from_command(name, false).unwrap_err().to_string();
+            assert!(
+                error.contains("use omar secret webhook --github omar-os/omar"),
+                "{error}"
+            );
+        }
+        assert!(Hook::from_command("github/x", false).is_err());
+        assert!(Hook::from_command("review-button", true).is_err());
+        assert!(crate::Cli::try_parse_from(["omar", "secret", "generate", "x"]).is_err());
     }
 
     #[test]

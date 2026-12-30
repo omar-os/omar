@@ -252,10 +252,10 @@ intake.request VALUE` sends an event to either kind.
 
 `from` does not prove origin: the operator's own events reach the action too.
 Each source needs a token in the vault, or the run does not start. Have the
-operator run `omar secret generate webhooks/NAME` or
-`omar secret generate webhooks/github/OWNER/REPO` (in lower case), or press
-Generate under Webhook tokens on the Secrets page: it shows the token once, with
-the URL and what to enter at the sender. Never ask for a token in chat or put
+operator run `omar secret webhook NAME` or
+`omar secret webhook --github OWNER/REPO`, or press Generate under Webhook
+tokens on the Secrets page: it shows the token once, with the URL and
+what to enter at the sender. Never ask for a token in chat or put
 one in a program. OMAR does not create the webhook on GitHub. A sender on the
 internet reaches OMAR only when it runs with `omar up --url https://...`.
 

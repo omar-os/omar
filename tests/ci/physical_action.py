@@ -89,11 +89,11 @@ def main():
 
         tokens = {}
 
-        def generate(name):
-            """`omar secret generate`: the entry's new token and its URL."""
-            made = json.loads(omar("-s", "phys", "secret", "generate", name, "--json").stdout)
-            assert made["name"] == name and len(made["value"]) == 43 and made["reachable"] is False, made
-            tokens.setdefault(name, []).append(made["value"])
+        def webhook(entry, *args):
+            """`omar secret webhook`: the new token, stored as `entry`, and its URL."""
+            made = json.loads(omar("-s", "phys", "secret", "webhook", *args, "--json").stdout)
+            assert made["name"] == entry and len(made["value"]) == 43 and made["reachable"] is False, made
+            tokens.setdefault(entry, []).append(made["value"])
             return made["value"], made["url"]
 
         try:
@@ -112,16 +112,17 @@ def main():
                     program("Leak", 'env T(a) = vault("webhooks/ci")', "[a : Claude]"))
             refused("omar passwd", "run", "PrIntake.omar")
             omar("-s", "phys", "passwd", stdin="pw\n")
-            refused("omar secret generate webhooks/github/omar-os/omar", "run", "PrIntake.omar")
+            refused("Store it: omar secret webhook ci; omar secret webhook --github omar-os/omar; ", "run", "PrIntake.omar")
             omar("-s", "phys", "unlock", stdin="pw\n")
-            refused("name it webhooks/github/omar-os/omar", "secret", "generate", "webhooks/github/Omar-OS/omar")
-            github, github_url = generate("webhooks/github/omar-os/omar")
-            button, button_url = generate("webhooks/review-button")
-            ci, ci_url = generate("webhooks/ci")
+            refused("unrecognized subcommand 'generate'", "secret", "generate", "webhooks/ci")
+            refused("use omar secret webhook --github omar-os/omar", "secret", "webhook", "github/Omar-OS/omar")
+            github, github_url = webhook("webhooks/github/omar-os/omar", "--github", "Omar-OS/omar")
+            button, button_url = webhook("webhooks/review-button", "review-button")
+            ci, ci_url = webhook("webhooks/ci", "ci")
             assert github_url == f"{full}/hooks/github/omar-os/omar" and button_url == f"{full}/hooks/review-button"
             # The one still missing, by its exact command.
-            refused("omar secret generate webhooks/mobile-app", "run", "PrIntake.omar")
-            shown = omar("-s", "phys", "secret", "generate", "webhooks/mobile-app").stdout
+            refused("Store it: omar secret webhook mobile-app", "run", "PrIntake.omar")
+            shown = omar("-s", "phys", "secret", "webhook", "mobile-app").stdout
             for expected in (f"{full}/hooks/mobile-app", "Authorization: Bearer ", "not reachable from the internet"):
                 assert expected in shown, shown
             listed = omar("-s", "phys", "secret", "ls").stdout
@@ -225,8 +226,12 @@ def main():
             again, _ = start()
             assert again != run_id
             assert deliver("pull_request")[0] == 202
+            # A token is replaced only on request; without --replace it stays.
+            refused("To replace it anyway: omar secret webhook --replace ci", "secret", "webhook", "ci")
+            refused("omar secret webhook --github --replace omar-os/omar", "secret", "webhook", "--github", "omar-os/OMAR")
+            assert send(ci_url, ci, b"1")[0] == 202 and deliver("pull_request")[0] == 202
             # A replaced token counts at once, and the old one no more.
-            new, new_url = generate("webhooks/ci")
+            new, new_url = webhook("webhooks/ci", "ci", "--replace")
             assert new_url == ci_url and new != ci
             assert send(ci_url, ci, b"1")[0] == 401 and send(ci_url, new, b"1")[0] == 202
             # `omar passwd` locks running sessions: later, not never.

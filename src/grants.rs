@@ -248,9 +248,9 @@ fn list(names: &[String]) -> String {
 fn set(names: &[String]) -> String {
     names
         .iter()
-        .map(|name| match name.starts_with(crate::webhooks::ENTRIES) {
-            true => format!("omar secret generate {name}"),
-            false => format!("omar secret set {name}"),
+        .map(|name| match crate::webhooks::Hook::from_entry(name) {
+            Ok(Some(hook)) => hook.command(false),
+            _ => format!("omar secret set {name}"),
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -662,17 +662,25 @@ team Payments[coder : Claude, reviewer : Claude] {
         state
             .ports
             .insert("t.go".into(), hooked("Webhook", "review-button"));
+        state
+            .ports
+            .insert("t.pr".into(), hooked("GitHub", "Omar-OS/omar"));
         let resolve = |holder: &crate::vault::Holder| {
             let secrets = Secrets::default();
             secrets.resolve(holder, &state, false).map(|()| secrets)
         };
         let missing = resolve(&holder).err().unwrap().to_string();
         assert!(
-            missing.contains("omar secret generate webhooks/review-button"),
+            missing.ends_with(
+                "Store it: omar secret webhook --github omar-os/omar; omar secret webhook review-button"
+            ),
             "{missing}"
         );
         holder.unlock("pw").unwrap();
         holder.set("webhooks/review-button", b"token").unwrap();
+        holder
+            .set("webhooks/github/omar-os/omar", b"token")
+            .unwrap();
         assert!(resolve(&holder).unwrap().values.lock().unwrap().is_empty());
         let locked = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
         assert!(resolve(&locked)

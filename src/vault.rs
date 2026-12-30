@@ -1113,6 +1113,22 @@ impl Holder {
         self.with_key(|vault, key| vault.set_many(key, &[(name, value)]))
     }
 
+    /// A webhook's first token. Refused if it has one: checked and written
+    /// under the vault's lock, so of two calls at once only one succeeds.
+    pub fn add_webhook(&self, hook: &crate::webhooks::Hook, token: &[u8]) -> Result<()> {
+        self.with_key(|vault, key| {
+            vault.update(key, &hook.entry(), |stored| {
+                ensure!(
+                    stored.is_none(),
+                    "{hook} already has a token, and a new one would stop its callers from working. \
+                     To replace it anyway: {}",
+                    hook.command(true)
+                );
+                Ok(Some(Zeroizing::new(token.to_vec())))
+            })
+        })
+    }
+
     /// The operator's secrets; OMAR's own records (`omar/*`) are not listed.
     pub fn list(&self) -> Result<Vec<Entry>> {
         let mut entries = self.with_key(|vault, key| vault.list(key))?;
