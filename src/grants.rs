@@ -299,10 +299,19 @@ impl Secrets {
         if !missing.is_empty() {
             return Err(Refusal::Missing(missing).into());
         }
-        if !vault.is_unlocked() {
-            return Err(Refusal::Locked(wanted).into());
+        // Opened, not only held: a key from before `omar passwd` opens nothing.
+        match vault.read(&[]) {
+            Ok(_) => Ok(wanted),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::vault::VaultError>(),
+                    Some(crate::vault::VaultError::Locked)
+                ) =>
+            {
+                Err(Refusal::Locked(wanted).into())
+            }
+            Err(error) => Err(error),
         }
-        Ok(wanted)
     }
 
     /// Read whatever `state` needs that is not held yet, all or nothing.
@@ -650,6 +659,30 @@ team Payments[coder : Claude, reviewer : Claude] {
             "sources": [{"name": name, "args": [arg]}]
         }))
         .unwrap()
+    }
+
+    /// Each delivery would find the vault locked, so the run does not start.
+    #[test]
+    fn a_run_that_needs_only_tokens_is_refused_after_the_password_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = || crate::vault::Vault::at(dir.path());
+        let holder = crate::vault::Holder::new(vault());
+        holder.create("pw").unwrap();
+        holder.set("webhooks/button", b"t0ken").unwrap();
+        let mut state = empty_state();
+        state
+            .ports
+            .insert("t.go".into(), hooked("Webhook", "button"));
+        vault().change_password("root", "pw", "pw2").unwrap();
+        assert!(holder.is_unlocked(), "it holds the old key");
+        let refused = check(&holder, &state, false).unwrap_err().to_string();
+        assert!(refused.starts_with(LOCKED), "{refused}");
+        let secrets = Secrets::default();
+        let refused = secrets.resolve(&holder, &state, false).unwrap_err();
+        assert!(refused.to_string().starts_with(LOCKED), "{refused}");
+        holder.unlock("pw2").unwrap();
+        secrets.resolve(&holder, &state, false).unwrap();
+        assert!(secrets.values.lock().unwrap().is_empty());
     }
 
     /// A run needs a source's token to be there, and never holds it.
