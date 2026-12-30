@@ -516,22 +516,17 @@ impl SessionHost for TmuxClient {
     }
 }
 
-/// Capture each session's pane as a log, then kill it. Best effort per
-/// session; failures come back for the caller to report.
+/// Capture each session's pane as a log, then kill it, several at a time:
+/// each may take a moment to end. Best effort per session; failures come back
+/// for the caller to report.
 pub fn teardown_sessions(
-    host: &dyn SessionHost,
+    host: &(dyn SessionHost + Sync),
     sessions: &BTreeMap<String, String>,
     logs: &Path,
 ) -> Vec<String> {
-    let mut failures = Vec::new();
-    for (agent, session) in sessions {
-        match host.exists(session) {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(error) => {
-                failures.push(format!("{agent}: {error:#}"));
-                continue;
-            }
+    let teardown = |agent: &str, session: &str| -> Result<()> {
+        if !host.exists(session)? {
+            return Ok(());
         }
         if let Ok(log) = host.capture(session) {
             let _ = std::fs::create_dir_all(logs);
@@ -540,9 +535,21 @@ pub fn teardown_sessions(
                 log,
             );
         }
-        if let Err(error) = host.kill(session) {
-            failures.push(format!("{agent}: {error:#}"));
-        }
+        host.kill(session)
+    };
+    let mut failures = Vec::new();
+    for group in sessions.iter().collect::<Vec<_>>().chunks(16) {
+        std::thread::scope(|scope| {
+            let ending: Vec<_> = group
+                .iter()
+                .map(|(agent, session)| (agent, scope.spawn(|| teardown(agent, session))))
+                .collect();
+            for (agent, ended) in ending {
+                if let Err(error) = ended.join().expect("session teardown panicked") {
+                    failures.push(format!("{agent}: {error:#}"));
+                }
+            }
+        });
     }
     failures
 }
@@ -689,6 +696,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_policy(dir.path()).unwrap().unwrap().period_secs, 90);
+    }
+
+    /// Each agent may take a moment to end, and none waits for another's. One
+    /// that will not end is reported, and the others end all the same.
+    #[test]
+    fn sessions_are_torn_down_side_by_side() {
+        struct Host(std::sync::atomic::AtomicUsize);
+        impl SessionHost for Host {
+            fn exists(&self, session: &str) -> Result<bool> {
+                Ok(session != "gone")
+            }
+            fn capture(&self, session: &str) -> Result<String> {
+                Ok(format!("what {session} said"))
+            }
+            fn kill(&self, session: &str) -> Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let asked = std::time::Instant::now();
+                while self.0.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                    anyhow::ensure!(asked.elapsed().as_secs() < 10, "{session} ends alone");
+                    std::thread::yield_now();
+                }
+                anyhow::ensure!(session != "stubborn", "still running");
+                Ok(())
+            }
+        }
+        let logs = tempfile::tempdir().unwrap();
+        let sessions = ["one", "gone", "stubborn", "two"]
+            .map(|name| (format!("team.{name}"), name.to_string()))
+            .into();
+        let failures = teardown_sessions(&Host(0.into()), &sessions, logs.path());
+        assert_eq!(failures, ["team.stubborn: still running"]);
+        let log = std::fs::read_to_string(logs.path().join("team_two.txt")).unwrap();
+        assert_eq!(log, "what two said");
     }
 
     #[test]
