@@ -1104,7 +1104,7 @@ async fn serve(
                 continue;
             };
             let live = if context.topology.is_none() {
-                crate::supervision::context_message(&crate::supervision::context(&context.omar_dir, context.ea_id, context.agent_name.as_deref().unwrap_or("ea"))?)
+                crate::supervision::reminder(&context.omar_dir, context.ea_id, context.agent_name.as_deref().unwrap_or("ea"))?.unwrap_or_default()
             } else { String::new() };
             let origin = if message.operator { "Operator message" } else { "OMAR coordination event (not operator input)" };
             // Queued events may contain an older ownership snapshot. Finish with
