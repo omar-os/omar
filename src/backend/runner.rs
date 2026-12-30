@@ -107,6 +107,8 @@ pub(crate) struct TurnIo {
     pub(crate) usage: Option<crate::usage::Source>,
     /// The turn's usage so far, once its backend reported any.
     pub(crate) running: Option<crate::usage::Running>,
+    /// The last whole message of the turn: at its end, the agent's reply.
+    pub(crate) reply: Option<String>,
 }
 
 impl TurnIo {
@@ -126,6 +128,9 @@ impl TurnIo {
             }
             Event::Usage { .. } => self.record_usage(&event, true),
             Event::UsageSoFar(usage) => return self.record_usage(usage, false),
+            Event::Message {
+                text, delta: false, ..
+            } => self.reply = Some(text.clone()),
             _ => {}
         }
         if let Ok(mut log) = self.events.lock() {
@@ -196,6 +201,7 @@ impl TurnIo {
     /// The turn ended because the operator interrupted it.
     pub(crate) fn interrupted(&mut self) {
         println!("[interrupted]");
+        self.reply = None;
         self.emit(crate::backend::events::Event::status(
             "idle",
             Some("interrupted".into()),
@@ -225,6 +231,7 @@ impl TurnIo {
                 asked: Default::default(),
                 usage: None,
                 running: None,
+                reply: None,
             },
             sender,
             dir,
@@ -1006,6 +1013,10 @@ fn events_path(
 /// Precedes a message whose earlier turn was cut short.
 const CUT_SHORT: &str = "[You stopped while handling this message and were restarted. Check what is already done before acting on it.]\n";
 
+/// How many refused replies in a row go straight back to the agent. After
+/// that its task waits for the runtime, which retries an unanswered one.
+const REPLY_RETRIES: u32 = 3;
+
 /// Open the inbox and run its messages through `driver`, one turn at a time,
 /// until the backend exits or a turn fails.
 async fn serve(
@@ -1029,6 +1040,7 @@ async fn serve(
         asked: Default::default(),
         usage: Some(crate::usage::Source::new(&config.backend, context)),
         running: None,
+        reply: None,
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),
@@ -1063,6 +1075,10 @@ async fn serve(
     io.emit(Event::status("idle", None));
     io.mark_turn(false);
     let result = async {
+        let mut refused = 0;
+        // The task OMAR last asked a reply for. A later turn's may finish it:
+        // the agent may have asked something first, or been interrupted.
+        let mut asked = None;
         loop {
             let notified = queue.changed.notified();
             let (message, history) = {
@@ -1108,6 +1124,8 @@ async fn serve(
             io.emit(Event::status("busy", None));
             io.mark_turn(true);
             *inlet.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            asked = crate::topology::reply_task(&message.text).or(asked);
+            io.reply = None;
             let outcome = turn(driver, &prompt, sessions, trace.as_mut(), &mut io).await;
             {
                 // Controls meant for a turn that ended go unanswered: their
@@ -1122,10 +1140,35 @@ async fn serve(
                 io.emit(Event::status("error", Some(format!("{error:#}"))));
             }
             outcome?;
+            // The reply may finish the task. A refused one is asked for again.
+            let again = match (context.topology.clone(), asked, io.reply.take()) {
+                (Some(topology), Some(task), Some(reply)) => {
+                    tokio::task::spawn_blocking(move || {
+                        crate::topology::finish_by_reply(&topology, task, &reply)
+                    })
+                    .await?
+                }
+                _ => None,
+            };
             io.emit(Event::status("idle", None));
             println!("\n[OMAR turn complete: {}]", message.id);
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
+            match again {
+                Some(text) if refused < REPLY_RETRIES => {
+                    refused += 1;
+                    let id = uuid::Uuid::new_v4().to_string();
+                    state.pending.push_front(Message {
+                        id,
+                        text,
+                        operator: false,
+                        tries: 0,
+                        began: 0,
+                        joined: Vec::new(),
+                    });
+                }
+                _ => refused = 0,
+            }
             save(&queue.path, &state)?;
             // Here, not while waiting: a turn the backend starts by itself
             // then (`Driver::idle`) has marked its own.
@@ -1289,6 +1332,23 @@ mod protocol_tests {
         drop(io);
         crate::usage::compact(dir.path(), crate::backend::spool::now_secs()).unwrap();
         assert_eq!(counted(), [40, 5]);
+    }
+
+    /// What an agent said before its operator stepped in is no answer.
+    #[test]
+    fn a_turns_reply_is_its_last_message_unless_the_operator_interrupted_it() {
+        use crate::backend::events::Event;
+        let (mut io, _control, _dir) = TurnIo::test();
+        for text in ["Looking.", "{}"] {
+            io.emit(Event::Message {
+                id: "m".into(),
+                text: text.into(),
+                delta: false,
+            });
+        }
+        assert_eq!(io.reply.as_deref(), Some("{}"));
+        io.interrupted();
+        assert_eq!(io.reply, None);
     }
 
     #[tokio::test]
