@@ -1141,18 +1141,16 @@ async fn serve(
             }
             outcome?;
             // The reply may finish the task. A refused one is asked for again.
-            let last = refused >= REPLY_RETRIES;
             let again = match (context.topology.clone(), asked, io.reply.take()) {
                 (Some(topology), Some(task), Some(reply)) => {
                     tokio::task::spawn_blocking(move || {
                         crate::topology::finish_by_reply(&topology, task, &reply)
                     })
                     .await?
-                    .filter(|_| !last)
                 }
                 // Claude Code's Stop hook has seen to it.
                 (None, _, Some(reply)) if config.backend != "claude" => {
-                    answer(context, reply, !last).await
+                    answer(context, reply, refused < REPLY_RETRIES).await
                 }
                 _ => None,
             };
@@ -1161,7 +1159,7 @@ async fn serve(
             let mut state = queue.state.lock().await;
             state.pending.pop_front();
             match again {
-                Some(text) => {
+                Some(text) if refused < REPLY_RETRIES => {
                     refused += 1;
                     let id = uuid::Uuid::new_v4().to_string();
                     state.pending.push_front(Message {
@@ -1173,7 +1171,7 @@ async fn serve(
                         joined: Vec::new(),
                     });
                 }
-                None => refused = 0,
+                _ => refused = 0,
             }
             save(&queue.path, &state)?;
             // Here, not while waiting: a turn the backend starts by itself
@@ -1192,44 +1190,36 @@ async fn serve(
     result
 }
 
-/// What the operator reads if no answer of the agent's could be read.
-const UNREADABLE: &str = "My answer could not be read. Please ask again.";
+/// What the operator reads if `serve` took no answer of the agent's.
+const NO_ANSWER: &str = "My answer could not be delivered. Please ask again.";
 
 /// Give the chat the words the OMAR agent's turn ended with, its answer if it
 /// sent none. While the turn is still in the inbox, which tells `serve` of it.
-/// Returns what to ask the agent about a file that is missing or, if
-/// `ask_again`, an answer that `serve` refused.
+/// Returns what to ask the agent if `serve` refused them, or tells the operator
+/// if it is not to `ask_again`.
 async fn answer(
     context: &crate::manager::McpLaunchContext,
     mut words: String,
     ask_again: bool,
 ) -> Option<String> {
     let serve = context.serve.clone()?;
-    let mut pause = 1;
     loop {
         let (to, said) = (serve.clone(), words.clone());
         let sent = tokio::task::spawn_blocking(move || crate::mcp::close_turn(&to, &said)).await;
-        let error = match sent {
-            Ok(Ok(lacks_file)) => {
-                return lacks_file.map(|error| format!("The operator has your answer, but not its file: {error}\n\nSend the file now with `omar_reply`, by its absolute path in `files`."))
-            }
-            Ok(Err(error)) => error,
-            Err(error) => error.into(),
-        };
+        let error = sent.map_err(Into::into).and_then(|sent| sent).err()?;
         if error.root_cause().is::<std::io::Error>() {
             // `serve` may be restarting, and nobody else has the answer.
             eprintln!("The chat does not have the answer yet: {error:#}");
-            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
-            pause = (2 * pause).min(15);
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         } else if ask_again {
             let ask = crate::mcp::ANSWER_ASK;
             return Some(format!(
                 "The operator does not have your answer yet: {error:#}\n\n{ask}"
             ));
-        } else if words == UNREADABLE {
+        } else if words == NO_ANSWER {
             return None;
         } else {
-            words = UNREADABLE.into();
+            words = NO_ANSWER.into();
         }
     }
 }
@@ -1420,24 +1410,19 @@ mod protocol_tests {
                     let read = stream.read(&mut part).unwrap();
                     request.push_str(std::str::from_utf8(&part[..read]).unwrap());
                 }
-                let answer = r#"{"lacks_file":"no such file","error":"no `text`"}"#;
+                let answer = r#"{"error":"no `text`"}"#;
                 let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}", answer.len());
                 write!(stream, "{head}\r\n\r\n{answer}").unwrap();
-                request
+                let body = &request[request.find('{').unwrap()..];
+                serde_json::from_str::<Value>(body).unwrap()["text"].clone()
             })
         });
-        let sent = answer(&fake.context, "It is done.".into(), true).await;
-        assert!(sent.unwrap().contains("no such file"));
+        assert_eq!(answer(&fake.context, "42".into(), true).await, None);
         let refused = answer(&fake.context, "{}".into(), true).await.unwrap();
         assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
         // Asked often enough: the operator is told.
-        answer(&fake.context, "{}".into(), false).await;
-        let words = ["It is done.", "{}", "{}", UNREADABLE];
-        for (request, words) in got.join().unwrap().iter().zip(words) {
-            assert!(request.starts_with("POST /v1/agent/reply "), "{request}");
-            let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
-            assert_eq!(body, json!({"token": "t", "text": words, "closing": true}));
-        }
+        assert_eq!(answer(&fake.context, "{}".into(), false).await, None);
+        assert_eq!(got.join().unwrap(), ["42", "{}", "{}", NO_ANSWER]);
     }
 
     #[tokio::test]

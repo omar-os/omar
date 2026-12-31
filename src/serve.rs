@@ -5976,9 +5976,11 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     }
     match crate::mcp::answer_in(&reply.text, reply.closing) {
         Ok(None) => {}
+        // Its agent can still be asked for a file, as after `omar_reply`.
         Ok(Some((text, files))) => {
             reply.text = text;
             reply.files.extend(files);
+            reply.closing = false;
         }
         Err(error) => {
             return (
@@ -5987,21 +5989,17 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             );
         }
     }
-    // The answer ends the turn, so a file it forgot could not follow it. Words
-    // that ended one already are taken, and the agent is asked for the file.
+    // The answer ends the turn, so a file it forgot could not follow it.
     let links_a_file = reply.text.contains("](file:") || reply.text.contains("](<file:");
-    let (files, lacks_file) = match keep_files(context, &reply.files) {
-        Ok(files) if files.is_empty() && links_a_file && !reply.progress => {
-            let error =
-                "the text links a file, but none is attached: give its absolute path in `files`";
-            (files, Some(error.to_string()))
-        }
-        Ok(files) => (files, None),
-        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-    };
-    if let (Some(error), false) = (&lacks_file, reply.closing) {
+    if links_a_file && reply.files.is_empty() && !reply.progress && !reply.closing {
+        let error =
+            "the text links a file, but none is attached: give its absolute path in `files`";
         return (400, json!({ "error": error }));
     }
+    let files = match keep_files(context, &reply.files) {
+        Ok(files) => files,
+        Err(error) => return (400, json!({"error": format!("{error:#}")})),
+    };
     // A question ends the turn: it is never a note in passing.
     let question = reply.question && !reply.progress;
     match context.publish_message(ChatMessage {
@@ -6024,10 +6022,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             if !reply.progress {
                 recovery::kick(context);
             }
-            (
-                202,
-                json!({"status": "delivered", "lacks_file": lacks_file}),
-            )
+            (202, json!({"status": "delivered"}))
         }
         Err(error) => (500, json!({"error": format!("{error:#}")})),
     }
@@ -9824,8 +9819,9 @@ mod tests {
         ask("What is 40 + 2?");
         let said = r#"{"working": "40 + 2", "text": "42", "files": []}"#;
         let part = r#"Here it is: {"working": "40 + 2"}"#;
-        for unread in [part, &format!("Here it is: {said}")] {
-            assert_eq!(say(unread, false, true), 400);
+        let no_file = r#"{"working": "", "text": "[It](file:it.txt)"}"#;
+        for refused in [part, &format!("Here it is: {said}"), no_file] {
+            assert_eq!(say(refused, false, true), 400);
         }
         assert_eq!(say(&format!("```json\n{said}\n```"), false, true), 202);
         assert_eq!(last().as_deref(), Some("42"));
@@ -11608,12 +11604,7 @@ while True:
         // Where a reply reaches the chat, the tool is for the rest.
         let envelope = mission_control_envelope("review the release plan", &[], None, true);
         assert!(!envelope.contains("must also go through"), "{envelope}");
-        assert!(envelope.contains("Your final message is your answer"));
-        let asked = envelope
-            .split_once("review the release plan\n\n")
-            .unwrap()
-            .1;
-        assert_eq!(asked, crate::mcp::ANSWER_ASK);
+        assert!(envelope.ends_with(&format!("plan\n\n{}", crate::mcp::ANSWER_ASK)));
     }
 
     #[test]
@@ -12295,17 +12286,6 @@ while True:
             assert_eq!(say(link, true, json!([])).0, 202, "a note in passing");
             assert_eq!(say(link, false, json!([plan])).0, 202);
         }
-
-        // Words that ended a turn are taken, and the runner asks for the file.
-        let context = &server.context;
-        context
-            .publish_with_selection(ChatRole::Operator, "Go on.".into(), false, None, vec![])
-            .unwrap();
-        context.chat.lock().unwrap().busy = true;
-        let words = json!({"token": server.agent_token, "text": "Here is the plan.", "files": [dir.path().join("gone.pdf")], "closing": true});
-        let (status, answer) = agent_reply(context, words.to_string().as_bytes());
-        assert_eq!(status, 202);
-        assert!(answer["lacks_file"].as_str().unwrap().contains("gone.pdf"));
     }
 
     #[test]

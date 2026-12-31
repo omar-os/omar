@@ -11686,47 +11686,6 @@ mod tests {
         server.registry.remove(&7);
     }
 
-    /// An agent that uses the tool where a reply was asked for is told that
-    /// the reply is enough, and any other just that its task is complete.
-    #[test]
-    fn a_completion_that_needed_no_tool_says_so() {
-        let server = InvocationServer::start().unwrap();
-        let context = TopologyMcpContext {
-            team: "Recovery".into(),
-            agent: "worker".into(),
-            endpoint: server.endpoint.clone(),
-            token: server.token.clone(),
-            effect_schemas: Default::default(),
-            attempt: None,
-            run: None,
-        };
-        for (id, by_reply, told) in [
-            (
-                7,
-                true,
-                json!({"status": "complete", "next_time": REPLY_NEXT_TIME}),
-            ),
-            (8, false, json!({"status": "complete"})),
-        ] {
-            let _completion = server
-                .registry
-                .register(InvocationRecord {
-                    id,
-                    team: "Recovery".into(),
-                    agent: "worker".into(),
-                    reaction: "reaction.0".into(),
-                    contract: "count".into(),
-                    allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
-                    by_reply,
-                    ..Default::default()
-                })
-                .unwrap();
-            let arguments = json!({"task_id": id, "effects": {"count": 7}});
-            assert_eq!(mcp_complete(&context, arguments).unwrap(), told);
-            server.registry.remove(&id);
-        }
-    }
-
     /// One call carries the effects and the completion. A refused value stops
     /// it before the completion, so the agent reads why and sends it again.
     #[test]
@@ -11750,6 +11709,7 @@ mod tests {
                 reaction: "reaction.0".into(),
                 contract: "count ?".into(),
                 allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                by_reply: true,
                 ..Default::default()
             })
             .unwrap();
@@ -11772,6 +11732,7 @@ mod tests {
         let response =
             mcp_complete(&context, json!({"task_id": 5, "effects": {"count": 7}})).unwrap();
         assert_eq!(response["status"], "complete");
+        assert_eq!(response["next_time"], REPLY_NEXT_TIME);
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["count"], json!(7));
         server.registry.remove(&5);
@@ -11876,7 +11837,7 @@ mod tests {
             Err(mpsc::TryRecvError::Empty)
         ));
         let response = mcp_complete(&context, json!({"task_id":4})).unwrap();
-        assert_eq!(response["status"], "complete");
+        assert_eq!(response, json!({"status": "complete"}));
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
             BTreeMap::from([(port.into(), valid)])

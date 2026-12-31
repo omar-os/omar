@@ -3041,15 +3041,10 @@ fn post_json(endpoint: &str, path: &str, body: &Value) -> Result<()> {
 }
 
 /// Give the chat the words the OMAR agent's turn ended with. They are its answer
-/// if it sent none with `omar_reply`. Returns why a file is missing from them.
-pub(crate) fn close_turn(
-    serve: &crate::manager::ServeMcpContext,
-    words: &str,
-) -> Result<Option<String>> {
+/// if it sent none with `omar_reply`.
+pub(crate) fn close_turn(serve: &crate::manager::ServeMcpContext, words: &str) -> Result<()> {
     let reply = json!({"token": serve.token, "text": words, "closing": true});
-    let within = std::time::Duration::from_secs(5);
-    let answer = post_json_within(&serve.endpoint, "/v1/agent/reply", &reply, within)?;
-    Ok(answer["lacks_file"].as_str().map(str::to_string))
+    post_json(&serve.endpoint, "/v1/agent/reply", &reply)
 }
 
 /// How a chat message ends when a reply answers it. A model that writes its
