@@ -34,8 +34,12 @@ declaration = input | output | action | timer | state | context | env
             | instance | connection | task | reaction | setup | ";" ;
 input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
-action      = "action", identifier, [ "(", "delay", "=", delay, ")" ],
-              [ ":", type ] ;
+action      = "action", identifier, [ fixed-delay ], [ ":", type ]
+            | "physical", "action", identifier, [ fixed-delay ], [ ":", type ],
+              [ "from", source, { ",", source } ] ;
+fixed-delay = "(", "delay", "=", delay, ")" ;
+source      = identifier, "(", [ source-arg, { ",", source-arg } ], ")" ;
+source-arg  = string | identifier ;
 timer       = "timer", identifier, "(", delay, ",", delay, ")" ;
 state       = "state", identifier, ":", type, "=", literal ;
 context     = "context", identifier, "(", identifier, { ",", identifier }, ")",
@@ -350,6 +354,9 @@ not accepted in `main`.
 - An action without a type is a signal carrying no value.
 - `action a(delay=2ms) : int` gives `a` a fixed logical delay of two
   milliseconds.
+- `physical action a : string` is an action only the outside writes, tagged when
+  its event arrives. `from Webhook("review-button")` after it also admits
+  callers without access to OMAR (§4.4).
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
@@ -380,7 +387,8 @@ not accepted in `main`.
   invoked once with both values.
 
 A contiguous block of line comments immediately above a task or reaction may
-contain `// @title <text>` and `// @desc <text>`. Each is independently
+contain `// @title <text>` and `// @desc <text>`; above a physical action,
+`// @title` only, which Mission Control calls it by. Each is independently
 optional, including in assistant proposals. Subsequent comment lines continue
 a description until another tag or the end of the block. Values are literal,
 trimmed, nonempty, and limited to 80 and 1200 characters respectively.
@@ -505,7 +513,7 @@ invocation, its interpolation expands to `<absent>`.
   `SHELLOPTS`, `BASHOPTS`, `PS4`, `NODE_OPTIONS`, `NODE_PATH`, `SSH_AUTH_SOCK`,
   or a name starting `LD_`, `DYLD_`, `OMAR_`, `TMUX`, `BASH_FUNC_` or `XDG_`.
   A vault name is one the vault takes, and not OMAR's own: `omar/…`,
-  `slack/…` and `backends/…` are never granted. A literal that starts like a
+  `slack/…`, `backends/…` and `webhooks/…` (§4.4) are never granted. A literal that starts like a
   well-known credential (`sk_live_`, `sk-ant-`, `ghp_`, `github_pat_`,
   `xoxb-`, `AKIA`, …) compiles with a warning to keep it in the vault: a
   literal is part of the source, which anyone who reads the program sees.
@@ -919,6 +927,167 @@ An operator's decision is therefore recorded dataflow rather than a side effect
 on the run: it flows through the same completion path as a model's, so a run
 with a person in it can be replayed by supplying the recorded writes.
 
+### 4.4 Physical actions
+
+Without one, a run hears from outside only through the inputs it starts with
+and the answers of agents it asked. A physical action lets the outside push
+events into a run already going, as in Lingua Franca: one long-running program
+sees every event, in tag order, with its state across them.
+
+- **Only the outside writes it.** A reaction may trigger on a physical action,
+  but neither a reaction nor a connection may write one; the compiler and the
+  runtime's verifier reject both. So every event on it came from outside, and
+  was tagged one way.
+- **Its tag is its arrival.** An event accepted at `P`, the run's logical clock
+  then (nanoseconds since the run began, paused time excluded), gets tag
+  `(P + D, 0)`, `D` being its `delay` (default 0), as in Lingua Franca. If
+  that is not later than the latest tag started, or than the last event on the
+  same action, it gets the next microstep after that one instead. So an event
+  never lands on or before a tag already started, and events on one action
+  keep their arrival order. Events on different actions follow their tags: one
+  that arrives later on an action with a shorter delay may come first. An event
+  due before a tag the runtime is waiting for runs first.
+- **OMAR's API schedules every one**, with or without `from`:
+  `omar schedule RUN PORT [VALUE]`, which reads `VALUE` by the action's type as
+  `--input` does, and `POST /v1/runs/<run_id>/actions/<port>` with
+  `{"value": ...}`, which Mission Control uses. Each value is checked against
+  the action's type, and an accepted event answers with its tag. A run not
+  executing (starting, paused, stopping, over) accepts none.
+- **`from` admits callers without access to OMAR** (below). It does not keep
+  the API out: an event on an action `from GitHub(...)` need not have come from
+  GitHub, so a program must not take `from` as proof of origin.
+- **It keeps the run alive.** A run with a physical action does not end when
+  its queue empties; it waits for the outside until `omar stop`.
+- **An accepted event is run state.** It is in the queue a checkpoint captures,
+  so pause, resume and rollback keep it, and a resumed run tags after every tag
+  the paused one started and after the events still queued on the same action.
+  A paused run refuses events from the checkpoint the pause takes, which has
+  every event accepted before it. A stop refuses them once it is acknowledged;
+  accepted ones that have not run by then are dropped, with the rest of the
+  queue. A crash loses events accepted since the last checkpoint, as it loses
+  any progress since.
+- **What a run holds is bounded.** A run may hold 1,000 accepted events it has
+  not run yet, and 64 MiB of their values as JSON. Past either, an event is
+  refused with `429`, to be sent again later. Events a checkpoint restored
+  count, but are kept even over the limits.
+- **`--fast`** keeps the same rule. Logical time runs ahead of the wall clock
+  there, so most events take the microstep after the latest tag started.
+- **Not modelled yet.** The Lean model (§8) has no event from outside, so it
+  would prove too much about a physical action; `omarc` refuses to model or
+  check properties of a program that has one.
+
+`from` takes one or more sources, separated by commas, the same kind as often
+as needed. A source is an identifier with arguments, each a string or a team
+parameter of type `string`. As with an agent's backend, the runtime resolves
+the identifier, in any letter case, not the compiler; an unknown source or an
+argument it does not take refuses the program before the run starts.
+
+- **`Webhook("review-button")`**: any caller that sends the token as
+  `Authorization: Bearer <token>`. The request body is the value: text as is
+  for `string`, ignored for a signal, otherwise JSON of the action's type. The
+  name is one the vault takes, and does not start with `github/` or `webhooks/`.
+- **`GitHub("omar-os/omar")`**, on a `string` action: that repository's
+  webhook, its name in any letter case. GitHub signs each delivery with the
+  token (`X-Hub-Signature-256`). The value is a JSON summary: `event`,
+  `delivery`, `action`, `repo`, `pr`, `sha`, `sender`, each present when the
+  payload has it. A `ping` is answered, not scheduled. Another repository's
+  delivery is refused.
+
+A source's token is a vault entry, `webhooks/review-button` or
+`webhooks/github/omar-os/omar` (lower case). `omar secret webhook review-button`
+or `omar secret webhook --github omar-os/omar` makes one and prints it once with
+the delivery URL; Mission Control's Secrets page does the same. A run whose
+vault is locked or lacks the entry does not start. No program, agent or sandbox
+gets the token: `env` cannot name a `webhooks/` entry. The token is read at each
+delivery, so a new one counts at once.
+
+A source delivers with `POST /hooks/review-button` or
+`/hooks/github/omar-os/omar` on the session's address, which
+`omar up --url https://...` makes reachable from outside. The URL names the
+source, not a workflow or a run, so it is known when the token is made and
+stays the same. A delivery goes to every physical action, in every run of the
+session executing now, that names the source.
+
+- `202`: `{"events": [{"action": A, "tag": T}, ...]}`; an action whose type
+  the value does not fit, or whose run is full, is listed in `refused` instead.
+- `400`: the value fits no such action. `403`: signed, but another repository.
+- `401`: no such source, or not its token, without saying which.
+- `429`: no run took it, and one that hears the source is full (above).
+- `503`: nothing is taking events from the source now, or the vault is locked.
+  The sender may try again; GitHub does so only by hand (Redeliver).
+
+Two things a program must see to itself:
+
+- **Deliveries are not deduplicated.** The same one sent twice runs twice. Make
+  the work idempotent on something stable: for reviews, the repository, PR and
+  head SHA.
+- **A signature proves where an event came from, not that its content is
+  safe.** On a public repository a stranger can open a PR. Treat an event's
+  text, and any code fetched because of it, as untrusted data, and do not run
+  that code where credentials are within reach. An agent receives its trigger's
+  value even if the prompt does not interpolate it.
+
+Example: reviewing every PR in one run. GitHub sends each webhook once, lost
+if nothing is listening, so a timer re-reads the open PRs and catches up on
+what was missed. The poll is an agent task, so its answer is recorded like any
+other write. The event itself goes to a code reaction, not an agent, which
+passes on only a PR and its SHA, each once.
+
+```text
+team Intake[poller : Codex] {
+    // {"event": "pull_request", "pr": 42, "sha": "...", ...}
+    physical action pr_event : string from GitHub("omar-os/omar")
+    // @title Check open PRs now
+    physical action recheck
+    timer reconcile(5min, 5min)
+    action open_prs : string
+    output review : string
+    state seen : string = "{}"              // every (pr, sha) already queued
+
+    task poller(reconcile, recheck) -> open_prs within(2min)
+    "Run `gh pr list --json number,headRefOid` and set open_prs to its output."
+
+    reaction(pr_event, open_prs) -> review? {=
+        // Read only the PR's number and SHA, and check that is what they are.
+        // Queue each (pr, sha) not in `seen`; record it there. The review
+        // reads the PR as data and runs none of its code.
+    =}
+}
+```
+
+### 4.5 Sparse synchronous execution (direction, not implemented)
+
+§4.0 executes one tag at a time across the whole program: tag `t + 1` starts
+only once every reaction at `t` has finished. That is simple and deterministic,
+but a ten-minute review at `t` holds up every team, including ones handling
+events at later tags that do not depend on it.
+
+The direction is to keep the logical semantics exactly and drop the global
+barrier:
+
+- **Each team instance advances its own tag.** The one constraint is that each
+  instance sees its inputs in tag order, and what it reads at `t` is exactly
+  what the barrier execution would deliver at `t`. Outputs, and the order they
+  merge downstream, are then identical to §4.0; only when work physically
+  starts and ends differs.
+- **Logical execution time gives the slack.** A team states how long its work
+  takes logically, with an action or connection delay: an output produced for
+  tag `t` lands at `t + D`. Downstream then knows nothing from that team can
+  arrive before `t + D`, and may process earlier tags without waiting.
+- **Independent work overlaps.** An instance may start tag `t2` while `t1` is
+  still running when nothing `t2`'s reactions read (ports, state) can be
+  written by `t1`'s unfinished reactions. Two reviews triggered at different
+  tags then run concurrently, and their results still merge in tag order.
+
+An instance may process tag `t` once every upstream source's earliest possible
+next event is at or after `t`: the source's own tag plus the least delay on
+the path, and for a physical action, wall time plus its `delay`. This is the
+safe-to-advance rule of Lingua Franca's decentralized coordination, with
+Giotto's logical execution time and Edwards's Sparse Synchronous Model as
+precedents. Open questions: how state dependencies between tags are declared
+or inferred, what a cancelled (superseded) invocation means, and how
+checkpoints cut a run whose instances are at different tags. Tracked in #409.
+
 ## 5. Topology lifecycle
 
 Components have stable IDs: their qualified names (`n1.agent`, `n1.out`,
@@ -1026,18 +1195,23 @@ JSON instruction fields are emitted in deterministic order with `op` first.
 Port and connection fields are ordered:
 
 ```text
-op, kind, name, type, delay
+op, kind, name, type, delay, physical, sources, title
 op, source, target, delay
 ```
 
-The port `delay` field is omitted when no fixed delay is declared. An agent's
+The port `delay` field is omitted when no fixed delay is declared. `physical`
+is `true` for a physical action and omitted for every other port, as are its
+`sources`, in declaration order, each `{"args": [ARG, ...], "name": NAME}` as
+the program spells it with team parameters replaced, and its `title`. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
 `model` when none is named. `env` lists what the agent's team grants it, in
 declaration order, each `{"name": N, "vault": ID}` or `{"name": N, "value": V}`,
 and is omitted when it has none.
 
-A program with an `env` grant is bytecode version 4: an older runtime would
+A program with a physical action is bytecode version 5: an older runtime
+would accept no event, and end the run instead of waiting for one. Otherwise,
+a program with an `env` grant is bytecode version 4: an older runtime would
 start its agents without what the program grants them. Otherwise, a program
 with a deadline handler is bytecode version 3, for the same reason as below: an older runtime would drop the handler and fail or skip a tag the
 program said to handle. Otherwise, a program with an agent lifetime is

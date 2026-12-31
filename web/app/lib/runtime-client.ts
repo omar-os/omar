@@ -774,6 +774,17 @@ export async function answerPanel(
   if (!response.ok) throw new Error(await readError(response));
 }
 
+/** Send a run's physical action an event, with a value of its type. */
+export async function scheduleAction(serveUrl: string, runId: string, action: string, value: unknown): Promise<void> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(`${base}/v1/runs/${encodeURIComponent(runId)}/actions/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+}
+
 /**
  * Ask a run to stop at its next tag boundary.
  *

@@ -1628,6 +1628,14 @@ fn handle_operation(
             target.id,
             operation["run"].as_str().context("run id required")?,
         ),
+        "schedule" => server.session_schedule(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
+            operation["action"]
+                .as_str()
+                .context("physical action required")?,
+            operation["text"].as_str().map(String::from),
+        ),
         "resume" => server.session_resume(
             target.id,
             operation["run"].as_str().context("run id required")?,
@@ -1789,6 +1797,7 @@ async fn daemon(directory: &Path) -> Result<()> {
                 );
             }
             server.serve_https(listen, source)?;
+            server.set_public_url(&url);
             Some(url)
         }
         None => None,
@@ -2490,6 +2499,10 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         Some(Commands::Runs { all_eas }) => target(cli).and_then(|s|rpc(&s,json!({"op":"runs","ea":ea_selector(cli),"all_eas":all_eas}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Status { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"status","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Stop { deployment, hard }) => target(cli).and_then(|s|rpc(&s,json!({"op":if *hard {"hard_stop"} else {"stop"},"ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
+        Some(Commands::Schedule { deployment, action, value }) => target(cli).and_then(|s| {
+            // Read by the action's type, as `--input` is; omitted is a signal.
+            rpc(&s, json!({"op":"schedule","ea":ea_selector(cli),"run":deployment,"action":action,"text":value}), Duration::from_secs(5))
+        }).and_then(print_value),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;

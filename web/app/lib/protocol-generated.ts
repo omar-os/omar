@@ -93,7 +93,29 @@ env: Array<EnvVar>,
  */
 attempts: Record<string, unknown>[], };
 
-export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string, };
+export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string,
+/**
+ * A physical action: a client may send it events while the run executes.
+ */
+physical?: boolean,
+/**
+ * What the program calls a physical action (`// @title`).
+ */
+title?: string,
+/**
+ * Who else may send it events: a physical action's `from`.
+ */
+sources?: Array<DiagramSource>, };
+
+export type DiagramSource = {
+/**
+ * As the program spells it, team parameters replaced.
+ */
+name: string,
+/**
+ * Where it delivers, on this daemon's address.
+ */
+path: string, };
 
 export type DiagramTimer = { id: string, name: string, offset: number,
 /**
