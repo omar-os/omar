@@ -4,9 +4,11 @@ import { normalizeRuntimeUrl } from "./runtime-client.ts";
  * Settings' Upgrade OMAR, the web side of `/v1/upgrade` (src/serve.rs). The
  * daemon starts `omar upgrade` outside its own session and that process
  * reports each stage to a file, so the restarted daemon reports how it ended.
+ * Where the machine has an upgrade service, the daemon asks that instead.
  */
 
 export type UpgradeStage =
+  | "waiting"
   | "resolving"
   | "downloading"
   | "building"
@@ -82,10 +84,11 @@ export function upgradeTarget(choice: UpgradeChoice, version: string): string | 
  */
 export function upgradeSteps(target: string): (UpgradeStage | "reconnecting")[] {
   const fetch: UpgradeStage[] = target === "dev" ? ["building"] : ["resolving", "downloading"];
-  return [...fetch, "verifying", "pausing", "installing", "restarting", "reconnecting", "done"];
+  return ["waiting", ...fetch, "verifying", "pausing", "installing", "restarting", "reconnecting", "done"];
 }
 
 const LABELS: Record<UpgradeStage | "reconnecting", string> = {
+  waiting: "Waiting for another upgrade",
   resolving: "Finding the release",
   downloading: "Downloading",
   building: "Building main from source",

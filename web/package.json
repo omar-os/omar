@@ -19,6 +19,7 @@
     "test:secrets-ui": "node --test tests/secrets-ui.test.mjs",
     "test:provided-keys-ui": "node --test tests/provided-keys-ui.test.mjs",
     "test:upgrade-ui": "node --test tests/upgrade-ui.test.mjs",
+    "test:upgrade-service-ui": "node --test tests/upgrade-service-ui.test.mjs",
     "test:managed-ui": "node --test tests/managed-ui.test.mjs",
     "test:reconnect-ui": "node --test tests/reconnect-ui.test.mjs",
     "test:perf": "playwright test --config playwright.perf.config.ts; status=$?; node tests/perf/summarize.mjs; exit $status"

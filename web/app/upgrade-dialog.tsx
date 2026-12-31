@@ -153,7 +153,9 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     }
   }
 
-  const followed = running ?? (watching && info?.status?.id === watching ? info.status : null);
+  // Reloaded while the daemon cannot say yet: still followed, only its stage is unknown.
+  const unknown = watching && !info ? { target: "latest", stage: "waiting" as const, to: null } : null;
+  const followed = running ?? (watching && info?.status?.id === watching ? info.status : null) ?? unknown;
   const progress = followed ? upgradeProgress(followed, offline) : null;
   // A stage this build has no word for keeps the runtime's English label.
   const stageKey = progress ? `upgrade.stage.${progress.stage}` : "";

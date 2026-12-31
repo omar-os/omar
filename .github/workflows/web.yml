@@ -134,6 +134,8 @@ jobs:
       - run: npm run test:provided-keys-ui
       # Settings' Upgrade OMAR, from a stand-in release page, same session kind.
       - run: npm run test:upgrade-ui
+      # The same dialog where omar is installed read-only, against a stand-in upgrade service.
+      - run: npm run test:upgrade-service-ui
       # The administrator's notice and refused upgrade (managed.toml).
       - run: npm run test:managed-ui
       # A phone losing its connection: no reload, the draft kept, caught up.

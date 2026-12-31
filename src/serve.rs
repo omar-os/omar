@@ -2899,11 +2899,8 @@ fn handle_client(
             select_chat(&workspaces, Some(id))
         }
         ("GET", "/v1/upgrade") => {
-            let mut info = upgrade_info(&crate::sessions::home_root());
-            if let Err(refusal) = workspaces.managed().check_upgrade() {
-                info["refusal"] = json!(refusal.to_string());
-            }
-            (200, info)
+            let policy = workspaces.managed().check_upgrade();
+            upgrade_info(&crate::sessions::home_root(), policy)
         }
         ("POST", "/v1/upgrade") => {
             let body = read_body(content_length)?;
@@ -3487,34 +3484,87 @@ fn upgrade_session() -> Result<crate::sessions::Session> {
 
 /// `GET /v1/upgrade`: the build this server runs, why it cannot be upgraded
 /// from here if it cannot, and the last upgrade, which may still be running.
-fn upgrade_info(home: &Path) -> Value {
+fn upgrade_info(home: &Path, policy: Result<()>) -> (u16, Value) {
     let session = upgrade_session();
-    json!({
+    let state = match (policy, &session) {
+        (Err(refusal), _) => Ok((Some(refusal.to_string()), crate::upgrade::status(home))),
+        (_, Err(error)) => Ok((Some(format!("{error:#}")), crate::upgrade::status(home))),
+        (_, Ok(session)) => upgrade_state(
+            home,
+            &session.source_executable,
+            &crate::upgrade_service::config_path(),
+        ),
+    };
+    let (refusal, status) = match state {
+        Ok(state) => state,
+        // Not a 200 without a status: the page would stop following.
+        Err(error) => return (503, json!({ "error": error })),
+    };
+    let info = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": session
             .as_ref()
             .ok()
             .map(|session| session.build_id.chars().take(12).collect::<String>()),
-        "refusal": match &session {
-            Ok(session) => crate::upgrade::detached_refusal(&session.source_executable),
-            Err(error) => Some(format!("{error:#}")),
-        },
-        "status": crate::upgrade::status(home),
-    })
+        "refusal": refusal,
+        "status": status,
+    });
+    (200, info)
+}
+
+/// Why the omar at `executable` cannot be upgraded from here, and its last
+/// upgrade: from the upgrade service `config` names, for an omar this user
+/// cannot install over. An error when that service does not answer.
+fn upgrade_state(
+    home: &Path,
+    executable: &Path,
+    config: &Path,
+) -> Result<(Option<String>, Option<crate::upgrade::Status>), &'static str> {
+    if !crate::upgrade::installs_itself(executable) {
+        match crate::upgrade_service::find(config) {
+            Some(Ok(service)) => {
+                let state = service.state().ok_or(crate::upgrade_service::NO_ANSWER)?;
+                return Ok((state.refusal, state.status));
+            }
+            Some(Err(reason)) => return Ok((Some(reason), None)),
+            None => {}
+        }
+    }
+    Ok((
+        crate::upgrade::detached_refusal(executable),
+        crate::upgrade::status(home),
+    ))
 }
 
 /// `POST /v1/upgrade {"target": "latest" | "dev" | "0.4.6"}`: start
-/// `omar upgrade` with the omar this session was started from.
+/// `omar upgrade` with the omar this session was started from, or ask the
+/// upgrade service.
 fn start_upgrade(home: &Path, body: &[u8]) -> (u16, Value) {
     match upgrade_session() {
-        Ok(session) => start_upgrade_with(home, &session.source_executable, body),
+        Ok(session) => start_upgrade_with(
+            home,
+            &session.source_executable,
+            &crate::upgrade_service::config_path(),
+            body,
+        ),
         Err(error) => (409, json!({"error": format!("{error:#}")})),
     }
 }
 
-fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Value) {
+fn start_upgrade_with(home: &Path, executable: &Path, config: &Path, body: &[u8]) -> (u16, Value) {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     let target = body["target"].as_str().unwrap_or("latest").trim();
+    if !crate::upgrade::installs_itself(executable) {
+        match crate::upgrade_service::find(config) {
+            Some(Ok(service)) => {
+                return service
+                    .start(target)
+                    .unwrap_or_else(|| (503, json!({"error": crate::upgrade_service::NO_ANSWER})))
+            }
+            Some(Err(reason)) => return (503, json!({ "error": reason })),
+            None => {}
+        }
+    }
     match crate::upgrade::start_detached(home, executable, target) {
         Ok(status) => (202, json!(status)),
         Err(crate::upgrade::Refused::Busy(status)) => (
@@ -8523,6 +8573,7 @@ fn write_json_with(
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     // Everything Mission Control is answered with shows a run's vault
@@ -13280,20 +13331,105 @@ while True:
         let omar = home.join("bin/omar");
         fs::write(&omar, "#!/bin/sh\nsleep 3\n").unwrap();
         fs::set_permissions(&omar, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let (code, body) = start_upgrade_with(&home, &omar, br#"{"target":"next week"}"#);
+        let config = home.join("no-service.toml");
+        let (code, body) = start_upgrade_with(&home, &omar, &config, br#"{"target":"next week"}"#);
         assert_eq!(
             (code, body["error"].as_str().unwrap()),
             (400, "not a version: next week")
         );
-        let (code, started) = start_upgrade_with(&home, &omar, br#"{"target":"dev"}"#);
+        let (code, started) = start_upgrade_with(&home, &omar, &config, br#"{"target":"dev"}"#);
         assert_eq!(code, 202, "{started}");
         assert_eq!(
             (started["target"].as_str(), started["stage"].as_str()),
             (Some("dev"), Some("resolving"))
         );
-        let (code, refused) = start_upgrade_with(&home, &omar, b"{}");
+        let (code, refused) = start_upgrade_with(&home, &omar, &config, b"{}");
         assert_eq!(code, 409, "{refused}");
         assert_eq!(refused["status"]["id"], started["id"]);
+    }
+
+    /// A scratch home, a listening upgrade service nobody should connect to,
+    /// and the config that names it.
+    fn unasked_service() -> (tempfile::TempDir, std::os::unix::net::UnixListener, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("upgrade.sock");
+        let service = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        service.set_nonblocking(true).unwrap();
+        let config = home.path().join("upgrade-service.toml");
+        fs::write(&config, format!("socket = {socket:?}\n")).unwrap();
+        (home, service, config)
+    }
+
+    #[test]
+    fn a_writable_install_does_not_ask_the_service() {
+        let (home, service, config) = unasked_service();
+        let home = home.path();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        // A user's own copy, and Homebrew's, which says how it upgrades.
+        let brew = home.join("Cellar/omar/0.5.0/bin/omar");
+        for (executable, refusal) in [(bin.join("omar"), None), (brew, Some("Homebrew"))] {
+            let (said, status) = upgrade_state(home, &executable, &config).unwrap();
+            assert_eq!(said.is_some(), refusal.is_some(), "{said:?}");
+            assert!(said.unwrap_or_default().contains(refusal.unwrap_or("")));
+            assert_eq!(status, None);
+            let (code, body) = start_upgrade_with(home, &executable, &config, b"{}");
+            assert_eq!(code, if refusal.is_some() { 400 } else { 202 }, "{body}");
+            fs::remove_file(home.join("upgrade.json")).ok();
+        }
+        assert!(service.accept().is_err(), "the service was asked");
+    }
+
+    #[test]
+    fn without_a_service_nothing_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        // A directory that is not there is writable to nobody, not even root.
+        let omar = home.join("gone/omar");
+        let config = home.join("upgrade-service.toml");
+        let ended = r#"{"id":"u1","target":"dev","stage":"done","pid":1,"from":"0.5.0"}"#;
+        fs::write(home.join("upgrade.json"), ended).unwrap();
+        let (refusal, status) = upgrade_state(home, &omar, &config).unwrap();
+        assert!(refusal.unwrap().contains("is not writable"));
+        assert_eq!(status.unwrap().id, "u1");
+        let (code, body) = start_upgrade_with(home, &omar, &config, b"{}");
+        assert_eq!(code, 400);
+        assert!(body["error"].as_str().unwrap().contains("is not writable"));
+    }
+
+    #[test]
+    fn a_bad_service_file_only_refuses_upgrades() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let omar = home.join("gone/omar");
+        let config = home.join("upgrade-service.toml");
+        fs::write(&config, "socket = \"relative.sock\"\n").unwrap();
+        let (refusal, status) = upgrade_state(home, &omar, &config).unwrap();
+        let refusal = refusal.unwrap();
+        assert!(
+            refusal.starts_with("the upgrade service is not set up correctly: "),
+            "{refusal}"
+        );
+        assert_eq!(status, None);
+        let refused = start_upgrade_with(home, &omar, &config, b"{}");
+        assert_eq!(refused, (503, json!({ "error": refusal })));
+    }
+
+    #[test]
+    fn a_broken_service_is_503() {
+        let (home, service, config) = unasked_service();
+        let home = home.path();
+        let omar = home.join("gone/omar");
+        // It hangs up on every request.
+        drop(service);
+        assert_eq!(
+            upgrade_state(home, &omar, &config).unwrap_err(),
+            crate::upgrade_service::NO_ANSWER
+        );
+        let refused = start_upgrade_with(home, &omar, &config, br#"{"target":"dev"}"#);
+        let error = json!({"error": crate::upgrade_service::NO_ANSWER});
+        assert_eq!(refused, (503, error));
+        assert!(!home.join("upgrade.json").exists());
     }
 
     #[test]

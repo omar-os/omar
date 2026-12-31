@@ -43,6 +43,8 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         && key != "OMAR_SOURCE_URL"
         // The administrator's policy (`crate::managed`) holds in sessions too.
         && key != "OMAR_MANAGED_CONFIG"
+        // Where upgrades are asked for (`crate::upgrade_service`).
+        && key != "OMAR_UPGRADE_SERVICE_CONFIG"
         // Which of its keys the administrator provided (`crate::provided`).
         && key != crate::provided::VAR)
         || key == "TMUX"
@@ -2797,6 +2799,7 @@ mod tests {
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
             "OMAR_MANAGED_CONFIG",
+            "OMAR_UPGRADE_SERVICE_CONFIG",
             "OMAR_PROVIDED_KEYS",
             "PATH",
         ] {
@@ -2818,6 +2821,17 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// How an upgrade service tells a build that could ask it for the next
+    /// upgrade from one that could not: keep the name in the help.
+    #[test]
+    fn upgrade_help_names_the_service_config() {
+        let help = Cli::try_parse_from(["omar", "upgrade", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("OMAR_UPGRADE_SERVICE_CONFIG"), "{help}");
     }
 
     #[test]

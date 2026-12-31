@@ -35,9 +35,11 @@ const INSTALLER: &str = include_str!("../install.sh");
 
 /// How far an upgrade got. A release goes resolving, downloading, verifying;
 /// `dev` goes building, verifying; then both pause, install and restart.
+/// Only an upgrade service (`crate::upgrade_service`) has one waiting.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    Waiting,
     Resolving,
     Downloading,
     Building,
@@ -56,7 +58,8 @@ pub struct Status {
     /// What was asked for: `latest`, `dev` or a version.
     pub target: String,
     pub stage: Stage,
-    /// The `omar upgrade` process.
+    /// The `omar upgrade` process; 0 from an upgrade service, which names none.
+    #[serde(default)]
     pub pid: u32,
     /// The version that started it.
     pub from: String,
@@ -153,6 +156,12 @@ fn target_tag(target: &str) -> Result<String> {
         "not a version: {target}"
     );
     Ok(tag)
+}
+
+/// Whether upgrading the omar at `executable` is up to this user or Homebrew,
+/// rather than an upgrade service.
+pub fn installs_itself(executable: &Path) -> bool {
+    install_dir(executable).map_or(true, |dir| writable(&dir))
 }
 
 /// Why Mission Control cannot upgrade the omar at `executable`, if it

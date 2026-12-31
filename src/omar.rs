@@ -58,6 +58,7 @@ mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod upgrade_service;
 mod usage;
 mod vault;
 mod web_assets;
@@ -189,6 +190,11 @@ enum Commands {
     /// workflows pause at their next tag boundary, the build is installed
     /// where this omar is, and each session restarts at the same URL with its
     /// chats, resuming what was running
+    ///
+    /// Where this omar cannot be installed over, Mission Control's Upgrade
+    /// OMAR asks the machine's upgrade service instead, if there is one:
+    /// OMAR_UPGRADE_SERVICE_CONFIG names the file that says where it listens
+    /// (default: /etc/omar/upgrade-service.toml)
     Upgrade {
         /// A release such as 0.4.5, or `dev` to build main from source with
         /// `make install` (needs git, cargo, Node and elan; the checkout is

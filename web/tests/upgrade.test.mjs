@@ -23,17 +23,18 @@ test("the picker sends latest, dev or the typed version", () => {
 
 test("a release downloads and main builds, then both pause, install and restart", () => {
   assert.deepEqual(upgradeSteps("latest"), [
-    "resolving", "downloading", "verifying", "pausing", "installing", "restarting", "reconnecting", "done",
+    "waiting", "resolving", "downloading", "verifying", "pausing", "installing", "restarting", "reconnecting", "done",
   ]);
-  assert.deepEqual(upgradeSteps("dev").slice(0, 2), ["building", "verifying"]);
+  assert.deepEqual(upgradeSteps("dev").slice(0, 3), ["waiting", "building", "verifying"]);
 });
 
 test("the bar moves forward stage by stage", () => {
-  const order = ["resolving", "downloading", "verifying", "pausing", "installing", "restarting", "done"];
+  const order = ["waiting", "resolving", "downloading", "verifying", "pausing", "installing", "restarting", "done"];
   const fractions = order.map((stage) => upgradeProgress({ target: "0.4.6", stage }, false).fraction);
   assert.deepEqual([...fractions].sort((a, b) => a - b), fractions);
   assert.equal(fractions.at(-1), 1);
   assert.equal(upgradeProgress({ target: "dev", stage: "building" }, false).label, "Building main from source");
+  assert.equal(upgradeProgress({ target: "dev", stage: "waiting" }, false).label, "Waiting for another upgrade");
 });
 
 test("a daemon that stops answering mid-upgrade is the restart: reconnecting", () => {

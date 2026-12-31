@@ -4019,6 +4019,9 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
 .upgrade-progress { display: grid; gap: .45rem; margin-block: .75rem; }
 .upgrade-progress progress { width: 100%; height: .6rem; accent-color: var(--accent-text, Highlight); }
 .upgrade-progress small { opacity: .75; }
+@media (max-width: 760px), (max-height: 500px) {
+  .upgrade-dialog :is(label, label > input:not([type=radio]), button) { min-height: 44px; }
+}
 
 .workflow-save { font-size: .75rem; color: var(--muted); padding: 6px 12px; overflow-wrap: anywhere; }
 .workflow-save button { margin-left: 8px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
