@@ -993,13 +993,11 @@ impl OmarMcpServer {
             }
         };
         if self.context.topology.is_none() {
-            if let Ok(state) =
-                crate::supervision::context(&self.context.omar_dir, self.ea_id(), self.actor())
+            if let Ok(Some(state)) =
+                crate::supervision::reminder(&self.context.omar_dir, self.ea_id(), self.actor())
             {
                 if let Some(content) = response["content"].as_array_mut() {
-                    content.push(
-                        json!({"type":"text","text":crate::supervision::context_message(&state)}),
-                    );
+                    content.push(json!({"type":"text","text":state}));
                 }
             }
         }

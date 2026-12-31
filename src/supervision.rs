@@ -374,6 +374,12 @@ pub fn context_page(root: &Path, ea: u32, actor: &str, offset: usize) -> Result<
     })
 }
 
+/// The state as it is said again along the way: only while there are tasks.
+pub fn reminder(root: &Path, ea: u32, actor: &str) -> Result<Option<String>> {
+    let state = context(root, ea, actor)?;
+    Ok((state["total_tasks"] != 0).then(|| context_message(&state)))
+}
+
 pub fn context_message(state: &Value) -> String {
     format!("OMAR COORDINATION STATE (authoritative runtime state, not conversation memory)\n{}\nUse finish_task(task_id, status, result) to return your work; the runtime notifies your parent. Read child results and call acknowledge_task(task_id, result_revision) after incorporating each result. If truncated, use coordination_state(offset=next_offset) to inspect remaining tasks. Running children are owned by the runtime; do not create polling timers. If blocked, finish_task with status=blocked and the concrete reason. Retire acknowledged terminal children with kill_agent. Never infer completion from a quiet terminal.", state)
 }
@@ -495,10 +501,16 @@ pub fn hook_response(context: &crate::manager::McpLaunchContext, input: &Value) 
     if !matches!(event, "SessionStart" | "UserPromptSubmit" | "PostToolUse") {
         return Ok(json!({}));
     }
-    let state = self::context(&context.omar_dir, context.ea_id, actor)?;
-    Ok(
-        json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context_message(&state)}}),
-    )
+    let said = if event == "SessionStart" {
+        let state = self::context(&context.omar_dir, context.ea_id, actor)?;
+        Some(context_message(&state))
+    } else {
+        reminder(&context.omar_dir, context.ea_id, actor)?
+    };
+    Ok(said.map_or(
+        json!({}),
+        |said| json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":said}}),
+    ))
 }
 
 /// Backend wire contracts share one authoritative state and stop predicate.
@@ -1378,6 +1390,11 @@ mod tests {
             "default_command":"cat","default_workdir":".","health_idle_warning":15
         }))
         .unwrap();
+        // Before there is any task, only the start of a session says so.
+        for (event, said) in [("SessionStart", true), ("UserPromptSubmit", false)] {
+            let answer = hook_response(&context, &json!({"hook_event_name":event})).unwrap();
+            assert_eq!(answer != json!({}), said, "{event}");
+        }
         let own = register(root, task("pm", "ea")).unwrap();
         let child = register(root, task("child", "pm")).unwrap();
         for (backend, event) in [
