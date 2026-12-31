@@ -420,14 +420,12 @@ relative to the workspace. Workspaces are deleted when a run ends unless the
 operator ticks "Keep workspace files after the run ends" when starting it, so
 say so in the proposal.
 
-After the run, deliver it in the chat. The follow-up's `deployment_directory`
-(`<omar dir>/ea/<id>/topologies/<team>`) holds `deployment.json`, whose
-`workspaces` maps each instance to a workspace id; its files are in
-`<omar dir>/workspaces/<workspace id>/worktree/`. Check the file is there,
-then send it with `omar_reply`'s `files` (absolute paths) and place it in the
-text with a `file:` link, e.g. `Here is [the report](file:report.pdf).`, or
-`<file:my report.pdf>` for a name with spaces. Attach the file rather than
-pasting its contents.
+After the run, deliver it in the chat, and with it every other file the operator
+asked for. The follow-up's `workspaces` names each instance's folder, if they
+were kept. Check the files are there, then send them with `omar_reply`'s `files`
+(absolute paths) and place each in the text with a `file:` link, e.g.
+`Here is [the report](file:report.pdf).`, or `<file:my report.pdf>` for a name
+with spaces. Attach a file rather than pasting its contents.
 
 What is above is a summary of the parts a design usually needs. The full
 language reference — the grammar, every port type, effect contracts, deadlines

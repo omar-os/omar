@@ -993,13 +993,11 @@ impl OmarMcpServer {
             }
         };
         if self.context.topology.is_none() {
-            if let Ok(state) =
-                crate::supervision::context(&self.context.omar_dir, self.ea_id(), self.actor())
+            if let Ok(Some(state)) =
+                crate::supervision::reminder(&self.context.omar_dir, self.ea_id(), self.actor())
             {
                 if let Some(content) = response["content"].as_array_mut() {
-                    content.push(
-                        json!({"type":"text","text":crate::supervision::context_message(&state)}),
-                    );
+                    content.push(json!({"type":"text","text":state}));
                 }
             }
         }
@@ -3038,6 +3036,13 @@ fn property_schema() -> Value {
 /// the invocation server over a raw socket.
 fn post_json(endpoint: &str, path: &str, body: &Value) -> Result<()> {
     post_json_within(endpoint, path, body, std::time::Duration::from_secs(5)).map(|_| ())
+}
+
+/// Give the chat the words the OMAR agent's turn ended with. They are its answer
+/// if it sent none with `omar_reply`.
+pub(crate) fn close_turn(serve: &crate::manager::ServeMcpContext, words: &str) -> Result<()> {
+    let reply = json!({"token": serve.token, "text": words, "closing": true});
+    post_json(&serve.endpoint, "/v1/agent/reply", &reply)
 }
 
 /// `post_json`, waiting up to `timeout` for the answer, which it returns.
