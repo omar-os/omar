@@ -3484,6 +3484,7 @@ fn upgrade_session() -> Result<crate::sessions::Session> {
 
 /// `GET /v1/upgrade`: the build this server runs, why it cannot be upgraded
 /// from here if it cannot, and the last upgrade, which may still be running.
+/// A read-only view may read it too, whoever keeps the last upgrade.
 fn upgrade_info(home: &Path, policy: Result<()>) -> (u16, Value) {
     let session = upgrade_session();
     let state = match (policy, &session) {
@@ -3552,14 +3553,19 @@ fn start_upgrade(home: &Path, body: &[u8]) -> (u16, Value) {
 }
 
 fn start_upgrade_with(home: &Path, executable: &Path, config: &Path, body: &[u8]) -> (u16, Value) {
-    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(body);
+    let body = parsed.as_ref().unwrap_or(&Value::Null);
     let target = body["target"].as_str().unwrap_or("latest").trim();
     if !crate::upgrade::installs_itself(executable) {
         match crate::upgrade_service::find(config) {
             Some(Ok(service)) => {
+                // Not `latest`: that would hide a bad request from the service.
+                if !body.is_object() || body.get("target").is_some_and(|given| !given.is_string()) {
+                    return (400, json!({"error": "bad request: send only a target"}));
+                }
                 return service
                     .start(target)
-                    .unwrap_or_else(|| (503, json!({"error": crate::upgrade_service::NO_ANSWER})))
+                    .unwrap_or_else(|| (503, json!({"error": crate::upgrade_service::NO_ANSWER})));
             }
             Some(Err(reason)) => return (503, json!({ "error": reason })),
             None => {}
@@ -13413,6 +13419,27 @@ while True:
         assert_eq!(status, None);
         let refused = start_upgrade_with(home, &omar, &config, b"{}");
         assert_eq!(refused, (503, json!({ "error": refusal })));
+    }
+
+    #[test]
+    fn a_malformed_request_never_reaches_the_service() {
+        let (home, service, config) = unasked_service();
+        let omar = home.path().join("gone/omar");
+        for body in [
+            "",
+            "{",
+            "[]",
+            "null",
+            r#""dev""#,
+            r#"{"target":42}"#,
+            r#"{"target":null}"#,
+            r#"{"target":["dev"]}"#,
+        ] {
+            let refused = start_upgrade_with(home.path(), &omar, &config, body.as_bytes());
+            let error = json!({"error": "bad request: send only a target"});
+            assert_eq!(refused, (400, error), "{body}");
+        }
+        assert!(service.accept().is_err(), "the service was asked");
     }
 
     #[test]

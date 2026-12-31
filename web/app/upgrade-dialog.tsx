@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   describeBuild,
   fetchUpgrade,
@@ -55,10 +55,21 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
+  /** Counts what was asked, so an answer that a later one overtook is dropped. */
+  const asked = useRef(0);
 
   function show() {
     if (!dialog.current?.open) dialog.current?.showModal();
   }
+
+  /** The upgrade followed is no longer the last one: say so, and follow the one that is, if it runs. */
+  const replaced = useCallback((status: UpgradeInfo["status"]) => {
+    const next = status && !upgradeFinished(status) ? status.id : null;
+    remember(next);
+    setWatching(next);
+    setNote(tr("upgrade.replaced"));
+    show();
+  }, []);
 
   // On load: an upgrade this page started before reloading either goes on,
   // or ended, and the page says how.
@@ -66,12 +77,13 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     const id = remembered();
     // Nothing to follow: the daemon is asked only once the dialog opens.
     if (!id) return;
+    const ask = ++asked.current;
     let cancelled = false;
     void fetchUpgrade(url)
       .then((current) => {
-        if (cancelled) return;
+        if (cancelled || ask !== asked.current) return;
         setInfo(current);
-        if (current.status?.id !== id) return;
+        if (current.status?.id !== id) return replaced(current.status);
         if (!upgradeFinished(current.status)) {
           setWatching(id);
         } else {
@@ -94,45 +106,70 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     return () => {
       cancelled = true;
     };
-  }, [url]);
+  }, [url, replaced]);
 
   useEffect(() => {
     if (!open) return;
     show();
-    void fetchUpgrade(url).then(setInfo, (e) => setError(e instanceof Error ? e.message : tr("upgrade.unreachable")));
+    const ask = ++asked.current;
+    void fetchUpgrade(url).then(
+      (current) => {
+        if (ask === asked.current) setInfo(current);
+      },
+      (e) => {
+        if (ask === asked.current) setError(e instanceof Error ? e.message : tr("upgrade.unreachable"));
+      },
+    );
   }, [open, url]);
 
   const running = info?.status && !upgradeFinished(info.status) ? info.status : null;
 
+  const following = Boolean(watching || (open && running));
+
   // Follow the upgrade until it ends: through the restart, the daemon does
-  // not answer at all.
+  // not answer at all. One question at a time: an answer can take seconds.
   useEffect(() => {
-    if (!watching && !(open && running)) return;
-    const timer = window.setInterval(() => {
-      fetchUpgrade(url).then(
-        (current) => {
+    if (!following) return;
+    let cancelled = false;
+    let timer = window.setTimeout(poll, POLL_MS);
+    async function poll() {
+      const ask = ++asked.current;
+      const stale = () => cancelled || ask !== asked.current;
+      try {
+        const current = await fetchUpgrade(url);
+        if (!stale()) {
           setOffline(false);
           setInfo(current);
-          if (!watching || current.status?.id !== watching || !upgradeFinished(current.status)) return;
-          if (current.status?.stage === "done") {
-            // The new build serves a new page; the note waits for it.
-            window.location.reload();
-            return;
-          }
-          remember(null);
-          setWatching(null);
-          setError(current.status?.error ?? tr("upgrade.failed"));
-          show();
-        },
-        (e) => {
+          if (watching) ended(current, watching);
+        }
+      } catch (e) {
+        if (!stale()) {
           // A restarted daemon may want a new sign-in: the reload asks.
           if (e instanceof UpgradeError && e.status === 401) window.location.reload();
           else setOffline(true);
-        },
-      );
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [watching, open, running, url]);
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(poll, POLL_MS);
+    }
+    function ended(current: UpgradeInfo, id: string) {
+      const { status } = current;
+      if (status?.id === id && !upgradeFinished(status)) return;
+      if (status?.id !== id && !upgradeFinished(status)) return replaced(status);
+      if (status?.id !== id || status.stage === "done") {
+        // The new build serves a new page; the note waits for it.
+        window.location.reload();
+        return;
+      }
+      remember(null);
+      setWatching(null);
+      setError(status.error ?? tr("upgrade.failed"));
+      show();
+    }
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [watching, following, url, replaced]);
 
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -143,6 +180,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     setNote("");
     try {
       const status = await startUpgrade(url, target);
+      asked.current++;
       remember(status.id);
       setWatching(status.id);
       setInfo((was) => (was ? { ...was, status } : was));

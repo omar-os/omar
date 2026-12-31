@@ -253,7 +253,88 @@ describe("Upgrade OMAR through an upgrade service", { skip: SKIP }, () => {
     await context.close();
   });
 
-  test("the read-only view and self_upgrade = false never contact the service", async () => {
+  const requests = (page, method, handle) =>
+    page.route("**/v1/upgrade", (route) => (route.request().method() === method ? handle(route) : route.fallback()));
+  const watched = (page) => page.evaluate(() => sessionStorage.getItem("omar.upgrade"));
+
+  test("answers slower than the polling are asked for one at a time, and a late one undoes nothing", async () => {
+    service.upgrade = async () => {};
+    const { context, page, dialog } = await open("late", DESKTOP);
+    let asking = 0;
+    let most = 0;
+    let held = null;
+    await requests(page, "GET", async (route) => {
+      most = Math.max(most, ++asking);
+      const answer = await route.fetch();
+      if (held) await new Promise((release) => held.push(release));
+      else await sleep(3_500);
+      asking -= 1;
+      await route.fulfill({ response: answer }).catch(() => {});
+    });
+    await dialog.getByRole("button", { name: "Upgrade" }).click();
+    await dialog.getByText("Waiting for another upgrade…").waitFor();
+    // While a question is out, which would have been overtaken.
+    await sleep(3_000);
+    stage("failed", { error: "the first failed" });
+    await dialog.getByRole("alert").filter({ hasText: "the first failed" }).waitFor({ timeout: 15_000 });
+    await sleep(4_000);
+    assert.equal(await dialog.getByRole("button", { name: "Upgrade" }).isVisible(), true);
+    assert.equal(most, 1, "one question at a time");
+    assert.equal(await watched(page), null);
+
+    // The dialog, opened again, asks; the retry starts before its answer comes.
+    held = [];
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("menuitem", { name: "Upgrade OMAR…" }).click();
+    while (held.length < 1) await sleep(50);
+    await dialog.getByRole("button", { name: "Upgrade" }).click();
+    await dialog.getByText("Waiting for another upgrade…").waitFor();
+    // The next poll is held too, so nothing repairs what the late answer did.
+    while (held.length < 2) await sleep(50);
+    held[0]();
+    await sleep(500);
+    assert.equal(await dialog.getByText("Waiting for another upgrade…").isVisible(), true);
+    assert.equal(await watched(page), service.status.id);
+    stage("failed", { error: "the retry failed" });
+    const release = held;
+    held = null;
+    release[1]();
+    await dialog.getByRole("alert").filter({ hasText: "the retry failed" }).waitFor({ timeout: 15_000 });
+    await context.close();
+  });
+
+  test("an upgrade another one replaced is let go, and the page says so", async () => {
+    const lost = "The result of your upgrade is not available";
+    service.upgrade = async () => {};
+    const { context, page, dialog } = await open("replaced", DESKTOP);
+    const begin = async () => {
+      await dialog.getByRole("button", { name: "Upgrade" }).click();
+      await dialog.getByText("Waiting for another upgrade…").waitFor();
+    };
+    const other = (id, more) => ({ ...service.status, id: id.repeat(32), ...more });
+    // Replaced by one that runs: followed to its end.
+    await begin();
+    service.status = other("b", { stage: "downloading" });
+    await dialog.getByText(lost).waitFor({ timeout: 10_000 });
+    await dialog.getByText("Downloading…").waitFor();
+    assert.equal(await watched(page), "b".repeat(32));
+    stage("failed", { error: "the other failed" });
+    await dialog.getByRole("alert").filter({ hasText: "the other failed" }).waitFor({ timeout: 10_000 });
+    assert.equal(await watched(page), null);
+    // By one that ended: the page reloads onto the build it left, and polls no more.
+    await begin();
+    service.status = other("c", { stage: "done", message: "Installed v9.9.9" });
+    await dialog.getByText(lost).waitFor({ timeout: 15_000 });
+    await dialog.getByRole("button", { name: "Upgrade" }).waitFor();
+    assert.equal(await watched(page), null);
+    service.requests.length = 0;
+    await sleep(3_500);
+    assert.deepEqual(service.requests, []);
+    await context.close();
+  });
+
+  test("the read-only view cannot upgrade but reads the state, and self_upgrade = false asks nothing", async () => {
     const managed = join(root, "managed.toml");
     writeFileSync(managed, "self_upgrade = false\n");
     const locked = JSON.parse(omar(["up", "-s", "locked", "--no-ea", "--json"], { OMAR_MANAGED_CONFIG: managed })).url;
@@ -263,8 +344,10 @@ describe("Upgrade OMAR through an upgrade service", { skip: SKIP }, () => {
     assert.equal((await get(locked))[1].refusal, refusal);
     assert.deepEqual(await post(locked, '{"target":"dev"}'), [403, { error: refusal }]);
     assert.deepEqual(service.requests, []);
-    await get();
-    assert.equal(service.requests.length, 1, "the other session does ask it");
+    // Reading how the last upgrade went is a view's to do, with a service as without.
+    const [code, seen] = await get(view);
+    assert.deepEqual([code, seen.status.id], [200, service.status.id]);
+    assert.deepEqual(service.requests, ["GET /v1/upgrade "]);
   });
 
   test("a bad service file refuses upgrades and stops no daemon", async () => {

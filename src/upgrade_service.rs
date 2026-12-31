@@ -130,20 +130,32 @@ async fn exchange(socket: &Path, method: &str, body: &str) -> Option<(u16, Vec<u
     }
 }
 
-/// The code and body of an HTTP answer, once all of it is there.
+/// The code and body of an HTTP answer, once all of it is there. An answer
+/// that can be read two ways is none.
 fn parse(answer: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let number = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())?
+    };
     let end = answer.windows(4).position(|four| four == b"\r\n\r\n")?;
     let mut lines = std::str::from_utf8(&answer[..end]).ok()?.split("\r\n");
-    let code = lines.next()?.strip_prefix("HTTP/1.1 ")?.get(..3)?;
-    let length: usize = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))?
-        .1
-        .trim()
-        .parse()
-        .ok()?;
-    let body = answer[end + 4..].get(..length)?;
-    Some((code.parse().ok()?, body.to_vec()))
+    let (code, _) = lines.next()?.strip_prefix("HTTP/1.1 ")?.split_once(' ')?;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("content-length")
+            && length.replace(number(value.trim())?).is_some()
+        {
+            return None;
+        }
+    }
+    let body = answer[end + 4..].get(..length?)?;
+    let code = (code.len() == 3).then(|| number(code))??;
+    Some((u16::try_from(code).ok()?, body.to_vec()))
 }
 
 #[cfg(test)]
@@ -252,6 +264,23 @@ mod tests {
             r#"{{"refusal":"{}","status":null}}"#,
             "x".repeat(MAX_ANSWER)
         );
+        let (ok, accepted) = ("HTTP/1.1 200 OK", "HTTP/1.1 202 Accepted");
+        let framed = |get: &str, post: &str, header: &str| {
+            let answer = |line: &str, body: &str| {
+                format!(
+                    "{line}\r\nContent-Length: {}\r\n{header}\r\n{body}",
+                    body.len()
+                )
+            };
+            let idle = r#"{"refusal":null,"status":null}"#;
+            (answer(get, idle), answer(post, STATUS))
+        };
+        // The same answers framed properly are taken.
+        let dir = tempfile::tempdir().unwrap();
+        let (get, post) = framed(ok, accepted, "");
+        let (service, _requests) = stand_in(dir.path(), vec![get, post]);
+        assert!(service.state().is_some());
+        assert_eq!(service.start("dev").unwrap().0, 202);
         for (get, post) in [
             // Cut short.
             (
@@ -259,6 +288,14 @@ mod tests {
                 "HTTP/1.1 202".into(),
             ),
             (http(200, &oversized), http(400, &oversized)),
+            // Proper bodies, framed wrongly.
+            framed("HTTP/1.1 2000 OK", "HTTP/1.1 2020 Accepted", ""),
+            framed("HTTP/1.1 20 OK", "HTTP/1.1 +02 Accepted", ""),
+            framed("HTTP/1.1200 OK", "HTTP/2 202 Accepted", ""),
+            framed(ok, accepted, "Content-Length: 2\r\n"),
+            framed(ok, accepted, "content-length: 9999\r\n"),
+            framed(ok, accepted, "Transfer-Encoding: chunked\r\n"),
+            framed(ok, accepted, "not a header\r\n"),
             (http(200, "<html>"), http(202, "<html>")),
             (http(200, "{}"), http(202, "{}")),
             (

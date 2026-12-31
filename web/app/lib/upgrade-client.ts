@@ -52,7 +52,11 @@ export class UpgradeError extends Error {
 }
 
 export async function fetchUpgrade(serveUrl: string): Promise<UpgradeInfo> {
-  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/upgrade`, { cache: "no-store" });
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/upgrade`, {
+    cache: "no-store",
+    // Past the daemon's own wait for an upgrade service: a lost answer must not end the polling.
+    signal: AbortSignal.timeout(10_000),
+  });
   const body = (await response.json().catch(() => ({}))) as UpgradeInfo & { error?: string };
   if (!response.ok) throw new UpgradeError(body.error ?? `HTTP ${response.status}`, response.status);
   return body;
