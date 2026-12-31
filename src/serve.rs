@@ -440,6 +440,9 @@ struct AgentReply {
     /// Absolute paths of files to attach.
     #[serde(default)]
     files: Vec<PathBuf>,
+    /// These are the words the turn ended with: the answer, if none was sent.
+    #[serde(default)]
+    closing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -751,6 +754,23 @@ impl Context_ {
             .map(quote)
             .collect();
         (!quotes.is_empty()).then(|| quotes.join("\n>\n"))
+    }
+
+    /// Whether the turn that now ends owes the chat an answer: since it last
+    /// took in a message of the operator, it gave none.
+    fn awaits_answer(&self) -> bool {
+        let busy = self.chat.lock().expect("serve chat poisoned").busy;
+        let took_in = peek_waiting(self).cut_short.last().map(|(_, at)| *at);
+        let history = self.history.lock().expect("history poisoned");
+        let chat = history.conversation(&self.conversation_id);
+        match took_in {
+            Some(at) => !chat.turn_ended_since(at),
+            // The inbox does not know a turn that Claude Code began by itself.
+            None => {
+                let last = chat.messages.iter().rfind(|message| !message.progress);
+                busy && last.is_some_and(|message| !message.is_answer())
+            }
+        }
     }
 
     fn publish_status(
@@ -6025,6 +6045,16 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.token != *context.agent_token.lock().expect("agent token poisoned") {
         return (403, json!({"error": "forbidden"}));
     }
+    if reply.closing && !context.awaits_answer() {
+        return (200, json!({"status": "answered"}));
+    }
+    // The answer ends the turn, so a file it forgot could not follow it.
+    let links_a_file = reply.text.contains("](file:") || reply.text.contains("](<file:");
+    if links_a_file && reply.files.is_empty() && !reply.progress && !reply.closing {
+        let error =
+            "the text links a file, but none is attached: give its absolute path in `files`";
+        return (400, json!({ "error": error }));
+    }
     let files = match keep_files(context, &reply.files) {
         Ok(files) => files,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
@@ -9976,6 +10006,67 @@ mod tests {
     }
 
     #[test]
+    fn closing_words_are_the_answer_only_when_none_was_sent() {
+        let server = test_server();
+        let context = server.context.clone();
+        let say = |text: &str, progress: bool, closing: bool| {
+            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "closing": closing});
+            agent_reply(&context, reply.to_string().as_bytes()).0
+        };
+        let ask = |text: &str| {
+            context
+                .publish_with_selection(ChatRole::Operator, text.into(), false, None, vec![])
+                .unwrap();
+            context.chat.lock().unwrap().busy = true;
+        };
+        let last = || {
+            let history = context.history.lock().unwrap();
+            let chat = history.conversation(&context.conversation_id);
+            chat.messages.last().map(|message| message.text.clone())
+        };
+        assert_eq!(say("Ready.", false, true), 200);
+        assert_eq!(last(), None, "nobody asked");
+
+        ask("Is it done?");
+        assert_eq!(say("Looking.", true, false), 202);
+        assert_eq!(say("It is [done](file:done.txt).", false, true), 202);
+        assert_eq!(last().as_deref(), Some("It is [done](file:done.txt)."));
+        assert!(!context.chat.lock().unwrap().busy);
+
+        ask("Are you sure?");
+        assert_eq!(say("Yes.", false, false), 202);
+        assert_eq!(say("I have answered.", false, true), 200);
+        assert_eq!(last().as_deref(), Some("Yes."));
+
+        // The operator writes again while a turn runs: its words answer what it
+        // took in, whether that waited for a turn of its own or joined it.
+        let inbox = crate::manager::assistant_inbox(&context.omar_dir, context.ea_id);
+        std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+        let runs = |began: u64, joined: Value| {
+            let turn =
+                json!({"id":"m","text":"","operator":true,"tries":1,"began":began,"joined":joined});
+            std::fs::write(&inbox, json!({"pending":[turn]}).to_string()).unwrap();
+        };
+        let now = || {
+            let now = crate::chat_history::now();
+            std::thread::sleep(Duration::from_millis(2));
+            now
+        };
+        ask("What is 40 + 2?");
+        runs(now(), json!([]));
+        ask("And 2 + 2?");
+        assert_eq!(say("42", false, true), 202);
+        let began = now();
+        runs(began, json!([]));
+        assert_eq!(say("4, or shall I add 40?", false, true), 202);
+        ask("Yes.");
+        runs(began, json!([["Yes.", now()]]));
+        assert_eq!(say("44", false, true), 202);
+        assert_eq!(say("That was all.", false, true), 200);
+        assert_eq!(last().as_deref(), Some("44"));
+    }
+
+    #[test]
     fn removing_chat_preserves_history_blocks_active_work_and_can_be_undone() {
         let server = test_server();
         let id = server.context.conversation_id.clone();
@@ -12407,6 +12498,28 @@ while True:
         let (head, body) = split_response(&saved);
         assert!(head.contains("Content-Disposition: attachment;"), "{head}");
         assert_eq!(body, bytes);
+    }
+
+    #[test]
+    fn an_answer_that_links_a_file_has_to_attach_one() {
+        let server = test_server();
+        let dir = tempfile::tempdir().unwrap();
+        let plan = dir.path().join("iOS plan.pdf");
+        fs::write(&plan, "plan").unwrap();
+        let say = |text: &str, progress: bool, files: Value| {
+            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "files": files});
+            agent_reply(&server.context, reply.to_string().as_bytes())
+        };
+        for link in [
+            "[the plan](file:plan.pdf)",
+            "[the plan](<file:iOS plan.pdf>)",
+        ] {
+            let (status, answer) = say(link, false, json!([]));
+            assert_eq!(status, 400, "{answer}");
+            assert!(answer["error"].as_str().unwrap().contains("`files`"));
+            assert_eq!(say(link, true, json!([])).0, 202, "a note in passing");
+            assert_eq!(say(link, false, json!([plan])).0, 202);
+        }
     }
 
     #[test]

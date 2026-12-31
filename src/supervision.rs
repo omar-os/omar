@@ -402,9 +402,62 @@ pub fn stop_reason(root: &Path, ea: u32, actor: &str) -> Result<Option<String>> 
     })
 }
 
+/// Whether a batch of the OMAR agent's tool calls ends its turn, as the chat
+/// has it (`ChatMessage::is_answer`): the operator got a reply or a design.
+/// Left to run on, the model is called once more, to write closing words
+/// nobody reads. A refused design keeps the turn open to correct it.
+fn answers(batch: &Value) -> bool {
+    let mut answered = false;
+    for call in batch["tool_calls"].as_array().into_iter().flatten() {
+        let delivered = delivered(&call["tool_response"]);
+        match call["tool_name"].as_str() {
+            Some("mcp__omar__omar_propose_design") if !delivered => return false,
+            Some("mcp__omar__omar_propose_design") => answered = true,
+            Some("mcp__omar__omar_reply") => {
+                answered |= delivered && call["tool_input"]["progress"] != true
+            }
+            _ => {}
+        }
+    }
+    answered
+}
+
+/// Whether the chat took what a call gave it: OMAR's answer to it says so. A
+/// refusal is an error instead, which may hold any word of the program. The
+/// answer is a text, or a text in a block, by Claude Code's version.
+fn delivered(response: &Value) -> bool {
+    response
+        .as_str()
+        .or_else(|| response[0]["text"].as_str())
+        .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+        .is_some_and(|answer| answer["status"] == "delivered")
+}
+
+/// What a workflow agent is told when it ends its turn with a task still open:
+/// at once, and in the same turn, rather than minutes later with the whole task
+/// again. Once a turn, so one that cannot do its task can still stop; and not
+/// while a command of its own still runs, whose end wakes it.
+fn open_task(topology: &crate::manager::TopologyMcpContext, input: &Value) -> Option<String> {
+    let waits = input["background_tasks"]
+        .as_array()
+        .is_some_and(|tasks| !tasks.is_empty());
+    if input["hook_event_name"] != "Stop" || input["stop_hook_active"] == true || waits {
+        return None;
+    }
+    let owed = crate::topology::pending_invocations(topology).ok()?;
+    let task = owed["pending"].as_array()?.first()?["task_id"].as_u64()?;
+    Some(format!(
+        "OMAR REMINDER: invocation {task} is still unanswered, and nobody reads what you write \
+         outside the OMAR tools. Finish it and answer it with them; if the work is done, answer now."
+    ))
+}
+
 pub fn hook_response(context: &crate::manager::McpLaunchContext, input: &Value) -> Result<Value> {
-    if context.topology.is_some() {
-        return Ok(json!({}));
+    if let Some(topology) = &context.topology {
+        return Ok(open_task(topology, input).map_or(
+            json!({}),
+            |reason| json!({"decision":"block","reason":reason}),
+        ));
     }
     let actor = context.agent_name.as_deref().unwrap_or("ea");
     let event = input["hook_event_name"]
@@ -412,15 +465,32 @@ pub fn hook_response(context: &crate::manager::McpLaunchContext, input: &Value) 
         .context("hook_event_name is required")?;
     if event == "Stop" {
         // One immediate correction per turn, without an unbounded Stop-hook loop.
-        if input["stop_hook_active"] == true {
-            return Ok(json!({}));
+        if input["stop_hook_active"] != true {
+            if let Some(reason) = stop_reason(&context.omar_dir, context.ea_id, actor)? {
+                return Ok(json!({"decision":"block","reason":reason}));
+            }
         }
-        return Ok(
-            match stop_reason(&context.omar_dir, context.ea_id, actor)? {
-                Some(reason) => json!({"decision":"block","reason":reason}),
-                None => json!({}),
-            },
-        );
+        // The operator sees only the chat, which waits until it has an answer.
+        if let (Some(serve), Some(words)) =
+            (&context.serve, input["last_assistant_message"].as_str())
+        {
+            if !words.trim().is_empty() {
+                // Without `serve` there is no chat left to answer.
+                let _ = crate::mcp::close_turn(serve, words);
+            }
+        }
+        return Ok(json!({}));
+    }
+    if event == "PostToolBatch" {
+        // Claude Code runs no Stop hook on a turn that ends here, so what
+        // Stop would send back keeps the turn open.
+        let over =
+            answers(input) && stop_reason(&context.omar_dir, context.ea_id, actor)?.is_none();
+        return Ok(if over {
+            json!({"continue":false,"stopReason":"The operator has the answer"})
+        } else {
+            json!({})
+        });
     }
     if !matches!(event, "SessionStart" | "UserPromptSubmit" | "PostToolUse") {
         return Ok(json!({}));
@@ -438,7 +508,8 @@ pub fn backend_hook_response(
     input: &Value,
     backend: &str,
 ) -> Result<Value> {
-    if context.topology.is_some() {
+    // Of the workflow agents' hooks only Claude Code's say when a turn ends.
+    if context.topology.is_some() && backend != "claude" {
         return Ok(json!({}));
     }
     let actor = context.agent_name.as_deref().unwrap_or("ea");
@@ -1142,6 +1213,136 @@ mod tests {
         cancel_agent(root, 0, "child").unwrap();
         finish(root, 0, "pm", &pm, Status::Completed, json!("combined")).unwrap();
         assert_eq!(hook_response(&context, &stop).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn a_workflow_agent_that_stops_with_its_task_open_is_told_at_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let runner = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let context: crate::manager::McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir":"/nonexistent","ea_id":0,"session_prefix":"s-",
+            "default_command":"claude","default_workdir":".","health_idle_warning":15,
+            "topology":{"team":"t","agent":"a","token":"k","endpoint":runner.local_addr().unwrap().to_string()}
+        }))
+        .unwrap();
+        std::thread::spawn(move || {
+            for owed in [json!([{"task_id":4}]), json!([])] {
+                let (mut stream, _) = runner.accept().unwrap();
+                let mut asked = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut asked)
+                    .unwrap();
+                assert!(asked.contains("\"token\":\"k\""), "{asked}");
+                writeln!(stream, "{}", json!({"result":{"pending":owed}})).unwrap();
+            }
+        });
+        let answer = |input: Value| backend_hook_response(&context, &input, "claude").unwrap();
+        // Not asked: its second stop, and one that a command of its own will end.
+        let running = json!([{"id":"b1","type":"shell","status":"running"}]);
+        for quiet in [
+            json!({"hook_event_name":"Stop","stop_hook_active":true}),
+            json!({"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":running}),
+        ] {
+            assert_eq!(answer(quiet), json!({}));
+        }
+        let stop = json!({"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[]});
+        let told = answer(stop.clone());
+        assert_eq!(told["decision"], "block");
+        assert!(told["reason"].as_str().unwrap().contains("invocation 4 "));
+        // Nothing owed, and then no runner to ask.
+        assert_eq!(answer(stop.clone()), json!({}));
+        assert_eq!(answer(stop), json!({}));
+    }
+
+    #[test]
+    fn the_words_an_omar_agent_stops_with_go_to_the_chat() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let context: crate::manager::McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir":dir.path(),"ea_id":0,"session_prefix":"s-",
+            "default_command":"claude","default_workdir":".","health_idle_warning":15,
+            "serve":{"endpoint":chat.local_addr().unwrap().to_string(),"token":"t","main":false}
+        }))
+        .unwrap();
+        let got = std::thread::spawn(move || {
+            let (mut stream, _) = chat.accept().unwrap();
+            let (mut request, mut part) = (String::new(), [0; 1024]);
+            while !request.ends_with('}') {
+                let read = stream.read(&mut part).unwrap();
+                request.push_str(std::str::from_utf8(&part[..read]).unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\n\r\n{}")
+                .unwrap();
+            request
+        });
+        let stop = json!({"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"It is done."});
+        assert_eq!(hook_response(&context, &stop).unwrap(), json!({}));
+        let request = got.join().unwrap();
+        assert!(request.starts_with("POST /v1/agent/reply "), "{request}");
+        let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+        assert_eq!(
+            body,
+            json!({"token":"t","text":"It is done.","closing":true})
+        );
+    }
+
+    /// The batches are as Claude Code 2.1.355 gives them: a refused call's
+    /// response is its error, and nothing else marks it.
+    #[test]
+    fn an_answer_ends_the_omar_agents_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let context: crate::manager::McpLaunchContext = serde_json::from_value(json!({
+            "omar_dir":root,"ea_id":0,"session_prefix":"s-",
+            "default_command":"claude","default_workdir":".","health_idle_warning":15
+        }))
+        .unwrap();
+        let ends = |calls: Value| {
+            let batch = json!({"hook_event_name":"PostToolBatch","tool_calls":calls});
+            hook_response(&context, &batch).unwrap()["continue"] == false
+        };
+        let delivered = json!("{\"status\":\"delivered\"}");
+        let in_a_block = json!([{"type":"text","text":delivered}]);
+        let call = |tool: &str, input: Value, response: &Value| json!({"tool_name":format!("mcp__omar__{tool}"),"tool_input":input,"tool_response":response});
+        let reply = call("omar_reply", json!({"text":"done"}), &delivered);
+        let note = call(
+            "omar_reply",
+            json!({"text":"reading","progress":true}),
+            &delivered,
+        );
+        let design = call("omar_propose_design", json!({"program":"p"}), &delivered);
+        let refused = call(
+            "omar_propose_design",
+            json!({"program":"p"}),
+            &json!("omar serve rejected /v1/agent/proposals: no port 'delivered'"),
+        );
+        let bash = json!({"tool_name":"Bash","tool_input":{},"tool_response":"delivered"});
+
+        assert!(ends(json!([reply])));
+        assert!(ends(json!([call(
+            "omar_reply",
+            json!({"text":"done"}),
+            &in_a_block
+        )])));
+        assert!(ends(json!([design])));
+        assert!(ends(json!([note, design])));
+        assert!(ends(json!([bash, reply])));
+        assert!(!ends(json!([note])));
+        assert!(!ends(json!([bash])));
+        assert!(!ends(json!([refused])));
+        assert!(
+            !ends(json!([refused, reply])),
+            "the design is still to be corrected"
+        );
+        assert!(!ends(json!([reply, refused])), "whatever their order");
+
+        // A child's result nobody has read yet still comes first.
+        let child = register(root, task("child", "ea")).unwrap();
+        assert!(ends(json!([reply])), "waiting is allowed");
+        finish(root, 0, "child", &child, Status::Completed, json!("result")).unwrap();
+        assert!(!ends(json!([reply])));
     }
     #[test]
     fn dead_supervisor_escalates_its_children_to_a_live_ancestor() {
