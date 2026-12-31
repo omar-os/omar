@@ -118,6 +118,9 @@ pub enum Event {
     /// `Usage` replaces it (`crate::usage::Running`). Never logged.
     #[serde(skip)]
     UsageSoFar(Box<Event>),
+    /// The backend's usage limits as they stand (`crate::limits`). Kept
+    /// there, never written to the agent's log.
+    Limits { windows: Vec<crate::limits::Window> },
     /// An error the backend or the runner reported.
     Error { message: String },
 }

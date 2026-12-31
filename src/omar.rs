@@ -18,6 +18,7 @@ mod event;
 mod grants;
 mod http_socket;
 mod knowledge;
+mod limits;
 mod login;
 mod managed;
 mod manager;

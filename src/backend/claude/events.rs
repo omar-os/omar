@@ -84,16 +84,21 @@ impl Mapper {
             },
             Some("rate_limit_event") => {
                 let info = &event["rate_limit_info"];
-                match info["status"].as_str() {
-                    Some("allowed") | None => Vec::new(),
-                    Some(status) => vec![Event::status(
+                let windows = crate::limits::claude(info);
+                let mut events = Vec::new();
+                if !windows.is_empty() {
+                    events.push(Event::Limits { windows });
+                }
+                if let Some(status) = info["status"].as_str().filter(|s| *s != "allowed") {
+                    events.push(Event::status(
                         "busy",
                         Some(format!(
                             "rate limit {status} ({})",
                             info["rateLimitType"].as_str().unwrap_or("limit")
                         )),
-                    )],
+                    ));
                 }
+                events
             }
             Some("control_request") => {
                 let request = &event["request"];
@@ -415,7 +420,7 @@ mod tests {
         ("keep_alive", "a heartbeat"),
         (
             "rate_limit_event",
-            "an `allowed` limit means nothing to show; any other status maps to status",
+            "an `allowed` limit without windows (an API key's) means nothing",
         ),
     ];
     /// The type a recording's line is listed under: `type`, or `type/subtype`
