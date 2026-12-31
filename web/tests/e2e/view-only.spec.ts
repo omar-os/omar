@@ -249,4 +249,14 @@ test.describe("on a phone", () => {
     // Longer notes are cut after two lines.
     expect(await note.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
   });
+
+  test("highlighted chat text offers no quote", async ({ page }) => {
+    await post("/v1/chat", { text: "Prepare a product launch" });
+    await page.goto("/");
+    const text = page.locator(".message.operator .message-body").first();
+    await expect(text).toBeVisible();
+    await text.evaluate((element) => window.getSelection()!.selectAllChildren(element));
+    await page.waitForTimeout(600);
+    await expect(page.getByRole("button", { name: "Chat about this" })).toHaveCount(0);
+  });
 });
