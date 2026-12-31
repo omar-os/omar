@@ -2090,10 +2090,14 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
             println!("View:   {view_url} (read-only, no credential)");
         }
         if let Some(https_url) = &session.https_url {
-            println!("HTTPS:  {https_url} (sign in as root)");
+            println!("HTTPS:  {https_url} (sign in as {})", crate::login::user());
         }
         if let Some(socket) = &session.http_socket {
-            println!("Socket: {} (sign in as root)", socket.display());
+            println!(
+                "Socket: {} (sign in as {})",
+                socket.display(),
+                crate::login::user()
+            );
         }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
@@ -2135,10 +2139,14 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         println!("View:   {view_url} (read-only, no credential)");
     }
     if let Some(https_url) = &session.https_url {
-        println!("HTTPS:  {https_url} (sign in as root)");
+        println!("HTTPS:  {https_url} (sign in as {})", crate::login::user());
     }
     if let Some(socket) = &session.http_socket {
-        println!("Socket: {} (sign in as root)", socket.display());
+        println!(
+            "Socket: {} (sign in as {})",
+            socket.display(),
+            crate::login::user()
+        );
     }
     if paused.is_empty() {
         println!("No paused workflows.");
