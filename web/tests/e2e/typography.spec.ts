@@ -9,11 +9,14 @@ for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto("/");
       const composer = page.getByLabel("Describe a workflow");
-      await expect(composer).toHaveCSS("font-size", "16px");
+      await expect(composer).toHaveCSS("font-size", "18px");
       await composer.fill("Review the release plan");
       await page.getByLabel("Draft workflow").click();
       await expect(page.locator(".messages")).toContainText("Which agent should own");
-      await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "16px");
+      await expect(page.locator(".message.assistant:not(.progress) .message-body").first()).toHaveCSS("font-size", "18px");
+      await expect(page.locator(".message.operator .message-body").first()).toHaveCSS("font-size", "18px");
+      await expect(page.locator(".message.progress .message-body").first()).toHaveCSS("font-size", "16px");
+      await expect(page.locator(".message.progress p").first()).toHaveCSS("font-size", "16px");
       await expect(page.getByLabel("Draft workflow")).toBeInViewport();
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
       const clipped = await page.locator(".conversation-actions button, .prompt-box button").evaluateAll(
