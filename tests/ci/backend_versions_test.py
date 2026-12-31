@@ -61,9 +61,9 @@ class Record(unittest.TestCase):
 
     def test_the_declared_max_is_rewritten_in_place(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root, "src/backend")
+            source = Path(root, "src/backend/claude")
             source.mkdir(parents=True)
-            (source / "claude.rs").write_text(
+            (source / "mod.rs").write_text(
                 'Some(super::version::Tested {\n    min: "2.1.274",\n    max: "2.1.310",\n})\n')
             old = bv.ROOT
             bv.ROOT = Path(root)

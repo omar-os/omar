@@ -35,6 +35,8 @@ if backend == 'claude-unknown':
     log.write_bytes(data)
     # Through its launch, as Claude Code says by running OMAR's
     # SessionStart hook, which clears the launch.
+    saved = Path(os.environ['TMUX_TMPDIR'], 'omar-env').read_text().split()
+    os.environ.update(zip(['TMUX', 'TMUX_PANE'], saved))
     subprocess.run(['tmux', 'set-option', '-u', '-t', os.environ['TMUX_PANE'],
                     '@omar_launch_since'], check=True)
     sys.stdout.write('\x1b[2J\x1b[HClaude Code\r\n\u276f ')

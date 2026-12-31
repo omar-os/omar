@@ -19,7 +19,10 @@
 //!   (`crate::grants::save_backend_key`): `{saved}`, with `untested` saying
 //!   why when the prompt never reached the vendor; 422 when it failed.
 //!
-//! Entries under OMAR's prefixes (`topology::VAULT_RESERVED`) are listed
+//! A webhook token (`webhooks/*`) is changed here like the operator's own, and
+//! listed with its delivery path; the page makes the random value itself, so
+//! that none comes out here. Entries under OMAR's other prefixes
+//! (`topology::VAULT_RESERVED`) are listed
 //! read-only, with where they are managed, except `omar/*`, which the vault
 //! never lists: only the flow that owns each one checks what it holds.
 
@@ -32,7 +35,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::VaultError;
-use crate::login::{Login, SignIn, USER};
+use crate::login::{user, Login, SignIn};
 
 /// A saved workflow's program, wherever Mission Control keeps one: a chat's
 /// workflow (its draft) or one it approved and ran.
@@ -51,7 +54,10 @@ pub enum Reply {
 
 /// The message `omar passwd` prints, so both ways of setting it say who signs in.
 pub fn password_set_message() -> String {
-    format!("Password set. Sign in to Mission Control with username {USER} and this password.")
+    format!(
+        "Password set. Sign in to Mission Control with username {} and this password.",
+        user()
+    )
 }
 
 /// Fields borrowed from the wiped body where JSON needs no unescaping.
@@ -77,11 +83,12 @@ pub fn handle(
     route: &str,
     body: &[u8],
     workflows: impl FnOnce() -> Vec<Workflow>,
+    address: &crate::webhooks::Address,
     check: crate::grants::KeyChecker,
 ) -> Reply {
     let vault = login.vault();
     if method == "GET" && route.is_empty() {
-        return match list(login, workflows) {
+        return match list(login, workflows, address) {
             Ok(value) => Reply::Json(200, value),
             Err(error) => failure(&error),
         };
@@ -99,7 +106,7 @@ pub fn handle(
     if !vault.has_password() {
         return Reply::Json(
             409,
-            json!({"error": "no password is set yet: set one for root first", "password": false}),
+            json!({"error": "no password is set yet: set one first", "password": false}),
         );
     }
     let value = Zeroizing::new(form.value.into_owned());
@@ -128,7 +135,11 @@ pub fn handle(
     }
 }
 
-fn list(login: &Login, workflows: impl FnOnce() -> Vec<Workflow>) -> Result<Value> {
+fn list(
+    login: &Login,
+    workflows: impl FnOnce() -> Vec<Workflow>,
+    address: &crate::webhooks::Address,
+) -> Result<Value> {
     let vault = login.vault();
     let backends: Vec<Value> = crate::grants::vault_key_backends()
         .into_iter()
@@ -165,7 +176,11 @@ fn list(login: &Login, workflows: impl FnOnce() -> Vec<Workflow>) -> Result<Valu
     let secrets: Vec<Value> = entries
         .into_iter()
         .map(|entry| {
+            let hook = crate::webhooks::Hook::from_entry(&entry.name)
+                .ok()
+                .flatten();
             json!({
+                "hook": hook.map(|hook| json!({"path": hook.path(), "repo": hook.repo()})),
                 "workflows": uses.remove(&entry.name).unwrap_or_default(),
                 "managedBy": managed_by(&entry.name),
                 "name": entry.name,
@@ -177,16 +192,24 @@ fn list(login: &Login, workflows: impl FnOnce() -> Vec<Workflow>) -> Result<Valu
     Ok(json!({
         "password": password,
         "unlocked": unlocked,
-        "user": password.then_some(USER),
+        "user": password.then_some(user()),
         "secrets": secrets,
         "backends": backends,
+        // Where a hook's path is; `publicUrl` is `omar up --url`, if given.
+        "address": {
+            "publicUrl": address.public,
+            "localUrl": address.local,
+            "reachable": address.reachable(),
+        },
     }))
 }
 
 /// Where an entry under one of OMAR's own prefixes is changed, or None for
-/// the operator's own secrets, which this page changes.
+/// the operator's own secrets and webhook tokens, which this page changes.
 fn managed_by(name: &str) -> Option<&'static str> {
-    if name.starts_with("backends/") {
+    if name.starts_with(crate::webhooks::ENTRIES) {
+        None
+    } else if name.starts_with("backends/") {
         Some("backends")
     } else if name.starts_with("slack/") {
         Some("slack")
@@ -205,7 +228,7 @@ fn set_password(login: &Login, password: &str) -> Reply {
     if vault.has_password() {
         return Reply::Json(
             409,
-            json!({"error": "root already has a password; change it with omar passwd"}),
+            json!({"error": "a password is already set; change it with omar passwd"}),
         );
     }
     if password.is_empty() {
@@ -215,33 +238,31 @@ fn set_password(login: &Login, password: &str) -> Reply {
         return failure(&error);
     }
     let message = password_set_message();
-    match login.sign_in(USER, password) {
+    match login.sign_in(user(), password) {
         Ok(SignIn::Token(token)) => {
-            Reply::SignedIn(json!({"user": USER, "message": message}), token)
+            Reply::SignedIn(json!({"user": user(), "message": message}), token)
         }
         // Set, but this browser is not signed in: the login screen follows.
-        Ok(_) => Reply::Json(200, json!({"user": USER, "message": message})),
+        Ok(_) => Reply::Json(200, json!({"user": user(), "message": message})),
         Err(error) => failure(&error),
     }
 }
 
 fn save(login: &Login, name: &str, value: &str, replace: bool) -> Result<Value> {
-    let vault = login.vault();
     super::check_name(name)?;
     ensure_editable(name)?;
     ensure_value(value)?;
-    let exists = vault.names()?.iter().any(|stored| stored == name);
-    if exists && !replace {
-        return Err(Refused(
-            409,
-            format!("{name} already exists; rotate it to replace its value"),
-        )
-        .into());
-    }
-    if !exists && replace {
-        return Err(Refused(404, format!("no secret named {name}")).into());
-    }
-    vault.set(name, value.as_bytes())?;
+    login
+        .vault()
+        .set_if(name, value.as_bytes(), |exists| match (exists, replace) {
+            (true, false) => Err(Refused(
+                409,
+                format!("{name} already exists; rotate it to replace its value"),
+            )
+            .into()),
+            (false, true) => Err(Refused(404, format!("no secret named {name}")).into()),
+            _ => Ok(()),
+        })?;
     Ok(json!({"saved": name}))
 }
 

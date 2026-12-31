@@ -92,3 +92,75 @@ export function attachmentName(path: string): string | null {
   const name = path.split(/[\\/]/).pop() ?? "";
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,20}$/.test(name) ? name : null;
 }
+
+/**
+ * Screens typed on by touch: no hovering pointer, a coarse one. There Enter
+ * writes a new line, since an on-screen keyboard has no Shift+Enter worth
+ * reaching for, and the Send button sends. A mouse or trackpad as the primary
+ * pointer means a desktop (touchscreen laptops included), where Enter sends.
+ * No media query can see a hardware keyboard, so an iPad with one still counts
+ * as touch; Cmd+Enter sends there, as Ctrl/Cmd+Enter does everywhere.
+ */
+export const TOUCH_TYPING = "(hover: none) and (pointer: coarse)";
+
+/**
+ * Whether this keydown sends the message (or adds the comment) rather than
+ * being left to the textarea. Plain Enter sends except on a touch screen;
+ * Ctrl/Cmd+Enter always sends; Shift+Enter never does, nor Enter mid-IME
+ * composition, where it picks a candidate.
+ */
+export function enterSends(
+  event: { key: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; isComposing: boolean; keyCode: number },
+  touch: boolean,
+): boolean {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.shiftKey) return false;
+  return event.ctrlKey || event.metaKey || !touch;
+}
+
+/**
+ * What the composer holds for one chat, kept in the browser so a reload, a
+ * discarded tab or a lost sign-in does not lose it. Files are kept once the
+ * runtime has saved them (by their path); one still uploading is not, as its
+ * bytes lived only in the page.
+ */
+export type ComposerDraft = {
+  text: string;
+  quotes: QuoteItem[];
+  attachments: { name: string; path: string; isImage: boolean }[];
+};
+
+/** Per session (the runtime's address) and chat. */
+export function draftKey(session: string, chat: string): string {
+  return `omar-draft:${session}:${chat}`;
+}
+
+/** The chat's saved draft, if there is a readable one. */
+export function loadDraft(storage: Pick<Storage, "getItem"> | null, session: string, chat: string): ComposerDraft | null {
+  try {
+    const raw = storage?.getItem(draftKey(session, chat));
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Partial<ComposerDraft>;
+    const text = typeof value.text === "string" ? value.text : "";
+    const quotes = Array.isArray(value.quotes)
+      ? value.quotes.filter((item): item is QuoteItem => typeof item?.quote === "string" && typeof item?.comment === "string")
+      : [];
+    const attachments = Array.isArray(value.attachments)
+      ? value.attachments.filter((item) => typeof item?.name === "string" && typeof item?.path === "string")
+        .map((item) => ({ name: item.name, path: item.path, isImage: item.isImage === true }))
+      : [];
+    return text || quotes.length || attachments.length ? { text, quotes, attachments } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps the draft, or forgets it once empty (as after sending). */
+export function saveDraft(storage: Pick<Storage, "setItem" | "removeItem"> | null, session: string, chat: string, draft: ComposerDraft): void {
+  try {
+    const key = draftKey(session, chat);
+    if (draft.text || draft.quotes.length || draft.attachments.length) storage?.setItem(key, JSON.stringify(draft));
+    else storage?.removeItem(key);
+  } catch {
+    // Full, or storage is off (a private window): the draft lives in the page only.
+  }
+}

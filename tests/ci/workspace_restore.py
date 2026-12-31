@@ -57,7 +57,9 @@ with tempfile.TemporaryDirectory(prefix='omar-workspace-restore-') as directory:
         assert reopened == dict(session='saved', url=url)
         assert api(scoped + '/v1/workflow') == saved
         history = api(url + '/v1/chats')
-        assert history['active_id'] == chat_id and len(history['conversations']) == 2
+        # The two chats and the main chat, which a restart does not add again.
+        assert history['active_id'] == chat_id and len(history['conversations']) == 3
+        assert sum(chat['main'] for chat in history['conversations']) == 1
         assert all(chat['run'] is None for chat in history['conversations'])
         assert len(json.loads(cli('ls', '--json'))) == 1
         api(url + '/v1/chats/' + chat_id + '/archive', {})

@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   deleteWarning,
   describeChanged,
   fetchSecrets,
   hint,
+  hookEntry,
+  hookUrl,
   managedNote,
+  newToken,
   removeSecret,
   saveSecret,
   SecretsError,
@@ -14,21 +17,19 @@ import {
   type Secret,
   type Secrets,
 } from "./lib/secrets-client";
+import { Copyable, Unreachable } from "./copyable";
+import { tr, useT } from "./lib/i18n";
 
 /** Why the page cannot show the vault, from a refusal's status. */
 function explain(cause: unknown): string {
   if (cause instanceof SecretsError && cause.status === 401) {
-    return "You were signed out: the password changed (omar passwd) or OMAR restarted. Sign in again to unlock the vault.";
+    return tr("secrets.signedOut");
   }
   if (cause instanceof SecretsError && cause.status === 423) {
-    return "The vault is locked: its password changed. Sign out and sign in again, or run omar unlock.";
+    return tr("secrets.locked");
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-
-/** The host caveat (spec §2.2), said wherever secrets are handed out. */
-export const HOST_NOTICE =
-  "Outside the sbx sandbox, a grant controls what OMAR hands an agent, not what an agent running as your Unix user can read on its own: other processes' environments, or the CLIs' login files. Isolation holds only in the sandbox.";
 
 /**
  * Root's first password. The vault needs one, and from then on every
@@ -41,6 +42,7 @@ export function SetPasswordForm({
   serveUrl: string;
   onSet: (message: string) => void;
 }) {
+  const t = useT();
   const [password, setPasswordValue] = useState("");
   const [again, setAgain] = useState("");
   const [error, setError] = useState("");
@@ -48,7 +50,7 @@ export function SetPasswordForm({
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (password !== again) {
-      setError("The two passwords differ.");
+      setError(t("secrets.differ"));
       return;
     }
     setBusy(true);
@@ -65,22 +67,21 @@ export function SetPasswordForm({
     }
   }
   return (
-    <form className="secrets-form" aria-label="Set a password" onSubmit={(event) => void submit(event)}>
+    <form className="secrets-form" aria-label={t("secrets.setPassword")} onSubmit={(event) => void submit(event)}>
       <p>
-        No password is set yet. Set one for root first: it encrypts the vault, and from then on every browser
-        signs in to Mission Control with it.
+        {t("secrets.noPassword")}
       </p>
       <label>
-        New password for root
+        {t("secrets.newPassword")}
         <input type="password" autoComplete="new-password" value={password} onChange={(event) => setPasswordValue(event.target.value)} />
       </label>
       <label>
-        Again
+        {t("secrets.again")}
         <input type="password" autoComplete="new-password" value={again} onChange={(event) => setAgain(event.target.value)} />
       </label>
       {error ? <p className="backends-error" role="alert">{error}</p> : null}
       <button type="submit" disabled={busy || !password || !again}>
-        {busy ? "Setting…" : "Set a password"}
+        {busy ? t("secrets.setting") : t("secrets.setPassword")}
       </button>
     </form>
   );
@@ -92,8 +93,19 @@ export function SetPasswordForm({
  * set, and which saved workflows read it through `env NAME(...) = vault(...)`.
  * Entries OMAR owns (backend keys, Slack tokens) are listed read-only with
  * where they are changed, so the operator sees everything the vault holds.
+ * Webhook tokens are generated here, in the browser, and shown that once.
  */
-export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: () => void }) {
+export function SecretsPage({
+  serveUrl,
+  readOnly = false,
+  onClose,
+}: {
+  serveUrl: string;
+  /** A view: everything is listed, and nothing can be changed. */
+  readOnly?: boolean;
+  onClose: () => void;
+}) {
+  const t = useT();
   const [secrets, setSecrets] = useState<Secrets | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -104,6 +116,10 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
   const [rotating, setRotating] = useState<string | null>(null);
   const [rotated, setRotated] = useState("");
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [caller, setCaller] = useState<"any" | "github">("any");
+  const [hookName, setHookName] = useState("");
+  // A token just generated: the only time its value is on the page.
+  const [made, setMade] = useState<{ name: string; value: string } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -129,18 +145,22 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
   }, [serveUrl]);
 
   async function act(run: () => Promise<void>, done: string) {
+    if (readOnly) return;
     setBusy(true);
     setError("");
     setNotice("");
+    setMade(null);
+    let refused = "";
     try {
       await run();
       setNotice(done);
     } catch (cause) {
-      setError(explain(cause));
-    } finally {
-      setBusy(false);
-      await refresh();
+      refused = explain(cause);
     }
+    setBusy(false);
+    await refresh();
+    // After the reload, which clears the page's error.
+    if (refused) setError(refused);
   }
 
   async function add(event: FormEvent) {
@@ -150,7 +170,7 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
       await saveSecret(serveUrl, entry, value, false);
       setName("");
       setValue("");
-    }, `Saved ${entry}.`);
+    }, t("secrets.saved", { name: entry }));
   }
 
   async function rotate(event: FormEvent, secret: string) {
@@ -159,73 +179,96 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
       await saveSecret(serveUrl, secret, rotated, true);
       setRotated("");
       setRotating(null);
-    }, `Rotated ${secret}.`);
+    }, t("secrets.rotated", { name: secret }));
+  }
+
+  async function generate(entry: string, replace: boolean) {
+    const token = newToken();
+    await act(async () => {
+      await saveSecret(serveUrl, entry, token, replace);
+      setMade({ name: entry, value: token });
+      setHookName("");
+      setRotating(null);
+    }, t(replace ? "secrets.rotated" : "secrets.saved", { name: entry }));
   }
 
   async function remove(secret: string) {
     await act(async () => {
       await removeSecret(serveUrl, secret);
       setDeleting(null);
-    }, `Deleted ${secret}.`);
+    }, t("secrets.deleted", { name: secret }));
   }
 
-  const own = secrets?.secrets.filter((secret) => secret.managedBy === null) ?? [];
+  const own = secrets?.secrets.filter((secret) => secret.managedBy === null && !secret.hook) ?? [];
+  const hooks = secrets?.secrets.filter((secret) => secret.hook) ?? [];
   const managed = secrets?.secrets.filter((secret) => secret.managedBy !== null) ?? [];
 
   function row(secret: Secret) {
-    const warning = deleteWarning(secret);
-    const note = managedNote(secret.managedBy);
+    const warning = deleteWarning(secret, t);
+    const note = managedNote(secret.managedBy, t);
     return (
       <li key={secret.name} data-name={secret.name}>
         <span className="secret-main">
           <span className="secret-name">{secret.name}</span>
           <small>
-            <span className="secret-hint">{hint(secret)}</span>
+            <span className="secret-hint">{hint(secret, t)}</span>
             {" · "}
-            {secret.changed === null ? "changed —" : `changed ${describeChanged(secret.changed)}`}
+            {secret.changed === null ? t("secrets.changedNever") : t("secrets.changed", { when: describeChanged(secret.changed, undefined, t) })}
           </small>
           <small className="secret-uses">
             {secret.workflows.length === 0
-              ? note ?? "No saved workflow reads it."
-              : `Read by ${[...new Set(secret.workflows.map((use) => use.name))].join(", ")}`}
+              ? note ?? t("secrets.unused")
+              : t("secrets.readBy", { names: [...new Set(secret.workflows.map((use) => use.name))].join(", ") })}
           </small>
-          {rotating === secret.name ? (
-            <form className="secret-inline" aria-label={`Rotate ${secret.name}`} onSubmit={(event) => void rotate(event, secret.name)}>
+          {made?.name === secret.name ? (
+            <MadeToken key={made.value} name={made.name} value={made.value} />
+          ) : null}
+          {secret.hook && secrets ? <HookSetup hook={secret.hook} {...hookUrl(secrets.address, serveUrl, secret.hook.path)} /> : null}
+          {rotating === secret.name && secret.hook ? (
+            <span className="secret-confirm" role="alert">{t("hooks.rotateConfirm", { name: secret.name })}</span>
+          ) : rotating === secret.name ? (
+            <form className="secret-inline" aria-label={t("secrets.rotateLabel", { name: secret.name })} onSubmit={(event) => void rotate(event, secret.name)}>
               <input
                 type="password"
-                aria-label={`New value for ${secret.name}`}
-                placeholder="New value"
+                aria-label={t("secrets.newValueFor", { name: secret.name })}
+                placeholder={t("secrets.newValue")}
                 autoComplete="off"
                 autoFocus
                 value={rotated}
                 onChange={(event) => setRotated(event.target.value)}
               />
-              <button type="submit" disabled={busy || !rotated}>Save</button>
-              <button type="button" className="secondary-button" onClick={() => { setRotating(null); setRotated(""); }}>Cancel</button>
+              <button type="submit" disabled={busy || !rotated}>{t("common.save")}</button>
+              <button type="button" className="secondary-button" onClick={() => { setRotating(null); setRotated(""); }}>{t("common.cancel")}</button>
             </form>
           ) : null}
           {deleting === secret.name ? (
             <span className="secret-confirm" role="alert">
-              {warning ?? `Delete ${secret.name}? Its value cannot be shown or recovered.`}
+              {warning ?? t("secrets.deleteConfirm", { name: secret.name })}
             </span>
           ) : null}
         </span>
+        {secret.hook && rotating === secret.name ? (
+          <span className="backend-actions">
+            <button type="button" className="secondary-button" onClick={() => setRotating(null)}>{t("common.cancel")}</button>
+            <button type="button" className="danger-button" disabled={busy} aria-label={t("hooks.rotateFor", { name: secret.name })} onClick={() => void generate(secret.name, true)}>{t("hooks.new")}</button>
+          </span>
+        ) : null}
         {secret.managedBy === null && rotating !== secret.name ? (
           <span className="backend-actions">
             {deleting === secret.name ? (
               <>
-                <button type="button" className="secondary-button" onClick={() => setDeleting(null)}>Cancel</button>
-                <button type="button" className="danger-button" disabled={busy} aria-label={`Delete ${secret.name} for good`} onClick={() => void remove(secret.name)}>
-                  Delete
+                <button type="button" className="secondary-button" onClick={() => setDeleting(null)}>{t("common.cancel")}</button>
+                <button type="button" className="danger-button" disabled={busy} aria-label={t("secrets.deleteForGood", { name: secret.name })} onClick={() => void remove(secret.name)}>
+                  {t("secrets.delete")}
                 </button>
               </>
             ) : (
               <>
-                <button type="button" className="secondary-button" aria-label={`Rotate ${secret.name}`} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
-                  Rotate
+                <button type="button" className="secondary-button" disabled={readOnly} aria-label={t("secrets.rotateLabel", { name: secret.name })} onClick={() => { setDeleting(null); setRotating(secret.name); }}>
+                  {t("secrets.rotate")}
                 </button>
-                <button type="button" className="secondary-button" aria-label={`Delete ${secret.name}`} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
-                  Delete
+                <button type="button" className="secondary-button" disabled={readOnly} aria-label={t("secrets.deleteLabel", { name: secret.name })} onClick={() => { setRotating(null); setDeleting(secret.name); }}>
+                  {t("secrets.delete")}
                 </button>
               </>
             )}
@@ -239,25 +282,26 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
     <div
       className="backends-page"
       role="dialog"
-      aria-label="Secrets"
+      aria-label={t("secrets.title")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <section className="backends-panel secrets-panel">
         <header>
-          <h2>Secrets</h2>
-          <button type="button" onClick={onClose}>Close</button>
+          <h2>{t("secrets.title")}</h2>
+          <button type="button" onClick={onClose}>{t("common.close")}</button>
         </header>
         <p className="backends-intro">
-          Values are write-only: once saved, only their last 4 characters are shown. A workflow hands one to an
-          agent with <code>env NAME(agent) = vault(&quot;name&quot;)</code>.
+          {t("secrets.introBefore")} <code>env NAME(agent) = vault(&quot;name&quot;)</code>.
         </p>
-        <p className="secrets-host-notice" role="note">{HOST_NOTICE}</p>
+        <p className="secrets-host-notice" role="note">{t("secrets.hostNotice")}</p>
         {notice ? <p className="secrets-notice" role="status">{notice}</p> : null}
         {error ? <p className="backends-error" role="alert">{error}</p> : null}
         {secrets === null ? (
-          error ? null : <p role="status">Opening the vault…</p>
+          error ? null : <p role="status">{t("secrets.opening")}</p>
+        ) : !secrets.password && readOnly ? (
+          <p className="backends-intro">{t("secrets.noPasswordView")}</p>
         ) : !secrets.password ? (
           <SetPasswordForm
             serveUrl={serveUrl}
@@ -268,40 +312,97 @@ export function SecretsPage({ serveUrl, onClose }: { serveUrl: string; onClose: 
           />
         ) : !secrets.unlocked ? (
           <p className="backends-error" role="alert">
-            The vault is locked: its password changed. Sign out and sign in again, or run omar unlock.
+            {t("secrets.locked")}
           </p>
         ) : (
           <>
-            <form className="secrets-form secrets-add" aria-label="Add a secret" onSubmit={(event) => void add(event)}>
+            <form className="secrets-form secrets-add" aria-label={t("secrets.add")} onSubmit={(event) => void add(event)}>
               <input
-                aria-label="Name"
-                placeholder="Name, e.g. stripe/api_key"
+                aria-label={t("secrets.name")}
+                placeholder={t("secrets.namePlaceholder")}
                 autoComplete="off"
                 spellCheck={false}
+                disabled={readOnly}
                 value={name}
                 onChange={(event) => setName(event.target.value)}
               />
               <input
                 type="password"
-                aria-label="Value"
-                placeholder="Value"
+                aria-label={t("secrets.value")}
+                placeholder={t("secrets.value")}
                 autoComplete="off"
+                disabled={readOnly}
                 value={value}
                 onChange={(event) => setValue(event.target.value)}
               />
-              <button type="submit" disabled={busy || !name.trim() || !value}>Add</button>
+              <button type="submit" disabled={readOnly || busy || !name.trim() || !value}>{t("quote.add")}</button>
             </form>
-            {own.length === 0 ? <p className="backends-intro">No secrets yet.</p> : null}
-            <ul aria-label="Your secrets">{own.map(row)}</ul>
+            {own.length === 0 ? <p className="backends-intro">{t("secrets.none")}</p> : null}
+            <ul aria-label={t("secrets.yours")}>{own.map(row)}</ul>
+            <h3 className="secrets-heading">{t("hooks.title")}</h3>
+            <p className="backends-intro">{t("hooks.intro")} <code>physical action go : string from Webhook(&quot;name&quot;)</code>.</p>
+            <form className="secrets-form secrets-add" aria-label={t("hooks.title")} onSubmit={(event) => { event.preventDefault(); void generate(hookEntry(caller, hookName), false); }}>
+              <select aria-label={t("hooks.kind")} disabled={readOnly} value={caller} onChange={(event) => setCaller(event.target.value as "any" | "github")}>
+                <option value="any">{t("hooks.any")}</option>
+                <option value="github">{t("hooks.github")}</option>
+              </select>
+              <input
+                aria-label={caller === "github" ? t("hooks.github") : t("hooks.name")}
+                placeholder={t(caller === "github" ? "hooks.repoPlaceholder" : "hooks.namePlaceholder")}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                disabled={readOnly}
+                value={hookName}
+                onChange={(event) => setHookName(event.target.value)}
+              />
+              <button type="submit" disabled={readOnly || busy || !hookName.trim()}>{t("hooks.generate")}</button>
+            </form>
+            {hooks.length === 0 ? <p className="backends-intro">{t("hooks.none")}</p> : null}
+            <ul aria-label={t("hooks.title")}>{hooks.map(row)}</ul>
             {managed.length > 0 ? (
               <>
-                <h3 className="secrets-heading">Kept by OMAR</h3>
-                <ul aria-label="Kept by OMAR">{managed.map(row)}</ul>
+                <h3 className="secrets-heading">{t("secrets.kept")}</h3>
+                <ul aria-label={t("secrets.kept")}>{managed.map(row)}</ul>
               </>
             ) : null}
           </>
         )}
       </section>
     </div>
+  );
+}
+
+/** A token just generated, brought into view: it is not shown again. */
+function MadeToken({ name, value }: { name: string; value: string }) {
+  const t = useT();
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { void box.current?.scrollIntoView({ block: "center" }); }, []);
+  return (
+    <div ref={box} className="hook-made" role="alert">
+      <p>{t("hooks.made", { name })}</p>
+      <dl className="hook-setup"><Copyable label={t("hooks.token")} value={value} /></dl>
+    </div>
+  );
+}
+
+/** What to enter at a token's caller. */
+function HookSetup({ hook, url, reachable }: { hook: NonNullable<Secret["hook"]>; url: string; reachable: boolean }) {
+  const t = useT();
+  const settings = `https://github.com/${hook.repo}/settings/hooks/new`;
+  return (
+    <>
+      <dl className="hook-setup">
+        {hook.repo ? <div><dt>{t("hooks.where")}</dt><dd><a href={settings} target="_blank" rel="noreferrer">{settings.slice("https://".length)}</a></dd></div> : null}
+        <Copyable label={hook.repo ? "Payload URL" : "URL"} value={url} />
+        {hook.repo ? (
+          <>
+            <div><dt>Content type</dt><dd><code>application/json</code></dd></div>
+            <div><dt>Secret</dt><dd>{t("hooks.tokenHere")}</dd></div>
+          </>
+        ) : <div><dt>Header</dt><dd><code>Authorization: Bearer</code> {t("hooks.tokenHere")}</dd></div>}
+      </dl>
+      {reachable ? null : <Unreachable />}
+    </>
   );
 }

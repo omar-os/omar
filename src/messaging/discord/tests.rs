@@ -267,6 +267,14 @@ async fn gateway_heartbeats_during_work_and_resumes_without_duplicate_execution(
             json!({"op":0,"s":2,"t":"INTERACTION_CREATE","d":run_slash_event()}),
         )
         .await;
+        // The run starts on its own task; wait for it so the heartbeat is read during work.
+        timeout(Duration::from_secs(3), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let heartbeat = read_event(&mut server).await;
         assert_eq!(heartbeat["op"], 1);
         send_event(&mut server, json!({"op":11})).await;
@@ -893,9 +901,14 @@ async fn top_level_mention_creates_one_thread_before_processing_and_replay_creat
         wires
     });
     let router = server_router(api);
-    let mut e = event("<@999> research this");
+    let mut e = event("<@999>");
+    e["attachments"] = json!([{"id":"100","filename":"paper.pdf","size":5,
+        "url":"https://cdn.discordapp.com/attachments/456/100/paper.pdf"}]);
     e["guild_id"] = json!("111");
     let m = router.route(&e, false).await.unwrap().unwrap();
+    assert_eq!(m.command, "Files attached.");
+    assert_eq!(m.attachments.len(), 1);
+    assert_eq!(m.attachments[0].filename, "paper.pdf");
     assert_eq!(m.destination.conversation_id, "790");
     assert!(m.destination.thread_id.is_none());
     assert!(router.route(&e, false).await.unwrap().is_none());
@@ -976,9 +989,18 @@ async fn server_socket_queues_two_users_runs_while_keeping_gateway_responsive() 
             )
             .await;
         }
+        // Nothing orders the first run's start before the first heartbeat; wait for it.
+        timeout(Duration::from_secs(3), async {
+            while gateway.runtime.starts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         // The Discord heartbeat continues while the first run is waiting.
         assert_eq!(read_event(&mut socket).await["op"], 1);
         send_event(&mut socket, json!({"op":11})).await;
+        // The second user's run is queued, not started concurrently.
         assert_eq!(gateway.runtime.starts.load(Ordering::SeqCst), 1);
         gate.notify_one();
         timeout(Duration::from_secs(3), async {
@@ -1343,4 +1365,42 @@ async fn all_members_uses_approved_channel_without_a_role_lookup() {
         );
         http.await.unwrap();
     }
+}
+
+#[test]
+fn file_only_discord_messages_keep_attachment_metadata() {
+    let mut e = event("");
+    e["attachments"] = json!([{"id":"100","filename":"paper.pdf",
+        "size":5,"url":"https://cdn.discordapp.com/attachments/456/100/paper.pdf"}]);
+    let message = normalize(&e, "999", &channels()).unwrap();
+    assert_eq!(message.command, "Files attached.");
+    assert_eq!(message.attachments.len(), 1);
+    assert_eq!(message.attachments[0].filename, "paper.pdf");
+    e["content"] = json!("Explain this paper");
+    assert_eq!(
+        normalize(&e, "999", &channels()).unwrap().command,
+        "Explain this paper"
+    );
+}
+
+#[tokio::test]
+async fn failed_attachment_downloads_never_send_partial_questions_to_the_ea() {
+    let gateway = Gateway::new(config(), FakeRuntime::default(), FakeMessenger::default());
+    let mut e = event("Read my file");
+    e["attachments"] = json!([{"id":"100","filename":"paper.pdf","size":5,
+        "url":"http://127.0.0.1/private"}]);
+    let message = normalize(&e, "999", &channels()).unwrap();
+    let mut unauthorized = message.clone();
+    unauthorized.sender_id = "000".into();
+    gateway.handle(unauthorized).await;
+    assert!(gateway.messenger.replies.lock().unwrap().is_empty());
+    gateway.handle(message.clone()).await;
+    gateway.handle(message).await;
+    let replies = gateway.messenger.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0]
+        .1
+        .text
+        .contains("Nothing was sent to the assistant"));
+    assert!(!replies[0].1.text.contains("Answer to"));
 }

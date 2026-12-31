@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { DESIGN, SHORT, history } from "./chat-fixtures.mjs";
+import { DESIGN, SHORT, history, shownOnOpen } from "./chat-fixtures.mjs";
 import { chatRow, openTabs, settleOn, switchTo } from "./mission-control";
 import { NetworkProbe } from "./probe";
 import { record } from "./results";
@@ -63,7 +63,7 @@ test("send a message on a large chat: own message visible", async ({ browser }) 
         await page.waitForTimeout(1500);
         const switched = Date.now();
         if (variant.waitMs) {
-          const { settled } = await switchTo(page, DESIGN.title, messageCount(DESIGN.id));
+          const { settled } = await switchTo(page, DESIGN.title, shownOnOpen(DESIGN.id));
           expect(settled).toBe(true);
           await page.waitForTimeout(variant.waitMs);
         } else {

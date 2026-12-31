@@ -28,8 +28,8 @@ use ts_rs::{Config, TS};
 use crate::chat_history::{Conversation, ConversationSummary, WorkflowDraft, WorkflowState};
 use crate::diagram::{
     wire_name, DiagramAgent, DiagramCheck, DiagramEdge, DiagramEvent, DiagramEventKind,
-    DiagramInstance, DiagramPort, DiagramReaction, DiagramSnapshot, DiagramStatus, DiagramTag,
-    DiagramTimer, EdgeKind, ReactionStatus,
+    DiagramInstance, DiagramPort, DiagramReaction, DiagramSnapshot, DiagramSource, DiagramStatus,
+    DiagramTag, DiagramTimer, EdgeKind, ReactionStatus,
 };
 use crate::properties::{ProofProblem, PropertyVerdict};
 use crate::serve::{
@@ -214,6 +214,7 @@ pub fn generate() -> String {
         EnvVar::decl(&config),
         DiagramAgent::decl(&config),
         DiagramPort::decl(&config),
+        DiagramSource::decl(&config),
         DiagramTimer::decl(&config),
         DiagramCheck::decl(&config),
         DiagramReaction::decl(&config),

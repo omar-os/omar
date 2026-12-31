@@ -34,10 +34,17 @@ pub(crate) fn runtime_environment_key(key: &std::ffi::OsStr) -> bool {
         // Backends whose workflow agents keep the terminal UI
         // (`backend::protocol_workflow_agents`).
         && key != "OMAR_TUI_WORKFLOW_AGENTS"
+        // Backends whose OMAR agent and chat agents keep the terminal UI
+        // (`backend::protocol_agents`).
+        && key != "OMAR_TUI_AGENTS"
         // Where omar upgrade gets builds, which Mission Control's upgrade
         // (src/upgrade.rs) starts from inside a session too.
         && key != "OMAR_RELEASES_URL"
-        && key != "OMAR_SOURCE_URL")
+        && key != "OMAR_SOURCE_URL"
+        // The administrator's policy (`crate::managed`) holds in sessions too.
+        && key != "OMAR_MANAGED_CONFIG"
+        // Which of its keys the administrator provided (`crate::provided`).
+        && key != crate::provided::VAR)
         || key == "TMUX"
         || key == "TMUX_PANE"
         || key == "OMARC_BIN"
@@ -81,10 +88,20 @@ pub struct UpOptions {
     ///                                   so forward 443 to 8443 for issue and renewal
     ///   https://203.0.113.10            listen 0.0.0.0:443, self-signed certificate for the IP (browser warning)
     ///   http://localhost:8080           listen 127.0.0.1:8080, plain HTTP
-    /// HTTPS beyond loopback needs root's password set first (omar passwd):
+    /// HTTPS beyond loopback needs a password set first (omar passwd):
     /// every browser signs in. Plain HTTP is for loopback only, in place of --port
     #[arg(long, verbatim_doc_comment, value_parser = Endpoint::parse)]
     pub url: Option<Endpoint>,
+    /// Also serve Mission Control on this Unix socket, mode 0660, for a
+    /// proxy on this machine that terminates HTTPS and passes the browser's
+    /// Host on. Needs a password set first (omar passwd): every browser
+    /// signs in. Its directory must be writable only by this user (or be
+    /// sticky). Kept across restarts; giving it again replaces it
+    #[arg(long)]
+    pub http_socket: Option<PathBuf>,
+    /// Put --http-socket in this group, the proxy's, so it can connect
+    #[arg(long, requires = "http_socket")]
+    pub http_socket_group: Option<String>,
     /// Stay in the foreground: the session's log goes to this terminal and
     /// Ctrl-C stops it. New sessions only
     #[arg(long, conflicts_with_all = ["web", "tui"])]
@@ -240,7 +257,7 @@ fn check_public(listen: SocketAddr) -> Result<()> {
     anyhow::ensure!(
         listen.ip().is_loopback() || crate::vault::Vault::at(&home_root()).exists(),
         "refusing to serve {listen} with no password: anyone who reaches it could run programs here. \
-         Set root's password first: omar passwd"
+         Set a password first: omar passwd"
     );
     Ok(())
 }
@@ -256,10 +273,51 @@ impl Default for UpOptions {
             web: false,
             tui: false,
             url: None,
+            http_socket: None,
+            http_socket_group: None,
             fg: false,
             ui: false,
         }
     }
+}
+
+impl UpOptions {
+    fn http_socket(&self) -> Result<Option<HttpSocket>> {
+        self.http_socket
+            .as_ref()
+            .map(|path| {
+                Ok(HttpSocket {
+                    path: std::path::absolute(path)?,
+                    group: self.http_socket_group.clone(),
+                })
+            })
+            .transpose()
+    }
+}
+
+/// `omar up --http-socket`, as kept across restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HttpSocket {
+    path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+}
+
+fn check_http_socket(socket: &HttpSocket) -> Result<()> {
+    crate::http_socket::check_password(&home_root(), &socket.path)
+}
+
+/// The administrator's policy (`crate::managed`), if a daemon may start
+/// under it with these options.
+fn managed_start(view_address: Option<SocketAddr>) -> Result<crate::managed::Managed> {
+    let managed = crate::managed::Managed::load()?;
+    managed.check_start(&home_root())?;
+    anyhow::ensure!(
+        !(managed.require_password && view_address.is_some()),
+        "this server requires a sign-in for everything, so it serves no read-only view: \
+         drop --view-address"
+    );
+    Ok(managed)
 }
 #[derive(Args, Debug)]
 pub struct StartOptions {
@@ -340,6 +398,9 @@ pub struct Session {
     /// Mission Control over HTTPS (`omar up --url https://...`), behind sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_url: Option<String>,
+    /// Mission Control on a Unix socket (`omar up --http-socket`), behind sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_socket: Option<PathBuf>,
     pub socket: PathBuf,
     pub directory: PathBuf,
     pub executable: PathBuf,
@@ -347,6 +408,9 @@ pub struct Session {
     pub version: String,
     pub build_id: String,
     pub tmux_server: String,
+    /// Run by a systemd `Type=notify` unit (`NOTIFY_SOCKET`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -360,6 +424,9 @@ struct Launch {
     /// Before `--url`: read once, then saved as `url`.
     #[serde(default, skip_serializing)]
     https: Option<LegacyHttps>,
+    /// `omar up --http-socket`, kept across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_socket: Option<HttpSocket>,
     no_ea: bool,
     /// Foreground startup prints the session record in the requested mode.
     #[serde(default)]
@@ -695,8 +762,26 @@ pub fn rpc(session: &Session, operation: impl Serialize, timeout: Duration) -> R
     Ok(response["result"].clone())
 }
 
+/// The state of a run that is being watched, or none yet: a busy computer can
+/// take longer than `patience` over one answer while the run goes on. Only a
+/// session that is gone, or refuses, ends the watching.
+fn watch(session: &Session, ea: Value, run: &Value, patience: Duration) -> Result<Option<Value>> {
+    let late = |error: &anyhow::Error| {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| matches!(cause.kind(), TimedOut | WouldBlock))
+    };
+    match rpc(session, json!({"op":"status","ea":ea,"run":run}), patience) {
+        Err(error) if late(&error) && daemon_running(session.pid) => Ok(None),
+        answer => answer.map(Some),
+    }
+}
+
 /// Run before Tokio starts threads. A fresh launch never inherits parent routing.
 pub fn prepare_process(cli: &Cli) -> Result<()> {
+    crate::tmux::restore();
     if let Some(Commands::SessionDaemon { directory }) = &cli.command {
         let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
         std::env::set_var("OMAR_STATE_DIR", directory);
@@ -708,6 +793,7 @@ pub fn prepare_process(cli: &Cli) -> Result<()> {
         // terminal `omar up` ran in. A launcher's NO_COLOR (Codex's shell tool
         // sets NO_COLOR=1) would otherwise turn every agent monochrome.
         std::env::remove_var("NO_COLOR");
+        crate::sd_notify::take_from_env();
     }
     if let Some(session) = dashboard_target(cli)? {
         prepare_dashboard(cli, session)?;
@@ -961,6 +1047,11 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         Some(Endpoint::Https { listen, .. }) => check_public(*listen)?,
         None => {}
     }
+    let http_socket = options.http_socket()?;
+    if let Some(socket) = &http_socket {
+        check_http_socket(socket)?;
+    }
+    managed_start(options.view_address)?;
     let _lock = RegistryLock::acquire()?;
     let existing = discover()?;
     let name = match cli.session.clone().or(options.name) {
@@ -988,6 +1079,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
                     options.port.map(loopback),
                     options.view_address,
                     options.url.as_ref(),
+                    http_socket,
                     options.startup_timeout,
                 )
                 .map(|started| (started, Some(stopped.clone())));
@@ -1060,6 +1152,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         url: String::new(),
         view_url: None,
         https_url: None,
+        http_socket: None,
         socket,
         directory: directory.clone(),
         executable,
@@ -1067,6 +1160,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
         version: env!("CARGO_PKG_VERSION").into(),
         build_id,
         tmux_server: format!("omar-{name}-{tag}"),
+        supervised: false,
     };
     write_json(
         &directory.join("launch.json"),
@@ -1079,6 +1173,7 @@ fn launch(cli: &Cli, options: UpOptions, foreground: bool) -> Result<(Session, O
             view_address: options.view_address,
             url: options.url.as_ref().and_then(Endpoint::https_url),
             https: None,
+            http_socket,
             no_ea: options.no_ea,
             json: foreground && cli.json,
         },
@@ -1161,16 +1256,21 @@ fn spawn_daemon(
         if let Ok(value) = rpc(&session, json!({"op":"hello"}), Duration::from_millis(300)) {
             let ready: Session = serde_json::from_value(value)?;
             if ready.state == "ready" {
+                // The daemon's warnings went to its log; whoever started it
+                // should see them, e.g. that its assistant's CLI is missing.
+                for line in startup_warnings(&directory.join("logs/runtime.log"), log_start) {
+                    eprintln!("{line}");
+                }
                 return Ok(ready);
             }
         }
         if Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
+            // Killed by its launcher, not a crash for the next start to report.
+            crate::daemon_run::clear_if(&directory, session.pid);
             // The tmux server is unique to this attempt, never an inherited one.
-            let _ = Command::new("tmux")
-                .args(["-L", &session.tmux_server, "kill-server"])
-                .status();
+            end_tmux(&session);
             session.state = "failed".into();
             publish(&session)?;
             bail!(
@@ -1192,6 +1292,18 @@ fn startup_error(log: &Path, start: u64) -> Option<String> {
     Some(format!(": {}", text[at + "Error: ".len()..].trim_end()))
 }
 
+/// The `Warning:` lines the daemon printed past `start` in its log.
+fn startup_warnings(log: &Path, start: u64) -> Vec<String> {
+    let Ok(text) = fs::read(log) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(text.get(start as usize..).unwrap_or_default())
+        .lines()
+        .filter(|line| line.starts_with("Warning: "))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Replace a pinned executable in one rename. Returns the new build id.
 fn repin_executable(source: &Path, dest: &Path) -> Result<String> {
     let next = dest.with_extension("next");
@@ -1206,7 +1318,8 @@ fn repin_executable(source: &Path, dest: &Path) -> Result<String> {
 /// is a new incarnation. `address` None keeps the port the session had, so
 /// clients that know its URL find it again; `view_address` None likewise keeps
 /// its view port, if it had one. `url` None keeps its `--url`; a new one
-/// replaces it.
+/// replaces it; `http_socket` likewise.
+#[allow(clippy::too_many_arguments)]
 fn relaunch(
     stopped: &Session,
     executable: Option<&Path>,
@@ -1214,6 +1327,7 @@ fn relaunch(
     address: Option<SocketAddr>,
     view_address: Option<SocketAddr>,
     url: Option<&Endpoint>,
+    http_socket: Option<HttpSocket>,
     startup_timeout: u64,
 ) -> Result<Session> {
     let lock = RegistryLock::acquire()?;
@@ -1263,9 +1377,7 @@ fn relaunch(
     session.version = version;
     // The tmux server is per session; a stale server from the last run
     // would answer for agents that are gone.
-    let _ = Command::new("tmux")
-        .args(["-L", &session.tmux_server, "kill-server"])
-        .output();
+    end_tmux(&session);
     let _ = fs::remove_file(&session.socket);
     // Resolve today's private directory instead of recreating a vanished login
     // directory from a saved path. The HTTP address and chat history stay put.
@@ -1300,6 +1412,9 @@ fn relaunch(
         let asked = launch.view_address?;
         Some(bound_view.map_or(asked, |bound| SocketAddr::new(asked.ip(), bound.port())))
     });
+    if http_socket.is_some() {
+        launch.http_socket = http_socket;
+    }
     launch.json = false;
     write_json(&directory.join("launch.json"), &launch)?;
     let config = Config::load(directory.join("config.toml").to_str())?;
@@ -1364,8 +1479,13 @@ fn begin_shutdown(
     record: &mut Session,
     force: &AtomicBool,
     forced: bool,
+    handoff: bool,
 ) -> Result<Value> {
     force.fetch_or(forced, Ordering::SeqCst);
+    // A hand-off (an upgrade that restarts this session) keeps the unit up.
+    if !handoff {
+        crate::sd_notify::notify("STOPPING=1");
+    }
     record.state = "stopping".into();
     publish(record)?;
     *shared.lock().unwrap() = record.clone();
@@ -1391,6 +1511,7 @@ fn request_stops(server: &Arc<Serve>) {
 /// A signal asks for a graceful shutdown.
 fn request_graceful(server: &Arc<Serve>, session: &Mutex<Session>) -> Result<()> {
     let mut record = session.lock().unwrap();
+    crate::sd_notify::notify("STOPPING=1");
     record.state = "stopping".into();
     publish(&record)?;
     server.session_shutdown_now();
@@ -1507,6 +1628,14 @@ fn handle_operation(
             target.id,
             operation["run"].as_str().context("run id required")?,
         ),
+        "schedule" => server.session_schedule(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
+            operation["action"]
+                .as_str()
+                .context("physical action required")?,
+            operation["text"].as_str().map(String::from),
+        ),
         "resume" => server.session_resume(
             target.id,
             operation["run"].as_str().context("run id required")?,
@@ -1576,6 +1705,7 @@ impl RuntimeCleanup {
             let _ = client.kill_session_tree(&agent.name);
         }
         let _ = crate::tmux::tmux_command().arg("kill-server").output();
+        client.end_private_servers();
         crate::process::signal_tree(&children, "-TERM");
         std::thread::sleep(Duration::from_millis(500));
         crate::process::signal_tree(&children, "-KILL");
@@ -1593,10 +1723,16 @@ impl Drop for RuntimeCleanup {
 async fn daemon(directory: &Path) -> Result<()> {
     // Before any password can arrive: no ptrace, /proc/PID/mem or core dump.
     crate::vault::harden_process();
+    crate::provided::init();
     let launch: Launch = serde_json::from_slice(&fs::read(directory.join("launch.json"))?)?;
     let https_url = launch.https_url()?;
+    let managed = managed_start(launch.view_address)?;
+    if let Some(socket) = &launch.http_socket {
+        check_http_socket(socket)?;
+    }
     let mut session = launch.session;
     session.pid = std::process::id();
+    session.supervised = crate::sd_notify::socket().is_some();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let saved = fs::read(registry().join(format!("{}.json", session.name)))
@@ -1611,6 +1747,12 @@ async fn daemon(directory: &Path) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A PID file still here means the last run never shut down cleanly.
+    if let Some(warning) = crate::daemon_run::check_previous(directory, session.pid) {
+        eprintln!("{warning}");
+    }
+    crate::daemon_run::write_pid(directory, session.pid)?;
+    let pid_file = crate::daemon_run::PidFile::new(directory);
     let mut cleanup = RuntimeCleanup(Some(session.clone()));
     let config = Config::load(directory.join("config.toml").to_str())?;
     crate::metrics::configure(config.metrics.spawn_metrics_enabled);
@@ -1630,6 +1772,7 @@ async fn daemon(directory: &Path) -> Result<()> {
         directory,
         initial_ea,
     )?);
+    server.manage(managed);
     // Asked now, so the composer's backend menu opens on an answer.
     crate::serve::refresh_backend_status_in_background();
     // Every public port binds before the OMAR agent starts: a busy one fails here
@@ -1654,7 +1797,16 @@ async fn daemon(directory: &Path) -> Result<()> {
                 );
             }
             server.serve_https(listen, source)?;
+            server.set_public_url(&url);
             Some(url)
+        }
+        None => None,
+    };
+    // Held to the end: dropping it removes the socket.
+    let _http_socket = match &launch.http_socket {
+        Some(socket) => {
+            session.http_socket = Some(socket.path.clone());
+            Some(server.serve_unix(&socket.path, socket.group.as_deref())?)
         }
         None => None,
     };
@@ -1667,6 +1819,10 @@ async fn daemon(directory: &Path) -> Result<()> {
         crate::serve::AttachEa::LaunchedWithoutServe { session, reason } => {
             eprintln!("OMAR agent {session} launched without serve context: {reason}")
         }
+        // Mission Control still comes up, to say so and offer the fix.
+        crate::serve::AttachEa::NotInstalled(reason) => {
+            eprintln!("Warning: OMAR agent not started: {reason}")
+        }
     }
     // A session owns exactly one scheduled-event delivery loop, even with no clients.
     let scheduler_task = tokio::spawn(crate::scheduler::run_event_loop(
@@ -1676,6 +1832,8 @@ async fn daemon(directory: &Path) -> Result<()> {
     ));
     let listener = UnixListener::bind(&session.socket)?;
     listener.set_nonblocking(true)?;
+    // Before `ready`, so systemd knows the main PID before `omar up` exits.
+    crate::sd_notify::notify(&format!("READY=1\nMAINPID={}", session.pid));
     session.state = "ready".into();
     publish(&session)?;
     print_started(&session, None, launch.json)?;
@@ -1720,7 +1878,15 @@ async fn daemon(directory: &Path) -> Result<()> {
                         }
                         if request.operation["op"] == "down" {
                             let forced = request.operation["force"].as_bool().unwrap_or(false);
-                            return begin_shutdown(&server, &session, &mut record, &force, forced);
+                            let handoff = request.operation["handoff"].as_bool().unwrap_or(false);
+                            return begin_shutdown(
+                                &server,
+                                &session,
+                                &mut record,
+                                &force,
+                                forced,
+                                handoff,
+                            );
                         }
                         handle_operation(&server, &scheduler, &mut record, request.operation)
                     });
@@ -1740,6 +1906,12 @@ async fn daemon(directory: &Path) -> Result<()> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(error) => return Err(error.into()),
+        }
+        // Debug builds only: `touch <session dir>/debug-panic` crashes the
+        // daemon, to exercise crash reports and supervisors' restarts.
+        #[cfg(debug_assertions)]
+        if fs::remove_file(directory.join("debug-panic")).is_ok() {
+            panic!("debug-panic requested");
         }
         if session.lock().unwrap().state == "stopping" {
             // A handler past admission can still spawn a topology after the
@@ -1768,14 +1940,21 @@ async fn daemon(directory: &Path) -> Result<()> {
     // its record, logs, chats and workflows until `omar rm`, and `omar up
     // -s NAME` starts it again with them in place.
     session.state = "stopped".into();
+    // Gone before `stopped` is published, which `omar down` waits for.
+    drop(pid_file);
     publish(&session)?;
     Ok(())
 }
-/// Remove a stopped session: its tmux server, record and state directory.
-fn remove_session(session: &Session) -> Result<()> {
+/// End a session's tmux server and those its agents started.
+fn end_tmux(session: &Session) {
     let _ = Command::new("tmux")
         .args(["-L", &session.tmux_server, "kill-server"])
         .output();
+    crate::tmux::TmuxClient::on_server("", Some(session.tmux_server.clone())).end_private_servers();
+}
+/// Remove a stopped session: its tmux server, record and state directory.
+fn remove_session(session: &Session) -> Result<()> {
+    end_tmux(session);
     let _ = fs::remove_file(registry().join(format!("{}.json", session.name)));
     fs::remove_dir_all(&session.directory).or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -1913,6 +2092,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         if let Some(https_url) = &session.https_url {
             println!("HTTPS:  {https_url} (sign in as root)");
         }
+        if let Some(socket) = &session.http_socket {
+            println!("Socket: {} (sign in as root)", socket.display());
+        }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
             session.name, session.name, session.name
@@ -1954,6 +2136,9 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
     }
     if let Some(https_url) = &session.https_url {
         println!("HTTPS:  {https_url} (sign in as root)");
+    }
+    if let Some(socket) = &session.http_socket {
+        println!("Socket: {} (sign in as root)", socket.display());
     }
     if paused.is_empty() {
         println!("No paused workflows.");
@@ -2047,6 +2232,7 @@ fn open_workspace(cli: &Cli, print_url: bool) -> Result<()> {
                 session,
                 Some(&source),
                 compiler.as_deref(),
+                None,
                 None,
                 None,
                 None,
@@ -2144,7 +2330,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         }
         None => Err(anyhow::anyhow!("a command is required; see omar --help")),
         Some(Commands::Open { print_url }) => open_workspace(cli, *print_url),
-        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && options.url.is_none() && !options.fg && !options.ui && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
+        Some(Commands::Up(options)) if options.web && options.name.is_none() && cli.session.is_none() && options.workdir.is_none() && options.port == UpOptions::default().port && options.view_address == UpOptions::default().view_address && !options.no_ea && !options.tui && options.startup_timeout == UpOptions::default().startup_timeout && options.url.is_none() && options.http_socket.is_none() && !options.fg && !options.ui && cli.config.is_none() && cli.agent.is_none() && !cli.spawn_metrics => open_workspace(cli, cli.json),
         Some(Commands::Up(options)) if options.fg => launch(cli, options.clone(), true).map(|_| ()),
         Some(Commands::Up(options)) => launch(cli, options.clone(), false).and_then(|(s, previous)| {
             print_started(&s, previous.as_ref(), cli.json)?;
@@ -2195,6 +2381,12 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             if s.state == "stopped" { return Ok(()); }
             rpc(&s,json!({"op":"down","force":force}),Duration::from_secs(10))?;
             let saved = wait_stopped(&s, Duration::from_secs(*timeout))?;
+            // `stopped` comes just before the process exits; a supervisor
+            // running this as its stop command takes the exit as the end.
+            let exited = Instant::now() + Duration::from_secs(5);
+            while crate::process::pid_alive(saved.pid) && Instant::now() < exited {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let runs = crate::serve::stored_runs(&saved.directory);
             if cli.json { let mut v = json!(saved); v["runs"] = json!(runs); return print_value(v); }
             let summary = runs_summary(&saved, &runs);
@@ -2275,7 +2467,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                     eprintln!("\nDetached; {team} keeps running in session {}. omar status {team} -s {} shows it, omar stop {team} -s {} stops it", s.name, s.name, s.name);
                     return Ok(());
                 }
-                let state=rpc(&s,json!({"op":"status","ea":ea,"run":run["run_id"]}),Duration::from_secs(5))?;
+                let Some(state)=watch(&s,json!(ea),&run["run_id"],Duration::from_secs(5))? else { continue };
                 // Any ending, hard_stopped included, not a list that drifts.
                 match serde_json::from_value::<crate::serve::RunStatus>(state["status"].clone()) {
                     Ok(status) if !status.is_active() => break state,
@@ -2308,6 +2500,10 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         Some(Commands::Runs { all_eas }) => target(cli).and_then(|s|rpc(&s,json!({"op":"runs","ea":ea_selector(cli),"all_eas":all_eas}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Status { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"status","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Stop { deployment, hard }) => target(cli).and_then(|s|rpc(&s,json!({"op":if *hard {"hard_stop"} else {"stop"},"ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
+        Some(Commands::Schedule { deployment, action, value }) => target(cli).and_then(|s| {
+            // Read by the action's type, as `--input` is; omitted is a signal.
+            rpc(&s, json!({"op":"schedule","ea":ea_selector(cli),"run":deployment,"action":action,"text":value}), Duration::from_secs(5))
+        }).and_then(print_value),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;
@@ -2316,7 +2512,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             let deadline = Instant::now() + Duration::from_secs(420);
             while *wait && state["status"] == "pausing" && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
-                state = rpc(&s,json!({"op":"status","ea":ea,"run":state["run_id"]}),Duration::from_secs(5))?;
+                if let Some(now) = watch(&s,json!(ea),&state["run_id"],Duration::from_secs(5))? { state = now; }
             }
             if *wait { anyhow::ensure!(state["status"] == "paused", "run ended {} instead of pausing", state["status"]); }
             print_value(state)
@@ -2333,7 +2529,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             let deadline = Instant::now() + Duration::from_secs(420);
             while *wait && state["mutation"]["status"] == "pending" && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
-                state = rpc(&s,json!({"op":"status","ea":ea,"run":state["run_id"]}),Duration::from_secs(5))?;
+                if let Some(now) = watch(&s,json!(ea),&state["run_id"],Duration::from_secs(5))? { state = now; }
             }
             if *wait && state.get("mutation").is_some() {
                 anyhow::ensure!(state["mutation"]["status"] == "applied", "mutation {}: {}", state["mutation"]["status"], state["mutation"]["error"]);
@@ -2364,6 +2560,52 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_answer_does_not_end_the_watching_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut session: Session = serde_json::from_value(json!({
+            "name":"s","protocol":PROTOCOL,"incarnation":"i","state":"ready","url":"",
+            "pid":std::process::id(),"socket":socket,"directory":dir.path(),"executable":"",
+            "source_executable":"","version":"","build_id":"","tmux_server":""
+        }))
+        .unwrap();
+        let daemon = std::thread::spawn(move || {
+            // The first question gets no answer; the second does; the third is refused.
+            let (unanswered, _) = listener.accept().unwrap();
+            for said in [
+                json!({"result":{"status":"running"}}),
+                json!({"error":"no such run"}),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_frame_bytes(&stream).unwrap();
+                let mut answer = json!({"id":"s","incarnation":"i"});
+                for (key, value) in said.as_object().unwrap() {
+                    answer[key] = value.clone();
+                }
+                stream.write_all(&encode_frame(&answer).unwrap()).unwrap();
+            }
+            drop(unanswered);
+        });
+        let ask =
+            |session: &Session| watch(session, json!(0), &json!("r"), Duration::from_millis(200));
+        // A late answer hands control back, so that Ctrl-C and deadlines still count.
+        assert!(ask(&session).unwrap().is_none());
+        assert_eq!(ask(&session).unwrap().unwrap()["status"], "running");
+        assert!(ask(&session)
+            .unwrap_err()
+            .to_string()
+            .contains("no such run"));
+        daemon.join().unwrap();
+        // Nobody listens any more, or the session's process is gone.
+        assert!(ask(&session).is_err());
+        session.pid = u32::MAX / 2;
+        let _silent = std::os::unix::net::UnixListener::bind(dir.path().join("t.sock")).unwrap();
+        session.socket = dir.path().join("t.sock");
+        assert!(ask(&session).is_err());
+    }
 
     #[test]
     fn a_failed_start_shows_this_attempts_last_error() {
@@ -2547,6 +2789,8 @@ mod tests {
             "OMAR_JEV_ON_ERROR",
             "TYPESAFE_API_KEY",
             "OMAR_SBX_BIN",
+            "OMAR_MANAGED_CONFIG",
+            "OMAR_PROVIDED_KEYS",
             "PATH",
         ] {
             assert!(

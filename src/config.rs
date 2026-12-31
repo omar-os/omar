@@ -21,6 +21,11 @@ pub struct Config {
 
     #[serde(default)]
     pub metrics: MetricsConfig,
+
+    /// Which credential each backend's agents run on (`crate::credential`),
+    /// kept here so saving other settings keeps it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub credentials: std::collections::BTreeMap<String, crate::credential::Choice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +114,8 @@ fn default_error_patterns() -> Vec<String> {
 }
 
 /// Detect which agent command is available on the system.
-/// Checks PATH for the supported first-class backends, falling back to `claude`.
+/// Checks PATH for the supported first-class backends, falling back to one that
+/// is there but did not answer in time, as on a busy computer, then to `claude`.
 fn detect_agent_command() -> String {
     let candidates: Vec<(&str, &str)> = crate::backend::ASSISTANT
         .iter()
@@ -130,9 +136,9 @@ fn detect_agent_command() -> String {
 }
 
 fn detect_agent_command_from(candidates: &[(&str, &str)]) -> Option<String> {
-    candidates
-        .iter()
-        .find(|(binary, _)| backend_probe::backend_version_probe_succeeds(binary))
+    let first = |usable: fn(&str) -> bool| candidates.iter().find(|(binary, _)| usable(binary));
+    first(backend_probe::backend_version_probe_succeeds)
+        .or_else(|| first(crate::backend::connection::installed))
         .map(|(_, command)| (*command).to_string())
 }
 
@@ -213,12 +219,25 @@ impl Config {
         self.save_to_path(&Self::default_path());
     }
 
-    /// Save config to a specific path.
+    /// Save config to a specific path. `[credentials]` stays as the file has
+    /// it: Mission Control changes it there (`crate::credential`), so this
+    /// copy may be out of date.
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        if let Ok(contents) = toml::to_string_pretty(self) {
+        #[derive(Deserialize)]
+        struct Credentials {
+            #[serde(default)]
+            credentials: std::collections::BTreeMap<String, crate::credential::Choice>,
+        }
+        let mut config = self.clone();
+        config.credentials = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Credentials>(&text).ok())
+            .map(|file| file.credentials)
+            .unwrap_or_default();
+        if let Ok(contents) = toml::to_string_pretty(&config) {
             std::fs::write(path, contents).ok();
         }
     }
@@ -377,6 +396,26 @@ sidebar_right = false
             start.elapsed() < Duration::from_secs(3),
             "hanging probe should be skipped after the bounded timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_detect_agent_command_takes_one_that_is_there_but_slow_over_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow-agent");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing = temp.path().join("missing-agent");
+        let cmd = detect_agent_command_from(&[
+            (missing.to_str().unwrap(), "missing command"),
+            (slow.to_str().unwrap(), "slow command"),
+        ]);
+
+        assert_eq!(cmd.as_deref(), Some("slow command"));
+        assert!(detect_agent_command_from(&[(missing.to_str().unwrap(), "missing")]).is_none());
     }
 
     #[cfg(unix)]

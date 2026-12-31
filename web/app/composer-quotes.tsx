@@ -1,7 +1,9 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { QuoteItem } from "./lib/composer";
+import { enterSends, TOUCH_TYPING, type QuoteItem } from "./lib/composer";
+import { useMediaQuery } from "./chat-history";
+import { useT } from "./lib/i18n";
 
 function QuoteIcon() {
   return (
@@ -20,7 +22,9 @@ export function ComposerQuotes({ quotes, onChange }: {
   quotes: QuoteItem[];
   onChange: (quotes: QuoteItem[]) => void;
 }) {
+  const t = useT();
   const [editing, setEditing] = useState<number | null>(null);
+  const touch = useMediaQuery(TOUCH_TYPING);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const editedComment = editing === null ? null : quotes[editing]?.comment;
   // Grows with the comment up to the stylesheet's max-height, then scrolls.
@@ -38,11 +42,10 @@ export function ComposerQuotes({ quotes, onChange }: {
     setEditing(null);
     onChange(quotes.filter((_, at) => at !== index));
   };
-  // Enter or Escape closes the editor and returns to the chip; Shift+Enter is
-  // a newline, and Enter mid-IME composition picks a candidate.
+  // Enter or Escape closes the editor and returns to the chip; Enter follows
+  // the composer's rule, so on a touch screen it is a newline.
   const closeOn = (event: KeyboardEvent<HTMLTextAreaElement>, index: number) => {
-    const enter = event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229;
-    if (event.key !== "Escape" && !enter) return;
+    if (event.key !== "Escape" && !enterSends(event.nativeEvent, touch)) return;
     event.preventDefault();
     event.stopPropagation();
     setEditing(null);
@@ -50,7 +53,7 @@ export function ComposerQuotes({ quotes, onChange }: {
   };
 
   return (
-    <ul className="composer-quotes" aria-label="Quotes">
+    <ul className="composer-quotes" aria-label={t("quotes.label")}>
       {quotes.map(({ quote, comment }, index) => (
         <li
           key={index}
@@ -63,7 +66,7 @@ export function ComposerQuotes({ quotes, onChange }: {
             type="button"
             id={`composer-quote-${index}`}
             className="quote-chip"
-            aria-label={`Quote ${index + 1}`}
+            aria-label={t("quotes.quote", { n: index + 1 })}
             aria-describedby={`composer-quote-${index}-full`}
             aria-expanded={editing === index}
             onClick={() => setEditing(editing === index ? null : index)}
@@ -71,7 +74,7 @@ export function ComposerQuotes({ quotes, onChange }: {
             <QuoteIcon />
             <span>{quote.replace(/\s+/g, " ")}</span>
           </button>
-          <button type="button" className="quote-remove" aria-label={`Remove quote ${index + 1}`} onClick={() => remove(index)}>×</button>
+          <button type="button" className="quote-remove" aria-label={t("quotes.remove", { n: index + 1 })} onClick={() => remove(index)}>×</button>
           <div className="quote-popover" role={editing === index ? "group" : "tooltip"} id={`composer-quote-${index}-full`}>
             <div>
               <blockquote>{quote}</blockquote>
@@ -80,13 +83,14 @@ export function ComposerQuotes({ quotes, onChange }: {
                   ref={editorRef}
                   autoFocus
                   rows={2}
-                  aria-label={`Comment on quote ${index + 1}`}
-                  placeholder="Comment on this quote"
+                  aria-label={t("quotes.commentOn", { n: index + 1 })}
+                  placeholder={t("quotes.placeholder")}
                   value={comment}
                   onChange={(event) => setComment(index, event.target.value)}
                   onKeyDown={(event) => closeOn(event, index)}
+                  enterKeyHint={touch ? "enter" : "done"}
                 />
-              ) : comment ? <p>{comment}</p> : <p className="quote-no-comment">No comment. Click to add one.</p>}
+              ) : comment ? <p>{comment}</p> : <p className="quote-no-comment">{t("quotes.noComment")}</p>}
             </div>
           </div>
         </li>

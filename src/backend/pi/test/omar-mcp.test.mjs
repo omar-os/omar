@@ -155,6 +155,37 @@ function extensionHarness(tools, register = () => {}) {
   };
 }
 
+test("requests strict completion only for schemas every strict provider takes", async () => {
+  const complete = (ports) => ({ name: "complete", inputSchema: { type: "object", properties: {
+    task_id: { type: "integer", minimum: 1 }, effects: { type: "object", properties: ports } } } });
+  const text = { type: "string", minLength: 1 };
+  const plain = complete({ "a.items": { type: "array", items: text }, items: { type: "array", items: text } });
+  const cases = [
+    [plain, true],
+    [{ ...plain, name: "set_port" }, false],
+    [{ name: "complete", inputSchema: { type: "object" } }, false],
+    // Bounds, which Claude refuses with a 400, at any depth.
+    [complete({ "a.items": { type: "array", maxItems: 5, items: text } }), false],
+    [complete({ "a.r": { type: "object", properties: { score: { type: "number", minimum: 0 } } } }), false],
+    // A null written for an unused alias would replace the port's value.
+    [complete({ "a.note": { anyOf: [text, { type: "null" }] }, note: { anyOf: [text, { type: "null" }] } }), false],
+    [complete({ "a.text": text, "a.done": { type: "null" } }), false],
+    [complete({ "a.any": {} }), false],
+  ];
+  for (const [tool, strict] of cases) {
+    const harness = extensionHarness([tool]);
+    await harness.start();
+    const registered = harness.registered.get(piToolName(tool.name));
+    assert.deepEqual(registered.constrainedSampling,
+      strict ? { type: "json_schema", strict: "prefer" } : undefined, JSON.stringify(tool));
+    if (strict) {
+      assert.deepEqual(registered.parameters.properties.task_id, { type: "integer" });
+      assert.deepEqual(registered.parameters.properties.effects, tool.inputSchema.properties.effects);
+    } else assert.equal(registered.parameters, tool.inputSchema);
+    await harness.stop();
+  }
+});
+
 test("retries every tool after partial registration failure and session shutdown", async () => {
   let fail = true;
   const calls = [];

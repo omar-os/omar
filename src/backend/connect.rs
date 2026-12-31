@@ -471,7 +471,7 @@ fn api_key(backend: &dyn Backend) -> Result<()> {
     let password = match crate::vault::cli::create_if_missing()? {
         Some(password) => password,
         None => {
-            crate::vault::cli::read_password(&format!("Password for {}: ", crate::vault::ROOT))?
+            crate::vault::cli::read_password(&format!("Password for {}: ", crate::login::user()))?
         }
     };
     let vault = crate::vault::Holder::new(crate::vault::Vault::at(&crate::sessions::home_root()));

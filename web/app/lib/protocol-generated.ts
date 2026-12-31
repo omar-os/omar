@@ -93,7 +93,29 @@ env: Array<EnvVar>,
  */
 attempts: Record<string, unknown>[], };
 
-export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string, };
+export type DiagramPort = { id: string, name: string, kind: PortKind, type: string, delay: number | null, value: unknown | null, last_tag: DiagramTag | null, instance: string,
+/**
+ * A physical action: a client may send it events while the run executes.
+ */
+physical?: boolean,
+/**
+ * What the program calls a physical action (`// @title`).
+ */
+title?: string,
+/**
+ * Who else may send it events: a physical action's `from`.
+ */
+sources?: Array<DiagramSource>, };
+
+export type DiagramSource = {
+/**
+ * As the program spells it, team parameters replaced.
+ */
+name: string,
+/**
+ * Where it delivers, on this daemon's address.
+ */
+path: string, };
 
 export type DiagramTimer = { id: string, name: string, offset: number,
 /**
@@ -230,6 +252,12 @@ ends_turn?: boolean,
  */
 interrupted?: boolean,
 /**
+ * The assistant's process ended with the turn, so restarting it is the
+ * way on: Mission Control offers that under the message. Optional, like
+ * `runtime`.
+ */
+restart?: boolean,
+/**
  * The assistant asked the operator something and waits on the answer.
  * Optional, like `runtime`, so older saved chats still load.
  */
@@ -243,7 +271,19 @@ selection: Array<string>,
  * Files the assistant attached to this reply, for the operator to download.
  * Optional, like `runtime`, so older saved chats still load.
  */
-files?: Array<ChatFile>, };
+files?: Array<ChatFile>,
+/**
+ * The assistant's last event (`backend::events`) when this message was
+ * added, so Mission Control can show the assistant's own actions
+ * between the messages they came between. Optional, like `runtime`.
+ */
+agent_seq?: number,
+/**
+ * When it was added, in milliseconds like the chat's timestamps; set by
+ * `History::append_to`. Messages saved before it existed have none.
+ * The admin activity metrics place messages in time by it.
+ */
+at?: number, };
 
 export type WorkflowDraft = { design: ProposedDesign, filename: string,
 /**
@@ -258,9 +298,15 @@ export type WorkflowState = { revision: number, name: string | null, draft: Work
  */
 discarded_proposal: number, };
 
-export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState, };
+export type Conversation = { id: string, title: string, ea_id: number | null, created_at: number, updated_at: number, messages: Array<ChatMessage>, workspace: WorkflowState,
+/**
+ * The OMAR main chat: one per history, always listed first, never
+ * archived, deleted or renamed. Its assistant reads the other chats and
+ * starts new ones (`serve::agent_chats`).
+ */
+main: boolean, };
 
-export type ConversationSummary = { id: string, title: string, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
+export type ConversationSummary = { id: string, title: string, main: boolean, created_at: number, updated_at: number, message_count: number, ea_id: number | null, workflow_name: string | null, busy: boolean,
 /**
  * The assistant's last word was a question the operator has not answered.
  */

@@ -34,8 +34,12 @@ declaration = input | output | action | timer | state | context | env
             | instance | connection | task | reaction | setup | ";" ;
 input       = "input", identifier, ":", type ;
 output      = "output", identifier, ":", type ;
-action      = "action", identifier, [ "(", "delay", "=", delay, ")" ],
-              [ ":", type ] ;
+action      = "action", identifier, [ fixed-delay ], [ ":", type ]
+            | "physical", "action", identifier, [ fixed-delay ], [ ":", type ],
+              [ "from", source, { ",", source } ] ;
+fixed-delay = "(", "delay", "=", delay, ")" ;
+source      = identifier, "(", [ source-arg, { ",", source-arg } ], ")" ;
+source-arg  = string | identifier ;
 timer       = "timer", identifier, "(", delay, ",", delay, ")" ;
 state       = "state", identifier, ":", type, "=", literal ;
 context     = "context", identifier, "(", identifier, { ",", identifier }, ")",
@@ -68,7 +72,7 @@ triggers    = endpoint, { ",", endpoint } ;
 effects     = effect, { ",", effect } ;
 effect      = atom, [ "?" ]
             | "(", atom, { "|", atom }, ")", [ "?" ] ;
-atom        = identifier, [ "=", literal ] ;
+atom        = endpoint, [ "=", literal ] ;
 
 type        = "bool" | "int" | "float" | "string" | "path" | "bytes"
             | "list", "<", type, ">"
@@ -78,6 +82,9 @@ natural     = digit, { digit } ;
 
 Identifiers are case-sensitive. `//` starts a line comment and `/* ... */`
 delimits a block comment.
+
+Neither end of a `connection` or `wiring` is an action (§2.2): connections
+link ports, and only reactions schedule actions.
 
 A string is `"…"`, where `\"` and `\\` are the only escapes, or `"""…"""`,
 which has none and ends at the next `"""`. A `"""` string is written indented
@@ -333,7 +340,8 @@ Inside a team, what it instantiated is reached as `instance.port` — the same
 spelling `main` uses. A reaction may trigger on a contained instance's
 *output* (`reporter(refine.out)`), which is how a team observes what it
 contains; to send data the other way, connect to the contained input
-(`brief -> draft.inp`). A bare name is this team's own port. From outside,
+(`brief -> draft.inp`) or write it in an effect (`task a(x) -> draft.inp`).
+A bare name is this team's own port. From outside,
 reach a nested port by its full path: `run.draft.out`.
 
 A `;` may separate declarations in a team body and means nothing else. It is
@@ -347,9 +355,29 @@ not accepted in `main`.
 - An action without a type is a signal carrying no value.
 - `action a(delay=2ms) : int` gives `a` a fixed logical delay of two
   milliseconds.
+- `physical action a : string` is an action only the outside writes, tagged when
+  its event arrives. `from Webhook("review-button")` after it also admits
+  callers without access to OMAR (§4.4).
 - `a -> b` copies each value present on `a` to `b` at the same tag. A plain
   connection costs nothing, so a reaction reading `b` sees the value in the tag
   it was written.
+- A connection never has an action at either end: connections link ports,
+  and only a reaction schedules an action, as in Lingua Franca. The compiler
+  refuses each case and says how to fix it:
+  - from an action to a port: the reaction that sets the action writes the
+    port itself (`task a(x) -> inner.brief`, not `task a(x) -> relay` and
+    `relay -> inner.brief`);
+  - from an output to an action: an output is a value at its tag for whoever
+    reads it. To react to a contained instance's output, trigger on it
+    (`reaction(gateway.ready) -> spec {= ... =}`,
+    `task reporter(gui.ready) -> report`); for the team's own output, set the
+    action where the output is written (`task a(x) -> out, next`);
+  - from an action or input to an action: the reaction writes the action
+    itself (`reaction(fix) -> (rework | escalated)`, not
+    `-> (retry | escalated)` and `retry -> rework after 0`). An action written
+    with no fixed delay already lands one microstep later (§4); for a longer
+    delay, give the action one (`action rework(delay=3s)`) or connect ports
+    with `after`.
 - `a -> b after 0` copies it one microstep later. No time passes, but the tag
   moves, which is what lets a cycle close.
 - `a -> b after 3s` copies it three seconds later.
@@ -360,7 +388,8 @@ not accepted in `main`.
   invoked once with both values.
 
 A contiguous block of line comments immediately above a task or reaction may
-contain `// @title <text>` and `// @desc <text>`. Each is independently
+contain `// @title <text>` and `// @desc <text>`; above a physical action,
+`// @title` only, which Mission Control calls it by. Each is independently
 optional, including in assistant proposals. Subsequent comment lines continue
 a description until another tag or the end of the block. Values are literal,
 trimmed, nonempty, and limited to 80 and 1200 characters respectively.
@@ -485,7 +514,7 @@ invocation, its interpolation expands to `<absent>`.
   `SHELLOPTS`, `BASHOPTS`, `PS4`, `NODE_OPTIONS`, `NODE_PATH`, `SSH_AUTH_SOCK`,
   or a name starting `LD_`, `DYLD_`, `OMAR_`, `TMUX`, `BASH_FUNC_` or `XDG_`.
   A vault name is one the vault takes, and not OMAR's own: `omar/…`,
-  `slack/…` and `backends/…` are never granted. A literal that starts like a
+  `slack/…`, `backends/…` and `webhooks/…` (§4.4) are never granted. A literal that starts like a
   well-known credential (`sk_live_`, `sk-ant-`, `ghp_`, `github_pat_`,
   `xoxb-`, `AKIA`, …) compiles with a warning to keep it in the vault: a
   literal is part of the source, which anyone who reads the program sees.
@@ -519,6 +548,7 @@ The expression after `->` declares the ports a reaction may set:
 -> result
 -> result, log?
 -> (continue_work | accepted = false)
+-> inner.brief
 ```
 
 - `a, b` requires both effects.
@@ -528,9 +558,15 @@ The expression after `->` declares the ports a reaction may set:
 - A bare typed effect requires the agent to set a value.
 - A bare untyped action emits a signal.
 
-Every trigger must be an input, action, timer or `shutdown`. Every effect must be an output or
-action. A connection target must be an output or action, and its source and
-target types must match. A port takes at most one incoming connection: it holds
+Every trigger must be an input, action, timer or `shutdown`. Every effect must be
+an output or action of the team, or `inner.port`, an input of an instance the
+team contains directly. The latter lands on that input at the tag the reaction
+fired, as a plain connection would, and the operator supplies no value for it;
+it is how Lingua Franca's `reaction(t) -> inner.in` writes a contained
+reactor's input. A contained instance's outputs, and the ports of instances
+nested deeper, are not effects. A connection target must be an output, or an
+input of a contained instance or, in `main`, of an instance; neither end of a
+connection is an action; its source and target types must match. A port takes at most one incoming connection: it holds
 one value per tag, so two would drop one. Give each source its own input and
 merge them in a reaction. Values must match their port types.
 
@@ -664,9 +700,8 @@ begin at `(0, 0)`. Every hop costs one of three things:
   by the rest of that tag.
 - **A microstep.** An effect written to `action a` with no fixed delay, and a
   connection written `after 0`, land at `(t, m + 1)`. No time passes.
-- **Time.** `action a(delay=D)` with `D > 0`, and `a -> b after X` with
-  `X > 0`, land at `(t + D + X, 0)`. Connection and action delays are additive,
-  and a microstep anywhere in the pair costs one microstep.
+- **Time.** An effect written to `action a(delay=D)` with `D > 0` lands at
+  `(t + D, 0)`, and a connection `a -> b after X` with `X > 0` at `(t + X, 0)`.
 
 This is Lingua Franca's rule: ports do not introduce delays. What a tag decides,
 it decides completely.
@@ -781,13 +816,21 @@ validated immediately, callable many times, last writer wins. A context
 
 Writes remain private until `omar_complete`. Completion validates the final
 port snapshot against the contract, and commits state writes with the effects;
-an invocation that expires or fails commits neither. Calls after completion are
-rejected.
+an invocation that expires or fails commits neither. A completion that sets more
+than one port of an exclusive group is refused and those writes are dropped, so
+the agent can set one and complete again. Calls after completion are rejected.
 
 `omar_complete` may carry the effects itself: `effects` maps port names to
 values, each set as `omar_set_port` sets it, before the completion is checked.
 One call then finishes a task. A refused value ends the call there, with
 nothing completed, so the agent reads the refusal and sends it again.
+
+Codex agents finish a task without a tool call when their team has no state
+and the task no `check` (those kept in Codex's terminal UI always use the
+tool): the invocation message asks for a reply that is one JSON object, port
+names to values, and OMAR completes the task with it, validated the same way.
+One that is refused or does not parse goes back to the agent with the reason,
+up to three times in a row. Any other reply leaves the task open.
 
 The invocation message lists the instance's state as it stands, under
 `state:`, so an agent knows what it may read and set without its prompt saying.
@@ -884,6 +927,167 @@ slow agent, and the runtime does not distinguish them:
 An operator's decision is therefore recorded dataflow rather than a side effect
 on the run: it flows through the same completion path as a model's, so a run
 with a person in it can be replayed by supplying the recorded writes.
+
+### 4.4 Physical actions
+
+Without one, a run hears from outside only through the inputs it starts with
+and the answers of agents it asked. A physical action lets the outside push
+events into a run already going, as in Lingua Franca: one long-running program
+sees every event, in tag order, with its state across them.
+
+- **Only the outside writes it.** A reaction may trigger on a physical action,
+  but neither a reaction nor a connection may write one; the compiler and the
+  runtime's verifier reject both. So every event on it came from outside, and
+  was tagged one way.
+- **Its tag is its arrival.** An event accepted at `P`, the run's logical clock
+  then (nanoseconds since the run began, paused time excluded), gets tag
+  `(P + D, 0)`, `D` being its `delay` (default 0), as in Lingua Franca. If
+  that is not later than the latest tag started, or than the last event on the
+  same action, it gets the next microstep after that one instead. So an event
+  never lands on or before a tag already started, and events on one action
+  keep their arrival order. Events on different actions follow their tags: one
+  that arrives later on an action with a shorter delay may come first. An event
+  due before a tag the runtime is waiting for runs first.
+- **OMAR's API schedules every one**, with or without `from`:
+  `omar schedule RUN PORT [VALUE]`, which reads `VALUE` by the action's type as
+  `--input` does, and `POST /v1/runs/<run_id>/actions/<port>` with
+  `{"value": ...}`, which Mission Control uses. Each value is checked against
+  the action's type, and an accepted event answers with its tag. A run not
+  executing (starting, paused, stopping, over) accepts none.
+- **`from` admits callers without access to OMAR** (below). It does not keep
+  the API out: an event on an action `from GitHub(...)` need not have come from
+  GitHub, so a program must not take `from` as proof of origin.
+- **It keeps the run alive.** A run with a physical action does not end when
+  its queue empties; it waits for the outside until `omar stop`.
+- **An accepted event is run state.** It is in the queue a checkpoint captures,
+  so pause, resume and rollback keep it, and a resumed run tags after every tag
+  the paused one started and after the events still queued on the same action.
+  A paused run refuses events from the checkpoint the pause takes, which has
+  every event accepted before it. A stop refuses them once it is acknowledged;
+  accepted ones that have not run by then are dropped, with the rest of the
+  queue. A crash loses events accepted since the last checkpoint, as it loses
+  any progress since.
+- **What a run holds is bounded.** A run may hold 1,000 accepted events it has
+  not run yet, and 64 MiB of their values as JSON. Past either, an event is
+  refused with `429`, to be sent again later. Events a checkpoint restored
+  count, but are kept even over the limits.
+- **`--fast`** keeps the same rule. Logical time runs ahead of the wall clock
+  there, so most events take the microstep after the latest tag started.
+- **Not modelled yet.** The Lean model (§8) has no event from outside, so it
+  would prove too much about a physical action; `omarc` refuses to model or
+  check properties of a program that has one.
+
+`from` takes one or more sources, separated by commas, the same kind as often
+as needed. A source is an identifier with arguments, each a string or a team
+parameter of type `string`. As with an agent's backend, the runtime resolves
+the identifier, in any letter case, not the compiler; an unknown source or an
+argument it does not take refuses the program before the run starts.
+
+- **`Webhook("review-button")`**: any caller that sends the token as
+  `Authorization: Bearer <token>`. The request body is the value: text as is
+  for `string`, ignored for a signal, otherwise JSON of the action's type. The
+  name is one the vault takes, and does not start with `github/` or `webhooks/`.
+- **`GitHub("omar-os/omar")`**, on a `string` action: that repository's
+  webhook, its name in any letter case. GitHub signs each delivery with the
+  token (`X-Hub-Signature-256`). The value is a JSON summary: `event`,
+  `delivery`, `action`, `repo`, `pr`, `sha`, `sender`, each present when the
+  payload has it. A `ping` is answered, not scheduled. Another repository's
+  delivery is refused.
+
+A source's token is a vault entry, `webhooks/review-button` or
+`webhooks/github/omar-os/omar` (lower case). `omar secret webhook review-button`
+or `omar secret webhook --github omar-os/omar` makes one and prints it once with
+the delivery URL; Mission Control's Secrets page does the same. A run whose
+vault is locked or lacks the entry does not start. No program, agent or sandbox
+gets the token: `env` cannot name a `webhooks/` entry. The token is read at each
+delivery, so a new one counts at once.
+
+A source delivers with `POST /hooks/review-button` or
+`/hooks/github/omar-os/omar` on the session's address, which
+`omar up --url https://...` makes reachable from outside. The URL names the
+source, not a workflow or a run, so it is known when the token is made and
+stays the same. A delivery goes to every physical action, in every run of the
+session executing now, that names the source.
+
+- `202`: `{"events": [{"action": A, "tag": T}, ...]}`; an action whose type
+  the value does not fit, or whose run is full, is listed in `refused` instead.
+- `400`: the value fits no such action. `403`: signed, but another repository.
+- `401`: no such source, or not its token, without saying which.
+- `429`: no run took it, and one that hears the source is full (above).
+- `503`: nothing is taking events from the source now, or the vault is locked.
+  The sender may try again; GitHub does so only by hand (Redeliver).
+
+Two things a program must see to itself:
+
+- **Deliveries are not deduplicated.** The same one sent twice runs twice. Make
+  the work idempotent on something stable: for reviews, the repository, PR and
+  head SHA.
+- **A signature proves where an event came from, not that its content is
+  safe.** On a public repository a stranger can open a PR. Treat an event's
+  text, and any code fetched because of it, as untrusted data, and do not run
+  that code where credentials are within reach. An agent receives its trigger's
+  value even if the prompt does not interpolate it.
+
+Example: reviewing every PR in one run. GitHub sends each webhook once, lost
+if nothing is listening, so a timer re-reads the open PRs and catches up on
+what was missed. The poll is an agent task, so its answer is recorded like any
+other write. The event itself goes to a code reaction, not an agent, which
+passes on only a PR and its SHA, each once.
+
+```text
+team Intake[poller : Codex] {
+    // {"event": "pull_request", "pr": 42, "sha": "...", ...}
+    physical action pr_event : string from GitHub("omar-os/omar")
+    // @title Check open PRs now
+    physical action recheck
+    timer reconcile(5min, 5min)
+    action open_prs : string
+    output review : string
+    state seen : string = "{}"              // every (pr, sha) already queued
+
+    task poller(reconcile, recheck) -> open_prs within(2min)
+    "Run `gh pr list --json number,headRefOid` and set open_prs to its output."
+
+    reaction(pr_event, open_prs) -> review? {=
+        // Read only the PR's number and SHA, and check that is what they are.
+        // Queue each (pr, sha) not in `seen`; record it there. The review
+        // reads the PR as data and runs none of its code.
+    =}
+}
+```
+
+### 4.5 Sparse synchronous execution (direction, not implemented)
+
+§4.0 executes one tag at a time across the whole program: tag `t + 1` starts
+only once every reaction at `t` has finished. That is simple and deterministic,
+but a ten-minute review at `t` holds up every team, including ones handling
+events at later tags that do not depend on it.
+
+The direction is to keep the logical semantics exactly and drop the global
+barrier:
+
+- **Each team instance advances its own tag.** The one constraint is that each
+  instance sees its inputs in tag order, and what it reads at `t` is exactly
+  what the barrier execution would deliver at `t`. Outputs, and the order they
+  merge downstream, are then identical to §4.0; only when work physically
+  starts and ends differs.
+- **Logical execution time gives the slack.** A team states how long its work
+  takes logically, with an action or connection delay: an output produced for
+  tag `t` lands at `t + D`. Downstream then knows nothing from that team can
+  arrive before `t + D`, and may process earlier tags without waiting.
+- **Independent work overlaps.** An instance may start tag `t2` while `t1` is
+  still running when nothing `t2`'s reactions read (ports, state) can be
+  written by `t1`'s unfinished reactions. Two reviews triggered at different
+  tags then run concurrently, and their results still merge in tag order.
+
+An instance may process tag `t` once every upstream source's earliest possible
+next event is at or after `t`: the source's own tag plus the least delay on
+the path, and for a physical action, wall time plus its `delay`. This is the
+safe-to-advance rule of Lingua Franca's decentralized coordination, with
+Giotto's logical execution time and Edwards's Sparse Synchronous Model as
+precedents. Open questions: how state dependencies between tags are declared
+or inferred, what a cancelled (superseded) invocation means, and how
+checkpoints cut a run whose instances are at different tags. Tracked in #409.
 
 ## 5. Topology lifecycle
 
@@ -992,18 +1196,23 @@ JSON instruction fields are emitted in deterministic order with `op` first.
 Port and connection fields are ordered:
 
 ```text
-op, kind, name, type, delay
+op, kind, name, type, delay, physical, sources, title
 op, source, target, delay
 ```
 
-The port `delay` field is omitted when no fixed delay is declared. An agent's
+The port `delay` field is omitted when no fixed delay is declared. `physical`
+is `true` for a physical action and omitted for every other port, as are its
+`sources`, in declaration order, each `{"args": [ARG, ...], "name": NAME}` as
+the program spells it with team parameters replaced, and its `title`. An agent's
 `lifetime`, `{"unit": "task" | "tag", "count": N}` (`per tag` is
 `{"unit": "tag", "count": 1}`), is omitted for a whole-run conversation, and
 `model` when none is named. `env` lists what the agent's team grants it, in
 declaration order, each `{"name": N, "vault": ID}` or `{"name": N, "value": V}`,
 and is omitted when it has none.
 
-A program with an `env` grant is bytecode version 4: an older runtime would
+A program with a physical action is bytecode version 5: an older runtime
+would accept no event, and end the run instead of waiting for one. Otherwise,
+a program with an `env` grant is bytecode version 4: an older runtime would
 start its agents without what the program grants them. Otherwise, a program
 with a deadline handler is bytecode version 3, for the same reason as below: an older runtime would drop the handler and fail or skip a tag the
 program said to handle. Otherwise, a program with an agent lifetime is
@@ -1126,21 +1335,90 @@ Control's editor edits one file and sends no `files` yet, so a program typed
 there cannot import; the client API carries the map for callers that have the
 files.
 
-This version supports only a nonempty enum of unique strings. Optional
-`$schema`, `title`, and `description` string metadata is accepted. Other keywords
-are rejected, including `$ref` and object constraints, rather than ignored.
-Object schemas and general Pydantic-generated models are not yet supported.
+Imported schemas support a bounded subset of JSON Schema draft 2020-12 and
+draft 7: a single `type` (`object`, `array`, `string`, `integer`, `number`,
+`boolean`, or `null`), `enum`, `const`, object `properties` and `required`,
+boolean or schema-valued `additionalProperties`, and a single schema in array
+`items`. `type` may be omitted, including for `anyOf`, `$ref`, and unconstrained
+schemas. `$defs` and local `#/$defs/name` references support nested models,
+named enums and recursive models; names use JSON Pointer escaping (`~0`, `~1`).
+Other reference forms are rejected. `anyOf` supports unions and nullable fields.
+Constraints include array `minItems`, `maxItems`, and `uniqueItems`; string
+`minLength`, `maxLength`, and `pattern`; numeric `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, and `multipleOf`; and object
+`minProperties` and `maxProperties`. These keywords must match the declared
+type. Counts must be nonnegative integers and `multipleOf` must be positive.
+The runtime's existing JSON Schema validator enforces them recursively on
+inputs and agent writes before accepting a value. String lengths count Unicode
+code points; patterns are not implicitly anchored (use `^` and `$` for a full
+match). Malformed regex patterns fail runtime admission before agents start.
+Validation does not establish schema satisfiability: contradictory constraints
+may admit no values, and agents are not guaranteed to produce a valid result.
+Properties are optional unless listed in `required`. Additional object
+properties and arbitrary array items are allowed by default, as in JSON Schema.
+`title`, `description` and `default` annotations are retained. Defaults do not
+insert values, and validation never coerces types. Schema nesting is limited
+to 64 levels. Unsupported keywords fail compilation and bytecode admission;
+this includes `oneOf`, formats, and tuple schemas.
+External schema references are never fetched. Supported Pydantic
+`model_json_schema()` exports are imported unchanged, without Python. Custom
+Python validators are not represented by JSON Schema and are not executed.
 
-Named types are aliases: connections compare their expanded type strings, as
-existing OMAR types do. Identical enums with the same value order are compatible;
-different enum orderings are not normalized. The compiler emits internal string
-refinements; schemas are declared externally, not with inline `string in [...]`
-syntax in an OMAR source file. Runtime writes remain ordinary
-strings, not JSON-encoded string documents. The agent is told each enum port's
-type by name, the values it admits, and the schema's title and description, as
-described below. Illegal writes return the allowed values and do not satisfy
-the output contract. This validates vocabulary, not the correctness of a
-decision or its routing.
+For example, `type Report from "report.json"` may import:
+
+```json
+{
+  "type": "object",
+  "required": ["items"],
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title", "url"],
+        "properties": {
+          "title": {"type": "string"},
+          "url": {"type": "string"}
+        }
+      }
+    }
+  }
+}
+```
+
+The agent writes an actual JSON object using `omar_set_port`, not a string
+containing serialized JSON. CLI inputs for these types are JSON too. The runtime
+validates writes before accepting them; a rejected write does not satisfy the
+output contract and can be corrected. Required fields and value types are
+checked, not truth, URL availability, or publication-date evidence.
+
+Named types remain aliases: connections compare their expanded contract
+strings. Rich schemas must have identical canonical JSON (including annotations
+and array order); structural subtyping and schema equivalence are not inferred.
+`list<Report>` and `option<Report>` work as ordinary wrappers.
+
+Existing string-enum imports retain their original bytecode and bare-text CLI
+inputs. They require a nonempty enum of unique strings and retain optional
+`$schema`, `title`, and `description` string metadata. Identical enums with the
+same value order remain compatible. Agent prompts include each named contract;
+worker MCP `omar_complete.effects` schemas also carry the port contracts,
+including unambiguous short names. Harnesses can use them to generate tool
+arguments. These are static hints for the agent's tasks, not permissions or a
+promise of strict token sampling: only the current invocation determines which
+ports may be written and which outputs are required. `omar_set_port` remains
+available with its generic value schema. Final-response JSON flags and a
+separate native-JSON execution mode are not enabled. Runtime validation remains
+authoritative even when a client ignores or transforms tool schemas.
+
+Rich-schema ports are not supported by native Rust reaction bodies or deadline
+handlers in this version. Use tasks and typed connections to carry these values.
+
+Pi's bridge requests native JSON-schema constrained sampling with
+`strict: prefer` when every effect port of the agent uses only schema features
+strict providers share and none accepts null. Ports with bounds, patterns,
+references, signals or options use ordinary tool calling, as do providers
+without strict support. Other harnesses retain their existing MCP behavior.
 
 A Rust code reaction may read an enum port: the value it receives was checked
 against the enum when it was written, and the body sees it as a `String`. It

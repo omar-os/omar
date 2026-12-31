@@ -155,8 +155,8 @@ out = Some(cwd.display().to_string());
             for prompt in prompts:
                 text = prompt.read_text()
                 assert "inspect, create, and edit files and run commands" in text, text
-                assert "For topology communication, use omar_set_port only" in text, text
-                assert "then call omar_complete to finish" in text, text
+                assert "omar_complete" in text and "effects object" in text, text
+                assert "allowed output ports" in text and "omar_set_port" in text, text
                 assert "use only omar_set_port" not in text, text
                 assert any(f"workspace is {path}." in text for path in paths.values()), text
             selected = by_instance["left"]["id"]
@@ -259,7 +259,9 @@ out = Some(cwd.display().to_string());
                 versions = json.loads(run("workspace", "show", workspace_id))["snapshots"]
                 assert [v["label"] for v in versions] == ["Initial workspace"]
                 refused = omar("workspace", "snapshot", workspace_id, timeout=30)
-                assert refused.returncode != 0 and "tmux session state is unknown" in refused.stderr, refused
+                # A vanished server reads as no session, but the record still
+                # lacks confirmed cleanup, so the snapshot stays refused.
+                assert refused.returncode != 0 and "cleanup is unconfirmed" in refused.stderr, refused
             print("PASS: workspaces removed with their run unless kept, nested ownership, agent launch, Rust cwd/env, snapshots, and CLI restore")
         except BaseException:
             log = root_state / "logs" / "runtime.log"

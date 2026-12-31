@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+import assistant_recovery
+
 REPO = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("OMAR_BIN", REPO / "target/debug/omar")).resolve()
 
@@ -24,6 +26,9 @@ import json, os, socket, sys, threading, time
 from pathlib import Path
 if "--version" in sys.argv:
     sys.exit(print("2.1.0 (Claude Code)"))
+# The sign-in probe, answered as the real CLI does: not a launch.
+if sys.argv[1:3] == ["auth", "status"]:
+    sys.exit(print(json.dumps({"loggedIn": True})))
 home, log = Path(os.environ["HOME"]), Path(os.environ["FAKE_CLAUDE_LOG"])
 resumed = "--resume" in sys.argv
 with log.open("a") as out:
@@ -72,8 +77,10 @@ def main():
         log = root / "claude.jsonl"
         (shims / "claude").write_text(FAKE)
         (shims / "claude").chmod(0o700)
+        # The fake paints a TUI: this covers the interactive OMAR agent, the
+        # fallback kept for a release (`OMAR_TUI_AGENTS`).
         env = dict(os.environ, HOME=str(home), PATH=f"{shims}{os.pathsep}{os.environ['PATH']}",
-                   FAKE_CLAUDE_LOG=str(log))
+                   FAKE_CLAUDE_LOG=str(log), OMAR_TUI_AGENTS="all")
         for key in ("TMUX", "TMUX_PANE", "OMAR_TMUX_SERVER", "OMAR_SESSION_ID", "OMAR_STATE_DIR", "OMAR_HOME", "OMAR_EA_ID"):
             env.pop(key, None)
 
@@ -112,3 +119,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # The other way an assistant resumes: its terminal went away mid-session.
+    assistant_recovery.run()

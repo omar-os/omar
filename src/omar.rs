@@ -1,20 +1,25 @@
+mod activity;
+mod agent_stream;
 mod app;
 mod backend;
 mod backend_probe;
-mod backend_runner;
 mod chat_history;
 mod check;
 mod checkpoint;
 mod computer;
 mod config;
+mod credential;
+mod daemon_run;
 mod deploy;
 mod diagram;
 mod ea;
 mod ea_lifecycle;
 mod event;
 mod grants;
+mod http_socket;
 mod knowledge;
 mod login;
+mod managed;
 mod manager;
 mod mcp;
 mod memory;
@@ -33,10 +38,13 @@ mod editor;
 mod properties;
 #[cfg(test)]
 mod protocol;
+mod provided;
 mod reaction;
 mod redact;
 mod sandbox;
 mod scheduler;
+mod schema;
+mod sd_notify;
 mod serve;
 mod sessions;
 mod setup;
@@ -51,8 +59,10 @@ mod topology;
 mod trace;
 mod ui;
 mod upgrade;
+mod usage;
 mod vault;
 mod web_assets;
+mod webhooks;
 mod workspace;
 
 use std::io;
@@ -106,6 +116,14 @@ const TMUX_SETUP_WARNING: &str = "⚠ tmux not configured for omar — run 'omar
   omar attach -s dev --tui  Reopen it later (--web for the browser)
   omar down -s dev          Pause it; `omar up -s dev` resumes it
   omar rm -s dev            Delete it and all its state (cannot be undone)",
+    after_help = "Environment:
+  OMAR_TUI_AGENTS=<backends|all>
+      Every agent runs through its backend's machine protocol, so Mission
+      Control shows what it does and can steer it. List backends (e.g.
+      claude,codex) or `all` to keep the OMAR agent and the agents it spawns
+      in the backend's terminal UI instead, as before. Kept for one release.
+  OMAR_TUI_WORKFLOW_AGENTS=<backends>
+      The same, for workflow agents.",
     version,
     subcommand_required = true,
     arg_required_else_help = true
@@ -150,7 +168,8 @@ enum Commands {
     },
     #[command(hide = true)]
     SandboxWorker,
-    /// Set root's password. The first time, this makes the encrypted vault
+    /// Set the password to sign in with (as this Linux account's name, or
+    /// root). The first time, this makes the encrypted vault
     /// (~/.omar/vault) it unlocks; after that it changes the password
     Passwd,
     /// Unlock the vault in a running session (`-s NAME`). Every session
@@ -295,6 +314,15 @@ enum Commands {
         #[arg(long)]
         hard: bool,
     },
+    /// Send an event to a running topology's physical action; it is tagged at its arrival
+    Schedule {
+        /// Run id (or team name)
+        deployment: String,
+        /// The physical action, by its full name, e.g. `intake.pr_event`
+        action: String,
+        /// The value, read by the action's type as `--input` is: a `string` takes the text as is. Omit for a signal
+        value: Option<String>,
+    },
 
     /// Show a deployment's lifecycle state
     Status {
@@ -325,6 +353,14 @@ enum Commands {
         /// exits 1 if one fails. Each check spends one prompt.
         #[arg(long)]
         check: bool,
+        /// Print what each backend can do under the protocol runner, as
+        /// declared next to its driver and checked against its recorded
+        /// stream: a Markdown table. Columns: (a) the event kinds its stream
+        /// carries, (b) a message sent mid-turn (steered into the turn, or
+        /// queued for the next), (c) interrupt, (d) approvals asked of the
+        /// host, (e) resume, MCP and hooks, (f) sign-in without the TUI
+        #[arg(long, conflicts_with_all = ["json", "check", "backends"])]
+        capabilities: bool,
         /// Only these backends; with --check, each must be signed in
         backends: Vec<String>,
     },
@@ -629,7 +665,15 @@ fn main() -> Result<()> {
     // We deliberately don't use `#[tokio::main]`: that macro builds
     // the runtime BEFORE the `async fn` body runs, so any panic on a
     // worker spawned during runtime construction would miss the hook.
-    panic_hook::install(omar_dir().join("logs").join("panics"));
+    //
+    // A session daemon writes crash reports beside its runtime.log instead
+    // (`daemon_run`), where whoever supervises it looks.
+    match &cli.command {
+        Some(Commands::SessionDaemon { directory }) => {
+            daemon_run::install_crash_hook(directory.clone())
+        }
+        _ => panic_hook::install(omar_dir().join("logs").join("panics")),
+    }
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -692,6 +736,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::MuseApp { .. }
             | Commands::Run(_)
             | Commands::Runs { .. }
+            | Commands::Schedule { .. }
             | Commands::Memory
             | Commands::Pause { .. }
             | Commands::Resume { .. }
@@ -792,9 +837,16 @@ async fn async_main(mut cli: Cli) -> Result<()> {
         }
         Some(Commands::SetupTmux) => setup_tmux(),
         Some(Commands::Backends {
+            capabilities: true, ..
+        }) => {
+            print!("{}", backend::driver::matrix());
+            Ok(())
+        }
+        Some(Commands::Backends {
             json,
             check,
             backends,
+            ..
         }) => check_backends(json, check, &backends),
         Some(Commands::Connect { backend: None, .. }) => {
             use std::io::IsTerminal;
@@ -861,7 +913,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
         Some(Commands::BackendRunner {
             backend: _,
             config_file,
-        }) => backend_runner::run(&config_file).await,
+        }) => backend::runner::run(&config_file).await,
         Some(Commands::AgentHook {
             context_file,
             format,
@@ -976,6 +1028,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
             "runs",
             "status",
             "stop",
+            "schedule",
             "pause",
             "resume",
             "mutate",
@@ -2862,5 +2915,69 @@ mod tests {
             value, "pbcopy",
             "tmux copy-command should pipe native tmux selections into the macOS clipboard"
         );
+    }
+
+    #[test]
+    fn a_hard_stop_confirms_cleanup_of_sessions_already_gone() {
+        if !tmux_command()
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        // Short path: a socket path is limited to ~100 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("tmux.sock").display().to_string();
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-S", &socket])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        };
+        struct Server<'a>(&'a dyn Fn(&[&str]) -> bool);
+        impl Drop for Server<'_> {
+            fn drop(&mut self) {
+                (self.0)(&["kill-server"]);
+            }
+        }
+        let _server = Server(&tmux);
+        let (team, session) = ("gone", "omar-agent-1-gone");
+        // Another session keeps the server up, so tmux says "can't find session".
+        assert!(tmux(&["new-session", "-d", "-s", "keeper", "sleep 60"]));
+        assert!(tmux(&["new-session", "-d", "-s", session, "sleep 60"]));
+        let run = deployment_dir(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::create(
+            team,
+            std::collections::BTreeMap::from([("t.a".to_string(), session.to_string())]),
+        );
+        record.tmux_server = Some(None);
+        record.tmux_socket = Some(socket.clone());
+        record
+            .advance(deploy::DeploymentState::Deploying, None)
+            .unwrap();
+        record
+            .advance(deploy::DeploymentState::Running, None)
+            .unwrap();
+        record.save(&run).unwrap();
+
+        // The agent's session is killed outside OMAR, then the run is hard stopped.
+        assert!(tmux(&["kill-session", "-t", session]));
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let mut record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
+        assert_eq!(record.state, deploy::DeploymentState::Cancelled);
+
+        // With no server left at all, cleanup is confirmed too.
+        assert!(tmux(&["kill-server"]));
+        record.sessions_cleaned = false;
+        record.save(&run).unwrap();
+        kill_deployment(dir.path(), 0, team).unwrap();
+        let record = deploy::DeploymentRecord::load(&run).unwrap().unwrap();
+        assert!(record.sessions_cleaned);
     }
 }

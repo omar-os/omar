@@ -3,10 +3,12 @@
 //! no password (no vault), nothing is asked, as before; but a daemon serving
 //! beyond loopback (`--listen`) always asks.
 //!
-//! - One user, `root`, as on a fresh Linux machine. The password is checked
-//!   against the vault's sign-in hash (its own Argon2id salt), which needs no
-//!   key, so it works while the vault is locked; a sign-in then unlocks the
-//!   vault in this daemon if it is locked.
+//! - One user, the vault's `root`, who signs in as the Linux account running
+//!   the daemon (`ubuntu`, say: its effective uid's name; `root` only for a
+//!   daemon run as root). The password is checked against the vault's sign-in hash
+//!   (its own Argon2id salt), which needs no key, so it works while the vault
+//!   is locked; a sign-in then unlocks the vault in this daemon if it is
+//!   locked.
 //! - A sign-in is a 256-bit random token in an `HttpOnly; Secure;
 //!   SameSite=Strict` cookie, 14 days. Only its SHA-256 is kept, in the
 //!   sealed vault record `omar/login/root`, tagged with this daemon's random
@@ -32,8 +34,41 @@ use zeroize::Zeroizing;
 
 use crate::vault::{Holder, VaultError};
 
-/// The one user: the operator, who can do everything.
-pub const USER: &str = crate::vault::ROOT;
+/// The vault's one user: the operator, who can do everything.
+const USER: &str = crate::vault::ROOT;
+
+/// The name to sign in with: the Linux account running this process, by its
+/// effective uid (not `$USER`, which the environment sets), or `root` if it
+/// has no name.
+pub fn user() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| account_name().unwrap_or_else(|| USER.to_string()))
+}
+
+fn account_name() -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 4096];
+    // SAFETY: geteuid cannot fail; getpwuid_r writes only into `entry` and
+    // `buffer`, whose length it is given, and sets `found` to `entry` or null.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: found, so `entry` is filled and its name points into `buffer`.
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.assume_init().pw_name) };
+    let name = name.to_str().ok()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// How long a sign-in lasts (unless the daemon restarts first).
 pub const LOGIN_SECONDS: u64 = 14 * 24 * 60 * 60;
 /// Wrong passwords before anyone must wait, and how long.
@@ -120,7 +155,7 @@ impl Login {
         }
         // Checked against a hash either way, so a wrong name or an unset
         // password takes as long to refuse as a wrong password.
-        if !(self.vault.check_signin(user, password)? && user == USER) {
+        if !(self.vault.check_signin(USER, password)? && user == self::user()) {
             self.failed();
             return Ok(SignIn::WrongPassword);
         }
@@ -221,7 +256,7 @@ fn digest(token: &str) -> String {
 }
 
 /// Equal, in time that depends only on the lengths.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
@@ -298,7 +333,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let login = login(home.path());
         assert!(!login.required());
-        assert!(refused(login.sign_in(USER, "").unwrap()));
+        assert!(refused(login.sign_in(user(), "").unwrap()));
         Vault::at(home.path()).create(PASSWORD).unwrap();
         assert!(login.required());
         // Serving beyond loopback, it is asked even with no password.
@@ -318,12 +353,12 @@ mod tests {
         Vault::at(home.path()).create(PASSWORD).unwrap();
         let login = login(home.path());
         assert!(!login.vault.is_unlocked());
-        assert!(refused(login.sign_in(USER, "correct horse").unwrap()));
+        assert!(refused(login.sign_in(user(), "correct horse").unwrap()));
         assert!(refused(login.sign_in("admin", PASSWORD).unwrap()));
         // A wrong password leaves the vault locked.
         assert!(!login.vault.is_unlocked());
 
-        let token = signed_in(login.sign_in(USER, PASSWORD).unwrap());
+        let token = signed_in(login.sign_in(user(), PASSWORD).unwrap());
         assert!(login.vault.is_unlocked());
         assert!(login.resolve(&token));
         assert!(!login.resolve("forged"));
@@ -333,10 +368,34 @@ mod tests {
         assert!(!stored.contains(token.as_str()));
         assert!(!stored.contains(&digest(&token)));
 
-        let other = signed_in(login.sign_in(USER, PASSWORD).unwrap());
+        let other = signed_in(login.sign_in(user(), PASSWORD).unwrap());
         login.end(&other).unwrap();
         assert!(!login.resolve(&other));
         assert!(login.resolve(&token));
+    }
+
+    #[test]
+    fn signs_in_as_this_account_only() {
+        let home = tempfile::tempdir().unwrap();
+        Vault::at(home.path()).create(PASSWORD).unwrap();
+        let login = login(home.path());
+        // This process's account, by its uid, whatever $USER says.
+        let expected = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        assert_eq!(user(), String::from_utf8(expected.stdout).unwrap().trim());
+        signed_in(login.sign_in(user(), PASSWORD).unwrap());
+        // `root` is this account's name only for a daemon run as root.
+        let others = ["root", "admin", "", &format!("{} ", user())];
+        for wrong in others.into_iter().filter(|name| *name != user()) {
+            assert!(
+                refused(login.sign_in(wrong, PASSWORD).unwrap()),
+                "{wrong:?}"
+            );
+        }
+        // The account's name with the wrong password is refused like any other.
+        assert!(refused(login.sign_in(user(), "wrong").unwrap()));
     }
 
     #[test]
@@ -345,16 +404,16 @@ mod tests {
         Vault::at(home.path()).create(PASSWORD).unwrap();
         let login = login(home.path());
         for _ in 0..ATTEMPTS {
-            assert!(refused(login.sign_in(USER, "wrong").unwrap()));
+            assert!(refused(login.sign_in(user(), "wrong").unwrap()));
         }
         // Even the right password waits.
-        let SignIn::LockedOut(wait) = login.sign_in(USER, PASSWORD).unwrap() else {
+        let SignIn::LockedOut(wait) = login.sign_in(user(), PASSWORD).unwrap() else {
             panic!("not locked out");
         };
         assert!(wait <= LOCKOUT && wait > LOCKOUT - Duration::from_secs(5));
         // A minute later it is open again.
         login.failures.lock().unwrap().1 = Instant::now() - LOCKOUT;
-        signed_in(login.sign_in(USER, PASSWORD).unwrap());
+        signed_in(login.sign_in(user(), PASSWORD).unwrap());
     }
 
     #[test]
@@ -363,14 +422,14 @@ mod tests {
         let vault = Vault::at(home.path());
         vault.create(PASSWORD).unwrap();
         let login = login(home.path());
-        let token = signed_in(login.sign_in(USER, PASSWORD).unwrap());
+        let token = signed_in(login.sign_in(user(), PASSWORD).unwrap());
         vault
             .change_password(USER, PASSWORD, "a different one")
             .unwrap();
         assert!(!login.resolve(&token));
         assert!(!login.vault.is_unlocked());
-        assert!(refused(login.sign_in(USER, PASSWORD).unwrap()));
-        let new = signed_in(login.sign_in(USER, "a different one").unwrap());
+        assert!(refused(login.sign_in(user(), PASSWORD).unwrap()));
+        let new = signed_in(login.sign_in(user(), "a different one").unwrap());
         assert!(login.resolve(&new));
     }
 
@@ -379,17 +438,17 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         Vault::at(home.path()).create(PASSWORD).unwrap();
         let before = login(home.path());
-        let old = signed_in(before.sign_in(USER, PASSWORD).unwrap());
+        let old = signed_in(before.sign_in(user(), PASSWORD).unwrap());
         let other = Login::new(
             Arc::new(Holder::new(Vault::at(home.path()))),
             &home.path().join("other-session"),
         )
         .unwrap();
-        let others = signed_in(other.sign_in(USER, PASSWORD).unwrap());
+        let others = signed_in(other.sign_in(user(), PASSWORD).unwrap());
         // The same session restarted: a new instance, locked.
         let after = login(home.path());
         assert!(!after.resolve(&old));
-        signed_in(after.sign_in(USER, PASSWORD).unwrap());
+        signed_in(after.sign_in(user(), PASSWORD).unwrap());
         assert!(!after.resolve(&old));
         assert!(other.resolve(&others));
     }
@@ -430,7 +489,7 @@ mod tests {
         ours["wraps"]["root"]["kdf"]["signin"] =
             read(theirs.path())["wraps"]["root"]["kdf"]["signin"].clone();
         std::fs::write(home.path().join("vault"), ours.to_string()).unwrap();
-        let Err(error) = login(home.path()).sign_in(USER, "mallory") else {
+        let Err(error) = login(home.path()).sign_in(user(), "mallory") else {
             panic!("signed in");
         };
         assert!(

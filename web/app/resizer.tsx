@@ -1,6 +1,7 @@
 "use client";
 
 import { KeyboardEvent, PointerEvent as ReactPointerEvent, useRef } from "react";
+import { useT } from "./lib/i18n";
 
 /**
  * A draggable column divider that doubles as the column's collapse control.
@@ -37,6 +38,7 @@ export function Resizer({
   /** The handle left behind when the column is folded. */
   handleRef?: React.RefObject<HTMLButtonElement | null>;
 }) {
+  const t = useT();
   const originRef = useRef<number | null>(null);
 
   if (collapsed) {
@@ -46,8 +48,8 @@ export function Resizer({
         type="button"
         className={`resizer-handle ${toward}`}
         onClick={onExpand}
-        aria-label={`Show ${label}`}
-        title={`Show ${label}`}
+        aria-label={t("resizer.show", { label })}
+        title={t("resizer.show", { label })}
       >
         <span aria-hidden="true">{toward === "right" ? "›" : "‹"}</span>
       </button>
@@ -87,7 +89,7 @@ export function Resizer({
       className={fixed ? "resizer fixed" : "resizer"}
       role="separator"
       aria-orientation="vertical"
-      aria-label={fixed ? label : `Resize ${label}`}
+      aria-label={fixed ? label : t("resizer.resize", { label })}
       tabIndex={fixed ? undefined : 0}
       onPointerDown={fixed ? undefined : handlePointerDown}
       onPointerMove={fixed ? undefined : handlePointerMove}
@@ -97,7 +99,7 @@ export function Resizer({
       onDoubleClick={fixed ? undefined : onExpand}
     >
       <i aria-hidden="true" />
-      {onCollapse ? <button type="button" className="resizer-collapse" aria-label={`Hide ${label}`} title={`Hide ${label}`} onPointerDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onCollapse(); }}><span aria-hidden="true">{toward === "right" ? "‹" : "›"}</span></button> : null}
+      {onCollapse ? <button type="button" className="resizer-collapse" aria-label={t("resizer.hide", { label })} title={t("resizer.hide", { label })} onPointerDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onCollapse(); }}><span aria-hidden="true">{toward === "right" ? "‹" : "›"}</span></button> : null}
     </div>
   );
 }

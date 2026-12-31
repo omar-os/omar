@@ -3,7 +3,7 @@ export type ChatAgent = {
   /** As its tmux session spells it: what its terminal is attached by. */
   name: string;
   backend: string | null;
-  /** From its screen: `running`, `idle` or `blocked_on_prompt`. */
+  /** From its turn, or its screen where OMAR does not run its turns: `running`, `idle` or `blocked_on_prompt`. */
   health: string;
   /** Its tracked task's status, absent for an untracked agent. */
   status: string | null;
@@ -27,14 +27,6 @@ export function agentState(agent: Pick<ChatAgent, "health" | "status">): AgentSt
   if (agent.status === "failed" || agent.status === "cancelled") return "failed";
   return agent.health === "idle" ? "idle" : "running";
 }
-
-export const STATE_LABELS: Record<AgentState, string> = {
-  blocked_on_prompt: "Needs you",
-  finished: "Finished",
-  failed: "Failed",
-  running: "Running",
-  idle: "Idle",
-};
 
 /** A coarse duration, as a list row has room for: "40s", "12m", "3h 5m", "2d". */
 export function formatAge(ms: number): string {

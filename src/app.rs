@@ -1660,7 +1660,6 @@ mod tests {
         AgentInfo {
             session: Session {
                 name: name.to_string(),
-                activity: 0,
                 attached: false,
                 pane_pid: 0,
             },
@@ -1982,6 +1981,7 @@ mod tests {
                 default_workdir: ".".to_string(),
             },
             metrics: MetricsConfig::default(),
+            credentials: Default::default(),
         }
     }
 

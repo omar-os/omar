@@ -171,7 +171,8 @@ def reaction? (id : String) : Option Reaction := T.reactions.find? (·.id == id)
 def Reaction.mayWrite (r : Reaction) : List String :=
   r.contract.flatMap fun clause => clause.alternatives.map (·.port)
 
-/-- The reactions that may write `port`. -/
+/-- The reactions that may write `port`: for a contained instance's input, its
+    parent's reactions that name it (`-> inner.brief`). -/
 def writers (port : String) : List String :=
   (T.reactions.filter fun r => (Reaction.mayWrite r).contains port).map (·.id)
 

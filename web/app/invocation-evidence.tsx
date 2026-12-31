@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { tr, useT } from "./lib/i18n";
 
 type Call = { tool: string; port?: string; status: string };
 type Turn = {
@@ -33,7 +34,7 @@ export function useEvidence(url: string, live: boolean) {
         pending = next.turns.some(turn => turn.status === "running");
       } catch {
         if (abort.signal.aborted) return;
-        setError("Could not load invocation evidence.");
+        setError(tr("evidence.loadFailed"));
       }
       if (live || (pending && tailReads++ < 30)) timer = setTimeout(read, 1500);
     }
@@ -44,29 +45,31 @@ export function useEvidence(url: string, live: boolean) {
 }
 
 export function InvocationCalls({ data }: { data: Evidence }) {
+  const t = useT();
   if (!data.calls.length && !data.turns.length) return null;
-  return <section className="trace-evidence" aria-label="Recorded calls">
-    <h4>Recorded calls</h4>
-    {data.turns.map(turn => <details key={turn.id}><summary>{turn.model ?? turn.backend} turn <small>{turn.status}</small></summary>
+  return <section className="trace-evidence" aria-label={t("evidence.calls")}>
+    <h4>{t("evidence.calls")}</h4>
+    {data.turns.map(turn => <details key={turn.id}><summary>{t("evidence.turn", { model: turn.model ?? turn.backend })} <small>{turn.status}</small></summary>
       <dl className="trace-attrs">{Object.entries({
-        "Request ID": turn.id, "Backend": turn.backend, "Model": turn.model, "Elapsed (ms)": turn.elapsed_ms,
-        "Input tokens": turn.input_tokens, "Cached input tokens": turn.cached_input_tokens,
-        "Output tokens": turn.output_tokens, "Reported cost (USD)": turn.cost_usd,
+        [t("evidence.requestId")]: turn.id, [t("evidence.backend")]: turn.backend, [t("evidence.model")]: turn.model, [t("evidence.elapsed")]: turn.elapsed_ms,
+        [t("evidence.inputTokens")]: turn.input_tokens, [t("evidence.cachedTokens")]: turn.cached_input_tokens,
+        [t("evidence.outputTokens")]: turn.output_tokens, [t("evidence.cost")]: turn.cost_usd,
       }).filter(([,v]) => v != null).map(([label,value]) => <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}</dl>
       {turn.tools.map(tool => <details key={tool.id}><summary>{tool.name} <small>{tool.status}</small></summary><code>{tool.id}</code></details>)}
-      {turn.tools_truncated && <p>Showing the first 128 reported tools.</p>}
+      {turn.tools_truncated && <p>{t("evidence.toolsTruncated")}</p>}
     </details>)}
     {data.calls.map((call, i) => <details key={i}><summary><code>{call.tool}</code> <small>{call.status}</small></summary>
-      <p>{call.port ? <>Buffered a write to <code>{call.port}</code>.</> : "Accepted the invocation’s completion."}</p></details>)}
-    {data.calls_truncated && <p>The runtime call log reached its recording limit.</p>}
+      <p>{call.port ? <>{t("evidence.bufferedWrite")} <code>{call.port}</code>.</> : t("evidence.accepted")}</p></details>)}
+    {data.calls_truncated && <p>{t("evidence.callsTruncated")}</p>}
   </section>;
 }
 
 export function ReceiptDetails({ receipt }: { receipt: Receipt | null }) {
+  const t = useT();
   if (!receipt) return null;
-  return <section className="trace-evidence"><h4>Execution receipt</h4>
-    <dl className="trace-attrs"><div><dt>Outcome</dt><dd>{receipt.status}</dd></div>
-      <div><dt>Executor time</dt><dd>{receipt.elapsed_ms} ms</dd></div>
+  return <section className="trace-evidence"><h4>{t("evidence.receipt")}</h4>
+    <dl className="trace-attrs"><div><dt>{t("evidence.outcome")}</dt><dd>{receipt.status}</dd></div>
+      <div><dt>{t("evidence.executorTime")}</dt><dd>{receipt.elapsed_ms} ms</dd></div>
     </dl>
   </section>;
 }

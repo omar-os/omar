@@ -1,3 +1,4 @@
+import { english, type Translate } from "./i18n.ts";
 import { normalizeRuntimeUrl } from "./runtime-client.ts";
 
 /**
@@ -18,7 +19,12 @@ export type Secret = {
   workflows: SecretUse[];
   /** Where an entry OMAR owns is changed; null for the operator's own. */
   managedBy: "backends" | "slack" | "omar" | null;
+  /** For a webhook token: its delivery path, and the repository it is for. */
+  hook: { path: string; repo: string | null } | null;
 };
+
+/** Where this session's delivery paths are, as the daemon knows it. */
+export type HookAddress = { publicUrl: string | null; localUrl: string; reachable: boolean };
 
 export type Secrets = {
   /** Whether root has a password, which the vault needs. */
@@ -27,7 +33,30 @@ export type Secrets = {
   secrets: Secret[];
   /** Backends whose API key the vault can hold, and the variable their agents get. */
   backends: { backend: string; var: string }[];
+  address: HookAddress;
 };
+
+/**
+ * Where a webhook's caller reaches `path`: `omar up --url`, else the HTTPS
+ * address this page itself came from (a proxy the daemon does not know of),
+ * else this machine's own, which nobody on the internet can reach.
+ */
+export function hookUrl(address: HookAddress, serveUrl: string, path: string): { url: string; reachable: boolean } {
+  if (address.publicUrl) return { url: address.publicUrl + path, reachable: address.reachable };
+  if (serveUrl.startsWith("https://")) return { url: new URL(serveUrl).origin + path, reachable: true };
+  return { url: address.localUrl + path, reachable: false };
+}
+
+/** The vault entry of a webhook token, from what the operator typed. */
+export function hookEntry(kind: "any" | "github", name: string): string {
+  return kind === "github" ? `webhooks/github/${name.trim().toLowerCase()}` : `webhooks/${name.trim()}`;
+}
+
+/** A new token, as `omar secret webhook` makes one: 256 random bits. Made here, so that no secret leaves the daemon. */
+export function newToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 /** A refusal from the daemon, with its status: 401 means signed out. */
 export class SecretsError extends Error {
@@ -72,10 +101,10 @@ export async function saveBackendKey(serveUrl: string, backend: string, value: s
 }
 
 /** What the Backends page says once a backend's key is saved. */
-export function backendKeyNote(label: string, result: BackendKeySaved): string {
+export function backendKeyNote(label: string, result: BackendKeySaved, t: Translate = english): string {
   return result.untested
-    ? `Saved ${label}'s API key in the vault, but could not test it: ${result.untested}`
-    : `${label}'s API key works: its test prompt answered. Saved in the vault.`;
+    ? t("secrets.keyUntested", { label, reason: result.untested })
+    : t("secrets.keyWorks", { label });
 }
 
 export async function removeBackendKey(serveUrl: string, backend: string): Promise<void> {
@@ -83,40 +112,40 @@ export async function removeBackendKey(serveUrl: string, backend: string): Promi
 }
 
 /** Where a secret OMAR owns is changed instead of here. */
-export function managedNote(managedBy: Secret["managedBy"]): string | null {
+export function managedNote(managedBy: Secret["managedBy"], t: Translate = english): string | null {
   switch (managedBy) {
     case "backends":
-      return "A backend's API key: change it on the Backends page.";
+      return t("secrets.managedBackends");
     case "slack":
-      return "Slack's: change it with omar messaging slack login.";
+      return t("secrets.managedSlack");
     case "omar":
-      return "OMAR's own.";
+      return t("secrets.managedOmar");
     default:
       return null;
   }
 }
 
 /** "…1234", or a word for a value too short to hint at. */
-export function hint(secret: Pick<Secret, "last4">): string {
-  return secret.last4 === null ? "(short)" : `…${secret.last4}`;
+export function hint(secret: Pick<Secret, "last4">, t: Translate = english): string {
+  return secret.last4 === null ? t("secrets.short") : `…${secret.last4}`;
 }
 
 /** When a secret was last set, said plainly; `now` in milliseconds. */
-export function describeChanged(changed: number | null, now = Date.now()): string {
+export function describeChanged(changed: number | null, now = Date.now(), t: Translate = english): string {
   if (changed === null) return "—";
   const seconds = Math.max(0, Math.floor(now / 1000) - changed);
-  if (seconds < 60) return "just now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} h ago`;
+  if (seconds < 60) return t("secrets.justNow");
+  if (seconds < 3600) return t("secrets.minAgo", { n: Math.floor(seconds / 60) });
+  if (seconds < 86_400) return t("secrets.hAgo", { n: Math.floor(seconds / 3600) });
   return new Date(changed * 1000).toISOString().slice(0, 10);
 }
 
 /** What deleting a secret breaks, or null when no saved workflow reads it. */
-export function deleteWarning(secret: Pick<Secret, "name" | "workflows">): string | null {
+export function deleteWarning(secret: Pick<Secret, "name" | "workflows">, t: Translate = english): string | null {
   const names = [...new Set(secret.workflows.map((use) => use.name))];
   if (names.length === 0) return null;
-  const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-  return `${list} ${names.length === 1 ? "reads" : "read"} ${secret.name}: ${names.length === 1 ? "it" : "they"} will not start until it is stored again.`;
+  const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")}${t("secrets.and")}${names.at(-1)}`;
+  return t(names.length === 1 ? "secrets.deleteWarningOne" : "secrets.deleteWarningMany", { list, name: secret.name });
 }
 
 async function post(serveUrl: string, route: string, body: unknown): Promise<unknown> {

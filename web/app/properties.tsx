@@ -3,9 +3,11 @@
 import { useMemo } from "react";
 import { tokenizeLean } from "./lib/lean-syntax";
 import type { PropertyVerdict } from "./lib/protocol";
+import { useT } from "./lib/i18n";
 
 /** A theorem as Lean source, numbered, with the lines Lean objected to marked. */
 function LeanCode({ source, problems }: { source: string; problems: Set<number> }) {
+  const t = useT();
   const lines = useMemo(() => {
     // Tokenized whole, then split, so a comment spanning lines stays one.
     const rows: { kind: string; text: string }[][] = [[]];
@@ -19,7 +21,7 @@ function LeanCode({ source, problems }: { source: string; problems: Set<number> 
     return rows;
   }, [source]);
   return (
-    <pre className="lean-code" aria-label="Lean proof">
+    <pre className="lean-code" aria-label={t("props.leanProof")}>
       <code>
         {lines.map((tokens, index) => (
           <span key={index} className={`lean-line${problems.has(index + 1) ? " has-problem" : ""}`}>
@@ -57,33 +59,32 @@ export function PropertiesPanel({
   opening: boolean;
   error: string;
 }) {
+  const t = useT();
   const proved = verdicts.filter((verdict) => verdict.proved).length;
   return (
-    <section className="properties" role="tabpanel" aria-label="Formal properties">
+    <section className="properties" role="tabpanel" aria-label={t("props.label")}>
       <header className="properties-header">
-        <strong>Formal guarantees</strong>
+        <strong>{t("props.title")}</strong>
         <span className={proved === verdicts.length ? "all-proved" : ""}>
-          {proved} of {verdicts.length} proved by Lean
+          {t("props.count", { proved, total: verdicts.length })}
         </span>
       </header>
       <p className="properties-guidance">
-        Each holds for every run of this program, whatever its agents answer: it is proved from
-        the reactor semantics and the effect contracts, never from what a prompt asks. Select one to
-        see the components it is about.
+        {t("props.guidance")}
       </p>
       {stale ? (
         <div className="properties-stale" role="status">
-          <span>The source has changed since Lean checked these.</span>
+          <span>{t("props.stale")}</span>
           {onRecheck ? (
             <button type="button" className="secondary-button" disabled={checking} onClick={onRecheck}>
-              {checking ? "Checking…" : "Check again"}
+              {checking ? t("props.checking") : t("props.checkAgain")}
             </button>
           ) : null}
         </div>
       ) : null}
       {onOpenEditor ? (
         <button type="button" className="secondary-button properties-editor" disabled={opening} onClick={onOpenEditor}>
-          {opening ? "Starting editor…" : "Open in Web VS Code"}
+          {opening ? t("props.startingEditor") : t("props.openEditor")}
         </button>
       ) : null}
       {error ? <p className="properties-error" role="alert">{error}</p> : null}
@@ -99,7 +100,7 @@ export function PropertiesPanel({
                 aria-expanded={open}
                 onClick={() => onSelect(open ? null : verdict.name)}
               >
-                <span className="property-status">{verdict.proved ? "Proved" : "Not proved"}</span>
+                <span className="property-status">{verdict.proved ? t("props.proved") : t("props.notProved")}</span>
                 <span className="property-description">{verdict.description || verdict.name}</span>
                 <code className="property-name">{verdict.name}</code>
               </button>
@@ -107,17 +108,17 @@ export function PropertiesPanel({
                 <div className="property-detail">
                   {verdict.mentions.length ? (
                     <p className="property-mentions">
-                      About {verdict.mentions.map((name, index) => (
+                      {t("props.about")} {verdict.mentions.map((name, index) => (
                         <span key={name}>{index ? ", " : ""}<code>{name}</code></span>
                       ))}
                     </p>
                   ) : null}
                   <LeanCode source={verdict.theorem} problems={problemLines} />
                   {verdict.problems.length ? (
-                    <ul className="property-problems" aria-label="What Lean objected to">
+                    <ul className="property-problems" aria-label={t("props.objections")}>
                       {verdict.problems.map((problem, index) => (
                         <li key={index}>
-                          {problem.line ? <b>Line {problem.line}: </b> : null}
+                          {problem.line ? <b>{t("props.line", { line: problem.line })} </b> : null}
                           <span>{problem.message}</span>
                         </li>
                       ))}

@@ -31,7 +31,7 @@ async function setVisibility(page: Page, state: "visible" | "hidden") {
 test("a hidden tab closes its chat stream, and showing it keeps the transcript and edits", async ({ page }) => {
   const open = new Set<Request>();
   page.on("request", (request) => {
-    if (request.url().endsWith("/v1/chat/events")) open.add(request);
+    if (new URL(request.url()).pathname.endsWith("/v1/chat/events")) open.add(request);
   });
   const closed = (request: Request) => open.delete(request);
   page.on("requestfailed", closed);
@@ -62,7 +62,7 @@ test("a hidden tab closes its chat stream, and showing it keeps the transcript a
   await setVisibility(page, "hidden");
   await expect.poll(() => open.size).toBe(0);
 
-  const reconnected = page.waitForRequest((request) => request.url().endsWith("/v1/chat/events"));
+  const reconnected = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/v1/chat/events"));
   await setVisibility(page, "visible");
   await reconnected;
   await expect.poll(() => open.size).toBe(1);

@@ -64,8 +64,8 @@ def topologyCases : Array TopologyCase := #[
     connections := 1, reactions := 2, states := 1, instructions := 11 },
   { file := "SameAgentSerial.omar", team := "SameAgentSerial", agents := 2, ports := 5,
     connections := 1, reactions := 6, states := 1, instructions := 21 },
-  { file := "SuperdenseTime.omar", team := "SuperdenseTime", agents := 3, ports := 8,
-    connections := 3, reactions := 6, states := 2, instructions := 28 },
+  { file := "SuperdenseTime.omar", team := "SuperdenseTime", agents := 3, ports := 7,
+    connections := 2, reactions := 6, states := 2, instructions := 26 },
   -- `main WorldNewsEveryTwoMinutes` names the program; a 2min periodic timer.
   { file := "WorldNews.omar", team := "WorldNewsEveryTwoMinutes", agents := 2, ports := 4,
     connections := 2, reactions := 5, states := 1, instructions := 22 }
@@ -220,12 +220,12 @@ def testTopology (test : TopologyCase) : IO Unit := do
     -- Names are instance-qualified now that every program instantiates.
     assertEqual "fixed action delay"
       (program.ports.any fun port => port.name == "time.fixed" && port.delay == some 2) true
-    assertEqual "connected action delay"
-      (program.ports.any fun port => port.name == "time.connected" && port.delay == some 1) true
+    assertEqual "connected action has no fixed delay"
+      (program.ports.any fun port => port.name == "time.connected" && port.delay == none) true
     assertEqual "connection delay"
       (program.connections.any fun connection =>
-        connection.source == "time.immediate" &&
-        connection.target == "time.connected" &&
+        connection.source == "time.connected_result" &&
+        connection.target == "smoke.connected_result" &&
         connection.delay == some 3) true
   IO.println s!"{test.file} compiler test passed"
 
@@ -355,6 +355,47 @@ def testDelayUnits : IO Unit := do
         (program.connections.any (·.delay == none)) true
   | .error message => throw (IO.userError s!"plain connection: {message}")
 
+  -- A physical action is an action the outside schedules: a reaction may
+  -- trigger on it, and the bytecode marks it so the runtime accepts events.
+  match lex (wireTeam "physical action ping(delay=5ms) : int reaction(ping) -> dst {= dst = ping; =}")
+      >>= parse "Wire" with
+  | .ok program => do
+      assertEqual "a physical action is an action"
+        (program.ports.any fun port => port.name == "w.ping" && port.kind == .action
+          && port.physical && port.delay == some 5000000) true
+      assertEqual "an ordinary action is not physical"
+        (program.ports.any fun port => port.name == "w.dst" && port.physical) false
+  | .error message => throw (IO.userError s!"physical action: {message}")
+  -- Its sources travel in the bytecode as written, in order, the same kind
+  -- more than once, for the runtime to resolve; a team parameter arrives as
+  -- its value. Version 5 makes an older runtime refuse it. A comma goes on
+  -- only to another source: the declaration after it is its own.
+  match compileSource "Wire" "team Wire(repo : string) {
+      output dst : int
+      // @title Review a PR
+      physical action go : string from Webhook(\"review-button\"), Webhook(\"mobile-app\"), github(repo)
+      physical action ping
+      physical action bare : int
+      reaction(go, ping, bare) -> dst {= dst = Some(1); =}
+    } main { w = Wire(\"omar-os/omar\") }" with
+  | .ok bytecode =>
+      let json ← IO.ofExcept (Json.parse bytecode)
+      let ports := ((json.getObjValAs? (Array Json) "instructions").toOption.getD #[]).filter
+        fun op => (op.getObjVal? "physical").toOption == some (toJson true)
+      let field name := ports.map fun op => ((op.getObjVal? name).toOption.map (·.compress)).getD "-"
+      assertEqual "sources in bytecode" (field "sources") #[
+        "[{\"args\":[\"review-button\"],\"name\":\"Webhook\"},{\"args\":[\"mobile-app\"],\"name\":\"Webhook\"},\
+          {\"args\":[\"omar-os/omar\"],\"name\":\"github\"}]", "-", "-"]
+      assertEqual "physical action types" (field "type") #["\"string\"", "\"signal\"", "\"int\""]
+      assertEqual "physical action title" (field "title") #["\"Review a PR\"", "-", "-"]
+      assertEqual "physical action version" (mentions bytecode "\"version\": 5") true
+  | .error message => throw (IO.userError s!"physical bytecode: {message}")
+  -- `from` is a word only where a source may follow: a port may be named it.
+  match compileSource "Wire" "team Wire { input from : int output dst : int action a : int
+      physical action p from -> dst reaction(a, p) -> a {= =} } main { w = Wire() }" with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"a port named from: {message}")
+
   match lex (wireTeam "src -> dst after 0 timer t(0, 10ns)") >>= parse "Wire" with
   | .ok program => do
       assertEqual "timer offset" (program.timers.any (·.offset == 0)) true
@@ -382,6 +423,13 @@ def contextTeam (decl : String) : String :=
      task a(go) -> out \"Do $(go)\" }
    main { t = T() }"
 
+/-- `Outer` contains `ci = Inner()`; `decl` goes in `Outer`'s body. -/
+def containedTeam (decl : String) : String :=
+  "team Inner[worker : Codex] { input brief : string output done : string
+     task worker(brief) -> done \"Do $(brief)\" }
+   team Outer[lead : Codex] { input start : string ci = Inner() " ++ decl ++ " }
+   main { o = Outer() }"
+
 def rejectionCases : Array (String × String × String) := #[
   -- Only zero may be unitless; every other delay says what it means.
   ("connection delay without a unit",
@@ -406,6 +454,29 @@ def rejectionCases : Array (String × String × String) := #[
     nodeTeam ++ " main { a = Node(\"one\") }", "passes string to parameter"),
   ("unknown instance in a connection",
     nodeTeam ++ " main { a = Node(1) a.out -> b.token }", "unknown instance 'b'"),
+  -- Only the outside schedules a physical action, so its tag is its arrival.
+  ("a reaction writing a physical action",
+    wireTeam "physical action ping : int reaction(src) -> ping {= ping = src; =}",
+    "physical action 'w.ping' is scheduled from outside the run; a reaction cannot write it"),
+  ("a connection into a physical action",
+    wireTeam "physical action ping : int src -> ping",
+    "physical action 'w.ping' is scheduled from outside the run; a connection cannot write it"),
+  -- `from` names sources, which the runtime resolves; omarc checks their form.
+  ("a source without parentheses", wireTeam "physical action ping from Webhook",
+    "a source takes its arguments in parentheses"),
+  ("a source missing after a comma",
+    wireTeam "physical action ping from Webhook(\"a\"), -> dst", "after `from`, name a source"),
+  ("a source argument that is a number", wireTeam "physical action ping from Webhook(1)",
+    "takes strings or team parameters"),
+  ("a source argument that is no parameter", wireTeam "physical action ping from Webhook(name)",
+    "names 'name', which is not a parameter of team 'Wire'"),
+  ("a source argument that is no string",
+    "team Wire(n : int) { physical action ping from Webhook(n) } main { w = Wire(1) }",
+    "takes a string, but parameter 'n' is int"),
+  ("a from on a logical action", wireTeam "action ping : int from Webhook(\"a\")",
+    "only a physical action hears from outside"),
+  ("a description on a physical action",
+    wireTeam "// @title Ping\n// @desc Pings.\nphysical action ping\n", "takes // @title only"),
   ("duplicate instance",
     nodeTeam ++ " main { a = Node(1) a = Node(2) }", "duplicate instance 'a'"),
   -- A port holds one value per tag: two connections into it would keep the
@@ -515,6 +586,8 @@ def rejectionCases : Array (String × String × String) := #[
     contextTeam "env S(a) = vault(\"slack/bot_token\")", "is OMAR's own (slack/*)"),
   ("an env grant of a backend's key",
     contextTeam "env K(a) = vault(\"backends/codex\")", "is OMAR's own (backends/*)"),
+  ("an env of a webhook token",
+    contextTeam "env K(a) = vault(\"webhooks/review-button\")", "is OMAR's own (webhooks/*)"),
   ("an env grant of a malformed vault name",
     contextTeam "env K(a) = vault(\"stripe//key\")", "is not a vault entry name"),
   ("an env grant of a vault name that climbs",
@@ -533,7 +606,49 @@ def rejectionCases : Array (String × String × String) := #[
        task a(go) -> out \"Do $(go)\" }
      main { t = T() }", "context 'constraints' lists 'panel', a Web agent; Mission Control can't keep a context yet"),
   ("an unterminated block string",
-    contextTeam "context ops(a) \"\"\"never closed", "unterminated")
+    contextTeam "context ops(a) \"\"\"never closed", "unterminated"),
+  -- An action relaying to a port is a hop with nothing in it: the reaction
+  -- that sets the action writes the port itself.
+  ("an action relayed to a contained input",
+    containedTeam "action relay : string relay -> ci.brief task lead(start) -> relay \"go\"",
+    "relays action 'o.relay' to input 'o.ci.brief'; write the port directly in the effects \
+      of the task or reaction that sets the action (`-> ci.brief`)"),
+  ("an action relayed to an output",
+    wireTeam "action mid : int mid -> dst", "relays action 'w.mid' to output 'w.dst'"),
+  -- Only a contained instance's input: its outputs are its own to write.
+  ("an effect on a contained output",
+    containedTeam "task lead(start) -> ci.done \"go\"", "unknown output/action production 'o.ci.done'"),
+  ("an effect on a nested instance's input",
+    "team Leaf { input brief : string }
+     team Mid { input brief : string leaf = Leaf() }
+     team Top[a : Codex] { input go : string mid = Mid() task a(go) -> mid.leaf.brief \"go\" }
+     main { t = Top() }", "unknown output/action production 't.mid.leaf'"),
+  -- An output is a value for its readers; only a reaction schedules an
+  -- action, as in Lingua Franca.
+  ("a contained output scheduling an action",
+    containedTeam "action review : string ci.done -> review task lead(review) -> ci.brief \"go\"",
+    "connection 'o.ci.done -> o.review' schedules action 'o.review' from output 'o.ci.done'; \
+      an output port cannot schedule an action. Trigger a reaction or task on the output instead \
+      (`reaction(ci.done) -> ...` or `task agent(ci.done) -> ...`) and drop the connection"),
+  ("a team's own output scheduling an action",
+    wireTeam "action mid : int dst -> mid",
+    "an output port cannot schedule an action. Set the action in the effects of the task or \
+      reaction that writes the output (`-> dst, mid`)"),
+  -- No connection has an action at either end: only a reaction schedules one.
+  ("an action connected to an action",
+    "team Fix[a : Codex] { input go : string output done : string
+       action retry : string action rework : string
+       retry -> rework after 0
+       task a(go) -> retry \"start\"
+       task a(rework) -> done \"redo\" }
+     main { f = Fix() }",
+    "connection 'f.retry -> f.rework' targets action 'f.rework'; actions are scheduled only \
+      by reactions, so a connection never has an action at either end. Have the reaction write \
+      the action itself (`-> rework`; an action written with no fixed delay already lands one \
+      microstep later), or connect ports with `after` if a delay is needed, and drop the connection"),
+  ("an input connected to an action",
+    wireTeam "action mid : int src -> mid",
+    "connection 'w.src -> w.mid' targets action 'w.mid'; actions are scheduled only by reactions")
 ]
 
 /-- A task reads its team's state as `$(notes)`, which the runtime looks up
@@ -688,6 +803,30 @@ def testCodeTerminator : IO Unit :=
           IO.println "code terminator test passed"
       | none => throw (IO.userError "code terminator: the reaction has no body")
   | .error message => throw (IO.userError s!"code terminator: {message}")
+
+/-- A task or a reaction writes a contained instance's input directly, as a
+    Lingua Franca reaction writes `inner.in`, and the value lands there at the
+    same tag. -/
+def testContainedInput : IO Unit := do
+  let source := containedTeam "second = Inner() output ok : bool output note : string
+    task lead(start) -> ci.brief \"Brief $(start)\"
+    reaction(ci.done) -> second.brief, (ok = true | note)? {= brief = done; =}"
+  let program ← match lex source >>= parse "Contained" with
+    | .ok program => pure program
+    | .error message => throw (IO.userError s!"contained input: {message}")
+  let effects := program.reactions.filter (·.instance_ == "o") |>.map (·.effects)
+  assertEqual "effects name the contained inputs" (reprStr effects)
+    (reprStr #[#["o.ci.brief"], #["o.second.brief", "o.ok", "o.note"]])
+  let contracts := program.reactions.filter (·.instance_ == "o") |>.map (·.contract)
+  assertEqual "contracts are qualified" (reprStr contracts)
+    (reprStr #["o.ci.brief", "o.second.brief , ( o.ok = true | o.note ) ?"])
+  -- What a proof sees: the parent's reaction is the input's writer, and the
+  -- value lands at the tag it was written.
+  let model := Omar.Model.ofProgram program
+  assertEqual "writers of a contained input" (model.writers "o.ci.brief") ["o.reaction.0"]
+  assertEqual "a contained input lands at once" (reprStr (model.land "o.ci.brief" ⟨5, 1⟩))
+    (reprStr (⟨5, 1⟩ : Omar.Reactor.Tag))
+  IO.println "contained input test passed"
 
 def testRejection (label : String) (source : String) (expected : String) : IO Unit :=
   match lex source >>= parse "check" with
@@ -858,12 +997,18 @@ def testExternalSchemas : IO Unit := do
       (item.getObjValAs? String "declared").toOption.isSome)) false
   assertEqual "schema name does not rewrite agent"
     (instructions.any (fun item => (item.getObjValAs? String "name").toOption == some "review.Decision")) true
+  for valid in ["{}",
+      "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}],\"default\":null}",
+      "{\"$defs\":{\"T\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/T\"}"] do
+    match compileSourceWithSchemas "Review" source #[ ("schemas/decision.json", valid) ] with
+    | .ok _ => pure ()
+    | .error error => throw (IO.userError s!"supported Pydantic schema: {error}")
   for invalid in [
-      "{}", "[]", "{\"type\":\"object\",\"enum\":[\"a\"]}",
+      "[]", "{\"type\":\"unknown\"}",
       "{\"type\":\"string\",\"enum\":[]}",
       "{\"type\":\"string\",\"enum\":[1]}",
       "{\"type\":\"string\",\"enum\":[\"a\",\"a\"]}",
-      "{\"type\":\"string\",\"enum\":[\"a\"],\"minLength\":2}",
+      "{\"type\":\"string\",\"enum\":[\"a\"],\"format\":\"email\"}",
       "{\"type\":\"string\",\"enum\":[\"a\"],\"$ref\":\"remote.json\"}",
       "{\"type\":\"string\",\"enum\":[\"a\"],\"title\":1}", "not json"] do
     match compileSourceWithSchemas "Review" source #[ ("schemas/decision.json", invalid) ] with
@@ -1488,6 +1633,7 @@ def main : IO UInt32 := do
     testCheck
     testRustTag
     testDelayUnits
+    testContainedInput
     testStateLiterals
     testPromptReads
     testContexts

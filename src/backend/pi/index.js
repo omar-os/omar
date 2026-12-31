@@ -1,5 +1,5 @@
 import { startDelivery } from "./delivery.js";
-import { jsonSchemaForPi, OmarMcpClient, piToolName } from "./omar-mcp.js";
+import { jsonSchemaForPi, OmarMcpClient, piToolName, strictCompletion } from "./omar-mcp.js";
 
 function messageFor(error) {
   return error instanceof Error ? error.message : String(error);
@@ -39,12 +39,17 @@ export default function omarPiExtension(pi, { createClient = () => new OmarMcpCl
         names.set(name, tool.name);
       }
       for (const tool of tools) {
+        const strict = tool.name === "complete" ? strictCompletion(tool.inputSchema) : undefined;
         pi.registerTool({
           name: piToolName(tool.name),
           label: `OMAR ${tool.name}`,
           description: tool.description || `Call OMAR MCP tool ${tool.name}`,
           promptSnippet: `Call OMAR MCP tool ${tool.name}`,
-          parameters: jsonSchemaForPi(tool.inputSchema),
+          parameters: strict ?? jsonSchemaForPi(tool.inputSchema),
+          // Pi knows which providers support this and falls back; OMAR still validates writes.
+          ...(strict
+            ? { constrainedSampling: { type: "json_schema", strict: "prefer" } }
+            : {}),
           async execute(_toolCallId, params, signal) {
             if (!client) throw new Error("OMAR MCP session is not active");
             return client.callTool(tool.name, params, signal);

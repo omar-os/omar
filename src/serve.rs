@@ -22,6 +22,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::backend::runner::Left;
 use crate::backend::Interrupt;
 use crate::chat_history::{ConversationSummary, History};
 use crate::config::Config;
@@ -29,6 +30,10 @@ use crate::ea::EaId;
 use crate::tmux::{DeliveryOptions, TmuxClient};
 use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
+#[path = "serve_admin.rs"]
+mod admin;
+#[path = "serve_hooks.rs"]
+mod hooks;
 #[path = "serve_recovery.rs"]
 mod recovery;
 use recovery::WorkflowFollowup;
@@ -40,6 +45,10 @@ pub const SERVE_PROTOCOL_VERSION: u32 = 1;
 const DIAGRAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ea start` waits for the assistant it launched to take messages.
 const MANAGER_START_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a message a notice quotes.
+const QUOTED_CHARS: usize = 100;
+/// How long a relaunched assistant has to fail before it counts as started.
+const RELAUNCH_SETTLE: Duration = Duration::from_secs(1);
 const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Where the composer uploads a file. Browsers never expose a picked file's
 /// real path, so the runtime saves a copy the local assistant can open.
@@ -57,11 +66,23 @@ const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const DIAGRAM_RELAY: &str = "/diagram";
 
 /// Which listener a request arrived on. The view listener may be public and
-/// is unauthenticated, so it answers reads only.
+/// is unauthenticated, so it answers reads only. A full-access listener gives
+/// `View` too, to a request that asks for no more (`OMAR-View`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Full,
     View,
+}
+
+/// What a full-access request came in through. Socket and Https requests are
+/// relayed to a loopback listener of their own and taken as HTTPS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    Loopback,
+    /// `--http-socket`: a local proxy's.
+    Socket,
+    /// `--url https://...`: may be any address.
+    Https,
 }
 const TERMINAL_PREFIX: &str = "/v1/agents/";
 const TERMINAL_SUFFIX: &str = "/terminal";
@@ -69,6 +90,8 @@ const TERMINAL_SUFFIX: &str = "/terminal";
 const CONNECT_PREFIX: &str = "/v1/backends/";
 /// How long the relay waits on each side before checking the other.
 const TERMINAL_POLL: Duration = Duration::from_millis(25);
+/// How often a watched terminal's screen is read.
+const WATCH_POLL: Duration = Duration::from_millis(250);
 /// A selection names diagram components, and a diagram the operator can click
 /// through is far smaller than this. The cap is here because the names are
 /// echoed into the OMAR agent's pane, not because a real selection approaches it.
@@ -246,6 +269,15 @@ fn default_retry_seconds() -> u64 {
 type Runs = Arc<Mutex<BTreeMap<String, RunRecord>>>;
 type Panels = Arc<Mutex<BTreeMap<String, topology::PanelAccess>>>;
 
+/// A run in progress, as events from outside reach it.
+struct Live {
+    inbox: Arc<topology::Inbox>,
+    /// The sources each physical action admits.
+    hooks: BTreeMap<String, Vec<crate::webhooks::Hook>>,
+}
+
+type LiveRuns = Arc<Mutex<BTreeMap<String, Live>>>;
+
 /// Who spoke. Two parties, and a client draws them differently, so this is a
 /// vocabulary rather than free text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -330,6 +362,12 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, type = "boolean")]
     pub interrupted: bool,
+    /// The assistant's process ended with the turn, so restarting it is the
+    /// way on: Mission Control offers that under the message. Optional, like
+    /// `runtime`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, type = "boolean")]
+    pub restart: bool,
     /// The assistant asked the operator something and waits on the answer.
     /// Optional, like `runtime`, so older saved chats still load.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -345,6 +383,18 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, type = "Array<ChatFile>")]
     pub files: Vec<ChatFile>,
+    /// The assistant's last event (`backend::events`) when this message was
+    /// added, so Mission Control can show the assistant's own actions
+    /// between the messages they came between. Optional, like `runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub agent_seq: Option<u64>,
+    /// When it was added, in milliseconds like the chat's timestamps; set by
+    /// `History::append_to`. Messages saved before it existed have none.
+    /// The admin activity metrics place messages in time by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub at: Option<u64>,
 }
 
 /// A file attached to a reply, served from `CHAT_FILE_ROUTE/<id>`.
@@ -439,8 +489,11 @@ struct Chat {
     owned: bool,
     pending_followup: Option<WorkflowFollowup>,
     announced: BTreeSet<String>,
-    /// A [`SignInWatch`] is reading the assistant's pane for this turn.
-    watching_sign_in: bool,
+    /// A [`TurnWatch`] is watching the assistant's pane for this turn.
+    watching: bool,
+    /// Messages the assistant could not be given, in the chat unanswered,
+    /// since it last took one.
+    undelivered: usize,
 }
 
 /// A chat owns one OMAR agent; only the durable archive is shared between workspaces.
@@ -451,12 +504,19 @@ struct Workspaces {
     selection: Mutex<()>,
     editors: Mutex<crate::editor::Editors>,
     presence: Mutex<Presence>,
-    launch_ea: AtomicBool,
+    launch_ea: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     /// Who may use this daemon once root has a password: see `crate::login`.
     login: Arc<crate::login::Login>,
     /// Runs a backend API key's test prompt; tests swap in a fake.
     key_check: Mutex<crate::grants::KeyChecker>,
+    /// The administrator's policy (`crate::managed`); unset is none.
+    managed: std::sync::OnceLock<crate::managed::Managed>,
+    /// `omar up --url https://...`: where browsers and webhook senders
+    /// elsewhere reach this daemon.
+    public_url: std::sync::OnceLock<String>,
+    /// When this daemon started, for its uptime.
+    started: Instant,
 }
 
 /// Session configuration is independent of any OMAR agent's live context.
@@ -473,6 +533,11 @@ struct Settings {
 struct Context_ {
     history: Arc<Mutex<History>>,
     conversation_id: String,
+    /// The main chat's: its assistant gets the tools that read other chats
+    /// and start new ones, and only it may call their endpoints.
+    main: bool,
+    /// The session's `Workspaces::launch_ea`: false under `--no-ea`.
+    launch_ea: Arc<AtomicBool>,
     omar_dir: PathBuf,
     ea_id: EaId,
     session_prefix: String,
@@ -484,6 +549,10 @@ struct Context_ {
     /// whose program has no `Web` agent, which is what makes the panel routes
     /// 404 rather than offer an empty panel.
     panels: Panels,
+    /// Where each live run accepts events for its physical actions. Present
+    /// for every run while its thread is alive; the inbox itself says
+    /// whether it is accepting right now.
+    live: LiveRuns,
     /// Mutations waiting for their run to pause: the new program, compiled,
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
@@ -604,10 +673,13 @@ impl Context_ {
             runtime: false,
             ends_turn: false,
             interrupted: false,
+            restart: false,
             question: false,
             design,
             selection,
             files: Vec::new(),
+            agent_seq: None,
+            at: None,
         })
     }
 
@@ -629,43 +701,119 @@ impl Context_ {
         self.publish_status(text, ends_turn, false)
     }
 
+    /// The assistant's process is gone, and the turn it was on with it. What
+    /// waited behind it, its next launch answers.
+    fn publish_stopped(&self, why: &Stopped, left: &Left) -> Result<ChatMessage> {
+        let why = match why {
+            Stopped::Reason(reason) => format!("**The assistant stopped before it finished:** {reason}"),
+            // Quoted: among them may be lines of the reply it was writing.
+            Stopped::Exited(lines) => format!(
+                "**The assistant stopped before it finished.** Its terminal last showed:\n\n```\n{}\n```",
+                lines.replace("```", "'''")
+            ),
+        };
+        let next = match (&left.waiting, self.unanswered(left)) {
+            (None, _) => {
+                "Restart it, then send your message again if you still need an answer.".into()
+            }
+            (Some(_), None) => {
+                "Restart it, and it answers what is still waiting. You do not need to send anything again.".into()
+            }
+            (Some(_), Some(messages)) => format!(
+                "Restart it, and it answers what is still waiting. Send again only what it was working on, if you still need an answer:\n\n{messages}"
+            ),
+        };
+        let mut notice = status_message(format!("{why}\n\n{next}"), true, false);
+        notice.restart = true;
+        self.publish_message(notice)
+    }
+
+    /// The start of each of the operator's messages whose turn was cut short,
+    /// but those the chat has an answer to, or was told are over.
+    fn unanswered(&self, left: &Left) -> Option<String> {
+        let history = self.history.lock().expect("history poisoned");
+        let chat = history.conversation(&self.conversation_id);
+        let quote = |(delivered, _): &(String, u64)| {
+            let Some(message) = chat.delivered_as(delivered) else {
+                return "> (a follow-up OMAR sent, or a message typed in the terminal)".into();
+            };
+            let words: Vec<_> = message.text.split_whitespace().collect();
+            let words = words.join(" ");
+            match words.char_indices().nth(QUOTED_CHARS) {
+                Some((end, _)) => format!("> {}…", &words[..end]),
+                None => format!("> {words}"),
+            }
+        };
+        let quotes: Vec<String> = left
+            .cut_short
+            .iter()
+            .filter(|(_, since)| !chat.turn_ended_since(*since))
+            .map(quote)
+            .collect();
+        (!quotes.is_empty()).then(|| quotes.join("\n>\n"))
+    }
+
     fn publish_status(
         &self,
         text: String,
         ends_turn: bool,
         interrupted: bool,
     ) -> Result<ChatMessage> {
-        self.publish_message(ChatMessage {
-            sequence: 0,
-            role: ChatRole::Assistant,
-            text,
-            progress: false,
-            runtime: true,
-            ends_turn,
-            interrupted,
-            question: false,
-            design: None,
-            selection: Vec::new(),
-            files: Vec::new(),
-        })
+        self.publish_message(status_message(text, ends_turn, interrupted))
     }
 
-    fn publish_message(&self, draft: ChatMessage) -> Result<ChatMessage> {
+    fn publish_message(&self, mut draft: ChatMessage) -> Result<ChatMessage> {
         let _admission = self.admit()?;
+        draft.agent_seq = crate::backend::events::last(&crate::backend::events::log_path(
+            &self.omar_dir,
+            &crate::ea::ea_manager_session(self.ea_id, &self.session_prefix),
+        ));
+        // The turn is over, but the assistant goes on to what waited behind it.
+        let goes_on = draft.is_answer()
+            && peek_waiting(self).waiting.is_some()
+            && runs_inbox(&crate::ea::ea_manager_session(
+                self.ea_id,
+                &self.session_prefix,
+            ));
         let mut chat = self.chat.lock().expect("serve chat poisoned");
         let message = self
             .history
             .lock()
             .expect("history poisoned")
             .append_to(&self.conversation_id, draft)?;
-        if message.role == ChatRole::Assistant && !message.progress && !message.runtime
-            || message.ends_turn
-        {
-            chat.busy = false;
+        if message.is_answer() || message.ends_turn {
+            chat.busy &= goes_on;
         }
         chat.subscribers
             .retain(|subscriber| subscriber.try_send(message.clone()).is_ok());
         Ok(message)
+    }
+}
+
+impl ChatMessage {
+    /// An assistant's answer, which ends its turn.
+    pub(crate) fn is_answer(&self) -> bool {
+        self.role == ChatRole::Assistant && !self.progress && !self.runtime
+    }
+}
+
+/// A runtime notice in the chat.
+fn status_message(text: String, ends_turn: bool, interrupted: bool) -> ChatMessage {
+    ChatMessage {
+        sequence: 0,
+        role: ChatRole::Assistant,
+        text,
+        progress: false,
+        runtime: true,
+        ends_turn,
+        interrupted,
+        restart: false,
+        question: false,
+        design: None,
+        selection: Vec::new(),
+        files: Vec::new(),
+        agent_seq: None,
+        at: None,
     }
 }
 
@@ -681,12 +829,17 @@ pub enum AttachEa {
         session: String,
         reason: String,
     },
+    /// Not launched: its CLI is not installed. Mission Control says so, and
+    /// the next message, or a switch to an installed backend, launches it.
+    NotInstalled(String),
 }
 
 pub struct Serve {
     ea_id: EaId,
     address: SocketAddr,
     agent_token: String,
+    /// Whether the chat this started with is the main chat.
+    main: bool,
     running: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     /// The state the request handlers share. Kept only so a test can seed a
@@ -757,6 +910,7 @@ impl Serve {
                     context.agent_token.lock().unwrap().clear();
                     context.chat.lock().unwrap().subscribers.clear();
                     context.panels.lock().unwrap().clear();
+                    context.live.lock().unwrap().clear();
                 }
                 Ok(())
             },
@@ -856,7 +1010,7 @@ impl Serve {
                     *current = chosen.clone();
                     chosen
                 };
-                relaunch_ea(&context, &command)?;
+                relaunch_ea(&context, &command, false)?;
             }
             context.chat.lock().unwrap().needs_relaunch = false;
         }
@@ -894,6 +1048,25 @@ impl Serve {
         let (context, id) = &matches[0];
         let (status, value) = stop_run(context, id);
         anyhow::ensure!(status < 400, "{}", value["error"]);
+        Ok(value)
+    }
+
+    /// `omar schedule`: an event for a run's physical action.
+    pub(crate) fn session_schedule(
+        &self,
+        ea: EaId,
+        selector: &str,
+        port: &str,
+        text: Option<String>,
+    ) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let event = text.map_or(Scheduled::Value(Value::Null), Scheduled::Text);
+        let (status, value) = schedule_event(&context, &id, port, event);
+        anyhow::ensure!(
+            status < 400,
+            "{}",
+            value["error"].as_str().unwrap_or("refused")
+        );
         Ok(value)
     }
 
@@ -1033,6 +1206,11 @@ impl Serve {
                         context.ea_id,
                         &run.team,
                     ))?;
+                    if let Some(record) = context.runs.lock().unwrap().get_mut(&run.run_id) {
+                        if record.status.is_active() {
+                            acknowledge_stop(&context, record);
+                        }
+                    }
                 }
             }
         }
@@ -1082,8 +1260,10 @@ impl Serve {
         }
         legacy.sort();
         history.import_histories(&legacy)?;
+        history.ensure_main()?;
         let has_history = history.active().has_saved_context();
         let conversation_id = history.active_id.clone();
+        let main = history.active().main;
         let workspace_ea = match history.active().ea_id {
             Some(id) => id,
             None if !history
@@ -1113,9 +1293,14 @@ impl Serve {
         let vault = Arc::new(crate::vault::Holder::new(crate::vault::Vault::at(
             &vault_home(omar_dir),
         )));
+        // Where the agents this process starts get the user's own keys.
+        crate::credential::use_vault(vault.clone());
+        let launch_ea = Arc::new(AtomicBool::new(false));
         let context = Arc::new(Context_ {
             history: history.clone(),
             conversation_id: conversation_id.clone(),
+            main,
+            launch_ea: launch_ea.clone(),
             omar_dir: omar_dir.to_path_buf(),
             ea_id: workspace_ea,
             session_prefix: config.dashboard.session_prefix.clone(),
@@ -1124,6 +1309,7 @@ impl Serve {
             sandbox: config.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -1134,7 +1320,8 @@ impl Serve {
                 owned: false,
                 pending_followup: None,
                 announced: BTreeSet::new(),
-                watching_sign_in: false,
+                watching: false,
+                undelivered: 0,
             })),
             agent_token: Mutex::new(agent_token.clone()),
             chat_operation: Mutex::new(()),
@@ -1163,10 +1350,13 @@ impl Serve {
             selection: Mutex::new(()),
             editors: Mutex::new(crate::editor::Editors::default()),
             presence: Mutex::new(Presence::default()),
-            launch_ea: AtomicBool::new(false),
+            launch_ea,
             shutdown,
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
+            managed: std::sync::OnceLock::new(),
+            public_url: std::sync::OnceLock::new(),
+            started: Instant::now(),
         });
         let shared_workspaces = workspaces.clone();
         let vault = workspaces.login.vault().clone();
@@ -1181,7 +1371,8 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, Access::Full, false);
+                            let _ =
+                                handle_client(stream, workspaces, Access::Full, Listener::Loopback);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1200,6 +1391,7 @@ impl Serve {
             ea_id: workspace_ea,
             address,
             agent_token,
+            main,
             running,
             thread: Some(thread),
             #[cfg(test)]
@@ -1231,7 +1423,7 @@ impl Serve {
         let listener = TcpListener::bind(address)
             .map_err(|e| crate::tls::bind_error(address, e).context("the view port"))?;
         let address = listener.local_addr()?;
-        self.accept(listener, Access::View, false)?;
+        self.accept(listener, Access::View, Listener::Loopback)?;
         Ok(address)
     }
 
@@ -1245,12 +1437,70 @@ impl Serve {
         self.workspaces.login.set_public();
         let inner = TcpListener::bind("127.0.0.1:0")?;
         let inner_address = inner.local_addr()?;
-        self.accept(inner, Access::Full, true)?;
+        self.accept(inner, Access::Full, Listener::Https)?;
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
     }
 
+    /// The HTTPS address [`Self::serve_https`] answers at. Once only.
+    pub fn set_public_url(&self, url: &str) {
+        let _ = self
+            .workspaces
+            .public_url
+            .set(url.trim_end_matches('/').to_string());
+    }
+
+    /// Serve Mission Control on the Unix socket `path` (`crate::http_socket`)
+    /// until this stops or the returned guard drops.
+    ///
+    /// Taken like `serve_https`: relayed to a loopback listener of its own, as
+    /// HTTPS, since the proxy in front terminates it. Same-origin is then
+    /// `https://<Host>` (the proxy passes Host on), so the CSRF and WebSocket
+    /// Origin checks hold a page to the proxy's origin and the cookie's
+    /// `Secure` holds. Sign-in always: reaching the socket (the proxy's
+    /// group) is not being this user.
+    pub fn serve_unix(
+        &self,
+        path: &Path,
+        group: Option<&str>,
+    ) -> Result<crate::http_socket::HttpSocket> {
+        self.workspaces.login.set_public();
+        let (listener, socket) = crate::http_socket::HttpSocket::bind(path, group)?;
+        let inner = TcpListener::bind("127.0.0.1:0")?;
+        let inner_address = inner.local_addr()?;
+        self.accept(inner, Access::Full, Listener::Socket)?;
+        listener.set_nonblocking(true)?;
+        let running = self.running.clone();
+        thread::spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        thread::spawn(move || crate::http_socket::relay(client, inner_address));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        thread::sleep(WINDOW_POLL)
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(socket)
+    }
+
+    /// Apply the administrator's policy (`crate::managed`). Once only.
+    pub fn manage(&self, managed: crate::managed::Managed) {
+        if managed.require_password {
+            self.workspaces.login.set_public();
+        }
+        let _ = self.workspaces.managed.set(managed);
+    }
+
     /// Answer `listener`'s connections, each on a thread, until this stops.
-    fn accept(&self, listener: TcpListener, access: Access, https: bool) -> Result<()> {
+    fn accept(&self, listener: TcpListener, access: Access, kind: Listener) -> Result<()> {
         listener.set_nonblocking(true)?;
         let running = self.running.clone();
         let workspaces = self.workspaces.clone();
@@ -1260,7 +1510,7 @@ impl Serve {
                     Ok((stream, _)) => {
                         let workspaces = workspaces.clone();
                         thread::spawn(move || {
-                            let _ = handle_client(stream, workspaces, access, https);
+                            let _ = handle_client(stream, workspaces, access, kind);
                         });
                     }
                     Err(error)
@@ -1296,6 +1546,7 @@ impl Serve {
             serve: Some(crate::manager::ServeMcpContext {
                 endpoint: self.address.to_string(),
                 token: self.agent_token.clone(),
+                main: self.main,
             }),
         };
         crate::manager::materialize_mcp_context_file(&context);
@@ -1347,10 +1598,17 @@ impl Serve {
         }
 
         let existing = crate::ea::ea_manager_session(ea_id, &config.dashboard.session_prefix);
-        if client.has_session(&existing)? {
-            if !restart && !context.chat.lock().expect("chat poisoned").needs_context {
-                return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
-            }
+        let running = client.has_session(&existing)?;
+        if running && !restart && !context.chat.lock().expect("chat poisoned").needs_context {
+            return Ok(AttachEa::AlreadyRunningWithoutServe(existing));
+        }
+        // Checked before a running assistant is stopped for a CLI not there.
+        let command = context.command.lock().expect("command poisoned").clone();
+        if let Some(reason) = crate::backend::not_installed(&command) {
+            context.chat.lock().expect("chat poisoned").needs_relaunch = true;
+            return Ok(AttachEa::NotInstalled(reason));
+        }
+        if running {
             // Not `ensure_session_not_attached`: that resolves through the
             // prefix-filtered session list, and the manager session is named
             // `<prefix>ea-<id>`, which never matches the agent prefix. Kill it
@@ -1358,9 +1616,10 @@ impl Serve {
             stop_assistant(context)?;
         }
         context.chat.lock().expect("chat poisoned").owned = true;
+        let left = left_waiting(context, false);
         let (session, _) = crate::manager::ensure_manager_session(
             &client,
-            &context.command.lock().expect("command poisoned").clone(),
+            &command,
             ea_id,
             &name,
             omar_dir,
@@ -1371,16 +1630,22 @@ impl Serve {
                 serve: Some(crate::manager::ServeMcpContext {
                     endpoint: self.address.to_string(),
                     token: self.agent_token.clone(),
+                    main: context.main,
                 }),
             },
         )?;
         // `omar up` fails with the reason if the assistant dies at startup.
         // No client can connect yet, so holding the chat's locks costs none.
-        client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT)?;
+        if let Err(error) = client.wait_backend_ready(&session, MANAGER_START_READY_TIMEOUT) {
+            // It took them up all the same, so the next launch will not know.
+            report_dropped(context, left.1);
+            return Err(error);
+        }
         {
             let mut chat = context.chat.lock().expect("chat poisoned");
             chat.needs_relaunch = false;
         }
+        took_up(context, &session, left);
         match self.verify_ea_context(omar_dir, ea_id) {
             Ok(()) => {
                 recovery::revisit(context);
@@ -1711,8 +1976,10 @@ fn handle_client(
     mut stream: TcpStream,
     workspaces: Arc<Workspaces>,
     access: Access,
-    https: bool,
+    listener: Listener,
 ) -> Result<()> {
+    let mut access = access;
+    let https = listener != Listener::Loopback;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1729,15 +1996,26 @@ fn handle_client(
     let mut origin = None;
     let mut origin_header = None;
     let mut websocket_key = None;
+    let mut if_none_match = None;
     // Credentials: the login cookie, or the local token. Taken from the
     // original line, as they are case-sensitive.
     let mut cookie = None;
     let mut bearer = None;
+    // `Authorization: OMAR-View <local token>`: the read-only view, with what
+    // the public view port leaves out. A scheme of its own, so a build that
+    // predates it finds no credential rather than full access.
+    let mut view_token = None;
     let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
+    let hook = access == Access::Full && path.starts_with(crate::webhooks::PATH);
+    let mut hook_headers = hooks::Headers::default();
+    let mut hook_length = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
+        }
+        if hook {
+            hook_headers.push(&line);
         }
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("x-attachment-extension:") {
@@ -1746,8 +2024,15 @@ fn handle_client(
         if let Some(value) = lower.strip_prefix("host:") {
             host = Some(value.trim().to_owned());
         }
+        if let Some(value) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+        {
+            if_none_match = Some(value.1.trim().to_owned());
+        }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
+            hook_length = value.trim().parse().ok();
         }
         // Loopback binding does not stop a page the operator visits from
         // calling this, so only loopback origins are granted CORS.
@@ -1775,6 +2060,31 @@ fn handle_client(
                 line["authorization: bearer ".len()..].trim().to_string(),
             ));
         }
+        if let Some((_, value)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            let value = value.trim();
+            let (scheme, token) = value
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .unwrap_or((value, ""));
+            if scheme.eq_ignore_ascii_case("omar-view") {
+                view_token = Some(Zeroizing::new(token.trim().to_string()));
+            }
+        }
+    }
+    // Before anything a sign-in or a body gets: a delivery is let in by its
+    // own secret, and gets nothing but its answer.
+    if hook {
+        let (status, answer) = hooks::deliver(
+            &workspaces,
+            &method,
+            &path,
+            &hook_headers,
+            hook_length,
+            &mut reader,
+        )?;
+        return write_json(&mut stream, status, &answer, None);
     }
     // Over HTTPS the page's own origin is the one it was served from; the
     // certificate already ties that name to this server.
@@ -1804,6 +2114,31 @@ fn handle_client(
     }
     let mut raw_body = vec![0; content_length];
     reader.read_exact(&mut raw_body)?;
+    // Before anything that grants access: whatever else the request carries,
+    // it gets the view or nothing.
+    let mut credentialed = false;
+    if let Some(token) = view_token.filter(|_| access == Access::Full) {
+        if !workspaces.login.is_local(&token) {
+            return write_json(&mut stream, 401, &json!({"error": "sign in"}), origin);
+        }
+        access = Access::View;
+        credentialed = true;
+    }
+    let admin_route = path.split('?').next().unwrap_or("");
+    if admin::is_admin(admin_route) {
+        let login = &workspaces.login;
+        let signed_in = bearer.as_deref().is_some_and(|token| login.is_local(token))
+            || cookie.as_deref().is_some_and(|token| login.resolve(token));
+        return admin::handle(
+            &mut stream,
+            &workspaces,
+            access,
+            listener,
+            &method,
+            &path,
+            signed_in,
+        );
+    }
     if access == Access::Full {
         if let Some(route) = path.strip_prefix("/auth/") {
             // May hold the password: wiped on drop.
@@ -1811,6 +2146,7 @@ fn handle_client(
             return auth(
                 &mut stream,
                 &workspaces.login,
+                workspaces.managed().notice.as_deref(),
                 &method,
                 route,
                 &body,
@@ -1830,10 +2166,7 @@ fn handle_client(
                 && !route.starts_with("/v1/")
                 && !route.starts_with("/chats/")
                 && crate::web_assets::lookup(route).is_some())
-            || matches!(
-                route,
-                "/v1/agent/reply" | "/v1/agent/proposals" | "/v1/agent/properties"
-            );
+            || is_agent_route(route);
         if !open
             && login.required()
             && !bearer.as_deref().is_some_and(|token| login.is_local(token))
@@ -1863,6 +2196,7 @@ fn handle_client(
                 rest,
                 &body,
                 || saved_workflows(&workspaces),
+                &workspaces.address(),
                 check,
             ) {
                 crate::vault::web::Reply::Json(status, value) => {
@@ -1889,14 +2223,27 @@ fn handle_client(
         None
     };
     if access == Access::View {
-        if let Some(reason) = view_refusal(&method, &path) {
+        if let Some(reason) = view_refusal(&method, &path, credentialed) {
             return write_json(&mut stream, 403, &json!({"error": reason}), None);
         }
+        // Only the credentialed view gets here with it, and only to list.
+        if path.split('?').next() == Some("/v1/secrets") {
+            let check = *workspaces.key_check.lock().unwrap();
+            let crate::vault::web::Reply::Json(status, value) = crate::vault::web::handle(
+                &workspaces.login,
+                "GET",
+                "",
+                &[],
+                || saved_workflows(&workspaces),
+                &workspaces.address(),
+                check,
+            ) else {
+                unreachable!("listing signs nobody in");
+            };
+            return write_json(&mut stream, status, &value, origin);
+        }
     }
-    let context = if path == "/v1/agent/reply"
-        || path == "/v1/agent/proposals"
-        || path == "/v1/agent/properties"
-    {
+    let context = if is_agent_route(&path) {
         let body: Value = match serde_json::from_slice(&raw_body) {
             Ok(body) => body,
             Err(error) => {
@@ -2134,6 +2481,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // A backend's sign-in, started by `POST /v1/backends/<name>/connect`.
@@ -2161,6 +2509,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
     // The assistant is not one of the agents: its session is named
@@ -2189,6 +2538,7 @@ fn handle_client(
             same_origin,
             terminal_query,
             access,
+            credentialed,
         );
     }
 
@@ -2201,17 +2551,32 @@ fn handle_client(
     // shadow one, and only for GET: the API owns the verbs.
     if method == "GET" && !path.starts_with("/v1/") && path != "/health" {
         if let Some(asset) = crate::web_assets::lookup(&path) {
-            return write_asset(&mut stream, asset);
+            return write_asset(&mut stream, asset, if_none_match.as_deref());
         }
     }
 
     // A viewer watches without counting as an operator window, and without
     // waking the assistant the way an operator's arrival does.
-    if access == Access::View && method == "GET" && path == "/v1/chat/events" {
-        return stream_chat(stream, &context, None, admission);
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    // `?tail=N` replays only the newest N messages; older ones are paged in
+    // from `/v1/chat/messages` as the operator scrolls up.
+    let tail = query_value(query, "tail").and_then(|tail| tail.parse::<usize>().ok());
+    // `?after=<sequence>`: a reconnect, which replays every message after the
+    // last one it holds rather than only the tail.
+    let after = query_value(query, "after").and_then(|after| after.parse::<u64>().ok());
+    // `agent=1`, or `agent_after=<seq>` to resume: the stream carries the
+    // assistant's own events too, so a tab holds one connection, not two.
+    let follow = match query_value(query, "agent_after").and_then(|after| after.parse().ok()) {
+        Some(after) => Some(Some(after)),
+        None => query_value(query, "agent")
+            .filter(|v| v == "1")
+            .map(|_| None),
+    };
+    if access == Access::View && method == "GET" && route == "/v1/chat/events" {
+        return stream_chat(stream, &context, None, admission, tail, after, follow);
     }
     // Streams for as long as the operator keeps Mission Control open.
-    if method == "GET" && path == "/v1/chat/events" {
+    if method == "GET" && route == "/v1/chat/events" {
         {
             workspaces
                 .presence
@@ -2231,7 +2596,7 @@ fn handle_client(
                 };
                 if context.chat.lock().expect("chat poisoned").needs_relaunch {
                     let command = context.command.lock().expect("command poisoned").clone();
-                    match relaunch_ea(&context, &command) {
+                    match relaunch_ea(&context, &command, false) {
                         Ok(_) => {
                             context.chat.lock().expect("chat poisoned").needs_relaunch = false;
                             recovery::revisit(&context);
@@ -2241,7 +2606,7 @@ fn handle_client(
                 }
             });
         }
-        return stream_chat(stream, &context, origin, admission);
+        return stream_chat(stream, &context, origin, admission, tail, after, follow);
     }
 
     if method == "GET" {
@@ -2323,9 +2688,7 @@ fn handle_client(
 
     let read_body = |_length: usize| -> Result<Vec<u8>> { Ok(raw_body.clone()) };
 
-    if content_length > MAX_BODY_BYTES
-        && (path.starts_with("/v1/chats") || path == "/v1/agent/reply")
-    {
+    if content_length > MAX_BODY_BYTES && (path.starts_with("/v1/chats") || is_agent_route(&path)) {
         return write_json(
             &mut stream,
             413,
@@ -2334,18 +2697,75 @@ fn handle_client(
         );
     }
 
+    // An agent's event log and its controls: `/v1/agent/<op>` for the
+    // chat's assistant, `/v1/agents/<name>/<op>` for an agent the terminal
+    // route reaches the same way.
+    if let Some((agent, op)) = agent_route(route) {
+        let session = agent_session(&context, agent);
+        match (method.as_str(), op) {
+            ("GET", "events") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &crate::agent_stream::history(&log, query),
+                    origin,
+                );
+            }
+            ("GET", "events/stream") => {
+                let log = crate::backend::events::log_path(&context.omar_dir, &session);
+                let after = query_value(query, "after").and_then(|after| after.parse().ok());
+                drop(admission);
+                return crate::agent_stream::stream(
+                    stream,
+                    &log,
+                    after,
+                    &crate::diagram::cors_origin_header(origin),
+                );
+            }
+            ("POST", "message" | "interrupt" | "approval") => {
+                if !same_origin {
+                    return write_json(
+                        &mut stream,
+                        403,
+                        &json!({"error": "origin refused"}),
+                        origin,
+                    );
+                }
+                let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                let reply = crate::agent_stream::request(op, &body).and_then(|request| {
+                    let socket = agent_socket(&context, &session)
+                        .context("this agent does not run under OMAR's protocol runner")?;
+                    crate::backend::managed::request(&socket, &request)
+                });
+                let (status, body) = match reply {
+                    Ok(reply) if reply.get("error").is_some() => (409, reply),
+                    Ok(reply) => (200, reply),
+                    Err(error) => (409, json!({"error": format!("{error:#}")})),
+                };
+                return write_json(&mut stream, status, &body, origin);
+            }
+            _ => {}
+        }
+    }
+
+    // Which credentials agents use, beyond what the public view port says.
+    let shows_credentials = access == Access::Full || credentialed;
     let (status, body) = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => (
-            200,
-            json!({
+        ("GET", "/health") => {
+            let mut health = json!({
                 "status": "ok",
                 "protocol_version": SERVE_PROTOCOL_VERSION,
                 "access": match access {
                     Access::Full => "full",
                     Access::View => "view",
                 },
-            }),
-        ),
+            });
+            if credentialed {
+                health["credentialed"] = json!(true);
+            }
+            (200, health)
+        }
         ("POST", "/v1/runs") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -2364,6 +2784,21 @@ fn handle_client(
             let history = context.history.lock().expect("history poisoned");
             (200, json!(history.conversation(&context.conversation_id)))
         }
+        ("GET", route) if route.split('?').next() == Some("/v1/chat/messages") => chat_page(
+            &context,
+            route.split_once('?').map_or("", |(_, query)| query),
+        ),
+        ("GET", "/v1/chat/files") => {
+            let history = context.history.lock().expect("history poisoned");
+            let files: Vec<_> = history
+                .conversation(&context.conversation_id)
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Assistant)
+                .flat_map(|message| &message.files)
+                .collect();
+            (200, json!({ "files": files }))
+        }
         ("POST", "/v1/chat/approve") => {
             let presence = workspaces.presence.lock().expect("presence poisoned");
             if let Some(refusal) = presence.refusal() {
@@ -2379,11 +2814,23 @@ fn handle_client(
         ("POST", "/v1/chat") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "message too large"}))
+            } else if let Some(reason) = workspaces
+                .launch_ea
+                .load(Ordering::Relaxed)
+                .then(|| assistant_not_installed(&context))
+                .flatten()
+            {
+                // Refused before it is shown: it could reach no assistant.
+                // Without one (`--no-ea`) a message is kept, as before.
+                (409, json!({"error": reason}))
             } else {
                 send_to_ea(&context, &read_body(content_length)?)
             }
         }
         ("GET", "/v1/chats") => (200, workspaces.list()),
+        ("GET", route) if route.split('?').next() == Some("/v1/usage") => {
+            admin::usage(&workspaces, query)
+        }
         ("GET", "/v1/workflows") => (200, approved_workflows(&workspaces)),
         ("POST", "/v1/chats/messaging") => messaging_chat(&workspaces, &read_body(content_length)?),
         ("GET", "/v1/chats/removed" | "/v1/chats/archived") => (
@@ -2431,18 +2878,41 @@ fn handle_client(
                 .trim_end_matches("/activate");
             select_chat(&workspaces, Some(id))
         }
-        ("GET", "/v1/upgrade") => (200, upgrade_info(&crate::sessions::home_root())),
-        ("POST", "/v1/upgrade") => {
-            start_upgrade(&crate::sessions::home_root(), &read_body(content_length)?)
+        ("GET", "/v1/upgrade") => {
+            let mut info = upgrade_info(&crate::sessions::home_root());
+            if let Err(refusal) = workspaces.managed().check_upgrade() {
+                info["refusal"] = json!(refusal.to_string());
+            }
+            (200, info)
         }
-        ("GET", "/v1/agent") => (200, describe_agent(&context)),
+        ("POST", "/v1/upgrade") => {
+            let body = read_body(content_length)?;
+            match workspaces.managed().check_upgrade() {
+                Ok(()) => start_upgrade(&crate::sessions::home_root(), &body),
+                Err(refusal) => (403, json!({"error": refusal.to_string()})),
+            }
+        }
+        ("GET", "/v1/agent") => {
+            let mut agent = describe_agent(&context);
+            if shows_credentials {
+                agent["credential"] = chat_credential(&context, agent["backend"].as_str());
+            }
+            (200, agent)
+        }
         ("GET", "/v1/agents/blocked") => (200, blocked_agents(&context)),
         ("POST", "/v1/agents/blocked/dismiss") => {
             dismiss_blocked(&context, &read_body(content_length)?)
         }
         ("GET", "/v1/agents") => (200, chat_agents(&context)),
-        ("GET", "/v1/agent/backends") => (200, backend_connections(false)),
-        ("GET", "/v1/agent/backends?fresh=1") => (200, backend_connections(true)),
+        ("GET", "/v1/agent/backends" | "/v1/agent/backends?fresh=1") => (
+            200,
+            backend_connections(
+                path.ends_with("?fresh=1"),
+                shows_credentials.then_some(&*context.vault),
+            ),
+        ),
+        ("POST", "/v1/agent/restart") if !same_origin => (403, json!({"error": "origin rejected"})),
+        ("POST", "/v1/agent/restart") => restart_assistant(&context),
         ("POST", "/v1/agent/backend") => switch_backend(&context, &read_body(content_length)?),
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/connect") => {
             #[derive(Deserialize, Default)]
@@ -2485,6 +2955,13 @@ fn handle_client(
                 if request.sandbox { "--sandbox" } else { "" },
             )
         }
+        ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/credential") => {
+            let body = read_body(content_length)?;
+            let name = rest
+                .trim_start_matches(CONNECT_PREFIX)
+                .trim_end_matches("/credential");
+            choose_credential(&context.vault, name, &body)
+        }
         ("POST", rest) if rest.starts_with(CONNECT_PREFIX) && rest.ends_with("/check") => {
             let _ = read_body(content_length)?;
             let name = rest
@@ -2494,6 +2971,9 @@ fn handle_client(
         }
         // OMAR-agent-only, authenticated with the token handed to its MCP sidecar.
         ("POST", "/v1/agent/reply") => agent_reply(&context, &read_body(content_length)?),
+        ("POST", AGENT_CHATS_ROUTE | AGENT_CHAT_READ_ROUTE | AGENT_CHAT_START_ROUTE) => {
+            agent_chats(&workspaces, &context, &path, &read_body(content_length)?)
+        }
         ("POST", "/v1/agent/proposals") => {
             if content_length > MAX_BODY_BYTES {
                 (413, json!({"error": "program too large"}))
@@ -2678,6 +3158,20 @@ fn handle_client(
                 stop_run(&context, &id)
             }
         }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.contains("/actions/") => {
+            let (id, port) = rest
+                .trim_start_matches("/v1/runs/")
+                .split_once("/actions/")
+                .expect("route has /actions/");
+            // A page the operator visits must not send events for them.
+            if !same_origin {
+                (403, json!({"error": "origin rejected"}))
+            } else if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "event too large"}))
+            } else {
+                schedule_physical(&context, id, port, &read_body(content_length)?)
+            }
+        }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/panel") => {
             let id = rest
                 .trim_start_matches("/v1/runs/")
@@ -2708,6 +3202,43 @@ fn handle_client(
 /// Steering an agent means typing into it, which is why this is a socket and
 /// not a stream: keystrokes and screen output share one connection, and closing
 /// it is the detach.
+/// `/v1/agent/<op>` (the assistant: `None`) or `/v1/agents/<name>/<op>`,
+/// for the event-log and control operations.
+fn agent_route(route: &str) -> Option<(Option<&str>, &str)> {
+    const OPS: [&str; 5] = [
+        "events",
+        "events/stream",
+        "message",
+        "interrupt",
+        "approval",
+    ];
+    if let Some(op) = route.strip_prefix("/v1/agent/") {
+        return OPS.contains(&op).then_some((None, op));
+    }
+    let rest = route.strip_prefix(TERMINAL_PREFIX)?;
+    let (name, op) = rest.split_once('/')?;
+    (!name.is_empty() && OPS.contains(&op)).then_some((Some(name), op))
+}
+
+/// The tmux session of the chat's assistant (`None`) or of one of its agents.
+fn agent_session(context: &Context_, agent: Option<&str>) -> String {
+    match agent {
+        None => crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        Some(agent) => format!(
+            "{}{}",
+            crate::ea::ea_prefix(context.ea_id, &context.session_prefix),
+            crate::tmux::flatten_agent_name(agent)
+        ),
+    }
+}
+
+/// The inbox socket of the protocol runner in `session`, from the delivery
+/// stamp its launch left.
+fn agent_socket(context: &Context_, session: &str) -> Option<std::path::PathBuf> {
+    let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
+    crate::backend::managed::from_stamp(&client.session_delivery(session)?)
+}
+
 fn attach_terminal(
     mut stream: TcpStream,
     session: &str,
@@ -2715,13 +3246,16 @@ fn attach_terminal(
     same_origin: bool,
     query: &str,
     access: Access,
+    credentialed: bool,
 ) -> Result<()> {
     // Same-origin policy does not cover WebSockets. Without this check any page
     // the operator happens to visit could open a terminal into their agents and
     // type into it, loopback binding notwithstanding. A missing Origin is not a
     // browser, which cannot suppress it. A view terminal takes no input and
-    // shows what the view port already shows anyone, so any origin may watch.
-    if access == Access::Full && !same_origin {
+    // shows what the view port already shows anyone, so any origin may watch;
+    // not the credentialed one, whose credential a proxy may add to whatever
+    // a browser sends it.
+    if (access == Access::Full || credentialed) && !same_origin {
         return write_json(&mut stream, 403, &json!({"error": "origin refused"}), None);
     }
     let Some(key) = websocket_key else {
@@ -2739,19 +3273,17 @@ fn attach_terminal(
             return write_json(&mut stream, 400, &json!({"error": error.to_string()}), None)
         }
     };
-    // A viewer fits the window to its screen like an operator does; only its
-    // keystrokes are dropped.
-    let attachment = match (access, dimensions) {
-        (Access::View, dimensions) => {
-            crate::terminal::Attachment::open_session_read_only(session, dimensions)
+    // A viewer watches the window at its own size, whatever it asked for.
+    let terminal = match access {
+        Access::View => crate::terminal::screen(session).map(Terminal::Watched),
+        Access::Full => match dimensions {
+            Some(size) => crate::terminal::Attachment::open_session_sized(session, Some(size)),
+            None => crate::terminal::Attachment::open_session(session),
         }
-        (Access::Full, Some(size)) => {
-            crate::terminal::Attachment::open_session_sized(session, Some(size))
-        }
-        (Access::Full, None) => crate::terminal::Attachment::open_session(session),
+        .map(Terminal::Attached),
     };
-    let attachment = match attachment {
-        Ok(attachment) => attachment,
+    let terminal = match terminal {
+        Ok(terminal) => terminal,
         // The socket has not been upgraded yet, so this can still be an
         // ordinary HTTP error the client can read.
         Err(error) => {
@@ -2773,23 +3305,31 @@ fn attach_terminal(
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
 
-    relay_terminal(stream, attachment, access)
+    match terminal {
+        Terminal::Watched(screen) => watch_terminal(stream, session, screen),
+        Terminal::Attached(attachment) => relay_terminal(stream, attachment),
+    }
 }
 
-/// Why the view port refuses a request, if it does. Anything that is not a
-/// read, plus reads that hand out more than the view shows: host files and
-/// editors under `/v1/workspaces`, operator memory, and a run's web-agent
-/// panel credentials.
+/// A terminal ready to be served: a viewer's, or an operator's.
+enum Terminal {
+    Watched(crate::terminal::Screen),
+    Attached(crate::terminal::Attachment),
+}
+
 /// The login cookie's name, with the daemon's port appended: cookies are
 /// per host, not per port, so each session on this machine needs its own.
 const COOKIE: &str = "omar_login";
 
 /// `/auth/*`, for the login screen: whether this browser is signed in (or
-/// needs to be), sign-in and sign-out. See `crate::login`.
+/// needs to be), sign-in and sign-out. See `crate::login`. Also the
+/// administrator's notice (`crate::managed`), meant to be read before
+/// signing in.
 #[allow(clippy::too_many_arguments)]
 fn auth(
     stream: &mut TcpStream,
     login: &crate::login::Login,
+    notice: Option<&str>,
     method: &str,
     route: &str,
     body: &[u8],
@@ -2797,7 +3337,7 @@ fn auth(
     cookie_name: &str,
     same_origin: bool,
 ) -> Result<()> {
-    use crate::login::{SignIn, USER};
+    use crate::login::SignIn;
     if method == "POST" && !same_origin {
         return write_json(stream, 403, &json!({"error": "origin rejected"}), None);
     }
@@ -2805,10 +3345,21 @@ fn auth(
         ("GET", "me") if !login.required() => {
             write_json(stream, 200, &json!({"user": null, "password": false}), None)
         }
-        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => {
-            write_json(stream, 200, &json!({"user": USER, "password": true}), None)
-        }
-        ("GET", "me") => write_json(stream, 401, &json!({"error": "sign in"}), None),
+        ("GET", "me") if cookie.is_some_and(|token| login.resolve(token)) => write_json(
+            stream,
+            200,
+            &json!({"user": crate::login::user(), "password": true}),
+            None,
+        ),
+        // The name to sign in with, for the login screen to fill in: the
+        // Linux account running this daemon, which its address often shows.
+        ("GET", "me") => write_json(
+            stream,
+            401,
+            &json!({"error": "sign in", "user": crate::login::user()}),
+            None,
+        ),
+        ("GET", "notice") => write_json(stream, 200, &json!({"notice": notice}), None),
         ("POST", "login") => {
             /// Borrowed from the wiped body where JSON needs no unescaping.
             #[derive(Default, Deserialize)]
@@ -2824,7 +3375,7 @@ fn auth(
                 Ok(SignIn::Token(token)) => write_json_with(
                     stream,
                     200,
-                    &json!({"user": USER}),
+                    &json!({"user": crate::login::user()}),
                     None,
                     &login_cookie(cookie_name, &token),
                 ),
@@ -2864,6 +3415,16 @@ fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
         "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
         crate::login::LOGIN_SECONDS
     ))
+}
+
+impl Workspaces {
+    /// Where webhook deliveries reach this daemon.
+    fn address(&self) -> crate::webhooks::Address {
+        crate::webhooks::Address {
+            public: self.public_url.get().cloned(),
+            local: format!("http://{}", self.settings.address),
+        }
+    }
 }
 
 /// Every saved workflow's program, for the Secrets page: each chat's own
@@ -2944,7 +3505,13 @@ fn start_upgrade_with(home: &Path, executable: &Path, body: &[u8]) -> (u16, Valu
     }
 }
 
-fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
+/// Why a view refuses a request, if it does. Anything that is not a read,
+/// plus reads that hand out more than the view shows: host files and editors
+/// under `/v1/workspaces`, operator memory, and a run's web-agent panel
+/// credentials. A `credentialed` view also reads usage and the list of
+/// secrets, which the public view port does not; it has no use for a
+/// backend's sign-in terminal.
+fn view_refusal(method: &str, path: &str, credentialed: bool) -> Option<&'static str> {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
     let panel = route.starts_with("/v1/runs/") && route.ends_with("/panel");
     let workspaces = route == "/v1/workspaces" || route.starts_with("/v1/workspaces/");
@@ -2953,7 +3520,10 @@ fn view_refusal(method: &str, path: &str) -> Option<&'static str> {
         || workspaces
         || route == "/v1/workflows"
         || route == "/v1/memory"
-        || route.starts_with("/v1/secrets"))
+        || admin::is_admin(route)
+        || (route == "/v1/usage" && !credentialed)
+        || (route.starts_with("/v1/secrets") && !(credentialed && route == "/v1/secrets"))
+        || (credentialed && route.starts_with(CONNECT_PREFIX) && route.ends_with(TERMINAL_SUFFIX)))
     .then_some("read-only view")
 }
 
@@ -3017,12 +3587,70 @@ struct Resize {
     rows: u16,
 }
 
-/// Pump bytes between the socket and the pseudo-terminal until either ends.
-fn relay_terminal(
+/// Tell the page its terminal is over because the session is.
+fn close_ended(socket: &mut tungstenite::WebSocket<TcpStream>) {
+    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: "ended".into(),
+    }));
+    let _ = socket.flush();
+}
+
+/// Show a viewer the session's screen as it changes, until either ends. The
+/// screen is read on its own clock, never sooner for what the viewer sends,
+/// all of which is dropped.
+fn watch_terminal(
     stream: TcpStream,
-    mut attachment: crate::terminal::Attachment,
-    access: Access,
+    session: &str,
+    mut screen: crate::terminal::Screen,
 ) -> Result<()> {
+    use tungstenite::{Message, WebSocket};
+
+    stream.set_read_timeout(Some(TERMINAL_POLL))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut socket = WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+
+    let mut size = None;
+    let mut frame = None;
+    loop {
+        let shown = Instant::now();
+        if size != Some((screen.cols, screen.rows)) {
+            size = Some((screen.cols, screen.rows));
+            let message = json!({"cols": screen.cols, "rows": screen.rows}).to_string();
+            if socket.send(Message::Text(message)).is_err() {
+                return Ok(());
+            }
+        }
+        if frame.as_ref() != Some(&screen.frame) {
+            if socket.send(Message::Binary(screen.frame.clone())).is_err() {
+                return Ok(());
+            }
+            frame = Some(screen.frame);
+        }
+        while shown.elapsed() < WATCH_POLL {
+            match socket.read() {
+                Ok(Message::Close(_)) => return Ok(()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        screen = match crate::terminal::screen(session) {
+            Ok(screen) => screen,
+            Err(_) => {
+                close_ended(&mut socket);
+                return Ok(());
+            }
+        };
+    }
+}
+
+/// Pump bytes between the socket and the pseudo-terminal until either ends.
+fn relay_terminal(stream: TcpStream, mut attachment: crate::terminal::Attachment) -> Result<()> {
     use tungstenite::{Message, WebSocket};
 
     // Reads have to give up regularly so the other direction gets a turn; this
@@ -3041,8 +3669,6 @@ fn relay_terminal(
     loop {
         // Keystrokes travelling to the agent.
         match socket.read() {
-            // A viewer's keystrokes go nowhere.
-            Ok(Message::Binary(_)) if access == Access::View => {}
             Ok(Message::Binary(bytes)) => attachment.write(&bytes)?,
             // Text is the control channel: the viewer says what shape it is and
             // the session reflows to match, the way a terminal does when its
@@ -3055,7 +3681,6 @@ fn relay_terminal(
                         json!({"cols": size.cols, "rows": size.client_rows()}).to_string(),
                     ));
                 }
-                Err(_) if access == Access::View => {}
                 Err(_) => attachment.write(text.as_bytes())?,
             },
             Ok(Message::Close(_)) => break,
@@ -3079,11 +3704,7 @@ fn relay_terminal(
         // The session is gone, with all it drew sent: say so, so a page
         // waiting on a sign-in knows it finished.
         if ended {
-            let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
-                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
-                reason: "ended".into(),
-            }));
-            let _ = socket.flush();
+            close_ended(&mut socket);
             break;
         }
         if socket.flush().is_err() {
@@ -3109,6 +3730,9 @@ fn describe_agent(context: &Arc<Context_>) -> Value {
             .find(|kind| crate::backend::of(*kind).default_command() == command)
             .map(crate::backend::Kind::name),
         "available": crate::backend::assistant_names(),
+        // The CLI the assistant runs, when it is not installed: Mission
+        // Control says so instead of showing an assistant that never answers.
+        "missing": crate::backend::missing_program(&command),
         // What a run that says nothing does, so Mission Control's deploy
         // dialog starts from it, and whether sbx is here to offer at all.
         "sandbox": {
@@ -3199,17 +3823,8 @@ fn chat_agents(context: &Context_) -> Value {
                     .capture_pane_plain(&session.name, 50)
                     .unwrap_or_default(),
             );
-            // The window's, as `get_agent` reads it: a session's own activity
-            // moves only on input, so a busy agent would read as idle.
-            let activity = client
-                .get_pane_activity(&session.name)
-                .unwrap_or(session.activity);
-            let (health, prompt) = crate::mcp::agent_health(
-                &client,
-                &session.name,
-                activity,
-                context.health_idle_warning,
-            );
+            let (health, prompt) =
+                crate::mcp::agent_health(&client, &session.name, context.health_idle_warning);
             let project = projects
                 .get(&session.name)
                 .map(|id| json!({"id": id, "name": project_names.get(id)}));
@@ -3251,17 +3866,133 @@ const BACKEND_STATUS_FRESH: Duration = Duration::from_secs(30);
 /// Whether each backend is installed and signed in. Cached unless `fresh`:
 /// the menu gets the last answer at once, and a stale one is refreshed in
 /// the background for its next open. The Backends page asks `fresh`, to see
-/// a sign-in land.
-fn backend_connections(fresh: bool) -> Value {
-    if !fresh {
-        if let Some(cached) = &*BACKEND_STATUS.lock().expect("backend status poisoned") {
+/// a sign-in land. With the `vault`, it says what workflow agents use.
+fn backend_connections(fresh: bool, vault: Option<&crate::vault::Holder>) -> Value {
+    let cached = (!fresh)
+        .then(|| {
+            let cached = BACKEND_STATUS.lock().expect("backend status poisoned");
+            let cached = cached.as_ref()?;
             if cached.asked.elapsed() >= BACKEND_STATUS_FRESH {
                 refresh_backend_status_in_background();
             }
-            return cached.listing.clone();
+            Some(cached.listing.clone())
+        })
+        .flatten();
+    with_credentials(cached.unwrap_or_else(ask_backend_status), vault)
+}
+
+/// Each backend in `listing` with its credentials (`crate::credential`),
+/// read now: a choice just made shows at once, without asking every CLI.
+fn with_credentials(mut listing: Value, vault: Option<&crate::vault::Holder>) -> Value {
+    if let Some(backends) = listing["backends"].as_array_mut() {
+        for item in backends {
+            let Some(backend) = item["name"].as_str().and_then(crate::backend::by_name) else {
+                continue;
+            };
+            let signed_in = item["status"] == "connected";
+            item["credentials"] = describe_credentials(backend, signed_in, vault);
         }
     }
-    ask_backend_status()
+    listing
+}
+
+/// `backend`'s credentials as the Backends page shows them, with what a
+/// workflow run on this host would give its agents. A run needs the vault
+/// open once it holds the backend's key, whatever is chosen
+/// (`grants::vault_reads`).
+fn describe_credentials(
+    backend: &dyn crate::backend::Backend,
+    signed_in: bool,
+    vault: Option<&crate::vault::Holder>,
+) -> Value {
+    let mut credentials = crate::credential::describe(backend, signed_in);
+    let Some(vault) = vault else {
+        return credentials;
+    };
+    // Before asking whether the vault is open: reading a key finds out that
+    // its password changed.
+    let next = crate::credential::next(backend, signed_in);
+    let entry = crate::grants::backend_vault_id(backend.kind().name());
+    let locked = !vault.is_unlocked() && vault.names().is_ok_and(|names| names.contains(&entry));
+    credentials["workflows"] = if locked {
+        json!({"state": "locked", "source": crate::credential::Source::OwnKey, "last4": null})
+    } else {
+        json!({
+            "state": if next.available { "ready" } else { "missing" },
+            "source": next.source,
+            "last4": next.last4,
+        })
+    };
+    credentials
+}
+
+/// What the chat's assistant runs on: what it was launched with while it is
+/// `live`, else what its next start would use. The source is null when
+/// nothing says, as for one an older build launched.
+fn chat_credential(context: &Context_, backend: Option<&str>) -> Value {
+    let client = TmuxClient::new("");
+    let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+    let live = client.session_has_live_pane(&session).unwrap_or(false);
+    let backend = backend.and_then(crate::backend::by_name);
+    let signed_in = backend.is_some_and(|backend| {
+        // However old: asking its CLI now would hold the page up.
+        let known = BACKEND_STATUS.lock().expect("backend status poisoned");
+        matches!(
+            known
+                .as_ref()
+                .and_then(|known| known.connections.get(backend.kind().name())),
+            Some(crate::backend::connection::Connection::Connected { .. })
+        )
+    });
+    let credential = if live {
+        client.session_credential(&session)
+    } else {
+        backend.map(|backend| crate::credential::next(backend, signed_in))
+    };
+    let Some(mut credential) = credential else {
+        return json!({"source": null, "available": false, "last4": null, "live": live});
+    };
+    if credential.source == crate::credential::Source::Subscription {
+        credential.available = signed_in;
+    }
+    // As the vault itself: no hint of a key while it is locked. Reading
+    // nothing finds out that its password changed; `is_unlocked` would not.
+    if credential.last4.is_some() && context.vault.read(&[]).is_err() {
+        credential.last4 = None;
+    }
+    json!({
+        "source": credential.source,
+        "available": credential.available,
+        "last4": credential.last4,
+        "live": live,
+    })
+}
+
+/// Keep which credential `name`'s agents run on, and answer with its
+/// credentials as the Backends page shows them.
+fn choose_credential(vault: &crate::vault::Holder, name: &str, body: &[u8]) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Request {
+        choice: crate::credential::Choice,
+    }
+    let Some(backend) = connectable(name) else {
+        return (
+            404,
+            json!({"error": format!("'{name}' is not an assistant backend")}),
+        );
+    };
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    if let Err(error) = crate::credential::set_choice(backend, request.choice) {
+        return (500, json!({"error": format!("{error:#}")}));
+    }
+    let signed_in = matches!(
+        cached_connection(backend),
+        Some(crate::backend::connection::Connection::Connected { .. })
+    );
+    (200, describe_credentials(backend, signed_in, Some(vault)))
 }
 
 /// Ask every backend now, and keep the answer.
@@ -3275,7 +4006,9 @@ fn ask_backend_status() -> Value {
             connection::describe_with_sandbox(*backend, status, sandbox)
         })
         .collect();
-    let listing = json!({ "backends": backends });
+    // Keys provided where this OMAR runs, by name, for Mission Control to
+    // list at a glance.
+    let listing = json!({ "backends": backends, "provided": crate::provided::describe() });
     *BACKEND_STATUS.lock().expect("backend status poisoned") = Some(BackendStatus {
         asked: Instant::now(),
         listing: listing.clone(),
@@ -3368,13 +4101,14 @@ fn switch_backend(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let _assistant = context.assistant.wait();
     let command = backend.default_command().to_string();
 
-    match relaunch_ea(context, &command) {
+    match relaunch_ea(context, &command, false) {
         Ok(session) => {
             *context.command.lock().expect("serve command poisoned") = command;
-            let mut chat = context.chat.lock().expect("serve chat poisoned");
-            chat.needs_context = true;
-            chat.needs_relaunch = false;
-            chat.busy = false;
+            context
+                .chat
+                .lock()
+                .expect("serve chat poisoned")
+                .needs_relaunch = false;
             (200, json!({"backend": request.backend, "session": session}))
         }
         Err(error) => (502, json!({"error": format!("{error:#}")})),
@@ -3425,6 +4159,7 @@ fn start_connect(context: &Context_, name: &str, verb: &str, flags: &str) -> (u1
     match sign_in_session(
         &client,
         &session,
+        backend,
         format!("{verb} {flags}").trim(),
         &command,
     ) {
@@ -3442,8 +4177,16 @@ const SIGN_IN_ACTION_VAR: &str = "OMAR_SIGN_IN_ACTION";
 /// Start `command` in `session`, or leave the one there running: reopening
 /// the page reattaches to a sign-in under way. One started for another
 /// action, say a replace closed midway before a disconnect, is ended first;
-/// its terminal would otherwise stand in for the new one.
-fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &str) -> Result<()> {
+/// its terminal would otherwise stand in for the new one. It runs without
+/// `backend`'s credential variables, so the sign-in it makes, checks or
+/// ends is the CLI's own, never a key provided where this OMAR runs.
+fn sign_in_session(
+    client: &TmuxClient,
+    session: &str,
+    backend: &dyn crate::backend::Backend,
+    action: &str,
+    command: &str,
+) -> Result<()> {
     if client.has_session(session).unwrap_or(false) {
         if client.session_env(session, SIGN_IN_ACTION_VAR).as_deref() == Some(action) {
             return Ok(());
@@ -3456,7 +4199,10 @@ fn sign_in_session(client: &TmuxClient, session: &str, action: &str, command: &s
         None,
         None,
         &[(SIGN_IN_ACTION_VAR.to_string(), action.to_string())],
-        &Default::default(),
+        &crate::tmux::Granted {
+            set: Vec::new(),
+            remove: backend.credential_vars().to_vec(),
+        },
     )
 }
 
@@ -3490,6 +4236,9 @@ fn unusable(
     let name = backend.kind().name();
     let state = match status {
         Connection::NotInstalled => "not installed",
+        // Its agents can still run on a key provided where OMAR runs, or the
+        // user's own from the vault (`crate::credential`).
+        Connection::SignedOut if crate::credential::usable(backend, false) => return None,
         Connection::SignedOut => "not signed in",
         Connection::Connected { .. } | Connection::Unknown { .. } => return None,
     };
@@ -3548,11 +4297,17 @@ fn stop_assistant(context: &Context_) -> Result<()> {
     ))
 }
 
-fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
+/// `interrupts`: the caller says that the turn in progress ended.
+fn relaunch_ea(context: &Arc<Context_>, command: &str, interrupts: bool) -> Result<String> {
     anyhow::ensure!(
         !context.shutdown.load(Ordering::SeqCst),
         "runtime is shutting down"
     );
+    // Checked first: a CLI that is not there would only exit at once, after
+    // the working assistant was stopped for it.
+    if let Some(reason) = crate::backend::not_installed(command) {
+        bail!(reason);
+    }
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let existing = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
     if client.has_session(&existing)? {
@@ -3564,6 +4319,7 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
         .map(|ea| ea.name)
         .unwrap_or_else(|| format!("ea-{}", context.ea_id));
     context.chat.lock().expect("chat poisoned").owned = true;
+    let left = left_waiting(context, interrupts);
     let (session, _) = crate::manager::ensure_manager_session(
         &client,
         command,
@@ -3582,13 +4338,212 @@ fn relaunch_ea(context: &Arc<Context_>, command: &str) -> Result<String> {
                     .lock()
                     .expect("agent token poisoned")
                     .clone(),
+                main: context.main,
             }),
         },
     )?;
+    // Its native conversation may be gone or behind, so the next message
+    // brings the saved one.
+    context.chat.lock().expect("chat poisoned").needs_context = true;
+    took_up(context, &session, left);
     Ok(session)
 }
 
+/// What the assistant's next launch would find in its inbox.
+fn peek_waiting(context: &Context_) -> Left {
+    crate::backend::runner::left_waiting(&crate::manager::assistant_inbox(
+        &context.omar_dir,
+        context.ea_id,
+    ))
+}
+
+/// For the launch about to happen, asked while none runs, since it marks what
+/// it begins: whether the operator's messages wait for it, and what to tell the
+/// chat it will not run. `interrupts`: the caller says so of the turn in
+/// progress. Its conversation may lack the chat (another backend's does), so
+/// the first message waiting brings that, as a sent one would.
+fn left_waiting(context: &Context_, interrupts: bool) -> (bool, Vec<String>) {
+    let left = peek_waiting(context);
+    if let Some(waiting) = &left.waiting {
+        let history = {
+            let history = context.history.lock().expect("history poisoned");
+            let sent = history
+                .conversation(&context.conversation_id)
+                .delivered_as(waiting)
+                .map_or(u64::MAX, |message| message.sequence);
+            history.resume_before(&context.conversation_id, sent)
+        };
+        let inbox = crate::manager::assistant_inbox(&context.omar_dir, context.ea_id);
+        if let Err(error) =
+            history.and_then(|history| crate::backend::runner::give_history(&inbox, history))
+        {
+            eprintln!("Could not give a waiting message the saved chat: {error:#}");
+        }
+    }
+    let cut_short = context.unanswered(&left).filter(|_| !interrupts).map(|messages| {
+        format!("**The assistant stopped while it was working on this.** Send it again if you still need an answer:\n\n{messages}")
+    });
+    let given_up = left.given_up.iter().map(|event| {
+        format!("The assistant stopped each time it handled this event, so it will not be tried again:\n\n{event}")
+    });
+    let dropped = cut_short.into_iter().chain(given_up).collect();
+    (left.waiting.is_some(), dropped)
+}
+
+/// Whether the assistant in `session` runs under the protocol runner, and so
+/// has an inbox.
+fn runs_inbox(session: &str) -> bool {
+    TmuxClient::new("")
+        .session_delivery(session)
+        .is_some_and(|stamp| crate::backend::managed::from_stamp(&stamp).is_some())
+}
+
+/// The assistant launched in `session` has what the last one left: the chat
+/// waits on it if that includes the operator's messages, and is told of what it
+/// will not get.
+fn took_up(context: &Arc<Context_>, session: &str, (asked, dropped): (bool, Vec<String>)) {
+    // The terminal fallback has no inbox: what waits stays for a runner.
+    if !runs_inbox(session) {
+        context.chat.lock().expect("chat poisoned").busy = false;
+        return;
+    }
+    context.chat.lock().expect("chat poisoned").busy = asked;
+    if asked {
+        if let Some(watch) = TurnWatch::start(context) {
+            watch.spawn(context.clone());
+        }
+    }
+    report_dropped(context, dropped);
+}
+
+fn report_dropped(context: &Context_, dropped: Vec<String>) {
+    for text in dropped {
+        if let Err(error) = context.publish_notice(text, false) {
+            eprintln!("Could not report what the assistant dropped: {error:#}");
+        }
+    }
+}
+
+/// Wait until a relaunched assistant takes messages, or fail with what its
+/// terminal showed. A runner opens its inbox before its CLI has got anywhere,
+/// and a message put there dies with a CLI that cannot start, so one gets a
+/// moment to fail first. One that fails later is found by the turn's
+/// `TurnWatch`, so its pane is still held here, to be read.
+fn wait_relaunched(session: &str) -> Result<()> {
+    thread::sleep(RELAUNCH_SETTLE);
+    TmuxClient::new("").wait_backend_ready_held(session, MANAGER_START_READY_TIMEOUT)
+}
+
+/// Whether this chat's assistant is the daemon's to start: always, except
+/// under `--no-ea`, where only `ea start` or a reopened chat starts one.
+fn launches_assistant(context: &Context_) -> bool {
+    context.launch_ea.load(Ordering::Relaxed) || context.chat.lock().expect("chat poisoned").owned
+}
+
+/// Whether the assistant must be launched before a message can reach it:
+/// flagged so, or its terminal went away while this daemon ran (session
+/// closed, tmux server gone, or a pane held after its process exited).
+fn assistant_lost(context: &Context_) -> Result<bool> {
+    if context.chat.lock().expect("chat poisoned").needs_relaunch {
+        return Ok(true);
+    }
+    Ok(launches_assistant(context) && !assistant_live(context)?)
+}
+
+fn assistant_live(context: &Context_) -> Result<bool> {
+    TmuxClient::new("").session_has_live_pane(&crate::ea::ea_manager_session(
+        context.ea_id,
+        &context.session_prefix,
+    ))
+}
+
+/// The operator restarts the chat's assistant, gone or stuck, in its saved
+/// conversation. A turn in progress ends as interrupted; Mission Control asks
+/// first. The chat, its runs and its other agents are left as they are.
+fn restart_assistant(context: &Arc<Context_>) -> (u16, Value) {
+    let session = {
+        let _operation = context
+            .chat_operation
+            .lock()
+            .expect("chat operation poisoned");
+        if context
+            .history
+            .lock()
+            .expect("history poisoned")
+            .is_removed(&context.conversation_id)
+        {
+            return (
+                409,
+                json!({"error": "Restore this workflow before continuing."}),
+            );
+        }
+        if !launches_assistant(context) {
+            return (409, json!({"error": no_assistant(context)}));
+        }
+        let _assistant = context.assistant.wait();
+        let command = context.command.lock().expect("command poisoned").clone();
+        let interrupts = context.chat.lock().expect("chat poisoned").busy;
+        let relaunched = relaunch_ea(context, &command, interrupts);
+        // A refused restart leaves the assistant, and its turn, running.
+        if interrupts && (relaunched.is_ok() || matches!(assistant_live(context), Ok(false))) {
+            // Messages that waited behind the turn are being answered now.
+            let waits = relaunched.is_ok() && context.chat.lock().expect("chat poisoned").busy;
+            let text = "Interrupted · the assistant was restarted".into();
+            if let Err(error) = context.publish_status(text, true, true) {
+                eprintln!("Could not end the interrupted turn: {error:#}");
+            }
+            context.chat.lock().expect("chat poisoned").busy = waits;
+        }
+        match relaunched {
+            Ok(session) => {
+                // Launched, so a send meanwhile must not launch it again; one
+                // that fails to start is found gone by the next.
+                context.chat.lock().expect("chat poisoned").needs_relaunch = false;
+                session
+            }
+            Err(error) => return (502, json!({"error": launch_failure(&error)})),
+        }
+    };
+    // Outside the chat's locks, as for `ea start`: sends and replies go on.
+    match wait_relaunched(&session) {
+        Ok(()) => {
+            let (busy, undelivered) = {
+                let mut chat = context.chat.lock().expect("chat poisoned");
+                // A turn's watch holds the pane itself, and lets it go.
+                if !chat.watching {
+                    TmuxClient::new("").hold_on_exit(&session, false);
+                }
+                (chat.busy, std::mem::take(&mut chat.undelivered))
+            };
+            // Said rather than sent: one may have been sent again since.
+            let told = match undelivered {
+                0 => None,
+                1 => Some("The assistant is back, but it did not get your last message. Send it again if you still need an answer.".into()),
+                n => Some(format!("The assistant is back, but it did not get your last {n} messages. Send them again if you still need an answer.")),
+            };
+            if let Some(Err(error)) = told.map(|text| context.publish_notice(text, false)) {
+                eprintln!("Could not report an undelivered message: {error:#}");
+            }
+            recovery::kick(context);
+            (200, json!({"session": session, "busy": busy}))
+        }
+        Err(error) => (502, json!({"error": launch_failure(&error)})),
+    }
+}
+
+/// Why a message reaches nobody in a session started with `--no-ea`.
+fn no_assistant(context: &Context_) -> String {
+    format!(
+        "this session was started without an assistant; start one with `omar ea start {}`",
+        context.ea_id
+    )
+}
+
 impl Workspaces {
+    fn managed(&self) -> crate::managed::Managed {
+        self.managed.get().cloned().unwrap_or_default()
+    }
+
     fn shutdown_if_idle(&self) -> bool {
         if crate::sessions::is_managed() {
             return false;
@@ -3664,6 +4619,7 @@ impl Workspaces {
             .find(|chat| chat.id == id)
             .context("unknown chat")?;
         let has_history = saved.has_saved_context();
+        let main = saved.main;
         let ea_id = match saved.ea_id {
             Some(ea_id) => ea_id,
             None => {
@@ -3691,6 +4647,8 @@ impl Workspaces {
         let context = Arc::new(Context_ {
             history: self.history.clone(),
             conversation_id: id.to_string(),
+            main,
+            launch_ea: self.launch_ea.clone(),
             omar_dir: self.settings.omar_dir.clone(),
             ea_id,
             session_prefix: self.settings.session_prefix.clone(),
@@ -3699,6 +4657,7 @@ impl Workspaces {
             sandbox: self.settings.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -3709,7 +4668,8 @@ impl Workspaces {
                 owned: false,
                 pending_followup: None,
                 announced: BTreeSet::new(),
-                watching_sign_in: false,
+                watching: false,
+                undelivered: 0,
             })),
             agent_token: Mutex::new(Uuid::new_v4().to_string()),
             chat_operation: Mutex::new(()),
@@ -3752,7 +4712,11 @@ impl Workspaces {
     fn list(&self) -> Value {
         let contexts = self.contexts.lock().expect("workspaces poisoned").clone();
         let (active_id, mut conversations, removed_ids) = {
-            let history = self.history.lock().expect("history poisoned");
+            let mut history = self.history.lock().expect("history poisoned");
+            // Added here too, so a main chat lost with its OMAR agent returns.
+            if let Err(error) = history.ensure_main() {
+                eprintln!("Could not add the main chat: {error:#}");
+            }
             (
                 history.active_id.clone(),
                 history.list(),
@@ -3771,11 +4735,7 @@ impl Workspaces {
             }
             update_recency(conversation);
         }
-        conversations.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        crate::chat_history::sort_chats(&mut conversations);
         json!({"active_id": active_id, "conversations": conversations, "removed_ids": removed_ids})
     }
 }
@@ -3819,6 +4779,17 @@ fn update_recency(summary: &mut ConversationSummary) {
 /// operation lock. A stale tab cannot admit a run after its workflow is hidden.
 fn remove_or_restore_chat(workspaces: &Arc<Workspaces>, id: &str, removed: bool) -> (u16, Value) {
     let _selection = workspaces.selection.lock().expect("selection poisoned");
+    if workspaces
+        .history
+        .lock()
+        .expect("history poisoned")
+        .is_main(id)
+    {
+        return (
+            409,
+            json!({"error": "The main chat cannot be archived or deleted."}),
+        );
+    }
     if !workspaces
         .history
         .lock()
@@ -3896,6 +4867,12 @@ fn delete_archived_chat(workspaces: &Arc<Workspaces>, id: &str) -> (u16, Value) 
         let history = workspaces.history.lock().expect("history poisoned");
         if !history.conversations.iter().any(|chat| chat.id == id) {
             return (404, json!({"error": "unknown chat"}));
+        }
+        if history.is_main(id) {
+            return (
+                409,
+                json!({"error": "The main chat cannot be archived or deleted."}),
+            );
         }
         if !history.is_removed(id) {
             return (
@@ -4055,6 +5032,16 @@ fn select_chat(workspaces: &Arc<Workspaces>, id: Option<&str>) -> (u16, Value) {
     (200, json!(summary))
 }
 
+/// Why the assistant, not running, cannot be launched for a message: its
+/// CLI is not installed.
+fn assistant_not_installed(context: &Context_) -> Option<String> {
+    // tmux not answering is reported by the send itself.
+    if !assistant_lost(context).unwrap_or(false) {
+        return None;
+    }
+    crate::backend::not_installed(&context.command.lock().expect("command poisoned"))
+}
+
 fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let operation = context
         .chat_operation
@@ -4099,36 +5086,18 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             json!({"error": format!("selected component name is empty or too long: '{name}'")}),
         );
     }
-    let resume = {
-        let chat = context.chat.lock().expect("serve chat poisoned");
-        if request
-            .conversation_id
-            .as_ref()
-            .is_some_and(|id| id != &context.conversation_id)
-        {
-            return (
-                409,
-                json!({"error": "The active chat changed. Reopen it before sending."}),
-            );
-        }
-        // A message sent mid-turn is delivered anyway: every backend's
-        // delivery channel queues it behind the running turn.
-        let resume = if chat.needs_context {
-            match context
-                .history
-                .lock()
-                .expect("history poisoned")
-                .conversation(&context.conversation_id)
-                .resume_context()
-            {
-                Ok(context) => context,
-                Err(error) => return (500, json!({"error": error.to_string()})),
-            }
-        } else {
-            String::new()
-        };
-        resume
-    };
+    if request
+        .conversation_id
+        .as_ref()
+        .is_some_and(|id| id != &context.conversation_id)
+    {
+        return (
+            409,
+            json!({"error": "The active chat changed. Reopen it before sending."}),
+        );
+    }
+    // A message sent mid-turn is delivered anyway: every backend's
+    // delivery channel queues it behind the running turn.
     // Shown to the operator before the assistant is started or reached:
     // only delivery waits for it.
     let message = match context.publish_with_selection(
@@ -4147,49 +5116,53 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     let ticket = context.assistant.ticket();
     drop(operation);
     let _assistant = ticket.wait();
-    // Read now, not at publish: an earlier send or the chat's opening may
+    // Asked now, not at publish: an earlier send or the chat's opening may
     // have relaunched the assistant or given it the context meanwhile.
-    let (relaunch, resume, was_busy) = {
-        let chat = context.chat.lock().expect("serve chat poisoned");
-        let resume = if chat.needs_context {
-            resume
-        } else {
-            String::new()
-        };
-        (chat.needs_relaunch, resume, chat.busy)
-    };
-    if relaunch {
-        let command = context
-            .command
-            .lock()
-            .expect("serve command poisoned")
-            .clone();
-        if let Err(error) = relaunch_ea(context, &command) {
-            return (
-                502,
-                json!({"error": format!("could not resume assistant: {error:#}")}),
-            );
+    let ready = assistant_lost(context).and_then(|lost| {
+        if lost {
+            // A turn it was on ended with it, whether or not it comes back.
+            context.chat.lock().expect("chat poisoned").busy = false;
+            let command = context.command.lock().expect("command poisoned").clone();
+            wait_relaunched(&relaunch_ea(context, &command, false)?)?;
+            context.chat.lock().expect("chat poisoned").needs_relaunch = false;
         }
-        context
-            .chat
-            .lock()
-            .expect("serve chat poisoned")
-            .needs_relaunch = false;
+        Ok(())
+    });
+    if let Err(error) = ready {
+        context.chat.lock().expect("chat poisoned").undelivered += 1;
+        let why = launch_failure(&error);
+        return (
+            502,
+            json!({"error": format!("could not resume assistant: {why}"), "restart": true}),
+        );
     }
+    let (needs_context, was_busy) = {
+        let chat = context.chat.lock().expect("serve chat poisoned");
+        (chat.needs_context, chat.busy)
+    };
+    let resume = if needs_context {
+        let history = context.history.lock().expect("history poisoned");
+        match history.resume_before(&context.conversation_id, message.sequence) {
+            Ok(resume) => resume,
+            Err(error) => return (500, json!({"error": error.to_string()})),
+        }
+    } else {
+        String::new()
+    };
     context.chat.lock().expect("serve chat poisoned").busy = true;
     // Counted before delivery: the sign-in can fail as soon as it arrives.
-    let watch = SignInWatch::start(context);
+    let watch = TurnWatch::start(context);
     match deliver_to_ea(
         context,
         &format!("{resume}{}", request.text),
         &request.selection,
     ) {
         Ok(()) => {
-            context
-                .chat
-                .lock()
-                .expect("serve chat poisoned")
-                .needs_context = false;
+            {
+                let mut chat = context.chat.lock().expect("serve chat poisoned");
+                chat.needs_context = false;
+                chat.undelivered = 0;
+            }
             if let Some(watch) = watch {
                 watch.spawn(context.clone());
             }
@@ -4197,8 +5170,26 @@ fn send_to_ea(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         }
         Err(error) => {
             // A failed queued message leaves the turn it queued behind running.
-            context.chat.lock().expect("serve chat poisoned").busy = was_busy;
-            (502, json!({"error": format!("{error:#}")}))
+            let watching = {
+                let mut chat = context.chat.lock().expect("serve chat poisoned");
+                chat.busy = was_busy;
+                chat.undelivered += 1;
+                chat.watching
+            };
+            let client = TmuxClient::new("");
+            let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
+            // It may have stopped just now, and then its pane says why.
+            let why = match client.check_launch_alive(&session) {
+                Err(stopped) if launches_assistant(context) => launch_failure(&stopped),
+                _ => format!("{error:#}"),
+            };
+            if !watching {
+                client.hold_on_exit(&session, false);
+            }
+            (
+                502,
+                json!({"error": why, "restart": launches_assistant(context)}),
+            )
         }
     }
 }
@@ -4543,26 +5534,28 @@ fn live_run(context: &Context_) -> Option<LiveRun> {
     })
 }
 
-/// How much of the assistant's pane a [`SignInWatch`] reads.
+/// How much of the assistant's pane a [`TurnWatch`] reads.
 const SIGN_IN_SCROLLBACK: i32 = 500;
-/// How often a [`SignInWatch`] reads it.
-const SIGN_IN_POLL: Duration = Duration::from_secs(2);
+/// How often a [`TurnWatch`] looks at it.
+const TURN_POLL: Duration = Duration::from_secs(2);
 
-/// Watches a waiting turn for the assistant's CLI losing its sign-in. The
-/// CLI then sits on its login prompt, and the chat would wait forever on a
-/// reply that cannot come. Only lines that appear after delivery count:
-/// an old error still on screen says nothing about this turn.
-struct SignInWatch {
+/// Watches a waiting turn for an assistant that can no longer answer, which
+/// the chat would otherwise wait on forever: its process ended (its terminal
+/// closed, or its CLI could not start after all), or its CLI lost its sign-in
+/// and sits on its login prompt. Of signed-out lines only those that appear
+/// after delivery count: an old error still on screen says nothing about
+/// this turn.
+struct TurnWatch {
     client: TmuxClient,
     session: String,
-    backend: &'static dyn crate::backend::Backend,
+    /// The backend, if it reports a lost sign-in.
+    backend: Option<&'static dyn crate::backend::Backend>,
     /// How many signed-out lines the pane showed when last read.
     seen: usize,
 }
 
-impl SignInWatch {
-    /// `None` when the assistant is not running, or its backend reports no
-    /// lost sign-in.
+impl TurnWatch {
+    /// `None` when the assistant is not running.
     pub(super) fn start(context: &Context_) -> Option<Self> {
         let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
         let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
@@ -4572,7 +5565,7 @@ impl SignInWatch {
             .as_deref()
             .and_then(crate::backend::by_name)
             .or_else(|| crate::backend::detect(&command))
-            .filter(|backend| backend.reports_signed_out())?;
+            .filter(|backend| backend.reports_signed_out());
         let mut watch = Self {
             client,
             session,
@@ -4585,57 +5578,143 @@ impl SignInWatch {
 
     /// Signed-out lines on the pane now; `None` once the pane is gone.
     fn count(&self) -> Option<usize> {
-        self.client
+        let screen = self
+            .client
             .capture_pane_plain(&self.session, SIGN_IN_SCROLLBACK)
-            .ok()
-            .map(|screen| {
-                screen
-                    .lines()
-                    .filter(|line| self.backend.signed_out_line(line))
-                    .count()
-            })
+            .ok()?;
+        let signed_out = |line: &&str| self.backend.is_some_and(|b| b.signed_out_line(line));
+        Some(screen.lines().filter(signed_out).count())
     }
 
-    /// Whether a signed-out line appeared since the last read. Fewer than
-    /// before means old ones scrolled out of reach; the count restarts there.
-    fn signed_out(&mut self) -> Option<bool> {
+    /// The backend whose signed-out line appeared since the last read. Fewer
+    /// than before means old ones scrolled out of reach; the count restarts
+    /// there.
+    fn signed_out(&mut self) -> Option<&'static dyn crate::backend::Backend> {
         let now = self.count()?;
         let appeared = now > self.seen;
         self.seen = now;
-        Some(appeared)
+        self.backend.filter(|_| appeared)
     }
 
-    /// Reads the pane until the turn ends, ending it if the sign-in is lost.
-    /// One watch per chat: a message sent mid-turn joins the running one.
+    /// Ends the turn if the assistant's process has ended.
+    fn end_if_stopped(&self, context: &Context_) -> Result<()> {
+        if !matches!(assistant_live(context), Ok(false)) {
+            return Ok(());
+        }
+        // Asked again once nobody is starting or stopping it.
+        let _assistant = context.assistant.wait();
+        if !context.chat.lock().expect("chat poisoned").busy || assistant_live(context)? {
+            return Ok(());
+        }
+        let why = match self.client.check_launch_alive(&self.session) {
+            Err(error) => stopped(&error),
+            // tmux answers for a session that is gone as for a running one.
+            Ok(()) => Stopped::Reason("its terminal closed".into()),
+        };
+        context
+            .publish_stopped(&why, &peek_waiting(context))
+            .map(drop)
+    }
+
+    /// Watches the pane until the turn ends, ending it if the assistant
+    /// cannot. One watch per chat: a message sent mid-turn joins the running
+    /// one.
     pub(super) fn spawn(mut self, context: Arc<Context_>) {
         {
             let mut chat = context.chat.lock().expect("chat poisoned");
-            if chat.watching_sign_in {
+            if chat.watching {
                 return;
             }
-            chat.watching_sign_in = true;
+            chat.watching = true;
         }
         thread::spawn(move || {
             loop {
-                thread::sleep(SIGN_IN_POLL);
-                if context.shutdown.load(Ordering::SeqCst)
-                    || !context.chat.lock().expect("chat poisoned").busy
+                // Each time: a relaunch meanwhile has a pane of its own.
+                self.client.hold_on_exit(&self.session, true);
+                thread::sleep(TURN_POLL);
                 {
-                    break;
-                }
-                match self.signed_out() {
-                    Some(false) => continue,
-                    Some(true) => {
-                        if let Err(error) = context.end_turn(signed_out_notice(self.backend)) {
-                            eprintln!("Could not report the assistant signed out: {error:#}");
-                        }
+                    // Under the lock a send marks the chat busy with, so its
+                    // turn is watched by this watch or by a new one.
+                    let mut chat = context.chat.lock().expect("chat poisoned");
+                    if context.shutdown.load(Ordering::SeqCst) || !chat.busy {
+                        chat.watching = false;
+                        break;
                     }
-                    None => {}
                 }
-                break;
+                let ended = match self.signed_out() {
+                    Some(backend) => context.end_turn(signed_out_notice(backend)).map(drop),
+                    None => self.end_if_stopped(&context),
+                };
+                if let Err(error) = ended {
+                    eprintln!("Could not end a turn the assistant cannot: {error:#}");
+                }
             }
-            context.chat.lock().expect("chat poisoned").watching_sign_in = false;
+            self.client.hold_on_exit(&self.session, false);
         });
+    }
+}
+
+/// Lines of a stopped assistant's terminal shown as why it stopped.
+const FAILURE_LINES: usize = 5;
+
+/// Why an assistant is not running.
+enum Stopped {
+    /// What it reported, or how it could not be launched.
+    Reason(String),
+    /// Its CLI exited, saying at most this, which its terminal last showed.
+    Exited(String),
+}
+
+/// Why the assistant is not running. A turn or launch that failed ends the
+/// protocol runner with the reason; when that is only that the CLI exited, the
+/// CLI's own last lines say more.
+fn stopped(error: &anyhow::Error) -> Stopped {
+    let Some(exited) = error.downcast_ref::<crate::tmux::Exited>() else {
+        return Stopped::Reason(format!("{error:#}"));
+    };
+    let Some((status, output)) = &exited.held else {
+        return Stopped::Reason("its terminal closed".into());
+    };
+    const ENDED: &str = " protocol session ended: ";
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let ended = lines
+        .iter()
+        .position(|line| line.starts_with("OMAR ") && line.contains(ENDED));
+    let reason = ended
+        .and_then(|at| lines[at].split_once(ENDED))
+        .map(|e| e.1);
+    let exited = |reason: &str| reason.contains(" exited") || reason.contains("stream closed");
+    // Since the last turn that ended well. The CLI may speak before the
+    // runner says it is ready.
+    let said = &lines[..ended.unwrap_or(lines.len())];
+    let turns = said
+        .iter()
+        .rposition(|line| line.starts_with("[OMAR turn complete"));
+    let said: Vec<_> = said[turns.map_or(0, |at| at + 1)..]
+        .iter()
+        .copied()
+        .filter(|line| !(line.starts_with("OMAR ") && line.contains(" protocol session ready")))
+        .collect();
+    match reason {
+        Some(reason) if said.is_empty() || !exited(reason) => {
+            return Stopped::Reason(reason.into())
+        }
+        None if said.is_empty() => {
+            return Stopped::Reason(format!("it exited (status {status}) without a word"))
+        }
+        _ => {}
+    }
+    let last = said[said.len().saturating_sub(FAILURE_LINES)..].join("\n");
+    Stopped::Exited(format!("{last} (status {status})"))
+}
+
+/// `stopped` as one text, cause first.
+fn launch_failure(error: &anyhow::Error) -> String {
+    match stopped(error) {
+        Stopped::Reason(text) | Stopped::Exited(text) => text,
     }
 }
 
@@ -4711,16 +5790,227 @@ fn interrupt_assistant(context: &Context_) -> Result<(&'static str, Interrupt)> 
 fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> Result<()> {
     let client = TmuxClient::new(crate::ea::ea_prefix(context.ea_id, &context.session_prefix));
     let session = crate::ea::ea_manager_session(context.ea_id, &context.session_prefix);
-    anyhow::ensure!(
-        client.has_session(&session)?,
-        "the OMAR agent is not running; start it with `omar` first"
-    );
-    client.deliver_prompt(
-        &session,
-        &mission_control_envelope(text, selection, live_run(context).as_ref()),
-        &DeliveryOptions::default(),
-    )?;
+    if !client.has_session(&session)? {
+        if launches_assistant(context) {
+            bail!("the assistant's terminal closed before it got the message");
+        }
+        bail!(no_assistant(context));
+    }
+    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    // Under the protocol runner the operator's message is marked as theirs,
+    // and joins a running turn when the backend can take it mid-turn.
+    if let Some(socket) = client
+        .session_delivery(&session)
+        .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
+        .filter(|socket| socket.exists())
+    {
+        return crate::backend::managed::deliver(&socket, &envelope, true);
+    }
+    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
     Ok(())
+}
+
+/// The main chat's assistant's view of the other chats, and how it starts
+/// new ones (`omar_list_chats`, `omar_read_chat`, `omar_start_chat`). Only
+/// the main chat's token reaches these; nothing here sends to, runs or
+/// stops an existing chat.
+fn agent_chats(
+    workspaces: &Arc<Workspaces>,
+    context: &Arc<Context_>,
+    route: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    if !context.main {
+        return (
+            403,
+            json!({"error": "Only the main chat can read or start other chats."}),
+        );
+    }
+    let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match route {
+        AGENT_CHATS_ROUTE => {
+            let listing = workspaces.list();
+            let contexts = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .clone();
+            let chats: Vec<Value> = listing["conversations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|chat| chat["main"] != true)
+                .map(|chat| {
+                    let id = chat["id"].as_str().unwrap_or_default();
+                    let blocked = contexts.get(id).map_or(0, |context| blocked_count(context));
+                    agent_chat_summary(chat, blocked)
+                })
+                .collect();
+            (200, json!({"chats": chats}))
+        }
+        AGENT_CHAT_READ_ROUTE => {
+            let Some(id) = body["id"].as_str() else {
+                return (400, json!({"error": "id is required"}));
+            };
+            let limit = body["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+            let history = workspaces.history.lock().expect("history poisoned");
+            let Some(chat) = history
+                .conversations
+                .iter()
+                .find(|chat| chat.id == id && !chat.main)
+                .filter(|chat| !history.is_removed(&chat.id) && !history.is_deleted(&chat.id))
+            else {
+                return (
+                    404,
+                    json!({"error": "unknown chat; list chats for their ids"}),
+                );
+            };
+            let (page, more) = chat.page(None, limit);
+            let messages: Vec<Value> = page
+                .iter()
+                .map(|message| {
+                    let text: String = message.text.chars().take(4000).collect();
+                    json!({
+                        "role": message.role,
+                        "text": text,
+                        "progress": message.progress,
+                        "question": message.question,
+                        "proposed_design": message.design.is_some(),
+                    })
+                })
+                .collect();
+            let mut summary = chat.summary();
+            drop(history);
+            if let Some(context) = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+            {
+                context.live_summary(&mut summary);
+            }
+            let blocked = workspaces
+                .contexts
+                .lock()
+                .expect("workspaces poisoned")
+                .get(id)
+                .cloned()
+                .map_or(0, |context| blocked_count(&context));
+            let mut answer = agent_chat_summary(&json!(summary), blocked);
+            answer["messages"] = json!(messages);
+            answer["older_messages"] = json!(more);
+            (200, answer)
+        }
+        AGENT_CHAT_START_ROUTE => {
+            let Some(request) = body["request"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
+                return (400, json!({"error": "request is required"}));
+            };
+            let name = body["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            if name.is_some_and(|name| name.chars().count() > 120) {
+                return (400, json!({"error": "Enter a name of 1–120 characters."}));
+            }
+            if context.shutdown.load(Ordering::SeqCst) {
+                return (503, json!({"error": "runtime is shutting down"}));
+            }
+            let id = {
+                let _selection = workspaces.selection.lock().expect("selection poisoned");
+                let mut history = workspaces.history.lock().expect("history poisoned");
+                match history.create(name) {
+                    Ok(id) => id,
+                    Err(error) => return (500, json!({"error": format!("{error:#}")})),
+                }
+            };
+            let link = chat_link(&id);
+            let chat = match workspaces.get(&id) {
+                Ok(chat) => chat,
+                Err(error) => return (500, json!({"error": format!("{error:#}")})),
+            };
+            // The request is the new chat's first message, as if the operator
+            // had sent it there, and starts that chat's own assistant.
+            let message = json!({"text": request}).to_string();
+            match send_to_ea(&chat, message.as_bytes()) {
+                (status, _) if status < 400 => (
+                    200,
+                    json!({"id": id, "name": name.unwrap_or(request), "link": link}),
+                ),
+                (status, answer) => (
+                    status,
+                    json!({"error": format!(
+                        "Created chat {link}, but its assistant did not get the request: {}. \
+                         The operator can open it and send the request again.",
+                        answer["error"].as_str().unwrap_or("unknown error")
+                    ), "id": id, "link": link}),
+                ),
+            }
+        }
+        _ => (404, json!({"error": "not found"})),
+    }
+}
+
+const AGENT_CHATS_ROUTE: &str = "/v1/agent/chats";
+const AGENT_CHAT_READ_ROUTE: &str = "/v1/agent/chats/read";
+const AGENT_CHAT_START_ROUTE: &str = "/v1/agent/chats/start";
+
+/// Routes only an OMAR agent calls, authenticated by the token in the body.
+fn is_agent_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/v1/agent/reply"
+            | "/v1/agent/proposals"
+            | "/v1/agent/properties"
+            | AGENT_CHATS_ROUTE
+            | AGENT_CHAT_READ_ROUTE
+            | AGENT_CHAT_START_ROUTE
+    )
+}
+
+/// How many of a chat's agents, its assistant included, wait on a prompt.
+fn blocked_count(context: &Context_) -> usize {
+    let blocked = blocked_agents(context);
+    blocked["agents"].as_array().map_or(0, Vec::len) + usize::from(!blocked["assistant"].is_null())
+}
+
+/// Where Mission Control opens a chat: a link relative to the page.
+fn chat_link(id: &str) -> String {
+    format!("?chat={id}")
+}
+
+/// One chat as the main chat's assistant sees it: what it is, how it stands,
+/// and whether it waits on the operator.
+fn agent_chat_summary(chat: &Value, blocked: usize) -> Value {
+    let id = chat["id"].as_str().unwrap_or_default();
+    let run = &chat["run"];
+    let status = if !run.is_null() {
+        run["status"].as_str().unwrap_or("unknown").to_string()
+    } else if chat["busy"] == true {
+        "thinking".into()
+    } else if chat["awaiting_input"] == true {
+        "input_needed".into()
+    } else {
+        "draft".into()
+    };
+    let needs_operator = chat["awaiting_input"] == true || status == "failed" || blocked > 0;
+    json!({
+        "id": id,
+        "name": chat["workflow_name"].as_str().or(chat["title"].as_str()),
+        "status": status,
+        "needs_operator": needs_operator,
+        "awaiting_answer": chat["awaiting_input"],
+        "blocked_prompts": blocked,
+        "run": if run.is_null() { Value::Null } else {
+            json!({"team": run["team"], "status": run["status"], "error": run["error"]})
+        },
+        "last_activity_ms": chat["updated_at"],
+        "message_count": chat["message_count"],
+        "link": chat_link(id),
+    })
 }
 
 fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
@@ -4749,10 +6039,13 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         runtime: false,
         ends_turn: false,
         interrupted: false,
+        restart: false,
         question,
         design: None,
         selection: Vec::new(),
         files,
+        agent_seq: None,
+        at: None,
     }) {
         Ok(_) => {
             if !reply.progress {
@@ -4866,12 +6159,29 @@ fn compile_preview(program: &str, files: &BTreeMap<String, String>) -> Result<Vm
     staged.finish(outcome).map_err(anyhow::Error::msg)
 }
 
+/// The most messages a reconnecting stream replays to catch up.
+const CHAT_RESUME: usize = 200;
+
 fn stream_chat(
     mut stream: TcpStream,
     context: &Arc<Context_>,
     origin: Option<&str>,
     admission: crate::ea_lifecycle::Admission,
+    tail: Option<usize>,
+    after: Option<u64>,
+    // The assistant's events: from now on (`Some(None)`), or after a seq.
+    follow: Option<Option<u64>>,
 ) -> Result<()> {
+    // Where the live tail starts, before anything is sent: a record written
+    // while the opening is on its way is then sent, not lost.
+    let mut assistant = follow.map(|after| {
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let tail = crate::agent_stream::Tail::at_end(&log);
+        (log, tail, after)
+    });
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Vary: Origin\r\n\r\n",
@@ -4883,8 +6193,22 @@ fn stream_chat(
         chat.subscribers.push(sender);
         let history = context.history.lock().expect("history poisoned");
         let saved = history.conversation(&context.conversation_id);
-        (saved.summary(), saved.messages.clone())
+        let mut tail = tail.unwrap_or(usize::MAX);
+        if let Some(after) = after {
+            let all = saved.page(None, usize::MAX).0;
+            let since = all.len() - all.partition_point(|message| message.sequence <= after);
+            // Beyond that the client opens on the tail and pages in, as on opening.
+            if since <= CHAT_RESUME {
+                tail = tail.max(since);
+            }
+        }
+        let proposal = saved.proposal_before_tail(tail).cloned();
+        (
+            saved.summary(),
+            (proposal, saved.page(None, tail).0.to_vec()),
+        )
     };
+    let (proposal, backlog) = backlog;
     context.live_summary(&mut conversation);
     drop(admission);
     writeln!(
@@ -4894,6 +6218,15 @@ fn stream_chat(
     )?;
     // Replay so a reload does not lose the conversation.
     stream.write_all(b": connected\n\n")?;
+    // Restores the proposal on screen without its place in the transcript,
+    // which the client pages in like any other message.
+    if let Some(message) = proposal {
+        writeln!(
+            stream,
+            "event: latest_proposal\ndata: {}\n",
+            crate::redact::text(&serde_json::to_string(&message)?)
+        )?;
+    }
     for message in backlog {
         write_chat_event(&mut stream, &message)?;
     }
@@ -4902,6 +6235,11 @@ fn stream_chat(
         "event: chat_state\ndata: {}\n",
         serde_json::to_string(&conversation)?
     )?;
+    if let Some((log, _, Some(after))) = &assistant {
+        for record in crate::backend::events::after(log, *after) {
+            crate::agent_stream::send(&mut stream, &record)?;
+        }
+    }
     stream.flush()?;
     // A read-side EOF notices a browser close immediately; write-side
     // keepalives alone can miss the FIN until a subsequent write.
@@ -4917,6 +6255,20 @@ fn stream_chat(
                 ) => {}
             Err(_) => break,
             Ok(_) => {}
+        }
+        if let Some((_, tail, _)) = &mut assistant {
+            let records = tail.read();
+            if !records.is_empty() {
+                if records
+                    .iter()
+                    .try_for_each(|record| crate::agent_stream::send(&mut stream, record))
+                    .and_then(|_| stream.flush().map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+                heartbeat = Instant::now();
+            }
         }
         match receiver.recv_timeout(WINDOW_POLL) {
             Ok(message) => {
@@ -4944,6 +6296,37 @@ fn stream_chat(
         }
     }
     Ok(())
+}
+
+/// Messages a client pages in as the operator scrolls up the transcript.
+const CHAT_PAGE: usize = 50;
+const CHAT_PAGE_MAX: usize = 500;
+
+/// `GET /v1/chat/messages?before=<sequence>&limit=<n>`: the newest `limit`
+/// messages before `before`, oldest first, redacted as the stream is.
+fn chat_page(context: &Context_, query: &str) -> (u16, Value) {
+    let number = |key| {
+        query_value(query, key)
+            .map(|v| v.parse::<u64>())
+            .transpose()
+    };
+    let (Ok(before), Ok(limit)) = (number("before"), number("limit")) else {
+        return (400, json!({"error": "before and limit must be numbers"}));
+    };
+    let limit = limit.map_or(CHAT_PAGE, |limit| (limit as usize).clamp(1, CHAT_PAGE_MAX));
+    let history = context.history.lock().expect("history poisoned");
+    let (messages, more) = history
+        .conversation(&context.conversation_id)
+        .page(before, limit);
+    let body = json!({
+        "conversation_id": context.conversation_id,
+        "messages": messages,
+        "more": more,
+    });
+    match serde_json::from_str(&crate::redact::text(&body.to_string())) {
+        Ok(body) => (200, body),
+        Err(_) => (500, json!({"error": "could not redact the page"})),
+    }
 }
 
 fn write_chat_event(stream: &mut TcpStream, message: &ChatMessage) -> Result<()> {
@@ -5204,6 +6587,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 
     context.chat.lock().expect("chat poisoned").latest_run = Some(run_id.clone());
     let (ready_sender, ready_receiver) = mpsc::channel();
+    let inbox = register_live(context, &run_id, &state);
     spawn_run_thread(
         context,
         &run_id,
@@ -5212,6 +6596,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         inputs,
         &request,
         secrets,
+        inbox,
         ready_sender,
     );
 
@@ -5567,6 +6952,7 @@ fn spawn_run_thread(
     inputs: Vec<String>,
     request: &StartRunRequest,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
@@ -5625,7 +7011,9 @@ fn spawn_run_thread(
                 checkpoint_policy,
                 keep_workspaces,
                 program_path: Some(&program_path),
+                inbox: Some(inbox),
                 secrets,
+                run_id: Some(run_id.clone()),
             },
         );
         finish_run(&context, &run_id, outcome);
@@ -5704,6 +7092,9 @@ fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
 /// finishing, and the outcome is the same either way.
+///
+/// The answer also ends the run's hearing from outside: see
+/// `acknowledge_stop`.
 fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     let team = {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -5739,14 +7130,30 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         // Re-checked because the run may have ended while the request was being
         // written, and a finished status must not be walked back to stopping.
         Some(record) if record.status.is_active() => {
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
     }
+}
+
+/// Record that an active run was asked to stop, and refuse it events from
+/// here: one accepted before it reaches its boundary would be dropped. Called
+/// under the runs lock with the request written, so a run that has yet to
+/// register its inbox finds itself stopping (`register_live`).
+fn acknowledge_stop(context: &Context_, record: &mut RunRecord) {
+    if let Some(live) = context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .get(&record.run_id)
+    {
+        live.inbox.stop();
+    }
+    record.status = RunStatus::Stopping;
+    record.activity_at = activity_now();
+    persist_run(context, record);
 }
 
 /// End a run now, without waiting for the tag in flight: `omar stop --hard`.
@@ -5773,9 +7180,7 @@ fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             if let Err(error) = crate::deploy::request_hard_stop(&dir) {
                 return (500, json!({"error": format!("{error:#}")}));
             }
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) if record.status == RunStatus::Paused => {
@@ -6390,11 +7795,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     // Read again: a paused run let go of its values. Refused here, the run
     // stays paused, to resume once the vault is unlocked.
     let secrets = Arc::new(crate::grants::Secrets::default());
-    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
-        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
-    {
-        return (409, json!({"error": format!("{error:#}")}));
-    }
+    let resolved = topology::paused_program(&context.omar_dir, context.ea_id, &team).and_then(
+        |(state, sandboxed)| {
+            secrets.resolve(&context.vault, &state, sandboxed)?;
+            Ok(state)
+        },
+    );
+    let state = match resolved {
+        Ok(state) => state,
+        Err(error) => return (409, json!({"error": format!("{error:#}")})),
+    };
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -6416,7 +7826,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
+    let inbox = register_live(context, id, &state);
+    spawn_resume_thread(
+        context,
+        id,
+        &team,
+        program_path,
+        secrets,
+        inbox,
+        ready_sender,
+    );
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -6705,6 +8124,116 @@ fn run_program(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
 }
 
+/// Make a run that is about to start or resume reachable from outside. Its
+/// loop opens the inbox once its clock starts; until then events are refused.
+/// Never, for a run already asked to stop.
+fn register_live(context: &Arc<Context_>, run_id: &str, state: &VmState) -> Arc<topology::Inbox> {
+    let inbox = Arc::new(topology::Inbox::default());
+    let live = Live {
+        inbox: inbox.clone(),
+        hooks: state
+            .ports
+            .iter()
+            .filter(|(_, port)| !port.sources.is_empty())
+            .map(|(name, port)| (name.clone(), port.hooks().collect()))
+            .collect(),
+    };
+    // Held, so that a stop lands before this, and shows, or after it.
+    let runs = context.runs.lock().expect("serve runs poisoned");
+    if runs
+        .get(run_id)
+        .is_some_and(|record| record.status == RunStatus::Stopping)
+    {
+        inbox.stop();
+    }
+    context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .insert(run_id.to_string(), live);
+    inbox
+}
+
+/// `POST /v1/runs/<id>/actions/<port>`: an event for a physical action, tagged
+/// at its arrival (spec §4.4). The body is `{"value": ...}`.
+fn schedule_physical(
+    context: &Arc<Context_>,
+    run_id: &str,
+    port: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Event {
+        #[serde(default)]
+        value: Value,
+    }
+    let event: Event = match serde_json::from_slice(body) {
+        Ok(event) => event,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    schedule_event(context, run_id, port, Scheduled::Value(event.value))
+}
+
+/// What an event carries: a JSON value (HTTP), or text read by the port's
+/// type (the CLI, as `--input` is read).
+enum Scheduled {
+    Value(Value),
+    Text(String),
+}
+
+fn schedule_event(
+    context: &Arc<Context_>,
+    run_id: &str,
+    port: &str,
+    event: Scheduled,
+) -> (u16, Value) {
+    let inbox = context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .get(run_id)
+        .map(|live| live.inbox.clone());
+    let Some(inbox) = inbox else {
+        return match context
+            .runs
+            .lock()
+            .expect("serve runs poisoned")
+            .contains_key(run_id)
+        {
+            true => (409, json!({"error": "run is not running"})),
+            false => (404, json!({"error": "unknown run"})),
+        };
+    };
+    let accepted = match event {
+        Scheduled::Value(value) => inbox.accept(port, value),
+        Scheduled::Text(text) => inbox.accept_text(port, &text),
+    };
+    match accepted {
+        Ok((timestamp, microstep)) => (
+            202,
+            json!({"run_id": run_id, "port": port, "tag": {"timestamp": timestamp, "microstep": microstep}}),
+        ),
+        Err(topology::Refusal::NotRunning) => {
+            (409, json!({"error": "run is not accepting events now"}))
+        }
+        Err(topology::Refusal::UnknownPort) => (
+            404,
+            json!({"error": format!("'{port}' is not a physical action of this run")}),
+        ),
+        Err(topology::Refusal::Invalid(error)) => (400, json!({"error": error})),
+        Err(topology::Refusal::Full) => (
+            429,
+            json!({"error": format!(
+                "the run holds as many accepted events as it may before running them ({} events, \
+                 or {} MiB); send this one again later",
+                topology::MAX_HELD_EVENTS,
+                topology::MAX_HELD_BYTES >> 20
+            )}),
+        ),
+    }
+}
+
 /// What the daemon records once a run's loop returns, however it returned.
 fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::RunOutcome>) {
     // The run is over, so its invocation service is gone with it. Leaving
@@ -6714,22 +8243,30 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
         .lock()
         .expect("serve panels poisoned")
         .remove(run_id);
+    context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .remove(run_id);
     let mut runs = context.runs.lock().expect("serve runs poisoned");
     if let Some(record) = runs.get_mut(run_id) {
         record.activity_at = activity_now();
         record.finished_at = Some(now_unix());
         match outcome {
             Ok(outcome) => {
+                let stopping = record.status == RunStatus::Stopping;
                 record.status = match outcome.end {
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
                     topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
-                // A hard stop accepted after the runner settled on pausing:
+                // A stop accepted after the runner settled on pausing:
                 // the run is given up, as one asked of a paused run is.
                 let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
-                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                if record.status == RunStatus::Paused
+                    && (stopping || crate::deploy::hard_stop_requested(&dir))
+                {
                     record.status = RunStatus::Stopped;
                     let _ = crate::deploy::clear_hard_stop(&dir);
                 }
@@ -6774,6 +8311,7 @@ fn spawn_resume_thread(
     team: &str,
     program_path: std::path::PathBuf,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
@@ -6820,7 +8358,9 @@ fn spawn_resume_thread(
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: Some(&program_path),
+                inbox: Some(inbox),
                 secrets,
+                run_id: Some(run_id.clone()),
             },
             &team,
         );
@@ -6948,6 +8488,7 @@ fn write_json_with(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
@@ -7024,13 +8565,26 @@ fn write_attachment(
 /// Hands out an embedded Mission Control file.
 ///
 /// Stored gzipped and sent gzipped: the bundle is 2.2MB raw and 0.65MB
-/// compressed, and this only ever answers loopback, where every client
-/// understands the encoding. `no-store` because the bundle changes whenever the
-/// binary does and the two carry no version between them.
-fn write_asset(stream: &mut TcpStream, asset: &crate::web_assets::Asset) -> Result<()> {
+/// compressed, and every browser understands the encoding. `no-cache` with
+/// an ETag rather than `no-store`: the browser keeps its copy but asks before
+/// each use, so a reload costs a bodiless 304 per file instead of the whole
+/// bundle (seconds on a phone), and a new build is still fetched at once.
+fn write_asset(
+    stream: &mut TcpStream,
+    asset: &crate::web_assets::Asset,
+    if_none_match: Option<&str>,
+) -> Result<()> {
+    let etag = crate::web_assets::etag(asset);
+    if if_none_match.is_some_and(|tags| crate::web_assets::matches(tags, etag)) {
+        write!(
+            stream,
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )?;
+        return Ok(stream.flush()?);
+    }
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         asset.content_type,
         asset.gzipped.len()
     )?;
@@ -7194,11 +8748,14 @@ mod tests {
                     runtime: false,
                     ends_turn: false,
                     interrupted: false,
+                    restart: false,
                     question: false,
                     progress: false,
                     design: None,
                     selection: vec![],
                     files: Vec::new(),
+                    agent_seq: None,
+                    at: None,
                 },
             )
             .unwrap();
@@ -7251,11 +8808,14 @@ mod tests {
             runtime: false,
             ends_turn: false,
             interrupted: false,
+            restart: false,
             question: false,
             progress: false,
             design: None,
             selection: vec![],
             files: Vec::new(),
+            agent_seq: None,
+            at: None,
         };
         // Ordinary assistant text and unapproved designs are not registrations.
         server
@@ -7282,7 +8842,7 @@ mod tests {
         let response = request(server.address(), "GET", "/v1/workflows", None);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("web-News-"));
-        assert!(view_refusal("GET", "/v1/workflows").is_some());
+        assert!(view_refusal("GET", "/v1/workflows", false).is_some());
         server
             .context
             .history
@@ -7332,7 +8892,8 @@ mod tests {
         assert!(ids.iter().all(|id| id == &ids[0]));
         let history = server.workspaces.history.lock().unwrap();
         assert_eq!(history.active_id, active);
-        assert_eq!(history.conversations.len(), 2);
+        // The active chat, the main chat and Slack's.
+        assert_eq!(history.conversations.len(), 3);
         assert_eq!(history.conversation(&ids[0]).title, "Slack");
         drop(history);
         for body in [
@@ -7534,6 +9095,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -7544,6 +9108,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -7554,6 +9121,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
             ]),
@@ -7714,9 +9284,14 @@ mod tests {
         assert!(compile_preview(program, &BTreeMap::new()).is_err());
         let escaped = BTreeMap::from([("../decision.json".into(), "{}".into())]);
         assert!(compile_preview(program, &escaped).is_err());
+        let object = BTreeMap::from([(
+            "schemas/decision.json".into(),
+            "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}".into(),
+        )]);
+        assert!(compile_preview(program, &object).is_ok());
         let invalid = BTreeMap::from([(
             "schemas/decision.json".into(),
-            "{\"type\":\"object\"}".into(),
+            "{\"type\":\"unsupported\"}".into(),
         )]);
         assert!(compile_preview(program, &invalid).is_err());
     }
@@ -7927,6 +9502,217 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!is_running(server.address()));
+    }
+
+    fn page_message(text: &str, design: Option<ProposedDesign>) -> ChatMessage {
+        ChatMessage {
+            sequence: 0,
+            role: ChatRole::Assistant,
+            text: text.into(),
+            progress: false,
+            runtime: false,
+            ends_turn: false,
+            interrupted: false,
+            restart: false,
+            question: false,
+            design,
+            selection: vec![],
+            files: Vec::new(),
+            agent_seq: None,
+            at: None,
+        }
+    }
+
+    fn page_sequences(server: &Serve, query: &str) -> (Vec<u64>, bool) {
+        let response = request(
+            server.address(),
+            "GET",
+            &format!("/v1/chat/messages{query}"),
+            None,
+        );
+        assert!(response.contains(" 200 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["conversation_id"],
+            json!(server.context.conversation_id)
+        );
+        let sequences = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["sequence"].as_u64().unwrap())
+            .collect();
+        (sequences, body["more"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn chat_history_pages_back_by_sequence_while_new_messages_arrive() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let append = |text: &str| {
+            server
+                .context
+                .history
+                .lock()
+                .unwrap()
+                .append_to(&id, page_message(text, None))
+                .unwrap();
+        };
+        // Empty history: one empty page, nothing older.
+        assert_eq!(page_sequences(&server, ""), (vec![], false));
+        for n in 1..=120 {
+            append(&format!("message {n}"));
+        }
+        // The newest page, oldest first.
+        let (newest, more) = page_sequences(&server, "");
+        assert_eq!(newest, (71..=120).collect::<Vec<_>>());
+        assert!(more);
+        // Messages sent between page fetches do not shift the older pages.
+        for n in 121..=130 {
+            append(&format!("message {n}"));
+        }
+        let (older, more) = page_sequences(&server, "?before=71");
+        assert_eq!(older, (21..=70).collect::<Vec<_>>());
+        assert!(more);
+        // The start of history: a short last page, then nothing.
+        let (oldest, more) = page_sequences(&server, "?before=21&limit=50");
+        assert_eq!(oldest, (1..=20).collect::<Vec<_>>());
+        assert!(!more);
+        assert_eq!(page_sequences(&server, "?before=1"), (vec![], false));
+        // Limits are bounded either way; a bad cursor is refused.
+        assert_eq!(page_sequences(&server, "?before=11&limit=0").0, vec![10]);
+        assert_eq!(page_sequences(&server, "?limit=100000").0.len(), 130);
+        assert!(
+            request(server.address(), "GET", "/v1/chat/messages?before=x", None).contains(" 400 ")
+        );
+        // The full history stays available to existing clients.
+        let full = request(server.address(), "GET", "/v1/chat", None);
+        assert!(full.contains("message 1\"") && full.contains("message 130\""));
+    }
+
+    #[test]
+    fn the_chat_stream_carries_the_assistants_events_when_asked() {
+        let server = test_server();
+        let context = &server.context;
+        let log = crate::backend::events::log_path(
+            &context.omar_dir,
+            &crate::ea::ea_manager_session(context.ea_id, &context.session_prefix),
+        );
+        let mut events = crate::backend::events::Log::open(&log).unwrap();
+        events.push(crate::backend::events::Event::status("busy", None));
+        events.flush();
+        let open = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            browser
+        };
+        let read_until = |browser: &mut TcpStream, needle: &str| {
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains(needle) {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        // Resuming: what came after the seq the tab saw, then what follows.
+        let mut resumed = open("?agent_after=0");
+        let replay = read_until(&mut resumed, "\"state\":\"busy\"");
+        assert!(replay.contains("event: agent_event\nid: 1\n"), "{replay}");
+        // `agent=1`: only what happens from now on.
+        let mut live = open("?agent=1");
+        let start = read_until(&mut live, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+        events.push(crate::backend::events::Event::status("idle", None));
+        events.flush();
+        let next = read_until(&mut live, "\"state\":\"idle\"");
+        assert!(next.contains("event: agent_event\nid: 2\n"), "{next}");
+        // Without either, no assistant events, as before.
+        let mut plain = open("");
+        let start = read_until(&mut plain, "event: chat_state");
+        assert!(!start.contains("agent_event"), "{start}");
+    }
+
+    #[test]
+    fn chat_stream_tail_replays_the_newest_messages_and_the_latest_proposal() {
+        let server = test_server();
+        let id = server.context.conversation_id.clone();
+        let proposal = ProposedDesign {
+            files: BTreeMap::new(),
+            program: include_str!("../web/tests/fixtures/review-flow.omar").into(),
+            inputs: BTreeMap::new(),
+            preview: serde_json::from_str(include_str!(
+                "../web/tests/fixtures/diagram-snapshot.v1.json"
+            ))
+            .unwrap(),
+            lemmas: String::new(),
+            properties: Vec::new(),
+        };
+        {
+            let mut history = server.context.history.lock().unwrap();
+            history
+                .append_to(&id, page_message("old proposal", Some(proposal)))
+                .unwrap();
+            for n in 2..=10 {
+                history
+                    .append_to(&id, page_message(&format!("message {n}"), None))
+                    .unwrap();
+            }
+        }
+        let replay = |query: &str| {
+            let mut browser = TcpStream::connect(server.address()).unwrap();
+            write!(
+                browser,
+                "GET /v1/chat/events{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = String::new();
+            let mut buffer = [0; 65536];
+            while !seen.contains("event: chat_state") {
+                let read = browser.read(&mut buffer).unwrap();
+                assert!(read > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            seen
+        };
+        let tail = replay("?tail=3");
+        let ids: Vec<&str> = tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .collect();
+        assert_eq!(ids, ["8", "9", "10"], "{tail}");
+        assert!(tail.contains("event: latest_proposal") && tail.contains("old proposal"));
+        // Once the proposal is in the tail, it is replayed in place only.
+        let within = replay("?tail=10");
+        assert!(!within.contains("event: latest_proposal"));
+        assert!(within.contains("event: design_proposed") && within.contains("id: 1\n"));
+        // A reconnect holding up to 5 catches up on everything since,
+        // however far past the tail; one already current gets the tail.
+        let ids = |seen: &str| -> Vec<String> {
+            seen.lines()
+                .filter_map(|line| line.strip_prefix("id: ").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&replay("?tail=3&after=5")), ["6", "7", "8", "9", "10"]);
+        assert_eq!(ids(&replay("?tail=3&after=10")), ["8", "9", "10"]);
+        // Without `tail`, the whole history, as before.
+        let all = replay("");
+        assert_eq!(
+            all.matches("\nid: ").count() + usize::from(all.starts_with("id: ")),
+            10
+        );
+        assert!(!all.contains("event: latest_proposal"));
     }
 
     #[test]
@@ -8350,10 +10136,13 @@ mod tests {
                 runtime: false,
                 ends_turn: false,
                 interrupted: false,
+                restart: false,
                 question: false,
                 design: None,
                 selection: vec![],
                 files: Vec::new(),
+                agent_seq: None,
+                at: None,
             })
             .unwrap();
         for kind in crate::backend::ASSISTANT {
@@ -8511,6 +10300,40 @@ mod tests {
         assert!(!crate::deploy::hard_stop_requested(&dir));
     }
 
+    /// So is a graceful one: also over a mutation's pause, whose resume would
+    /// otherwise have the stopped run accept events again.
+    #[test]
+    fn a_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut pausing = record("Racer", RunStatus::Pausing);
+        pausing.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(pausing.run_id.clone(), pausing);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(stop_run(context, "racer").0, 202);
+        // As the runner does once its pause is captured.
+        crate::deploy::clear_stop(&dir).unwrap();
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
+    }
+
     /// The daemon died after the runner recorded a hard stop and before the
     /// run record said so: the deployment settles it on restart, rather than
     /// the run vanishing.
@@ -8635,6 +10458,246 @@ mod tests {
     }
 
     #[test]
+    fn the_main_chat_is_added_once_listed_first_and_cannot_be_archived_or_deleted() {
+        let server = test_server();
+        let address = server.address();
+        // As after its OMAR agent was deleted: concurrent lists add it back once.
+        server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .retain(|chat| !chat.main);
+        let lists: Vec<_> = (0..8)
+            .map(|_| thread::spawn(move || request(address, "GET", "/v1/chats", None)))
+            .collect();
+        for list in lists {
+            assert!(list.join().unwrap().contains(" 200 "));
+        }
+        let main = {
+            let history = server.workspaces.history.lock().unwrap();
+            let mains: Vec<_> = history.conversations.iter().filter(|c| c.main).collect();
+            assert_eq!(mains.len(), 1);
+            mains[0].id.clone()
+        };
+        let listing = request(address, "GET", "/v1/chats", None);
+        let listing: Value =
+            serde_json::from_str(listing.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(listing["conversations"][0]["id"], main.as_str());
+        assert_eq!(listing["conversations"][0]["main"], true);
+        assert_eq!(listing["conversations"][1]["main"], false);
+        let archive = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/archive"),
+            Some("{}"),
+        );
+        assert!(
+            archive.contains(" 409 ") && archive.contains("main chat"),
+            "{archive}"
+        );
+        let delete = request(
+            address,
+            "POST",
+            &format!("/v1/chats/{main}/delete"),
+            Some(r#"{"confirm":true}"#),
+        );
+        assert!(delete.contains(" 409 "), "{delete}");
+        assert!(!server.workspaces.history.lock().unwrap().is_removed(&main));
+    }
+
+    #[test]
+    fn only_the_main_chats_assistant_reads_other_chats_and_starts_new_ones() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.txt");
+        let mut config = Config::default();
+        let prefix = format!("omar-main-chat-test-{}-", Uuid::new_v4());
+        config.dashboard.session_prefix = prefix.clone();
+        config.agent.default_workdir = dir.path().display().to_string();
+        // A recorder stands in for Claude Code's terminal UI: no real model.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
+        let recorder = dir.path().join("claude");
+        fs::write(
+            &recorder,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
+spool = output.with_suffix('.queue.' + os.environ['TMUX_PANE'].lstrip('%'))
+subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
+                'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
+print('Claude Code\n❯ ', flush=True)
+while True:
+    claimed = spool.with_suffix('.draining')
+    try:
+        spool.rename(claimed)
+    except FileNotFoundError:
+        time.sleep(0.025)
+        continue
+    with output.open('a') as sink:
+        for line in claimed.read_text().splitlines():
+            sink.write(json.loads(line)['text'] + '\n')
+    claimed.unlink()
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+        config.agent.default_command = format!("'{}' '{}'", recorder.display(), captured.display());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let listed = crate::tmux::tmux_command()
+                    .args(["list-sessions", "-F", "#{session_name}"])
+                    .output();
+                for name in listed
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|name| name.starts_with(&self.0))
+                {
+                    let _ = crate::tmux::tmux_command()
+                        .args(["kill-session", "-t", &format!("={name}")])
+                        .output();
+                }
+            }
+        }
+        let _cleanup = Cleanup(prefix);
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, dir.path(), 0).unwrap();
+        let address = server.address();
+        let workflow = server.context.conversation_id.clone();
+        server
+            .context
+            .publish(
+                ChatRole::Operator,
+                "Summarise the sales pipeline".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        server
+            .context
+            .publish(
+                ChatRole::Assistant,
+                "Which region first?".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        let main_id = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .main_chat()
+            .unwrap()
+            .id
+            .clone();
+        let main = server.workspaces.get(&main_id).unwrap();
+        assert!(main.main && !server.context.main);
+        let main_token = main.agent_token.lock().unwrap().clone();
+        let call = |token: &str, route: &str, extra: Value| {
+            let mut body = json!({"token": token});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request(address, "POST", route, Some(&body.to_string()))
+        };
+        let answer = |response: String| -> Value {
+            assert!(response.contains(" 200 "), "{response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        // Another chat's assistant reaches none of them.
+        for route in [
+            AGENT_CHATS_ROUTE,
+            AGENT_CHAT_READ_ROUTE,
+            AGENT_CHAT_START_ROUTE,
+        ] {
+            let refused = call(
+                &server.agent_token,
+                route,
+                json!({"id": main_id, "request": "x"}),
+            );
+            assert!(refused.contains(" 403 "), "{route}: {refused}");
+        }
+        // A refused start leaves no chat behind.
+        let count = server
+            .workspaces
+            .history
+            .lock()
+            .unwrap()
+            .conversations
+            .len();
+        let refused = call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "x", "name": "n".repeat(121)}),
+        );
+        assert!(refused.contains(" 400 "), "{refused}");
+        assert_eq!(
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            count
+        );
+        let listed = answer(call(&main_token, AGENT_CHATS_ROUTE, json!({})));
+        let chats = listed["chats"].as_array().unwrap();
+        assert_eq!(chats.len(), 1, "{listed}");
+        assert_eq!(chats[0]["id"], workflow.as_str());
+        assert_eq!(chats[0]["name"], "Summarise the sales pipeline");
+        assert_eq!(chats[0]["needs_operator"], false);
+        assert_eq!(chats[0]["link"], format!("?chat={workflow}"));
+        let read = answer(call(
+            &main_token,
+            AGENT_CHAT_READ_ROUTE,
+            json!({"id": workflow}),
+        ));
+        assert_eq!(read["messages"][1]["text"], "Which region first?");
+        assert!(call(&main_token, AGENT_CHAT_READ_ROUTE, json!({"id": main_id})).contains(" 404 "));
+
+        let started = answer(call(
+            &main_token,
+            AGENT_CHAT_START_ROUTE,
+            json!({"request": "Draft a weekly digest of new issues", "name": "Weekly digest"}),
+        ));
+        let id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["link"], format!("?chat={id}"));
+        let listing = request(address, "GET", "/v1/chats", None);
+        assert!(
+            listing.contains(&id) && listing.contains("Weekly digest"),
+            "{listing}"
+        );
+        // The request is the new chat's first message, delivered to its own assistant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !fs::read_to_string(&captured)
+            .unwrap_or_default()
+            .contains("Draft a weekly digest of new issues")
+        {
+            assert!(std::time::Instant::now() < deadline, "never delivered");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let history = server.workspaces.history.lock().unwrap();
+        let chat = history.conversation(&id);
+        assert_eq!(chat.messages[0].role, ChatRole::Operator);
+        assert_eq!(chat.messages[0].text, "Draft a weekly digest of new issues");
+        assert_ne!(chat.ea_id, Some(main.ea_id));
+        // The main chat's selection and transcript are untouched.
+        assert!(history.conversation(&main_id).messages.is_empty());
+    }
+
+    #[test]
     fn restarting_restores_proposals_and_supplies_context_to_a_fresh_assistant() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
             eprintln!("skipping: tmux is not installed");
@@ -8647,12 +10710,18 @@ mod tests {
         config.agent.default_workdir = dir.path().display().to_string();
         // A recording backend drains its side-channel queue. No TTY input,
         // real Claude installation, or model credentials are involved.
+        // The recorder stands in for Claude Code's terminal UI, the fallback.
+        crate::backend::TUI_DIRS_FOR_TEST
+            .lock()
+            .unwrap()
+            .push(dir.path().to_path_buf());
         let recorder = dir.path().join("claude");
         fs::write(
             &recorder,
             r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 output = pathlib.Path(__file__).with_name('captured.txt')
+os.environ.update(zip(['TMUX', 'TMUX_PANE'], (pathlib.Path(os.environ['TMUX_TMPDIR']) / 'omar-env').read_text().split()))
 spool = output.with_suffix('.queue')
 subprocess.run(['tmux', 'set-environment', '-t', os.environ['TMUX_PANE'],
                 'OMAR_DELIVERY', 'spool:' + str(spool)], check=True)
@@ -9500,6 +11569,101 @@ while True:
     }
 
     #[test]
+    fn a_provided_key_is_reported_by_name_and_its_value_is_never_served() {
+        use crate::backend::connection::{self, Connection};
+        let _env = crate::test_env_lock();
+        let value = "sk-ant-provided-never-served-0123456789";
+        std::env::set_var("ANTHROPIC_API_KEY", value);
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        // As the listing describes Claude signed in with that key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let described = connection::describe(
+            claude,
+            &Connection::connected("API key (ANTHROPIC_API_KEY)"),
+        );
+        let codex = connection::describe(
+            crate::backend::by_name("codex").unwrap(),
+            &Connection::SignedOut,
+        );
+        let provided = crate::provided::describe();
+        let state = tempfile::tempdir().unwrap();
+        let previous_state = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", state.path());
+        let server = test_server();
+        // Signed out, on the admin's key alone: the assistant may move there.
+        let switchable = unusable(claude, &Connection::SignedOut);
+        // The user picks their own sign-in for Claude, then a backend that
+        // is no assistant.
+        let chose = request(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            Some(r#"{"choice": "subscription"}"#),
+        );
+        let refused = request(
+            server.address(),
+            "POST",
+            "/v1/backends/stub/credential",
+            Some(r#"{"choice": "provided"}"#),
+        );
+        let mut responses: Vec<String> = [
+            "/",
+            "/health",
+            "/v1/agent",
+            "/v1/agent/backends",
+            "/v1/agents",
+            "/v1/chats",
+            "/v1/secrets",
+            "/v1/workflows",
+        ]
+        .iter()
+        .map(|path| request(server.address(), "GET", path, None))
+        .collect();
+        let kept = crate::credential::choice(claude);
+        // Their own sign-in, which it lacks: no longer.
+        let unswitchable = unusable(claude, &Connection::SignedOut);
+        // The listing says so too, read at once rather than cached.
+        let listing = with_credentials(
+            json!({
+                "backends": [{"name": "claude", "status": "signed_out"}]
+            }),
+            Some(server.vault()),
+        )
+        .to_string();
+        responses.push(chose.clone());
+        std::env::remove_var(crate::provided::VAR);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match previous_state {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert!(chose.starts_with("HTTP/1.1 200"), "{chose}");
+        assert!(chose.contains(r#""choice":"subscription""#), "{chose}");
+        assert!(chose.contains(r#""active":"subscription""#), "{chose}");
+        assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
+        assert_eq!(kept, crate::credential::Choice::Subscription);
+        assert_eq!(switchable, None);
+        assert!(unswitchable.is_some());
+        assert!(
+            listing.contains(r#""choice":"subscription""#)
+                && listing.contains(r#""provided":true"#),
+            "{listing}"
+        );
+        assert_eq!(described["provided"], json!(["ANTHROPIC_API_KEY"]));
+        assert!(codex.get("provided").is_none(), "{codex}");
+        assert_eq!(
+            provided,
+            json!([{"var": "ANTHROPIC_API_KEY", "provider": "Anthropic"}])
+        );
+        for text in [described.to_string(), provided.to_string()]
+            .iter()
+            .chain(&responses)
+        {
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+
+    #[test]
     fn a_backend_switch_answers_and_leaves_the_chat_free() {
         // It took `chat_operation` twice, which is not reentrant: Restart
         // hung for good, and every chat send after it.
@@ -9837,10 +12001,10 @@ while True:
         let (subscriber, received) = mpsc::sync_channel(8);
         context.chat.lock().unwrap().subscribers.push(subscriber);
         context.chat.lock().unwrap().busy = true;
-        SignInWatch::start(&context)
+        TurnWatch::start(&context)
             .expect("Claude has a signed-out line")
             .spawn(context.clone());
-        thread::sleep(SIGN_IN_POLL * 2);
+        thread::sleep(TURN_POLL * 2);
         assert!(
             context.chat.lock().unwrap().busy,
             "an old error does not end the turn"
@@ -9848,7 +12012,7 @@ while True:
 
         print_error();
         let notice = received
-            .recv_timeout(SIGN_IN_POLL * 5)
+            .recv_timeout(TURN_POLL * 5)
             .expect("the turn ends with a notice");
         let _ = client.kill_session(&session);
         assert!(notice.runtime && notice.ends_turn, "{notice:?}");
@@ -9863,6 +12027,44 @@ while True:
             notice.text
         );
         assert!(!context.chat.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn a_failed_launch_leads_with_what_the_cli_said() {
+        let failure = |session: &str, held: Option<(&str, &str)>| {
+            launch_failure(&anyhow::Error::from(crate::tmux::Exited {
+                session: session.into(),
+                held: held.map(|(status, output)| (status.into(), output.into())),
+            }))
+        };
+        let ready = "OMAR claude protocol session ready. Type an operator message, or send one through OMAR.";
+        let ended = "OMAR claude protocol session ended: backend protocol exited\nError: backend protocol exited";
+        assert_eq!(
+            failure(
+                "s",
+                Some(("1", &format!("Error: signed out\n{ready}\n{ended}")))
+            ),
+            "Error: signed out (status 1)"
+        );
+        assert_eq!(
+            failure(
+                "s",
+                Some((
+                    "1",
+                    &format!("{ready}\nold\n[OMAR turn complete: 1]\n{ended}")
+                ))
+            ),
+            "backend protocol exited"
+        );
+        let failed = "OMAR opencode protocol session ended: OpenCode turn failed: no credit";
+        assert_eq!(
+            failure(
+                "s",
+                Some(("1", &format!("{ready}\nHere is\n{failed}\nError: x")))
+            ),
+            "OpenCode turn failed: no credit"
+        );
+        assert_eq!(failure("s", None), "its terminal closed");
     }
 
     #[test]
@@ -9939,7 +12141,10 @@ while True:
         // No assistant runs in the test server, so delivery itself fails; the
         // point is that a busy chat no longer turns the message away.
         assert!(!response.contains(" 409 "), "{response}");
-        assert!(response.contains("not running"), "{response}");
+        assert!(
+            response.contains("started without an assistant"),
+            "{response}"
+        );
         let history = server.context.history.lock().unwrap();
         assert!(history
             .active()
@@ -9994,6 +12199,42 @@ while True:
         let mut response = Vec::new();
         stream.read_to_end(&mut response).expect("response");
         response
+    }
+
+    /// A reload revalidates the bundle instead of downloading it again.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn mission_control_revalidates_with_a_304() {
+        let server = test_server();
+        let first = get_bytes(server.address(), "/app.js");
+        let (head, body) = split_response(&first);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Cache-Control: no-cache"), "{head}");
+        assert!(!body.is_empty());
+        let etag = head
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .expect("an ETag")
+            .to_owned();
+        let again = |tag: &str| {
+            let mut stream = TcpStream::connect(server.address()).unwrap();
+            write!(
+                stream,
+                "GET /app.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            response
+        };
+        let current = again(&etag);
+        let (head, body) = split_response(&current);
+        assert!(head.starts_with("HTTP/1.1 304"), "{head}");
+        assert!(head.contains(&format!("ETag: {etag}")), "{head}");
+        assert!(body.is_empty());
+        // Another build's copy is replaced.
+        let stale = again("\"0000\"");
+        assert!(split_response(&stale).0.starts_with("HTTP/1.1 200"));
     }
 
     #[test]
@@ -10496,10 +12737,13 @@ while True:
                     runtime: false,
                     ends_turn: false,
                     interrupted: false,
+                    restart: false,
                     question: false,
                     design: Some(design),
                     selection: Vec::new(),
                     files: Vec::new(),
+                    agent_seq: None,
+                    at: None,
                 },
             )
             .unwrap()
@@ -10551,6 +12795,7 @@ while True:
             ("POST", "/v1/runs"),
             ("POST", "/v1/runs/r/stop"),
             ("POST", "/v1/agent/backend"),
+            ("POST", "/v1/agent/restart"),
             ("DELETE", "/v1/runs/r"),
             ("GET", "/v1/workspaces"),
             ("GET", "/v1/workspaces/w/preview"),
@@ -10565,13 +12810,343 @@ while True:
                 "{method} {path}: {response}"
             );
         }
-        // Refused before anything ran: the full port still has one chat.
+        // Refused before anything ran: the full port still has one chat
+        // beside the main chat.
         let listing = request(server.address(), "GET", "/v1/chats", None);
         let body: Value = serde_json::from_str(listing.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(body["conversations"].as_array().unwrap().len(), 2);
         // A viewer can't conjure a chat (or the OMAR agent one would be given).
         assert!(request(view, "GET", "/chats/nobody/v1/chat", None).contains(" 404 "));
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
+    }
+
+    /// `W`, with physical actions from several sources.
+    fn hook_state() -> VmState {
+        let action = |name: &str, ty: &str, sources: Value| {
+            json!({"op":"define_port","instance":"w","kind":"action","name":name,"type":ty,
+                   "physical":true,"sources":sources})
+        };
+        topology::verify(
+            &serde_json::from_value(json!({"version":5,"team":"W","instructions":[
+                {"op":"begin_plan","team":"W"},
+                {"op":"declare_instance","name":"w","parent":"","team":"W"},
+                action("w.pr", "string", json!([{"name":"github","args":["Omar-OS/omar"]}])),
+                action("w.go", "string", json!([{"name":"Webhook","args":["button"]},
+                                                {"name":"Webhook","args":["app"]}])),
+                action("w.count", "int", json!([{"name":"Webhook","args":["button"]}])),
+                action("w.app", "signal", json!([{"name":"Webhook","args":["app"]}])),
+                action("w.inside", "signal", json!([])),
+                {"op":"commit_plan"}]}))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A run `id` of `W` in progress on `server`, accepting events.
+    fn live_run(server: &Serve, id: &str) -> Arc<topology::Inbox> {
+        let state = hook_state();
+        let context = &server.context;
+        let mut run = record("W", RunStatus::Running);
+        run.run_id = id.into();
+        context.runs.lock().unwrap().insert(id.into(), run);
+        let inbox = register_live(context, id, &state);
+        inbox.begin(&state);
+        inbox
+    }
+
+    fn github_headers(key: &str, event: &str, body: &str) -> String {
+        let signature: String = hooks::hmac_sha256(key.as_bytes(), body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("X-GitHub-Event: {event}\r\nX-GitHub-Delivery: d-1\r\nX-Hub-Signature-256: sha256={signature}\r\n")
+    }
+
+    /// `POST` as a webhook sender: status and body.
+    fn deliver(address: SocketAddr, path: &str, headers: &str, body: &str) -> (u16, Value) {
+        let response = request_with(address, "POST", path, headers, body);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        (status(&response), serde_json::from_str(body).unwrap())
+    }
+
+    const PR: &str = "/hooks/github/omar-os/omar";
+    const BUTTON: &str = "Authorization: Bearer t0ken-button\r\n";
+
+    /// A server whose vault holds tokens for `W`'s sources, and one no run uses.
+    fn hook_server() -> Serve {
+        let server = test_server();
+        server.vault().create("pw").unwrap();
+        for (name, token) in [
+            ("webhooks/github/omar-os/omar", "t0ken-github"),
+            ("webhooks/button", "t0ken-button"),
+            ("webhooks/app", "t0ken-app"),
+            ("webhooks/idle", "t0ken-idle"),
+        ] {
+            server.vault().set(name, token.as_bytes()).unwrap();
+        }
+        server
+    }
+
+    #[test]
+    fn a_delivery_is_let_in_only_by_its_sources_token_and_learns_nothing_else() {
+        let server = hook_server();
+        let address = server.address();
+        let body = r#"{"action":"opened","repository":{"full_name":"Omar-OS/omar"},"pull_request":{"number":1,"head":{"sha":"a"}}}"#;
+        let good = github_headers("t0ken-github", "pull_request", body);
+        let inbox = live_run(&server, "r");
+        // What every stranger is told, whether or not the source exists.
+        let unproven = deliver(address, "/hooks/none", BUTTON, body);
+        assert_eq!(unproven.0, 401);
+        for (path, headers) in [
+            (PR, ""),
+            (PR, github_headers("wrong", "pull_request", body).as_str()),
+            (
+                PR,
+                github_headers("t0ken-github", "pull_request", "other").as_str(),
+            ),
+            (PR, "Authorization: Bearer t0ken-github\r\n"),
+            (PR, format!("{good}{good}").as_str()),
+            ("/hooks/github/omar-os/other", good.as_str()),
+            ("/hooks/button", ""),
+            ("/hooks/button", "Authorization: Bearer wrong\r\n"),
+            // Another name's token.
+            ("/hooks/button", "Authorization: Bearer t0ken-app\r\n"),
+            ("/hooks/button", "Authorization: t0ken-button\r\n"),
+            ("/hooks/button", good.as_str()),
+            // The dummy an unknown source is checked against is no token.
+            ("/hooks/none", "Authorization: Bearer \0\r\n"),
+            ("/hooks/", BUTTON),
+            ("/hooks/../v1/secrets", BUTTON),
+            ("/hooks/github/x", good.as_str()),
+        ] {
+            assert_eq!(
+                deliver(address, path, headers, body),
+                unproven,
+                "{path} {headers}"
+            );
+        }
+        // The token opens nothing else.
+        let inside = request_with(address, "GET", "/v1/secrets", BUTTON, "");
+        assert_eq!(status(&inside), 401);
+        // Signed, but another repository's; its ping says so too.
+        for event in ["pull_request", "ping"] {
+            let other = body.replace("Omar-OS/omar", "omar-os/web");
+            let headers = github_headers("t0ken-github", event, &other);
+            let (code, answer) = deliver(address, PR, &headers, &other);
+            assert_eq!(code, 403);
+            assert!(
+                answer["error"].as_str().unwrap().contains("omar-os/omar"),
+                "{answer}"
+            );
+        }
+        let form = github_headers("t0ken-github", "push", "payload=%7B%7D");
+        assert_eq!(deliver(address, PR, &form, "payload=%7B%7D").0, 400);
+        // A ping is answered, not scheduled.
+        for ping in [body, r#"{"zen":"hi"}"#] {
+            let headers = github_headers("t0ken-github", "ping", ping);
+            assert_eq!(deliver(address, PR, &headers, ping).0, 200);
+        }
+        assert!(inbox.accepted().is_empty());
+
+        // Proven, by any spelling of the repository.
+        let (code, answer) = deliver(address, "/hooks/github/Omar-OS/Omar", &good, body);
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"][0]["action"], "w.pr");
+        let accepted = inbox.accepted();
+        assert_eq!(accepted.len(), 1);
+        let summary: Value = serde_json::from_str(accepted[0].1.as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary,
+            json!({"event":"pull_request","delivery":"d-1","action":"opened","repo":"Omar-OS/omar","pr":1,"sha":"a"})
+        );
+
+        // Bounded, a POST with a length, and nothing on the view port.
+        for (header, expected) in [
+            (format!("Content-Length: {}", hooks::MAX_BODY + 1), 413),
+            ("Transfer-Encoding: chunked".to_string(), 411),
+        ] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "POST {PR} HTTP/1.1\r\n{header}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert_eq!(status(&response), expected);
+        }
+        assert_eq!(status(&request(address, "GET", PR, None)), 405);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(status(&request_with(view, "POST", PR, &good, body)), 403);
+    }
+
+    #[test]
+    fn a_delivery_reaches_every_action_that_admits_its_source_in_every_live_run() {
+        let server = hook_server();
+        let address = server.address();
+        let accepted = |inbox: &topology::Inbox| {
+            let names = inbox.accepted().into_iter().map(|(name, _)| name);
+            names.collect::<Vec<_>>()
+        };
+        // Known, but nobody to hear it: the sender may try again.
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 503);
+        let one = live_run(&server, "one");
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "7");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert!(answer["events"][1]["tag"]["timestamp"].is_u64(), "{answer}");
+        assert_eq!(accepted(&one), ["w.count", "w.go"]);
+        assert_eq!(one.accepted()[0].1, json!(7));
+        assert_eq!(one.accepted()[1].1, json!("7"));
+        // A second source of the same action, at the same URL for both runs.
+        let two = live_run(&server, "two");
+        let app = "Authorization: Bearer t0ken-app\r\n";
+        let (code, answer) = deliver(address, "/hooks/app", app, "");
+        assert_eq!((code, answer["events"].as_array().unwrap().len()), (202, 4));
+        assert_eq!(accepted(&two), ["w.app", "w.go"]);
+        // One value may fit one action and not another: the answer says so.
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "seven");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2);
+        assert_eq!(answer["refused"][0]["action"], "w.count");
+        let idle = "Authorization: Bearer t0ken-idle\r\n";
+        assert_eq!(deliver(address, "/hooks/idle", idle, "").0, 503);
+
+        // A new token counts at once, and the old one no more.
+        server.vault().set("webhooks/button", b"t0ken-new").unwrap();
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 401);
+        let new = "Authorization: Bearer t0ken-new\r\n";
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 202);
+        // Stopped.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 503);
+        // Locked, as after `omar passwd`: later, whoever asks and for whatever.
+        crate::vault::Vault::at(&vault_home(&server.context.omar_dir))
+            .change_password("root", "pw", "pw2")
+            .unwrap();
+        let locked = deliver(address, "/hooks/button", new, "7");
+        assert_eq!(locked.0, 503);
+        assert!(locked.1["error"].as_str().unwrap().contains("locked"));
+        assert_eq!(deliver(address, "/hooks/none", "", "7"), locked);
+    }
+
+    /// From the answer to a stop on, no event is accepted only to be dropped,
+    /// however the run is stopped and whatever the event comes by.
+    #[test]
+    fn no_event_is_accepted_once_a_stop_is_acknowledged() {
+        let server = hook_server();
+        let context = &server.context;
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "W");
+        fs::create_dir_all(&dir).unwrap();
+        type Stop = fn(&Serve, &str) -> Value;
+        let stops: [Stop; 5] = [
+            |server, id| stop_run(&server.context, id).1,
+            |server, id| hard_stop_run(&server.context, id).1,
+            |server, id| server.session_stop(server.context.ea_id, id).unwrap(),
+            |server, id| server.session_hard_stop(server.context.ea_id, id).unwrap(),
+            // Over a pause, which leaves the run accepting until its boundary.
+            |server, id| {
+                assert_eq!(pause_run(&server.context, id).0, 202);
+                assert_eq!(
+                    deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                    202
+                );
+                stop_run(&server.context, id).1
+            },
+        ];
+        for (index, stop) in stops.into_iter().enumerate() {
+            let id = format!("run-{index}");
+            let inbox = live_run(&server, &id);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                202
+            );
+            let before = inbox.accepted().len();
+            assert_eq!(stop(&server, &id)["status"], "stopping", "{index}");
+            let before = before.max(inbox.accepted().len());
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503,
+                "{index}"
+            );
+            let api = schedule_physical(context, &id, "w.inside", b"{}");
+            assert_eq!(api.0, 409, "{index}");
+            assert_eq!(inbox.accepted().len(), before, "{index}");
+            context.live.lock().unwrap().clear();
+            context.runs.lock().unwrap().clear();
+            crate::deploy::clear_stop(&dir).unwrap();
+            crate::deploy::clear_hard_stop(&dir).unwrap();
+        }
+        // Asked while the run starts, before anything could reach it.
+        for stop in [stop_run, hard_stop_run] {
+            let mut starting = record("W", RunStatus::Starting);
+            starting.run_id = "starting".into();
+            let state = hook_state();
+            let runs = || context.runs.lock().unwrap();
+            runs().insert("starting".into(), starting);
+            assert_eq!(stop(context, "starting").0, 202);
+            register_live(context, "starting", &state).begin(&state);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503
+            );
+            runs().clear();
+        }
+    }
+
+    #[test]
+    fn a_full_run_refuses_for_now_and_the_others_still_get_the_delivery() {
+        let server = hook_server();
+        let full = live_run(&server, "full");
+        for _ in 0..topology::MAX_HELD_EVENTS {
+            full.accept("w.inside", Value::Null).unwrap();
+        }
+        let send = |body| deliver(server.address(), "/hooks/button", BUTTON, body);
+        let (code, answer) = send("7");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("again later"),
+            "{answer}"
+        );
+        // Also when the value would never fit one of the actions.
+        assert_eq!(send("seven").0, 429);
+        let (code, answer) = schedule_physical(&server.context, "full", "w.inside", b"{}");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("1000 events"),
+            "{answer}"
+        );
+
+        let free = live_run(&server, "roomy");
+        let (code, answer) = send("7");
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(answer["refused"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(free.accepted().len(), 2);
+        assert_eq!(full.accepted().len(), topology::MAX_HELD_EVENTS);
+    }
+
+    #[test]
+    fn the_api_schedules_every_physical_action_whatever_its_sources() {
+        let server = test_server();
+        let inbox = live_run(&server, "r");
+        let address = server.address();
+        let post = |action: &str, headers: &str, body: &str| {
+            let path = format!("/v1/runs/{action}");
+            status(&request_with(address, "POST", &path, headers, body))
+        };
+        assert_eq!(post("r/actions/w.pr", "", r#"{"value":"now"}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":3}"#), 202);
+        assert_eq!(post("r/actions/w.inside", "", r#"{"value":null}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":"x"}"#), 400);
+        assert_eq!(post("r/actions/w.none", "", "{}"), 404);
+        assert_eq!(post("none/actions/w.inside", "", "{}"), 404);
+        // Another site's page cannot, nor can a viewer.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(post("r/actions/w.inside", evil, "{}"), 403);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let viewed = request(view, "POST", "/v1/runs/r/actions/w.inside", Some("{}"));
+        assert!(viewed.contains("read-only view"), "{viewed}");
+        assert_eq!(inbox.accepted().len(), 3);
+        // Over: refused, as not running.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(post("r/actions/w.inside", "", "{}"), 409);
     }
 
     #[test]
@@ -10644,95 +13219,727 @@ while True:
         assert!(request(view, "GET", "/v1/runs/nobody/diagram/v1/events", None).contains(" 404 "));
     }
 
-    #[test]
-    fn a_view_terminal_fits_the_viewer_but_takes_no_keystrokes() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux is not installed");
-            return;
+    /// A tmux session of the test server's, killed when dropped.
+    struct Pane(String);
+
+    impl Pane {
+        fn new(session: &str, cols: &str, rows: &str, command: &str) -> Self {
+            let pane = Self(session.to_owned());
+            pane.tmux(&["kill-session", "-t", &format!("={session}")]);
+            pane.tmux(&[
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                cols,
+                "-y",
+                rows,
+                command,
+            ]);
+            pane
         }
-        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
-        let session = format!("{prefix}wsview");
-        let tmux = |args: &[&str]| {
+
+        fn tmux(&self, args: &[&str]) -> String {
             crate::tmux::tmux_command()
                 .args(args)
                 .output()
                 .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
                 .unwrap_or_default()
-        };
-        tmux(&["kill-session", "-t", &session]);
-        tmux(&[
-            "new-session",
-            "-d",
-            "-s",
-            &session,
-            "-x",
-            "120",
-            "-y",
-            "40",
-            "sh",
-        ]);
+        }
 
-        let server = test_server();
-        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
-        // Any origin may watch: the view port is public by design.
-        let mut handshake = tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "ws://{view}/v1/agents/wsview/terminal?cols=93&rows=31"
-        ))
-        .unwrap();
-        handshake
-            .headers_mut()
-            .insert("Origin", "https://display.example".parse().unwrap());
-        let (mut socket, _) = tungstenite::connect(handshake).expect("view terminal connects");
-        let size: Value =
-            serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(size["cols"], json!(93), "the viewer's geometry is used");
+        fn size(&self) -> (u16, u16) {
+            let size = crate::terminal::window_size(&self.0).expect("window");
+            (size.cols, size.rows)
+        }
+    }
 
-        socket
-            .send(tungstenite::Message::Binary(
-                b"echo omar-view-typed\n".to_vec(),
-            ))
-            .unwrap();
-        socket
-            .send(tungstenite::Message::Text(
-                r#"{"cols":50,"rows":10}"#.into(),
-            ))
-            .unwrap();
-        // The operator's own typing still shows up for the viewer.
-        tmux(&["send-keys", "-t", &session, "echo omar-view-shown", "Enter"]);
-        let mut seen = String::new();
-        let mut resized = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !(seen.contains("omar-view-shown") && resized) && std::time::Instant::now() < deadline
-        {
-            match socket.read() {
-                Ok(tungstenite::Message::Binary(bytes)) => {
-                    seen.push_str(&String::from_utf8_lossy(&bytes))
+    impl Drop for Pane {
+        fn drop(&mut self) {
+            self.tmux(&["kill-session", "-t", &format!("={}", self.0)]);
+        }
+    }
+
+    type ViewSocket =
+        tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+    /// Open a terminal's socket with these extra headers.
+    fn watch(url: &str, headers: &[(&'static str, &str)]) -> Result<ViewSocket, u16> {
+        let mut handshake =
+            tungstenite::client::IntoClientRequest::into_client_request(url).unwrap();
+        for (name, value) in headers {
+            handshake
+                .headers_mut()
+                .insert(*name, value.parse().unwrap());
+        }
+        match tungstenite::connect(handshake) {
+            Ok((socket, _)) => Ok(socket),
+            Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("{url}: {error}"),
+        }
+    }
+
+    /// Read a watched terminal until `done` of its text frames and of its
+    /// newest screen, or panic after a while.
+    fn watch_until(
+        socket: &mut ViewSocket,
+        done: impl Fn(&[Value], &str) -> bool,
+    ) -> (Vec<Value>, String) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut sizes, mut screen) = (Vec::new(), String::new());
+        while !done(&sizes, &screen) {
+            assert!(Instant::now() < deadline, "{sizes:?}\n{screen}");
+            match socket.read().expect("a frame") {
+                tungstenite::Message::Binary(bytes) => {
+                    screen = String::from_utf8_lossy(&bytes).into_owned()
                 }
-                Ok(tungstenite::Message::Text(text)) => {
-                    resized |= serde_json::from_str::<Value>(&text).unwrap()["cols"] == json!(50)
+                tungstenite::Message::Text(text) => {
+                    sizes.push(serde_json::from_str(&text).unwrap())
                 }
                 _ => {}
             }
         }
-        let pane = tmux(&["capture-pane", "-p", "-t", &session]);
-        let attached = crate::terminal::window_size(&session).map(|size| size.cols);
-        // Leaving gives the window back its own size.
-        drop(socket);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut left = crate::terminal::window_size(&session).map(|size| size.cols);
-        while left.as_ref().ok() != Some(&120) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            left = crate::terminal::window_size(&session).map(|size| size.cols);
+        (sizes, screen)
+    }
+
+    fn omar_view(server: &Serve) -> String {
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        format!("OMAR-View {}", token.as_str())
+    }
+
+    #[test]
+    fn a_viewers_terminal_never_resizes_the_window_nor_types_into_it() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
         }
-        tmux(&["kill-session", "-t", &session]);
-        assert!(
-            seen.contains("omar-view-shown"),
-            "pane: {pane}\ngot: {seen}"
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        // Any origin may watch the view port: it is public by design.
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            let pane = Pane::new(&format!("{prefix}wsview"), "120", "40", "sh");
+            let options = || pane.tmux(&["show-options", "-t", &format!("={}:", pane.0)]);
+            let set = options();
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal?cols=50&rows=10"),
+                &[header],
+            )
+            .expect("a viewer's terminal");
+            let (sizes, _) = watch_until(&mut socket, |_, screen| !screen.is_empty());
+            assert_eq!(sizes, [json!({"cols": 120, "rows": 40})]);
+            for message in [
+                tungstenite::Message::Text(r#"{"cols":50,"rows":10}"#.into()),
+                tungstenite::Message::Binary(b"echo omar-view-typed\n".to_vec()),
+                tungstenite::Message::Text("echo omar-view-typed\n".into()),
+            ] {
+                socket.send(message).unwrap();
+            }
+            // The operator's own typing still shows up for the viewer.
+            pane.tmux(&[
+                "send-keys",
+                "-t",
+                &pane.0,
+                "echo omar-view-$((40 + 2))",
+                "Enter",
+            ]);
+            let (sizes, _) = watch_until(&mut socket, |_, screen| screen.contains("omar-view-42"));
+            assert_eq!(sizes, [] as [Value; 0], "a resize was acknowledged");
+            assert_eq!(pane.size(), (120, 40), "while a viewer watches");
+            assert_eq!(pane.tmux(&["list-clients"]), "");
+            assert_eq!(options(), set, "watching sets no option");
+            let shown = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+            assert!(
+                !shown.contains("omar-view-typed"),
+                "a viewer typed: {shown}"
+            );
+
+            // The window's own resize reaches the viewer.
+            pane.tmux(&["resize-window", "-t", &pane.0, "-x", "100", "-y", "30"]);
+            watch_until(&mut socket, |sizes, _| {
+                sizes.contains(&json!({"cols": 100, "rows": 30}))
+            });
+            drop(socket);
+            thread::sleep(WATCH_POLL * 2);
+            assert_eq!(pane.size(), (100, 30), "after the viewer left");
+
+            // The session ends, and says so.
+            let mut socket = watch(
+                &format!("ws://{address}/v1/agents/wsview/terminal"),
+                &[header],
+            )
+            .unwrap();
+            drop(pane);
+            let close = loop {
+                if let tungstenite::Message::Close(close) = socket.read().unwrap() {
+                    break close.expect("a reason");
+                }
+            };
+            assert_eq!((u16::from(close.code), &*close.reason), (1000, "ended"));
+            // One that is not there, and a size that makes no sense, are
+            // refused before the upgrade.
+            for (query, status) in [("", 404), ("?cols=1&rows=10", 400)] {
+                let url = format!("ws://{address}/v1/agents/wsview/terminal{query}");
+                assert_eq!(watch(&url, &[header]).err(), Some(status), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_value_wrapped_across_rows_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let value = "FAKE-wrapped-vault-value-0123456789-abcdefghij";
+        let _registration = crate::redact::register([("WRAPPED_KEY", value)]);
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let pane = Pane::new(
+            &format!("{prefix}wswrap"),
+            "40",
+            "10",
+            &format!("printf 'the key is {value} ok\\n'; sleep 60"),
         );
-        assert!(!pane.contains("omar-view-typed"), "a viewer typed: {pane}");
-        assert!(resized, "the resize was not acknowledged");
-        assert_eq!(attached.expect("window"), 50, "the window fits the viewer");
-        assert_eq!(left.expect("window"), 120, "the window got its size back");
+        let server = test_server();
+        let mut socket = watch(
+            &format!("ws://{}/v1/agents/wswrap/terminal", server.address()),
+            &[("Authorization", &omar_view(&server))],
+        )
+        .unwrap();
+        let (_, screen) = watch_until(&mut socket, |_, screen| screen.contains(" ok"));
+        // The pane does show it on two rows, so neither holds it whole.
+        let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+        assert!(
+            !rows.contains(value) && rows.contains("FAKE-wrapped"),
+            "{rows}"
+        );
+        assert!(
+            screen.contains("the key is [secret WRAPPED_KEY] ok"),
+            "{screen}"
+        );
+        assert!(!screen.contains("FAKE-wrapped"), "{screen}");
+    }
+
+    #[test]
+    fn a_vault_value_cut_by_scrolling_or_half_printed_reaches_a_viewer_redacted() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        // Three rows of the pane, red, printed in two pieces.
+        let (half, rest) = (
+            "FAKE-Qw7Zp2Lx9Vb4Nm6Rt8Ky3Hj5Gd1Sf0AcUeIoXqWz",
+            "PlMkJnBhVgYtFrDcEsRaT-Tg5Yh7Uj9Ik2Ol4Pz6Xs8Cd",
+        );
+        let value = format!("{half}{rest}");
+        let _registration = crate::redact::register([("SCROLLED_KEY", value.as_str())]);
+        let leaks = |screen: &str| {
+            value
+                .as_bytes()
+                .windows(crate::redact::MIN)
+                .any(|piece| screen.contains(std::str::from_utf8(piece).unwrap()))
+        };
+        let prefix = crate::ea::ea_prefix(0, &Config::default().dashboard.session_prefix);
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let credential = omar_view(&server);
+        for (address, header) in [
+            (view, ("Origin", "https://display.example")),
+            (server.address(), ("Authorization", credential.as_str())),
+        ] {
+            // Each Enter prints the next piece.
+            let pane = Pane::new(
+                &format!("{prefix}wsscroll"),
+                "40",
+                "10",
+                &format!(
+                    "stty -echo; echo ready; read x; printf 'k=\\033[31m{half}'; read x; \
+                     printf '{rest}\\033[0m ok\\n'; n=0; \
+                     while read x; do n=$((n+1)); echo line$n.; done"
+                ),
+            );
+            let open = || {
+                let url = format!("ws://{address}/v1/agents/wsscroll/terminal");
+                watch(&url, &[header]).unwrap()
+            };
+            // Every frame is checked, not only the one waited for.
+            let until = |socket: &mut ViewSocket, wanted: &str| {
+                watch_until(socket, |_, screen| {
+                    assert!(!leaks(screen), "{address}, before {wanted:?}: {screen}");
+                    screen.contains(wanted)
+                })
+                .1
+            };
+            let mut early = open();
+            until(&mut early, "ready");
+            let mut cut = 0;
+            for step in 0..14 {
+                pane.tmux(&["send-keys", "-t", &pane.0, "Enter"]);
+                let wanted = match step {
+                    0 => "[secret SCROLLED_KEY]".to_string(),
+                    1 => " ok".to_string(),
+                    _ => format!("line{}.", step - 1),
+                };
+                until(&mut early, &wanted);
+                until(&mut open(), &wanted);
+                let rows = pane.tmux(&["capture-pane", "-p", "-t", &pane.0]);
+                if leaks(&rows) && !rows.contains("k=") {
+                    cut += 1;
+                }
+            }
+            assert_eq!(cut, 2, "the screen started at the value's 2nd and 3rd rows");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_terminal_refuses_an_origin_it_does_not_know() {
+        let server = test_server();
+        let credential = omar_view(&server);
+        let open = |origin: &str| {
+            watch(
+                &format!("ws://{}/v1/agents/nobody/terminal", server.address()),
+                &[("Authorization", &credential), ("Origin", origin)],
+            )
+            .err()
+        };
+        assert_eq!(open("https://evil.example"), Some(403));
+        // Its own page gets as far as the missing session.
+        assert_eq!(open(&format!("http://{}", server.address())), Some(404));
+    }
+
+    #[test]
+    fn an_omar_view_credential_gets_the_view_or_nothing() {
+        let server = test_server();
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let path = dir.path().join("mc.sock");
+        let _socket = server.serve_unix(&path, None).unwrap();
+        let send = |method: &str, route: &str, headers: &str| {
+            let response = unix_request(&path, method, route, headers, "");
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            (
+                status(&response),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            )
+        };
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let signed_in = unix_request(
+            &path,
+            "POST",
+            "/auth/login",
+            "Origin: https://omar.example.com\r\n",
+            &json!({"user": crate::login::user(), "password": "pw"}).to_string(),
+        );
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .and_then(|rest| rest.split(';').next())
+            .map(|cookie| format!("Cookie: {cookie}\r\n"))
+            .expect("a login cookie");
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let token = token.as_str();
+        let bearer = format!("Authorization: Bearer {token}\r\n");
+        let view = format!("Authorization: OMAR-View {token}\r\n");
+
+        let health =
+            json!({"status": "ok", "protocol_version": 1, "access": "view", "credentialed": true});
+        for headers in [
+            view.clone(),
+            format!("authorization:  omar-VIEW   {token} \r\n"),
+            format!("{bearer}{view}{cookie}"),
+            format!("{view}{bearer}"),
+        ] {
+            assert_eq!(send("GET", "/health", &headers), (200, health.clone()));
+            assert_eq!(send("GET", "/v1/chats", &headers).0, 200);
+            let refused = (403, json!({"error": "read-only view"}));
+            assert_eq!(send("POST", "/v1/chats", &headers), refused, "{headers}");
+        }
+        assert_eq!(
+            server
+                .workspaces
+                .history
+                .lock()
+                .unwrap()
+                .conversations
+                .len(),
+            2
+        );
+        // A wrong one never falls back to what came beside it.
+        for wrong in [
+            "OMAR-View forged".to_string(),
+            "OMAR-View".to_string(),
+            format!("OMAR-View {}", token.to_uppercase()),
+            format!("OMAR-View {token}x"),
+        ] {
+            for beside in ["", &bearer, &cookie] {
+                for route in ["/health", "/", "/v1/chats", "/auth/me", "/v1/admin/status"] {
+                    let headers = format!("{beside}Authorization: {wrong}\r\n");
+                    assert_eq!(
+                        send("GET", route, &headers),
+                        (401, json!({"error": "sign in"})),
+                        "{route} {wrong}"
+                    );
+                }
+            }
+        }
+        // Without one, nothing changes.
+        let full = json!({"status": "ok", "protocol_version": 1, "access": "full"});
+        assert_eq!(send("GET", "/health", &bearer), (200, full));
+        assert_eq!(send("GET", "/v1/chats", &cookie).0, 200);
+    }
+
+    /// Every route a view treats apart, on both views, at the root and under
+    /// a chat.
+    #[test]
+    fn the_credentialed_view_also_reads_usage_and_secrets_and_the_view_port_does_not() {
+        seed_backend_status();
+        let server = test_server();
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The view port takes no notice of the credential.
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        let chat = format!("/chats/{}", server.context.conversation_id);
+        // What each answers: the view port, then the credentialed view.
+        for (method, path, public, credentialed) in [
+            ("GET", "/v1/usage", 403, 200),
+            ("GET", "/v1/usage?group_by=day", 403, 200),
+            ("GET", "/v1/secrets", 403, 200),
+            ("GET", "/v1/secrets?x=1", 403, 200),
+            ("POST", "/v1/usage", 403, 403),
+            ("POST", "/v1/secrets", 403, 403),
+            ("DELETE", "/v1/secrets", 403, 403),
+            ("OPTIONS", "/v1/secrets", 403, 403),
+            ("GET", "/v1/secrets/", 403, 403),
+            ("GET", "/v1/secrets/password", 403, 403),
+            ("GET", "/v1/secretsx", 403, 403),
+            ("POST", "/v1/secrets/password", 403, 403),
+            ("POST", "/v1/secrets/remove", 403, 403),
+            ("POST", "/v1/secrets/backend", 403, 403),
+            ("GET", "/v1/workspaces", 403, 403),
+            ("GET", "/v1/workspaces/w/raw?path=x", 403, 403),
+            ("GET", "/v1/memory", 403, 403),
+            ("GET", "/v1/workflows", 403, 403),
+            ("GET", "/v1/runs/r/panel", 403, 403),
+            ("GET", "/v1/admin/status", 403, 403),
+            ("GET", "/v1/admin/chats", 403, 403),
+            ("GET", "/v1/backends/claude/terminal", 400, 403),
+            ("POST", "/v1/backends/claude/connect", 403, 403),
+            ("POST", "/v1/backends/claude/credential", 403, 403),
+            ("POST", "/v1/agent/restart", 403, 403),
+            ("POST", "/v1/chat", 403, 403),
+            ("POST", "/v1/runs", 403, 403),
+            ("POST", "/v1/upgrade", 403, 403),
+            ("GET", "/v1/chats", 200, 200),
+            ("GET", "/v1/chat", 200, 200),
+            ("GET", "/v1/runs", 200, 200),
+            ("GET", "/v1/agent", 200, 200),
+            ("GET", "/v1/agent/backends", 200, 200),
+            ("GET", "/v1/workflow", 200, 200),
+            ("GET", "/v1/agents/worker/terminal", 400, 400),
+        ] {
+            for (address, expected) in [(view, public), (server.address(), credentialed)] {
+                for prefix in ["", chat.as_str()] {
+                    let response =
+                        request_with(address, method, &format!("{prefix}{path}"), &header, "");
+                    assert_eq!(
+                        status(&response),
+                        expected,
+                        "{method} {prefix}{path} on the {} view: {response}",
+                        if address == view {
+                            "public"
+                        } else {
+                            "credentialed"
+                        }
+                    );
+                    if expected == 403 && !(prefix.is_empty() && path.contains("/admin/")) {
+                        assert!(
+                            response.contains(r#"{"error":"read-only view"}"#),
+                            "{response}"
+                        );
+                    }
+                    if address == view && expected == 200 {
+                        for field in ["credentialed", "\"credential\"", "workflows", "last4"] {
+                            assert!(!response.contains(field), "{path} has {field}: {response}");
+                        }
+                    }
+                }
+            }
+        }
+        let health = request_with(view, "GET", "/health", &header, "");
+        assert!(!health.contains("credentialed"), "{health}");
+        // The same answers do name the credentials for the other view.
+        let own = |path| request_with(server.address(), "GET", path, &header, "");
+        assert!(own("/v1/agent").contains(r#""credential":{"#));
+        assert!(own("/v1/agent/backends").contains(r#""workflows":{"#));
+    }
+
+    #[test]
+    fn the_credentialed_view_never_carries_a_vault_value() {
+        let _env = crate::test_env_lock();
+        seed_backend_status();
+        let server = test_server();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
+        let header = format!("Authorization: {}\r\n", omar_view(&server));
+        // Endings no random id has.
+        let (value, key) = ("FAKE-view-secret-value-wxyz", "sk-FAKE-view-codex-key-qrst");
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("stripe/api_key", value.as_bytes())
+            .unwrap();
+        server
+            .vault()
+            .set("backends/codex", key.as_bytes())
+            .unwrap();
+        let answers = || -> Vec<String> {
+            [
+                "/",
+                "/health",
+                "/v1/secrets",
+                "/v1/usage",
+                "/v1/agent",
+                "/v1/agent/backends",
+                "/v1/chats",
+                "/v1/chat",
+            ]
+            .iter()
+            .map(|path| request_with(server.address(), "GET", path, &header, ""))
+            .collect()
+        };
+        let unlocked = answers();
+        assert!(unlocked[2].contains(r#""last4":"wxyz""#), "{}", unlocked[2]);
+        assert!(unlocked[5].contains(r#""last4":"qrst""#), "{}", unlocked[5]);
+        // The password changed elsewhere: this daemon is locked out.
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .change_password("root", "pw", "new")
+            .unwrap();
+        let locked = answers();
+        assert!(locked[2].contains(r#""unlocked":false"#), "{}", locked[2]);
+        for answer in &locked {
+            assert!(
+                !answer.contains("wxyz") && !answer.contains("qrst"),
+                "{answer}"
+            );
+        }
+        for answer in unlocked.iter().chain(&locked) {
+            assert!(!answer.contains(value) && !answer.contains(key), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_credentialed_viewers_event_stream_is_no_operator_window() {
+        let server = test_server();
+        let context = &server.context;
+        // As a restarted daemon is, before any operator arrives.
+        server.workspaces.launch_ea.store(true, Ordering::Relaxed);
+        context.chat.lock().unwrap().needs_relaunch = true;
+        *context.command.lock().unwrap() = "omar-view-must-not-launch".into();
+        let mut browser = TcpStream::connect(server.address()).unwrap();
+        write!(
+            browser,
+            "GET /v1/chat/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n\r\n",
+            omar_view(&server)
+        )
+        .unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0; 4096];
+        while !seen.contains("event: chat_state") {
+            let read = browser.read(&mut buffer).unwrap();
+            assert!(read > 0, "{seen}");
+            seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        let presence = server.workspaces.presence.lock().unwrap();
+        assert_eq!((presence.clients, presence.seen), (0, false));
+        drop(presence);
+        assert!(context.chat.lock().unwrap().needs_relaunch);
+        assert!(!context.chat.lock().unwrap().owned, "nothing was launched");
+    }
+
+    /// The chat keeps what it was launched with; what workflows use follows
+    /// the vault and the choice.
+    #[test]
+    fn the_chats_credential_is_the_one_it_was_launched_with() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        use crate::credential::{set_choice, Choice};
+        /// Puts the environment back, a failed assertion included.
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _env = crate::test_env_lock();
+        let _restore = Restore(
+            ["OMAR_HOME", "ANTHROPIC_API_KEY", crate::provided::VAR]
+                .map(|name| (name, std::env::var_os(name)))
+                .into(),
+        );
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("OMAR_HOME", home.path());
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var(crate::provided::VAR);
+
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut config = Config::default();
+        config.dashboard.session_prefix = format!("omar-stamp-{}-", Uuid::new_v4());
+        let server = Serve::start("127.0.0.1:0".parse().unwrap(), &config, home.path(), 0).unwrap();
+        let _vault = crate::credential::HeldVault::new(server.context.vault.clone());
+        *server.context.command.lock().unwrap() = claude.default_command().to_string();
+        let session = crate::ea::ea_manager_session(0, &config.dashboard.session_prefix);
+        let client = TmuxClient::new("");
+        struct Killed(String);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                let _ = TmuxClient::new("").kill_session(&self.0);
+            }
+        }
+        let _killed = Killed(session.clone());
+        let launch = || {
+            let _ = client.kill_session(&session);
+            client
+                .launch_session(&session, "sleep 60", None, Some("claude"))
+                .unwrap();
+        };
+        let bearer = format!(
+            "Authorization: Bearer {}\r\n",
+            crate::login::local_token(home.path()).unwrap().as_str()
+        );
+        let chat = || {
+            // Claude signed out, whatever a real check found meanwhile.
+            seed_backend_status();
+            let response = request_with(server.address(), "GET", "/v1/agent", &bearer, "");
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["credential"].clone()
+        };
+        let workflows =
+            || describe_credentials(claude, false, Some(server.vault()))["workflows"].clone();
+        let credential = |source: &str, available: bool, last4: Value, live: bool| json!({"source": source, "available": available, "last4": last4, "live": live});
+        let runs = |state: &str, source: &str, last4: Value| json!({"state": state, "source": source, "last4": last4});
+        let null = Value::Null;
+
+        // Not running, with nothing to run on: a sign-in it lacks.
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), false)
+        );
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+        launch();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+
+        // A key saved now is for the next launch: this chat goes on without.
+        server.vault().create("pw").unwrap();
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        assert_eq!(
+            chat(),
+            credential("subscription", false, null.clone(), true)
+        );
+        assert_eq!(workflows(), runs("ready", "own_key", json!("1234")));
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        client.kill_session(&session).unwrap();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), false));
+
+        // tmux takes a trailing `;` for the end of a command.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-ab1;")
+            .unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("ab1;"), true));
+
+        // Too short to hint at.
+        server.vault().set("backends/claude", b"FAKE123").unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+
+        set_choice(claude, Choice::Subscription).unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+        assert_eq!(workflows(), runs("missing", "subscription", null.clone()));
+
+        // Locked: a chat still running on a key gives no hint of it, though
+        // its stamp has one, and a run is refused whatever the choice.
+        server
+            .vault()
+            .set("backends/claude", b"sk-ant-FAKE-stamp-key-1234")
+            .unwrap();
+        set_choice(claude, Choice::OwnKey).unwrap();
+        launch();
+        assert_eq!(chat(), credential("own_key", true, json!("1234"), true));
+        set_choice(claude, Choice::Subscription).unwrap();
+        crate::vault::Vault::at(home.path())
+            .change_password("root", "pw", "new")
+            .unwrap();
+        assert_eq!(chat(), credential("own_key", true, null.clone(), true));
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        set_choice(claude, Choice::OwnKey).unwrap();
+        assert_eq!(workflows(), runs("locked", "own_key", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("own_key", false, null.clone(), true));
+
+        // The admin's key, chosen while there is none, then provided.
+        crate::vault::Vault::at(home.path())
+            .remove("backends/claude")
+            .unwrap();
+        set_choice(claude, Choice::Provided).unwrap();
+        assert_eq!(workflows(), runs("missing", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", false, null.clone(), true));
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-FAKE-provided-9999");
+        std::env::set_var(crate::provided::VAR, "ANTHROPIC_API_KEY");
+        assert_eq!(workflows(), runs("ready", "provided", null.clone()));
+        launch();
+        assert_eq!(chat(), credential("provided", true, null.clone(), true));
+
+        // The choice's own answer says it too, as the page shows that answer.
+        let chosen = request_with(
+            server.address(),
+            "POST",
+            "/v1/backends/claude/credential",
+            &bearer,
+            r#"{"choice": "provided"}"#,
+        );
+        assert!(
+            chosen.contains(r#""workflows":{"last4":null,"source":"provided","state":"ready"}"#),
+            "{chosen}"
+        );
+
+        // One an older build launched says nothing.
+        client.kill_session(&session).unwrap();
+        crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &session, "sleep 60"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chat(),
+            json!({"source": null, "available": false, "last4": null, "live": true})
+        );
     }
 
     /// A WebSocket handshake for the terminal, with whatever Origin is given.
@@ -10878,14 +14085,15 @@ while True:
         let session = format!("{prefix}signinaction");
         let _ = client.kill_session(&session);
         let pid = || client.get_pane_pid(&session).unwrap();
+        let claude = crate::backend::by_name("claude").unwrap();
 
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         let replacing = pid();
         // The page reopened: the same sign-in, still under way.
-        sign_in_session(&client, &session, "connect --replace", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "connect --replace", "sleep 30").unwrap();
         assert_eq!(pid(), replacing);
         // Closed midway, then a disconnect: that one runs instead.
-        sign_in_session(&client, &session, "disconnect", "sleep 30").unwrap();
+        sign_in_session(&client, &session, claude, "disconnect", "sleep 30").unwrap();
         let disconnecting = pid();
         assert_ne!(disconnecting, replacing);
         assert_eq!(
@@ -11156,7 +14364,12 @@ while True:
 
         crate::vault::Vault::at(&home).create("pw").unwrap();
         assert_eq!(get(""), 401);
-        assert_eq!(status(&request(address, "GET", "/auth/me", None)), 401);
+        let me = request(address, "GET", "/auth/me", None);
+        assert_eq!(status(&me), 401);
+        // Signed out, it tells the name to sign in with, and nothing else.
+        let user = crate::login::user();
+        let body: Value = serde_json::from_str(me.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"error": "sign in", "user": user}));
         assert_eq!(status(&request(address, "GET", "/health", None)), 200);
         // The assistant's own endpoint checks its token, as before.
         let reply = json!({"token": "forged", "text": "hi"}).to_string();
@@ -11174,19 +14387,25 @@ while True:
         assert_eq!(get("Authorization: Bearer forged\r\n"), 401);
 
         // Browsers: sign in, from this page only.
-        let login = |origin: &str, password: &str| {
+        let login_as = |user: &str, origin: &str, password: &str| {
             request_with(
                 address,
                 "POST",
                 "/auth/login",
                 origin,
-                &json!({"user": "root", "password": password}).to_string(),
+                &json!({"user": user, "password": password}).to_string(),
             )
         };
+        let login = |origin: &str, password: &str| login_as(user, origin, password);
         let evil = "Origin: https://evil.example\r\n";
         assert_eq!(status(&login(evil, "pw")), 403);
         let own = format!("Origin: http://{address}\r\n");
         assert_eq!(status(&login(&own, "wrong")), 401);
+        assert_eq!(status(&login_as("admin", &own, "pw")), 401);
+        // `root` is not a name for another account.
+        if user != "root" {
+            assert_eq!(status(&login_as("root", &own, "pw")), 401);
+        }
         let signed_in = login(&own, "pw");
         assert_eq!(status(&signed_in), 200, "{signed_in}");
         let name = format!("omar_login_{}", address.port());
@@ -11200,9 +14419,8 @@ while True:
         assert!(server.vault().is_unlocked(), "signing in unlocks the vault");
         let with_cookie = format!("Cookie: other=1; {name}={cookie}\r\n");
         assert_eq!(get(&with_cookie), 200);
-        assert!(
-            request_with(address, "GET", "/auth/me", &with_cookie, "").contains(r#""user":"root""#)
-        );
+        assert!(request_with(address, "GET", "/auth/me", &with_cookie, "")
+            .contains(&format!(r#""user":"{user}""#)));
         // Another port's cookie (another session on this host) is not this one's.
         assert_eq!(get(&format!("Cookie: omar_login_1={cookie}\r\n")), 401);
         // Signing out ends it.
@@ -11215,6 +14433,48 @@ while True:
         );
         assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
         assert_eq!(get(&with_cookie), 401);
+    }
+
+    /// Two browsers saving one new name: one is told it exists, so neither
+    /// shows a value that was replaced.
+    #[test]
+    fn of_two_first_saves_at_once_one_is_refused() {
+        let server = test_server();
+        server.vault().create("pw").unwrap();
+        let address = server.workspaces.address();
+        let barrier = std::sync::Barrier::new(2);
+        let save = |name: &str, value: &str| {
+            let form = json!({"name": name, "value": value}).to_string();
+            barrier.wait();
+            let reply = crate::vault::web::handle(
+                &server.workspaces.login,
+                "POST",
+                "",
+                form.as_bytes(),
+                Vec::new,
+                &address,
+                |_, _| panic!("no backend's key here"),
+            );
+            match reply {
+                crate::vault::web::Reply::Json(status, _) => status,
+                _ => panic!("no sign-in here"),
+            }
+        };
+        for round in 0..10 {
+            for name in [format!("webhooks/hook-{round}"), format!("app/key-{round}")] {
+                let codes = thread::scope(|scope| {
+                    let one = scope.spawn(|| save(&name, "one"));
+                    let two = scope.spawn(|| save(&name, "two"));
+                    [one.join().unwrap(), two.join().unwrap()]
+                });
+                let kept = server.vault().read(&[&name]).unwrap().remove(0).unwrap();
+                match codes {
+                    [200, 409] => assert_eq!(&kept[..], b"one", "{name}"),
+                    [409, 200] => assert_eq!(&kept[..], b"two", "{name}"),
+                    codes => panic!("{name}: {codes:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -11275,7 +14535,10 @@ while True:
             json!({"password": "pw"}),
         );
         assert_eq!(code, 200, "{raw}");
-        assert!(set["message"].as_str().unwrap().contains("username root"));
+        assert!(set["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("username {}", crate::login::user())));
         assert!(server.vault().is_unlocked());
         let name = format!("omar_login_{}", address.port());
         let cookie = raw
@@ -11489,7 +14752,7 @@ while True:
         assert_eq!((code, list["password"].clone()), (200, json!(true)));
 
         // The read-only view never has them.
-        assert!(view_refusal("GET", "/v1/secrets").is_some());
+        assert!(view_refusal("GET", "/v1/secrets", false).is_some());
 
         for response in &responses {
             for value in values {
@@ -11548,7 +14811,7 @@ while True:
         crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
             .create("pw")
             .unwrap();
-        let body = json!({"user": "root", "password": "pw"}).to_string();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
         assert_eq!(
             send(
                 "POST",
@@ -11570,6 +14833,139 @@ while True:
                 &body
             ),
             200
+        );
+    }
+
+    /// One request over a Unix socket, as a proxy in front would relay it.
+    fn unix_request(socket: &Path, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: omar.example.com\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        response
+    }
+
+    #[test]
+    fn on_a_unix_socket_sign_in_is_always_required_and_the_page_is_its_https_origin() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let server = test_server();
+        // Not in the shared temp directory: no ancestor may be sticky.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("mc.sock");
+        let socket = server.serve_unix(&path, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        let send = |method: &str, route: &str, headers: &str, body: &str| {
+            status(&unix_request(&path, method, route, headers, body))
+        };
+        // No password: still nothing without a sign-in, but the page and
+        // its login screen load.
+        assert_eq!(send("GET", "/v1/chats", "", ""), 401);
+        assert_eq!(send("GET", "/health", "", ""), 200);
+        assert_eq!(send("GET", "/auth/me", "", ""), 401);
+        // The loopback listener, which this Unix user's tools use, too.
+        assert_eq!(
+            status(&request(server.address(), "GET", "/v1/chats", None)),
+            401
+        );
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(send("GET", "/v1/chats", &bearer, ""), 200);
+
+        crate::vault::Vault::at(&server.workspaces.settings.omar_dir)
+            .create("pw")
+            .unwrap();
+        let body = json!({"user": crate::login::user(), "password": "pw"}).to_string();
+        // The proxy serves https://<Host>: a page anywhere else, or the
+        // same host over plain HTTP, is another origin.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(send("POST", "/auth/login", evil, &body), 403);
+        let plain = "Origin: http://omar.example.com\r\n";
+        assert_eq!(send("POST", "/auth/login", plain, &body), 403);
+        let own = "Origin: https://omar.example.com\r\n";
+        let signed_in = unix_request(&path, "POST", "/auth/login", own, &body);
+        assert_eq!(status(&signed_in), 200, "{signed_in}");
+        let name = format!("omar_login_{}", server.address().port());
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Set-Cookie: {name}=")))
+            .and_then(|rest| rest.split(';').next())
+            .expect("a login cookie")
+            .to_string();
+        let with_cookie = format!("Cookie: {name}={cookie}\r\n");
+        assert_eq!(send("GET", "/v1/chats", &with_cookie, ""), 200);
+        // Signed in, an origin-checked POST from another site is refused.
+        let forged = format!("{with_cookie}{evil}");
+        assert_eq!(send("POST", "/v1/secrets/root", &forged, "{}"), 403);
+        drop(socket);
+        assert!(!path.exists(), "the socket goes with its guard");
+    }
+
+    #[test]
+    fn a_policy_that_requires_a_password_asks_for_a_sign_in_even_without_one() {
+        let server = test_server();
+        let address = server.address();
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 200);
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        let token = crate::login::local_token(&server.workspaces.settings.omar_dir).unwrap();
+        let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+        assert_eq!(
+            status(&request_with(address, "GET", "/v1/chats", &bearer, "")),
+            200
+        );
+    }
+
+    #[test]
+    fn without_self_upgrade_the_upgrade_api_refuses_and_says_why() {
+        let server = test_server();
+        let address = server.address();
+        server.manage(crate::managed::Managed {
+            self_upgrade: false,
+            ..Default::default()
+        });
+        let info = request(address, "GET", "/v1/upgrade", None);
+        let body: Value = serde_json::from_str(info.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["refusal"], crate::managed::UPGRADE_REFUSAL);
+        let refused = request(address, "POST", "/v1/upgrade", Some(r#"{"target":"dev"}"#));
+        assert_eq!(status(&refused), 403);
+        assert!(
+            refused.contains(crate::managed::UPGRADE_REFUSAL),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_administrators_notice_is_served_before_sign_in() {
+        let server = test_server();
+        let address = server.address();
+        let notice = |response: String| -> Value {
+            assert_eq!(status(&response), 200, "{response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+                ["notice"]
+                .clone()
+        };
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            Value::Null
+        );
+        server.manage(crate::managed::Managed {
+            require_password: true,
+            notice: Some("The administrator of this server can read your chats.".into()),
+            ..Default::default()
+        });
+        assert_eq!(status(&request(address, "GET", "/v1/chats", None)), 401);
+        assert_eq!(
+            notice(request(address, "GET", "/auth/notice", None)),
+            "The administrator of this server can read your chats."
         );
     }
 

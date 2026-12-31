@@ -98,7 +98,8 @@ trust_level="trusted"
     # the trust prompt does not guarantee its input handler is ready yet.
     (codex_home/'config.toml').write_text(config)
     (work/'.git').mkdir()
-    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home))
+    # Covers the interactive Codex OMAR agent: the fallback kept for a release.
+    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home), OMAR_TUI_AGENTS='all')
     for key in ('TMUX', 'TMUX_PANE', 'OMAR_TMUX_SERVER', 'OMAR_SESSION_ID', 'OMAR_STATE_DIR', 'OMAR_HOME', 'OMAR_DIR', 'OMAR_EA_ID'):
         env.pop(key, None)
     # One runtime session holds every OMAR agent here; it owns the tmux server, the

@@ -8,7 +8,10 @@
 //!
 //! Limits: this matches the exact bytes, and the same text JSON-escaped. A
 //! value an agent transforms (encodes, splits, reverses) is not recognised,
-//! nor one a terminal draws with cursor movements between its characters.
+//! nor one a terminal draws with cursor movements between its characters. On
+//! a watched screen (`screen`), a value cut off by the top of the screen or
+//! not yet printed whole is recognised from `MIN` bytes on; one a program cut
+//! elsewhere, by overwriting or scrolling part of the screen, is not.
 //! Values shorter than `MIN` are not redacted: replacing every `abc` in all
 //! output would hide more than it protects.
 
@@ -78,7 +81,10 @@ pub fn register<'a>(secrets: impl IntoIterator<Item = (&'a str, &'a str)>) -> Re
 /// Every known form and its label, longest first, so a value that contains
 /// another is replaced whole.
 fn forms() -> Vec<(Zeroizing<Vec<u8>>, String)> {
-    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    forms_of(&ACTIVE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn forms_of(active: &Active) -> Vec<(Zeroizing<Vec<u8>>, String)> {
     let mut forms: Vec<_> = active
         .registrations
         .iter()
@@ -95,16 +101,30 @@ fn forms() -> Vec<(Zeroizing<Vec<u8>>, String)> {
 }
 
 fn replace(bytes: &[u8], forms: &[(Zeroizing<Vec<u8>>, String)]) -> Option<Vec<u8>> {
+    replace_found(bytes, |at| {
+        forms
+            .iter()
+            .find(|(form, _)| bytes[at..].starts_with(form))
+            .map(|(form, label)| (form.len(), label.as_str()))
+    })
+}
+
+/// Put a label in place of what `found` says starts at each offset: its
+/// length, never zero, and the label.
+fn replace_found<'a>(
+    bytes: &[u8],
+    found: impl Fn(usize) -> Option<(usize, &'a str)>,
+) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut at = 0;
     let mut start = 0;
     while at < bytes.len() {
-        match forms.iter().find(|(form, _)| bytes[at..].starts_with(form)) {
-            Some((form, label)) => {
+        match found(at) {
+            Some((len, label)) => {
                 let out = out.get_or_insert_with(Vec::new);
                 out.extend_from_slice(&bytes[start..at]);
                 out.extend_from_slice(label.as_bytes());
-                at += form.len();
+                at += len;
                 start = at;
             }
             None => at += 1,
@@ -128,6 +148,28 @@ pub fn text(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// `text`, redacted, for a panic hook: None if the values stay locked for a
+/// second (a panic inside this module holds them), as blocking there could
+/// hang the process.
+pub fn try_text(text: &str) -> Option<String> {
+    let mut attempts = 0;
+    let forms = loop {
+        match ACTIVE.try_lock() {
+            Ok(active) => break forms_of(&active),
+            Err(std::sync::TryLockError::Poisoned(active)) => break forms_of(&active.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    };
+    Some(match replace(text.as_bytes(), &forms) {
+        Some(out) => String::from_utf8_lossy(&out).into_owned(),
+        None => text.to_string(),
+    })
+}
+
 /// Like `text`, for bytes.
 pub fn bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
     let forms = forms();
@@ -135,6 +177,79 @@ pub fn bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
         Some(out) => Cow::Owned(out),
         None => Cow::Borrowed(bytes),
     }
+}
+
+/// Like `bytes`, for what a terminal shows at one moment, its wrapped lines
+/// joined. A value may have scrolled off the top in part, so the screen starts
+/// inside it, or be half printed, so the screen's text ends inside it.
+pub fn screen(content: &[u8]) -> Cow<'_, [u8]> {
+    let forms = forms();
+    let (first, end) = text_bounds(content);
+    let found = |at: usize| {
+        let rest = &content[at..end.max(at)];
+        forms
+            .iter()
+            .filter_map(|(form, label)| {
+                let len = if rest.starts_with(form) {
+                    form.len()
+                } else if rest.len() >= MIN
+                    && (form.starts_with(rest)
+                        || at == first && form.windows(rest.len()).any(|part| part == rest))
+                {
+                    rest.len()
+                } else if at == first {
+                    let cut = (1..=form.len() - MIN).find(|cut| rest.starts_with(&form[*cut..]))?;
+                    form.len() - cut
+                } else {
+                    return None;
+                };
+                Some((len, label.as_str()))
+            })
+            .max_by_key(|(len, _)| *len)
+    };
+    match replace_found(content, found) {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(content),
+    }
+}
+
+/// Where a screen's text starts, after any escape sequences, and where it
+/// ends, before the blanks and escape sequences that follow it.
+fn text_bounds(content: &[u8]) -> (usize, usize) {
+    let (mut first, mut end) = (None, 0);
+    let mut at = 0;
+    while at < content.len() {
+        let escape = escape_len(&content[at..]);
+        if escape > 0 {
+            at += escape;
+            continue;
+        }
+        first.get_or_insert(at);
+        at += 1;
+        if !content[at - 1].is_ascii_whitespace() {
+            end = at;
+        }
+    }
+    (first.unwrap_or(content.len()), end)
+}
+
+/// The length of the escape sequence `bytes` starts with, or 0: one of those
+/// tmux writes in a capture, which are colors, links and character sets.
+fn escape_len(bytes: &[u8]) -> usize {
+    let len = match bytes {
+        [0x0e | 0x0f, ..] => Some(1),
+        [0x1b, b'[', rest @ ..] => rest
+            .iter()
+            .position(|byte| (0x40..=0x7e).contains(byte))
+            .map(|last| last + 3),
+        [0x1b, b']', rest @ ..] => rest
+            .windows(2)
+            .position(|pair| pair == b"\x1b\\")
+            .map(|last| last + 4),
+        [0x1b, ..] => Some(2),
+        _ => return 0,
+    };
+    len.unwrap_or(bytes.len()).min(bytes.len())
 }
 
 /// Redaction for output that arrives in pieces, such as a live terminal: a
@@ -223,5 +338,53 @@ mod tests {
         // A held start that never completes is released by flush.
         assert_eq!(stream.push(b"x ghp_str"), b"x ");
         assert_eq!(stream.flush(), b"ghp_str");
+    }
+
+    #[test]
+    fn a_value_cut_by_the_edges_of_a_screen_is_caught() {
+        // The second is inside the first, as a password is inside a URL.
+        let _registration = register([
+            ("URL", "db://cutuser:cutpass-Zq81@cuthost/cutname"),
+            ("PASS", "cutpass-Zq81"),
+            ("LINES", "cutline-one\ncutline-two\ncutline-three"),
+        ]);
+        let shown = |content: &str| String::from_utf8(screen(content.as_bytes()).into()).unwrap();
+        for (content, expected) in [
+            // Whole.
+            (
+                "a db://cutuser:cutpass-Zq81@cuthost/cutname b",
+                "a [secret URL] b",
+            ),
+            ("cutpass-Zq81 b\n\n", "[secret PASS] b\n\n"),
+            // Its start scrolled off.
+            ("er:cutpass-Zq81@cuthost/cutname b\nc", "[secret URL] b\nc"),
+            ("name b", "[secret URL] b"),
+            (
+                "\x1b[31mhost/cutname\x1b[39m b",
+                "\x1b[31m[secret URL]\x1b[39m b",
+            ),
+            (
+                "\x1b]8;;http://x\x1b\\cutname",
+                "\x1b]8;;http://x\x1b\\[secret URL]",
+            ),
+            ("two\ncutline-three\nb", "[secret LINES]\nb"),
+            // Not printed whole yet.
+            (
+                "a\nb db://cutuser:cutpass-Zq81@cu\x1b[39m \n\n",
+                "a\nb [secret URL]\x1b[39m \n\n",
+            ),
+            ("a cutpass-Zq81 cutpass", "a [secret PASS] [secret PASS]"),
+            ("a cutline-one\ncutline-\n\n", "a [secret LINES]\n\n"),
+            // Both, as with a value larger than the screen.
+            ("user:cutpass-Zq81@cut\n", "[secret URL]\n"),
+            // Less than MIN of it, or cut elsewhere: left alone.
+            ("ame b", "ame b"),
+            ("a db:", "a db:"),
+            ("a cutname b", "a cutname b"),
+            ("", ""),
+            ("\n \n", "\n \n"),
+        ] {
+            assert_eq!(shown(content), expected, "{content:?}");
+        }
     }
 }

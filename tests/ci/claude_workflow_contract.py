@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify installed Claude still supports what Omar-backed ultracode relies on.
+"""Verify installed Claude still supports what Claude workflows on Omar rely on.
 
 Runs the real `claude -p` against a loopback mock Anthropic API (no credentials,
 no model calls) with the same `--agents` omar stand-in, PreToolUse guard and

@@ -100,17 +100,18 @@ const LABELS: Record<UpgradeStage | "reconnecting", string> = {
 
 /**
  * Where the bar stands: the step reached, as a fraction of the steps, and
- * what it is doing. `offline` while the daemon does not answer.
+ * what it is doing, in English and as the stage it shows. `offline` while
+ * the daemon does not answer.
  */
 export function upgradeProgress(
   status: Pick<UpgradeStatus, "target" | "stage">,
   offline: boolean,
-): { fraction: number; label: string } {
+): { fraction: number; label: string; stage: UpgradeStage | "reconnecting" } {
   const steps = upgradeSteps(status.target);
   const stage = offline && status.stage !== "done" && status.stage !== "failed" ? "reconnecting" : status.stage;
-  if (stage === "failed") return { fraction: 0, label: LABELS.failed };
+  if (stage === "failed") return { fraction: 0, label: LABELS.failed, stage };
   const index = Math.max(0, steps.indexOf(stage));
-  return { fraction: (index + 1) / steps.length, label: LABELS[stage] };
+  return { fraction: (index + 1) / steps.length, label: LABELS[stage], stage };
 }
 
 export function upgradeFinished(status: Pick<UpgradeStatus, "stage"> | null | undefined): boolean {

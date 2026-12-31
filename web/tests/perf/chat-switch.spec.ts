@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { DESIGN, LONG, SHORT, history } from "./chat-fixtures.mjs";
+import { DESIGN, LONG, SHORT, history, shownOnOpen } from "./chat-fixtures.mjs";
 import { openTabs, settleOn, switchTo, type Visibility } from "./mission-control";
 import { NetworkProbe, longTasks } from "./probe";
 import { record } from "./results";
@@ -86,11 +86,11 @@ for (const { tabs, background } of SCENARIOS) {
           // Let polls and stream replays from getting here finish.
           await page.waitForTimeout(1500);
           runtime.takeWrites();
-          const held = runtime.openNow();
+          const held = await runtime.heldNow();
           runtime.takeConnections();
           const since = await page.evaluate(() => performance.now());
           probe.start();
-          const result = await switchTo(page, target.title, messageCount(target.id));
+          const result = await switchTo(page, target.title, shownOnOpen(target.id));
           // Requests the switch started but the frame did not wait for (a
           // program check, a history refresh) still belong to it.
           await page.waitForTimeout(1000);

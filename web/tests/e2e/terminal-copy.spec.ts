@@ -2,6 +2,11 @@ import { expect, test } from "@playwright/test";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 import { DRAGGED_TEXT, SIGN_IN_LINK, WRAPPED_LINE, startFakeServe } from "../fake-serve.mjs";
 
+// These drive agents' terminals, which Settings → Advanced → Show terminal turns on.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+});
+
 let fake: { close(): Promise<void> };
 
 test.beforeEach(async () => {

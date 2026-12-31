@@ -8,6 +8,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+// Ends what these tests leave in tmux, agents' directories included.
+#[path = "../src/test_tmux.rs"]
+mod test_tmux;
+
 const VALUE: &str = "sk_live_SENTINEL_abcd1234";
 
 struct Session {
@@ -173,8 +177,11 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
         first.contains("No password is set yet") && first.contains("Saved secret first"),
         "{first}"
     );
-    // The login screen doesn't name the user; setting the password does.
-    assert!(first.contains("username root"), "{first}");
+    // Setting the password names the user: this Linux account.
+    assert!(
+        first.contains(&format!("username {}", account())),
+        "{first}"
+    );
     let mode = std::fs::metadata(session.vault())
         .unwrap()
         .permissions()
@@ -314,7 +321,8 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     ok(session.omar(&["secret", "ls"], ""));
     let rotated = ok(run(omar(session.home.path()).arg("passwd"), "pw\nnew-pw\n"));
     assert!(
-        rotated.contains("running sessions are locked") && rotated.contains("username root"),
+        rotated.contains("running sessions are locked")
+            && rotated.contains(&format!("username {}", account())),
         "{rotated}"
     );
     fails(session.omar(&["secret", "ls"], ""), "locked");
@@ -335,13 +343,29 @@ fn secrets_go_through_a_locked_then_unlocked_session() {
     fails(session.omar(&["secret", "ls"], ""), "changed outside OMAR");
 }
 
-/// The first `omar passwd` tells the username: the login screen doesn't.
+/// The Linux account running the tests, by uid (`id -un`, not `$USER`).
+fn account() -> String {
+    let output = Command::new("id").arg("-un").output().expect("id");
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_string()
+}
+
+/// The first `omar passwd` tells the username: this Linux account's name,
+/// even with `$USER` saying otherwise.
 #[test]
 fn the_first_password_tells_the_username_to_sign_in_with() {
     let home = tempfile::tempdir().expect("tempdir");
-    let set = ok(run(omar(home.path()).arg("passwd"), "pw\n"));
+    let set = ok(run(
+        omar(home.path()).arg("passwd").env("USER", "someone-else"),
+        "pw\n",
+    ));
     assert!(
-        set.contains("Password set. Sign in to Mission Control with username root"),
+        set.contains(&format!(
+            "Password set. Sign in to Mission Control with username {} and",
+            account()
+        )),
         "{set}"
     );
 }
@@ -384,4 +408,114 @@ fn a_backend_key_is_refused_when_its_test_prompt_fails() {
     assert!(!listed.contains("backends/claude"), "{listed}");
     // Any other name is kept as typed, with no test.
     ok(session.omar(&["secret", "set", "stripe/key"], VALUE));
+}
+
+/// An administrator's `managed.toml` (`OMAR_MANAGED_CONFIG` here): no
+/// daemon without root's password, then sign-in always, on its Unix socket
+/// too, which only its group can reach; and no `omar upgrade`.
+#[test]
+fn a_managed_server_needs_a_password_serves_its_socket_and_refuses_upgrades() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let home = tempfile::tempdir().expect("tempdir");
+    let policy = home.path().join("managed.toml");
+    std::fs::write(
+        &policy,
+        "require_password = true\nself_upgrade = false\nnotice = \"Admins can read chats.\"\n",
+    )
+    .unwrap();
+    let managed = |command: &mut Command| {
+        command.env("OMAR_MANAGED_CONFIG", &policy);
+    };
+    let mut up = omar(home.path());
+    managed(&mut up);
+    fails(
+        run(up.args(["up", "--no-ea", "--json"]), ""),
+        "requires a password",
+    );
+    let mut upgrade = omar(home.path());
+    managed(&mut upgrade);
+    fails(
+        run(upgrade.args(["upgrade", "0.0.1"]), ""),
+        "upgrades on this server are managed by its administrator",
+    );
+
+    // In a directory no other user can write, nor any above it, as the
+    // socket needs: under target/, not the shared temp directory.
+    let run_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::set_permissions(run_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run_dir.path().join("mc.sock");
+    // No password yet: the socket is refused, even with no policy asking.
+    fails(
+        run(
+            omar(home.path())
+                .args(["up", "--no-ea", "--json", "--http-socket"])
+                .arg(&socket),
+            "",
+        ),
+        "with no password",
+    );
+    assert!(
+        std::fs::symlink_metadata(&socket).is_err(),
+        "no socket made"
+    );
+
+    ok(run(omar(home.path()).arg("passwd"), "pw\n"));
+    // Everything signs in, so there is no read-only view to serve.
+    let mut view = omar(home.path());
+    managed(&mut view);
+    fails(
+        run(
+            view.args(["up", "--no-ea", "--view-address", "127.0.0.1:0"]),
+            "",
+        ),
+        "drop --view-address",
+    );
+    let session = Session {
+        record: {
+            let mut up = omar(home.path());
+            managed(&mut up);
+            let output = run(
+                up.args(["up", "--no-ea", "--json", "--http-socket"])
+                    .arg(&socket),
+                "",
+            );
+            assert!(output.status.success(), "omar up: {}", text(&output));
+            serde_json::from_slice(&output.stdout).expect("session record")
+        },
+        home,
+    };
+    assert_eq!(session.record["http_socket"], socket.to_str().unwrap());
+    let metadata = std::fs::symlink_metadata(&socket).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+    let over_socket = |path: &str| {
+        use std::io::Read;
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: omar.example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(over_socket("/v1/chats").starts_with("HTTP/1.1 401"));
+    let notice = over_socket("/auth/notice");
+    assert!(
+        notice.contains(r#""notice":"Admins can read chats.""#),
+        "{notice}"
+    );
+    assert_eq!(http(&session, "/v1/chats", None), 401);
+    let down = session.omar(&["down", "--timeout", "30"], "");
+    assert!(down.status.success(), "down: {}", text(&down));
+    assert!(!socket.exists(), "the socket goes with the daemon");
+    // A restart serves it again, unasked.
+    ok(session.omar(&["up", "--no-ea"], ""));
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "the socket is back"
+    );
+    let down = session.omar(&["down", "--timeout", "30"], "");
+    assert!(down.status.success(), "down: {}", text(&down));
 }

@@ -22,6 +22,7 @@ use crate::manager::{self, McpLaunchContext, TopologyMcpContext};
 use crate::tmux::flatten_agent_name;
 use crate::tmux::DeliveryOptions;
 use crate::tmux::TmuxClient;
+use crate::webhooks::{Hook, Source};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bytecode {
@@ -77,6 +78,16 @@ pub enum Instruction {
         delay: Option<u64>,
         #[serde(default)]
         instance: String,
+        /// A `physical action`: only the outside schedules it
+        /// ([`Inbox::accept`]), and its tag is its arrival (spec §4.4).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        physical: bool,
+        /// Who may deliver to it without access to OMAR, as written.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<Source>,
+        /// `// @title` above a physical action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     /// `type Decision from "./schemas/decision.json"`: a name for a type the
     /// program imported. Ports carry the expanded type, so this changes
@@ -283,6 +294,10 @@ pub const HANDLER_BYTECODE: u32 = 3;
 /// runtime would start its agents without what the program grants them.
 pub const ENV_BYTECODE: u32 = 4;
 
+/// The bytecode version a program with a physical action carries: an older
+/// runtime would drop `physical`, accept no event, and end the run at once.
+pub const PHYSICAL_BYTECODE: u32 = 5;
+
 /// `env NAME(agent) = vault("id")` or `= "literal"`, as the agent's
 /// `spawn_agent` carries it: exactly one of `vault` (the entry's name, never
 /// its value) and `value`.
@@ -325,9 +340,15 @@ pub const ENV_DENIED: &[&str] = &[
 /// functions, and where CLIs find their config and logins.
 pub const ENV_DENIED_PREFIXES: &[&str] = &["LD_", "DYLD_", "OMAR_", "TMUX", "BASH_FUNC_", "XDG_"];
 
-/// Vault entries that are OMAR's: its own records, the messaging tokens, and
-/// backend API keys, which each agent gets only for its own backend.
-pub const VAULT_RESERVED: &[&str] = &[crate::vault::RESERVED, "slack/", "backends/"];
+/// Vault entries that are OMAR's: its own records, the messaging tokens,
+/// backend API keys, which each agent gets only for its own backend, and
+/// webhook tokens, which no agent gets.
+pub const VAULT_RESERVED: &[&str] = &[
+    crate::vault::RESERVED,
+    "slack/",
+    "backends/",
+    crate::webhooks::ENTRIES,
+];
 
 /// Whether a program may set `name`: a POSIX name, not a denied one.
 fn check_env_var(agent: &str, var: &EnvVar) -> Result<()> {
@@ -414,6 +435,22 @@ pub struct PortState {
     pub delay: Option<u64>,
     #[serde(default)]
     pub instance: String,
+    /// A physical action: scheduled only from outside the run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub physical: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl PortState {
+    /// Its `from` sources, which `verify` resolved once already.
+    pub fn hooks(&self) -> impl Iterator<Item = Hook> + '_ {
+        self.sources
+            .iter()
+            .filter_map(|source| Hook::resolve(source).ok())
+    }
 }
 
 /// A named type the program imported, kept so an agent can be told the name
@@ -833,7 +870,7 @@ pub(crate) fn resolve_build_omarc() -> PathBuf {
 }
 
 pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
-    if !(1..=ENV_BYTECODE).contains(&bytecode.version) {
+    if !(1..=PHYSICAL_BYTECODE).contains(&bytecode.version) {
         bail!("unsupported bytecode version {}", bytecode.version);
     }
     if !valid_identifier(&bytecode.team) {
@@ -1003,6 +1040,9 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 declared,
                 delay,
                 instance,
+                physical,
+                sources,
+                title,
             } => {
                 require_identifier("port", name)?;
                 check_instance(&state, "port", name, instance)?;
@@ -1020,11 +1060,31 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                         .map(|(name, defined)| (name.clone(), defined.ty.clone()))
                         .collect();
                     if rename_type(declared, &definitions) != *ty {
-                        bail!("port '{name}' is declared as '{declared}', which is not {ty}");
+                        bail!(
+                            "port '{name}' is declared as '{declared}', which is not {}",
+                            shown_type(ty)
+                        );
                     }
                 }
                 if delay.is_some() && *kind != PortKind::Action {
                     bail!("only action ports may declare a fixed delay");
+                }
+                if *physical {
+                    if *kind != PortKind::Action {
+                        bail!("port '{name}' is physical but is not an action");
+                    }
+                    if bytecode.version < PHYSICAL_BYTECODE {
+                        bail!("action '{name}' is physical, which needs bytecode version {PHYSICAL_BYTECODE}");
+                    }
+                } else if !sources.is_empty() || title.is_some() {
+                    bail!("port '{name}' has sources or a title but is not a physical action");
+                }
+                for source in sources {
+                    let hook = Hook::resolve(source)
+                        .with_context(|| format!("physical action '{name}'"))?;
+                    if hook.repo().is_some() && ty != "string" {
+                        bail!("physical action '{name}': a GitHub delivery arrives as JSON text, so declare it `: string`, not `: {ty}`");
+                    }
                 }
                 if state
                     .ports
@@ -1036,6 +1096,9 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                             declared: declared.clone(),
                             delay: *delay,
                             instance: instance.clone(),
+                            physical: *physical,
+                            sources: sources.clone(),
+                            title: title.clone(),
                         },
                     )
                     .is_some()
@@ -1204,6 +1267,31 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                 if source_port.ty != target_port.ty {
                     bail!("connection type mismatch from '{source}' to '{target}'");
                 }
+                if target_port.physical {
+                    bail!("physical action '{target}' is scheduled from outside the run; a connection cannot write it");
+                }
+                // omarc refuses an action relaying to a port: the reaction that
+                // sets the action writes the port itself. So does the runtime,
+                // for bytecode that did not come from omarc.
+                if source_port.kind == PortKind::Action && target_port.kind != PortKind::Action {
+                    bail!(
+                        "connection from action '{source}' to port '{target}'; write '{target}' in the reaction's effects instead"
+                    );
+                }
+                // Nor may an output schedule an action: only a reaction does,
+                // so a reaction triggered on the output sets it instead.
+                if source_port.kind == PortKind::Output && target_port.kind == PortKind::Action {
+                    bail!(
+                        "connection from output '{source}' to action '{target}'; an output port cannot schedule an action, so trigger a reaction on '{source}' instead"
+                    );
+                }
+                // What is left with an action at an end targets it (action ->
+                // action, input -> action): no connection touches an action.
+                if target_port.kind == PortKind::Action {
+                    bail!(
+                        "connection from '{source}' to action '{target}'; actions are scheduled only by reactions, so have the reaction write '{target}' itself, or connect ports with `after` if a delay is needed"
+                    );
+                }
                 if state
                     .connections
                     .iter()
@@ -1305,8 +1393,16 @@ pub fn verify(bytecode: &Bytecode) -> Result<VmState> {
                     let port = state.ports.get(effect).with_context(|| {
                         format!("reaction '{id}' has unknown effect '{effect}'")
                     })?;
-                    if port.kind == PortKind::Input {
+                    // An input is written only by its instance's parent, the
+                    // way a Lingua Franca reaction writes a contained
+                    // reactor's input (`-> inner.in`).
+                    if port.kind == PortKind::Input
+                        && state.instances.get(&port.instance).map(|i| &i.parent) != Some(instance)
+                    {
                         bail!("reaction '{id}' cannot affect input '{effect}'");
+                    }
+                    if port.physical {
+                        bail!("physical action '{effect}' is scheduled from outside the run; a reaction cannot write it");
                     }
                 }
                 if state
@@ -1439,7 +1535,8 @@ fn reject_bodies_that_cannot_be_generated(state: &VmState) -> Result<()> {
             if !crate::reaction::supports_type(ty) {
                 bail!(
                     "reaction '{id}' {what} and reaches '{name}', which is \
-                     {ty}; a body carries int, float, bool, string, path or bytes"
+                     {}; a body carries int, float, bool, string, path or bytes",
+                    shown_type(ty)
                 );
             }
             if let Some(reason) = crate::reaction::reserved_name(name) {
@@ -1787,7 +1884,7 @@ fn resolve_name<'a>(
     }
     let mut matches = names
         .iter()
-        .filter(|(full, _)| full.rsplit_once('.').is_some_and(|(_, last)| last == name));
+        .filter(|(full, _)| full.ends_with(&format!(".{name}")));
     match (matches.next(), matches.next()) {
         (Some(entry), None) => Some(entry),
         _ => None,
@@ -2072,6 +2169,17 @@ impl InvocationRegistry {
                     .filter(|(name, _)| !invocation.record.state_types.contains_key(*name))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
+                // No call takes a write back, so an agent that set both of
+                // `(a | b)` would be refused whatever it did next.
+                let mut why = String::new();
+                for ports in conflicts(&invocation.record.contract, &effects)? {
+                    why += &format!("only one of {} may be set; ", ports.join(", "));
+                    let writes = &mut invocation.record.writes;
+                    writes.retain(|port, _| !ports.contains(port));
+                }
+                if !why.is_empty() {
+                    bail!("{why}none of them was kept, so set one and complete again");
+                }
                 validate_contract(&invocation.record.contract, &effects).with_context(|| {
                     format!(
                         "reaction '{}' invocation '{}' failed",
@@ -2411,6 +2519,47 @@ pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -
     send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
+/// Finish task `task_id`, as `omar_complete` would, if its agent's `reply` is a
+/// JSON object of effects. One that is refused or does not parse returns the
+/// message that says why and asks again. Any other reply leaves the task open,
+/// as a turn that ends without `omar_complete` does: the agent may be asking
+/// the operator something.
+pub(crate) fn finish_by_reply(
+    context: &TopologyMcpContext,
+    task_id: u64,
+    reply: &str,
+) -> Option<String> {
+    // Some models put JSON in a code fence, which may name the language.
+    let reply = reply.trim().trim_matches('`');
+    let label = reply
+        .get(..4)
+        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
+    let reply = if label { &reply[4..] } else { reply }.trim();
+    if !reply.starts_with('{') {
+        return None;
+    }
+    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
+    let object = objects.next()?;
+    let rest = reply[objects.byte_offset()..].trim_start();
+    let error = match object {
+        Ok(effects) if rest.is_empty() => {
+            mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
+        }
+        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => {
+            anyhow::anyhow!("it must be one JSON object and nothing else")
+        }
+        // With words after it, it may be a question, as words alone may be.
+        Ok(_) => return None,
+        Err(error) => error.into(),
+    };
+    // A task that is over needs nothing: its agent may have used the tool.
+    let pending = pending_invocations(context).ok()?;
+    let mut open = pending["pending"].as_array()?.iter();
+    open.any(|task| task["task_id"] == task_id).then(|| format!(
+        "OMAR INVOCATION\ntask_id: {task_id}\n\nOMAR refused your reply, so the task is still open: {error:#}\n\n{REPLY_ASK}"
+    ))
+}
+
 /// What this agent owes right now, for a panel to draw.
 ///
 /// Scoped to the asking agent, so what comes back is what that agent's
@@ -2425,7 +2574,9 @@ fn panel_context(access: &PanelAccess, team: &str, agent: &str) -> TopologyMcpCo
         agent: agent.to_string(),
         endpoint: access.endpoint.clone(),
         token: access.token.clone(),
+        effect_schemas: Default::default(),
         attempt: None,
+        run: None,
     }
 }
 
@@ -2583,17 +2734,53 @@ pub(crate) fn rename_type(ty: &str, names: &BTreeMap<String, String>) -> String 
 }
 
 fn validate_value(ty: &str, value: &Value) -> Result<()> {
+    validate_as(ty, &shown_type(ty), value)
+}
+
+/// `ty` as an error may show it: a JSON Schema leaf is the whole schema, which
+/// buries the message, so it is named by its kind. `list` and `option` stay.
+fn shown_type(ty: &str) -> String {
+    for outer in ["list", "option"] {
+        if let Some(inner) = generic_inner(ty, outer) {
+            return format!("{outer}<{}>", shown_type(inner));
+        }
+    }
+    match ty.strip_prefix("json schema ") {
+        Some(schema) => match serde_json::from_str::<Value>(schema)
+            .ok()
+            .and_then(|schema| schema["type"].as_str().map(str::to_owned))
+        {
+            Some(kind) => format!("JSON Schema {kind}"),
+            None => "JSON Schema value".into(),
+        },
+        None => ty.to_string(),
+    }
+}
+
+/// `validate_value`, with errors naming the type `shown`: the program's
+/// spelling (`list<Report>`) where the port has one.
+fn validate_declared(ty: &str, declared: Option<&str>, value: &Value) -> Result<()> {
+    match declared {
+        Some(declared) => validate_as(ty, declared, value),
+        None => validate_value(ty, value),
+    }
+}
+
+fn validate_as(ty: &str, shown: &str, value: &Value) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::validate(schema, value);
+    }
     if let Some(allowed) = string_enum(ty) {
         // The agent acts on this message, so it names every legal answer
         // rather than only reporting that this one was wrong.
         let text = value
             .as_str()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
         // `omarc` rejects an empty refinement, so this is reachable only from
         // hand-written bytecode. Say what is wrong with the port rather than
         // offering the agent a choice of nothing.
         if allowed.is_empty() {
-            bail!("port type {ty} admits no value");
+            bail!("port type {shown} admits no value");
         }
         if !allowed.iter().any(|option| option == text) {
             // Quoted by serde rather than by hand: an admitted value may itself
@@ -2606,10 +2793,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
     if let Some(inner) = generic_inner(ty, "list") {
         let values = value
             .as_array()
-            .with_context(|| format!("expected {ty}, got {value}"))?;
+            .with_context(|| format!("expected {shown}, got {value}"))?;
+        let element = generic_inner(shown, "list").map_or_else(|| shown_type(inner), str::to_owned);
         for (index, item) in values.iter().enumerate() {
-            validate_value(inner, item)
-                .with_context(|| format!("invalid element {index} of {ty}"))?;
+            validate_as(inner, &element, item)
+                .with_context(|| format!("invalid element {index} of {shown}"))?;
         }
         return Ok(());
     }
@@ -2617,7 +2805,9 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         return if value.is_null() {
             Ok(())
         } else {
-            validate_value(inner, value).with_context(|| format!("invalid value for {ty}"))
+            let some =
+                generic_inner(shown, "option").map_or_else(|| shown_type(inner), str::to_owned);
+            validate_as(inner, &some, value).with_context(|| format!("invalid value for {shown}"))
         };
     }
 
@@ -2630,7 +2820,7 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
         _ => false,
     };
     if !valid {
-        bail!("expected {ty}, got {value}");
+        bail!("expected {shown}, got {value}");
     }
     Ok(())
 }
@@ -2645,6 +2835,11 @@ fn validate_value(ty: &str, value: &Value) -> Result<()> {
 /// the wrappers come off to has to be a type the VM knows: `list<string>>` is
 /// a list of nothing it can check.
 fn check_type(what: &str, name: &str, ty: &str) -> Result<()> {
+    if let Some(schema) = ty.strip_prefix("json schema ") {
+        return crate::schema::compile(schema)
+            .map(|_| ())
+            .with_context(|| format!("{what} {name:?}"));
+    }
     for outer in ["list", "option"] {
         if ty.starts_with(&format!("{outer}<")) {
             let Some(inner) = generic_inner(ty, outer) else {
@@ -2792,6 +2987,15 @@ fn validate_contract(contract: &str, writes: &BTreeMap<String, Value>) -> Result
         }
     }
     Ok(())
+}
+
+/// For each `(a | b)` in `contract`, its ports if `writes` sets more than one.
+fn conflicts(contract: &str, writes: &BTreeMap<String, Value>) -> Result<Vec<Vec<String>>> {
+    let set = parse_contract(contract)?.into_iter().map(|group| {
+        let ports = group.alternatives.into_iter().map(|(port, _)| port);
+        ports.filter(|port| writes.contains_key(port)).collect()
+    });
+    Ok(set.filter(|ports: &Vec<_>| ports.len() > 1).collect())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3101,7 +3305,11 @@ impl AgentReactionExecutor {
         // and the registry does not care which kind it is waiting on. Nor is
         // it retried: a person answering it is not stalled.
         let pane = !self.web.contains(&invocation.agent);
-        let message = invocation_message(invocation, rendered)?;
+        let by_reply = self
+            .agents
+            .get(&invocation.agent)
+            .is_some_and(|agent| takes_reply(&agent.backend, invocation));
+        let message = invocation_message(invocation, rendered, by_reply)?;
         let deliver = |text: &str| -> Result<()> {
             let session = self.client.session_for(&invocation.agent);
             self.client
@@ -3139,15 +3347,29 @@ impl AgentReactionExecutor {
                 // Answered while the wait ran out: the writes are on their way.
                 Err(mpsc::RecvTimeoutError::Timeout) if self.registry.answered(&task_id) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    retries += 1;
                     let waited = started.elapsed().as_secs();
+                    // Still printing (tool calls, a spinner): working, not
+                    // stalled, so the wait is only extended.
+                    if let Some(ago) = self.active(&invocation.agent) {
+                        eprintln!(
+                            "agent '{}' left invocation {task_id} unanswered for {waited}s, last activity {ago}s ago; still working",
+                            invocation.agent
+                        );
+                        continue;
+                    }
+                    retries += 1;
                     if retries == 1 {
                         eprintln!(
                             "agent '{}' left invocation {task_id} unanswered for {waited}s; telling it again",
                             invocation.agent
                         );
+                        let how = if by_reply {
+                            "as it asks"
+                        } else {
+                            "with the OMAR tools"
+                        };
                         match deliver(&format!(
-                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it with the OMAR tools; if the work is done, answer now.\n\n{message}"
+                            "OMAR REMINDER: invocation {task_id} is still unanswered. Finish it and answer it {how}; if the work is done, answer now.\n\n{message}"
                         )) {
                             Ok(()) => continue,
                             // A hung worker may not take the reminder either:
@@ -3194,6 +3416,17 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Seconds since the agent's pane last showed output, if that was within
+    /// the retry period. Every pane backend renders its work there, so this
+    /// asks nothing of the backend. tmux keeps the time in whole seconds, so
+    /// output a moment ago can read as a second ago: the bound is inclusive.
+    fn active(&self, agent: &str) -> Option<u64> {
+        let session = self.client.session_for(agent);
+        let at = self.client.get_pane_activity(&session).ok()?;
+        let ago = u64::try_from(crate::backend::spool::now_secs() as i64 - at).ok()?;
+        (Duration::from_secs(ago) <= self.retry).then_some(ago)
     }
 
     /// Replace the worker of an agent without a lifetime: stop it, process
@@ -4052,7 +4285,8 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
         // A handler may write an enum port, which its Rust `String` does not
         // enforce, so each value is checked here.
         for (port, value) in &effects {
-            validate_value(&self.state.ports[port].ty, value)
+            let port_type = &self.state.ports[port];
+            validate_declared(&port_type.ty, port_type.declared.as_deref(), value)
                 .with_context(|| format!("deadline handler wrote '{port}'"))?;
         }
         validate_contract(&invocation.contract, &effects).with_context(|| {
@@ -4095,7 +4329,7 @@ impl<E: ReactionExecutor> DispatchExecutor<'_, E> {
                     .ports
                     .get(port)
                     .context("backend wrote an unknown port")?;
-                validate_value(&port_type.ty, value)?;
+                validate_declared(&port_type.ty, port_type.declared.as_deref(), value)?;
             }
             return Ok(writes);
         }
@@ -4320,6 +4554,7 @@ pub fn sandbox_worker() -> Result<()> {
     let runtime_dir = local_root.join("runtime");
     let worktree = init.workspace.worktree(&init.root);
     let config = TopologyRunConfig {
+        run_id: None,
         ea_id: 0,
         omar_dir: &local_root,
         generated: &generated,
@@ -4338,6 +4573,8 @@ pub fn sandbox_worker() -> Result<()> {
         checkpoint_policy: None,
         keep_workspaces: true,
         program_path: None,
+        // The host keeps the inbox: a sandbox worker only answers invocations.
+        inbox: None,
         // The host read them; only this instance's agents' come in `init`.
         secrets: Arc::new(crate::grants::Secrets::from_values(
             &init.state,
@@ -4481,9 +4718,15 @@ pub struct TopologyRunConfig<'a> {
     /// The program file, recorded in checkpoints so a resume can place
     /// generated code beside it. `None` for a program that arrived over HTTP.
     pub program_path: Option<&'a Path>,
+    /// Where events for the program's physical actions arrive. `None` runs
+    /// it deaf to the outside, ending when its queue empties.
+    pub inbox: Option<Arc<Inbox>>,
     /// What the run read from the vault for its agents' environments,
     /// resolved before it starts (`grants::Secrets::resolve`).
     pub secrets: Arc<crate::grants::Secrets>,
+    /// The `omar serve` run this is, which its agents' usage is recorded
+    /// against; `None` for `omar run`.
+    pub run_id: Option<String>,
 }
 
 /// Where a run's invocations are answered, and the secret that authorises it.
@@ -5065,7 +5308,7 @@ fn launch(
             let failures = if existing.sandboxes.is_empty() {
                 let old_client = existing.session_client()?;
                 for session in existing.sessions.values() {
-                    if old_client.has_session_for_cleanup(session)? {
+                    if old_client.has_session(session)? {
                         old_client.ensure_session_not_attached(session)?;
                     }
                 }
@@ -5508,7 +5751,7 @@ fn launch(
         Some(saved) => LoopStart::Resume(saved),
         None => LoopStart::Fresh(inputs),
     };
-    let outcome = run_event_loop_controlled(
+    let outcome = run_event_loop_with_inbox(
         &state,
         start,
         &executor,
@@ -5516,6 +5759,7 @@ fn launch(
         config.pace,
         Some(&runtime_dir),
         Some(&checkpointer),
+        config.inbox.as_deref(),
     );
     // However the loop ended, no window's worker outlives it: a resume starts
     // new conversations, as a conversation cannot be rolled back.
@@ -5766,7 +6010,61 @@ fn run_setups(
     Ok(())
 }
 
-const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, use omar_set_port only for the invocation's allowed output ports, and omar_set_state for your team's state, then call omar_complete to finish. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
+/// Static generation hints cover all this agent's tasks, because harnesses may
+/// cache MCP tools at launch. Actual write permissions remain invocation-local.
+fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value> {
+    let types: BTreeMap<_, _> = state
+        .reactions
+        .values()
+        .filter(|reaction| reaction.agent == agent)
+        .flat_map(|reaction| reaction.effects.iter())
+        .map(|name| (name.clone(), state.ports[name].ty.clone()))
+        .collect();
+    let mut schemas = BTreeMap::new();
+    for (name, ty) in &types {
+        if let Some(schema) = port_json_schema(ty) {
+            schemas.insert(name.clone(), schema.clone());
+            if let Some((_, short)) = name.rsplit_once('.') {
+                if resolve_name(&types, short).is_some_and(|(full, _)| full == name) {
+                    schemas.insert(short.to_string(), schema);
+                }
+            }
+        }
+    }
+    schemas
+}
+
+/// The schema sent to a harness is a hint; the VM still validates every write.
+fn port_json_schema(ty: &str) -> Option<Value> {
+    port_json_schema_at(ty, "")
+}
+
+fn port_json_schema_at(ty: &str, location: &str) -> Option<Value> {
+    if let Some(source) = ty.strip_prefix("json schema ") {
+        let mut schema: Value = serde_json::from_str(source).ok()?;
+        crate::schema::relocate(&mut schema, location);
+        return Some(schema);
+    }
+    if let Some(values) = string_enum(ty) {
+        return Some(json!({"type":"string","enum":values}));
+    }
+    if let Some(inner) = generic_inner(ty, "list") {
+        return Some(
+            json!({"type":"array","items":port_json_schema_at(inner, &format!("{location}/items"))?}),
+        );
+    }
+    if let Some(inner) = generic_inner(ty, "option") {
+        return Some(
+            json!({"anyOf":[port_json_schema_at(inner, &format!("{location}/anyOf/0"))?,{"type":"null"}]}),
+        );
+    }
+    Some(json!({"type":match ty {
+        "bool" => "boolean", "int" => "integer", "float" => "number",
+        "string" | "path" | "bytes" => "string", "signal" => "null", _ => return None,
+    }}))
+}
+
+const AGENT_PROTOCOL: &str = "You are an OMAR topology agent. Only act on OMAR INVOCATION messages. You cannot message other agents. For each invocation, you may use your normal tools to inspect, create, and edit files and run commands needed for the task. For topology communication, finish with omar_complete, passing output values in its effects object using the advertised port schemas. You may also buffer individual values with omar_set_port. Only write the invocation's allowed output ports; use omar_set_state for your team's state. Files and artifacts belong in your team instance workspace as described below. Port writes are buffered and repeated writes use last-writer-wins semantics.";
 
 /// The command an agent's worker launches with: the backend's own, plus its
 /// model flag when the program named one. Every launch goes through here, a
@@ -5796,6 +6094,7 @@ struct AgentLauncher {
     health_idle_warning: i64,
     endpoint: String,
     token: String,
+    effect_schemas: BTreeMap<String, BTreeMap<String, Value>>,
     /// Each instance's worktree and temp directory.
     workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
     /// What every agent of a resumed run is told; empty for a fresh run.
@@ -5812,6 +6111,8 @@ struct AgentLauncher {
     /// Inside a sandbox VM: the environment is the VM's own plus the grants,
     /// and backend keys are sbx's proxy's to supply.
     sandboxed: bool,
+    /// The `omar serve` run, for the agents' usage.
+    run_id: Option<String>,
 }
 
 impl AgentLauncher {
@@ -5847,11 +6148,17 @@ impl AgentLauncher {
             runtime_dir: runtime_dir.to_path_buf(),
             omar_dir: config.omar_dir.to_path_buf(),
             ea_id: config.ea_id,
+            run_id: config.run_id.clone(),
             base_prefix: config.base_prefix.to_string(),
             health_idle_warning: config.health_idle_warning,
             evidence_directory: invocation_server.registry.evidence_directory.clone(),
             endpoint: invocation_server.endpoint.clone(),
             token: invocation_server.token.clone(),
+            effect_schemas: state
+                .agents
+                .keys()
+                .map(|agent| (agent.clone(), agent_effect_schemas(state, agent)))
+                .collect(),
             workspaces: workspaces
                 .iter()
                 .map(|(name, ws)| {
@@ -5907,7 +6214,12 @@ impl AgentLauncher {
             ),
             _ => String::new(),
         };
-        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
+        let reply = if replies(&agent.backend) {
+            REPLY_PROTOCOL
+        } else {
+            ""
+        };
+        fs::write(&prompt_file, format!("{AGENT_PROTOCOL}{reply}\n\nYour team instance workspace is {workdir}. Put all persistent files and artifacts in this worktree. Use {} only for disposable files; temp is excluded from snapshots. Agents in your instance share this worktree; other instances have separate workspaces. File snapshots do not undo external actions.{}{scoped}\n", temp.display(), self.resumed))?;
         let backend = canonical_backend(&agent.backend);
         let resolved = crate::backend::resolve(backend).map_err(anyhow::Error::msg)?;
         let mut base_command = resolved.default_command().to_string();
@@ -5937,7 +6249,9 @@ impl AgentLauncher {
                 agent: name.to_string(),
                 endpoint: self.endpoint.clone(),
                 token: self.token.clone(),
+                effect_schemas: self.effect_schemas.get(name).cloned().unwrap_or_default(),
                 attempt: attempt.cloned(),
+                run: self.run_id.clone(),
             }),
         };
         // The model is part of the command the backend launches, not of the
@@ -5962,6 +6276,11 @@ impl AgentLauncher {
         // What the program grants it, and its own backend's key from the
         // vault. On the host it starts without other backends' keys; a VM
         // never had the host's.
+        // Which credential the agent's own backend key came from, by name,
+        // for its usage records.
+        if let Some(source) = self.secrets.credential_source(agent, self.sandboxed) {
+            environment.push((crate::credential::SOURCE_VAR.into(), source));
+        }
         let granted = crate::tmux::Granted {
             set: self.secrets.environment(name, agent, self.sandboxed)?,
             remove: if self.sandboxed {
@@ -6075,15 +6394,21 @@ pub fn open_inputs(state: &VmState) -> Vec<String> {
     state
         .ports
         .iter()
-        .filter(|(name, port)| {
-            port.kind == PortKind::Input
-                && !state
-                    .connections
-                    .iter()
-                    .any(|connection| connection.target == **name)
-        })
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A connection or a parent's reaction writes `port` from inside the topology.
+fn driven(state: &VmState, port: &str) -> bool {
+    state
+        .connections
+        .iter()
+        .any(|connection| connection.target == port)
+        || state
+            .reactions
+            .values()
+            .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
@@ -6106,18 +6431,15 @@ pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<S
         } else {
             parse_input_value(&port.ty, raw_value)?
         };
-        validate_value(&port.ty, &value)?;
+        validate_declared(&port.ty, port.declared.as_deref(), &value)?;
         inputs.insert(name.to_string(), value);
     }
     for (name, port) in &state.ports {
-        // An input fed by a connection gets its value from inside the topology,
-        // so the operator has nothing to supply. Supplying one anyway is still
-        // allowed: that is how a feedback loop is seeded.
-        let connected = state
-            .connections
-            .iter()
-            .any(|connection| connection.target == *name);
-        if port.kind == PortKind::Input && !connected && !inputs.contains_key(name) {
+        // An input fed by a connection or a parent's reaction gets its value
+        // from inside the topology, so the operator has nothing to supply.
+        // Supplying one anyway is still allowed: that is how a feedback loop
+        // is seeded.
+        if port.kind == PortKind::Input && !driven(state, name) && !inputs.contains_key(name) {
             bail!("missing input '{name}'");
         }
     }
@@ -6173,6 +6495,269 @@ impl Tag {
             });
         }
         Ok(self)
+    }
+}
+
+/// The most events from outside a run may hold accepted and not yet run, in
+/// its inbox and its queue together (spec §4.4).
+pub const MAX_HELD_EVENTS: usize = 1_000;
+/// The most their values may add up to, as JSON. Over what the largest
+/// delivery's can be once escaped, so a run that holds nothing takes any.
+pub const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long `value` is as JSON, without writing it anywhere.
+fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("counting does not fail");
+    count.0
+}
+
+/// Where events for a run's physical actions arrive from outside (spec §4.4).
+///
+/// Shared by the run loop and whoever accepts events (the session daemon). A tag is
+/// assigned here, under the same lock the loop holds when it starts a tag, so
+/// an accepted event always lands after every tag already started: the loop
+/// either drained it before choosing, or it was tagged after.
+#[derive(Default)]
+pub struct Inbox {
+    inner: Mutex<InboxState>,
+    arrived: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct InboxState {
+    /// Set while a loop runs and accepts; `None` before it starts, after it
+    /// ends, and from the moment a pause or stop is decided.
+    open: Option<OpenInbox>,
+    /// An operator's stop was acknowledged: closed for good.
+    stopped: bool,
+    /// Accepted and tagged, not yet in the loop's queue.
+    pending: Vec<(Tag, String, Value)>,
+    /// The latest tag started: every event lands after it.
+    started: Option<Tag>,
+    /// The latest tag assigned on each action. The next event on the same
+    /// action lands after it; one on another action need not.
+    last: BTreeMap<String, Tag>,
+    /// Every event accepted and not yet run, here or in the loop's queue, by
+    /// tag and action, with its value's size.
+    held: BTreeMap<(Tag, String), usize>,
+}
+
+struct OpenInbox {
+    /// The physical actions.
+    ports: BTreeMap<String, PortState>,
+    /// The loop's logical clock: `origin.elapsed() + base` is now.
+    origin: Instant,
+    base: Duration,
+}
+
+/// Why an event was not accepted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The run is not executing: not started yet, paused, stopping or over.
+    NotRunning,
+    /// No physical action of that name in the run.
+    UnknownPort,
+    /// The value does not have the port's type.
+    Invalid(String),
+    /// The run holds as many accepted events as it may: later there is room.
+    Full,
+}
+
+impl Inbox {
+    /// Tag an event as Lingua Franca does: at its arrival plus the action's
+    /// delay, `(now + delay, 0)`. Only if that is not later than the latest tag
+    /// started, or than the last event on this same action, does it take the
+    /// microstep after that instead. An event pending on another action does
+    /// not hold it back. Returns the tag as `(timestamp, microstep)`. Refused
+    /// while the run holds `MAX_HELD_EVENTS` or would pass `MAX_HELD_BYTES`.
+    pub fn accept(&self, port: &str, value: Value) -> std::result::Result<(u64, u64), Refusal> {
+        let bytes = json_len(&value);
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
+        let action = open.ports.get(port).ok_or(Refusal::UnknownPort)?;
+        validate_value(&action.ty, &value)
+            .map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
+        if inner.held.len() >= MAX_HELD_EVENTS
+            || inner.held.values().sum::<usize>() + bytes > MAX_HELD_BYTES
+        {
+            return Err(Refusal::Full);
+        }
+        let now = (open.origin.elapsed() + open.base).as_nanos() as u64;
+        let mut tag = Tag {
+            timestamp: now.saturating_add(action.delay.unwrap_or(0)),
+            microstep: 0,
+        };
+        let floor = inner.started.max(inner.last.get(port).copied());
+        if let Some(floor) = floor.filter(|floor| tag <= *floor) {
+            tag = Tag {
+                timestamp: floor.timestamp,
+                microstep: floor.microstep.saturating_add(1),
+            };
+        }
+        inner.last.insert(port.to_string(), tag);
+        inner.held.insert((tag, port.to_string()), bytes);
+        inner.pending.push((tag, port.to_string(), value));
+        drop(inner);
+        self.arrived.notify_all();
+        Ok((tag.timestamp, tag.microstep))
+    }
+
+    /// [`Inbox::accept`] for a value written as `omar run --input` reads one:
+    /// by the port's type, so a `string` takes the text as it is.
+    pub fn accept_text(&self, port: &str, text: &str) -> std::result::Result<(u64, u64), Refusal> {
+        let ty = {
+            let inner = self.inner.lock().expect("inbox poisoned");
+            let open = inner.open.as_ref().ok_or(Refusal::NotRunning)?;
+            open.ports.get(port).ok_or(Refusal::UnknownPort)?.ty.clone()
+        };
+        let value =
+            parse_input_value(&ty, text).map_err(|error| Refusal::Invalid(format!("{error:#}")))?;
+        self.accept(port, value)
+    }
+
+    /// Start accepting. `completed` and `queue` are where the run stands: a
+    /// resumed one may hold events accepted before its pause, and the next
+    /// event on the same action lands after them. Those count towards the
+    /// limits, and stay even if they are over them.
+    fn open(
+        &self,
+        state: &VmState,
+        origin: Instant,
+        base: Duration,
+        completed: Option<Tag>,
+        queue: &BTreeMap<Tag, BTreeMap<String, Value>>,
+    ) {
+        let ports: BTreeMap<_, _> = state
+            .ports
+            .iter()
+            .filter(|(_, port)| port.physical)
+            .map(|(name, port)| (name.clone(), port.clone()))
+            .collect();
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        inner.started = inner.started.max(completed);
+        for (tag, events) in queue {
+            for (port, value) in events.iter().filter(|(port, _)| ports.contains_key(*port)) {
+                inner.held.insert((*tag, port.clone()), json_len(value));
+                let last = inner.last.entry(port.clone()).or_insert(*tag);
+                *last = (*last).max(*tag);
+            }
+        }
+        if inner.stopped {
+            return;
+        }
+        inner.open = Some(OpenInbox {
+            ports,
+            origin,
+            base,
+        });
+    }
+
+    /// Accept events for `state`, as its run does once it executes.
+    #[cfg(test)]
+    pub(crate) fn begin(&self, state: &VmState) {
+        self.open(
+            state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
+    }
+
+    /// What was accepted, in order.
+    #[cfg(test)]
+    pub(crate) fn accepted(&self) -> Vec<(String, Value)> {
+        let inner = self.inner.lock().unwrap();
+        let events = inner.pending.iter();
+        events
+            .map(|(_, port, value)| (port.clone(), value.clone()))
+            .collect()
+    }
+
+    fn close(&self) {
+        self.inner.lock().expect("inbox poisoned").open = None;
+    }
+
+    /// The operator's stop is being acknowledged: from here every event is
+    /// refused, also if the run has yet to start its loop, which then ends at
+    /// its first boundary.
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        inner.open = None;
+        inner.stopped = true;
+    }
+
+    fn stopped(&self) -> bool {
+        self.inner.lock().expect("inbox poisoned").stopped
+    }
+
+    /// The program asked to stop: refuse events, and drop those accepted and
+    /// not yet run, as the rest of the queue is.
+    fn discard(&self) {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        inner.open = None;
+        inner.pending.clear();
+        inner.held.clear();
+    }
+
+    /// Move what was accepted into the queue. True if anything moved.
+    fn drain(&self, queue: &mut BTreeMap<Tag, BTreeMap<String, Value>>) -> bool {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        let moved = !inner.pending.is_empty();
+        for (tag, port, value) in inner.pending.drain(..) {
+            queue.entry(tag).or_default().insert(port, value);
+        }
+        moved
+    }
+
+    /// Commit to running `tag` next: drain first, and refuse if an event
+    /// drained now comes before it. From here every event tags after `tag`.
+    fn start(&self, queue: &mut BTreeMap<Tag, BTreeMap<String, Value>>, tag: Tag) -> bool {
+        let mut inner = self.inner.lock().expect("inbox poisoned");
+        for (tag, port, value) in inner.pending.drain(..) {
+            queue.entry(tag).or_default().insert(port, value);
+        }
+        if queue.first_key_value().map(|(first, _)| *first) != Some(tag) {
+            return false;
+        }
+        inner.started = inner.started.max(Some(tag));
+        inner.held.retain(|(held, _), _| *held > tag);
+        true
+    }
+
+    /// The queue as a checkpoint should see it: accepted events included.
+    fn queued(&self, queue: &BTreeMap<Tag, BTreeMap<String, Value>>) -> Vec<QueuedTag> {
+        let inner = self.inner.lock().expect("inbox poisoned");
+        if inner.pending.is_empty() {
+            return queued(queue);
+        }
+        let mut queue = queue.clone();
+        for (tag, port, value) in &inner.pending {
+            queue
+                .entry(*tag)
+                .or_default()
+                .insert(port.clone(), value.clone());
+        }
+        queued(&queue)
+    }
+
+    /// Sleep until an event arrives or `timeout` passes.
+    fn wait(&self, timeout: Duration) {
+        let inner = self.inner.lock().expect("inbox poisoned");
+        if inner.pending.is_empty() {
+            let _ = self.arrived.wait_timeout(inner, timeout);
+        }
     }
 }
 
@@ -6582,12 +7167,27 @@ fn settle_boundary(
     checkpointer: Option<&dyn Checkpointer>,
     observer: &dyn TopologyObserver,
     snapshot: &dyn Fn() -> ExecutionState,
+    inbox: Option<&Inbox>,
 ) -> Result<Boundary> {
+    // An acknowledged stop holds even if its request is gone: a run clears
+    // the requests it finds while starting. Read before the hard stop, which
+    // is requested before the inbox is stopped, so that it is never missed.
+    let stopped = inbox.is_some_and(Inbox::stopped);
     // Outranks every request, a stop or pause waiting here included.
     if deployment_dir.is_some_and(deploy::hard_stop_requested) {
         return Ok(Boundary::Cut);
     }
+    if stopped {
+        return Ok(Boundary::Stop);
+    }
     let request = deployment_dir.and_then(deploy::pending_request);
+    // A stop or pause refuses events from the moment it is decided, so none
+    // is accepted after the snapshot that the pause hands back.
+    if matches!(request, Some(ControlOp::Stop | ControlOp::Pause)) {
+        if let Some(inbox) = inbox {
+            inbox.close();
+        }
+    }
     let mut trigger = match request {
         Some(ControlOp::Stop) => return Ok(Boundary::Stop),
         Some(ControlOp::Pause) => Some(Trigger::Pause),
@@ -6653,6 +7253,9 @@ fn settle_boundary(
             match deployment_dir.and_then(deploy::pending_request) {
                 Some(ControlOp::Stop) => return Ok(Boundary::Stop),
                 Some(ControlOp::Pause) => {
+                    if let Some(inbox) = inbox {
+                        inbox.close();
+                    }
                     trigger = Trigger::Pause;
                     break;
                 }
@@ -6733,6 +7336,7 @@ fn run_event_loop_observed<E: ReactionExecutor>(
     )
 }
 
+#[cfg(test)]
 fn run_event_loop_controlled<E: ReactionExecutor>(
     state: &VmState,
     start: LoopStart,
@@ -6741,6 +7345,43 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     pace: Pace,
     deployment_dir: Option<&Path>,
     checkpointer: Option<&dyn Checkpointer>,
+) -> Result<LoopEnd> {
+    run_event_loop_with_inbox(
+        state,
+        start,
+        executor,
+        observer,
+        pace,
+        deployment_dir,
+        checkpointer,
+        None,
+    )
+}
+
+/// Closes the inbox however the loop returns.
+struct InboxGuard<'a>(Option<&'a Inbox>);
+
+impl Drop for InboxGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(inbox) = self.0 {
+            inbox.close();
+        }
+    }
+}
+
+/// The event loop, accepting events for physical actions through `inbox`.
+/// With one, a run whose program declares a physical action does not end
+/// when its queue empties: it waits for the outside until stopped.
+#[allow(clippy::too_many_arguments)]
+fn run_event_loop_with_inbox<E: ReactionExecutor>(
+    state: &VmState,
+    start: LoopStart,
+    executor: &E,
+    observer: &dyn TopologyObserver,
+    pace: Pace,
+    deployment_dir: Option<&Path>,
+    checkpointer: Option<&dyn Checkpointer>,
+    inbox: Option<&Inbox>,
 ) -> Result<LoopEnd> {
     // When this process joined the run's logical clock. A resumed run has
     // already spent `base_elapsed` on that clock, so time is measured from
@@ -6799,6 +7440,25 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
         }
     };
     let elapsed = || origin.elapsed() + base_elapsed;
+    let _closes = InboxGuard(inbox);
+    if let Some(inbox) = inbox {
+        inbox.open(
+            state,
+            origin,
+            base_elapsed,
+            completed.map(|(timestamp, microstep)| Tag {
+                timestamp,
+                microstep,
+            }),
+            &queue,
+        );
+    }
+    // Only a run that can hear from outside waits on an empty queue.
+    let awaits_events = inbox.is_some() && state.ports.values().any(|port| port.physical);
+    let snapshot_queue = |queue: &BTreeMap<Tag, BTreeMap<String, Value>>| match inbox {
+        Some(inbox) => inbox.queued(queue),
+        None => queued(queue),
+    };
     // Where logical time zero stands on the wall clock, for anything that
     // counts down to a tag: agents are up, so from here the clock is real.
     observer
@@ -6823,7 +7483,10 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
     // The pending future last reported, so a boundary only reports a change.
     let mut announced = None;
 
-    loop {
+    'run: loop {
+        if let Some(inbox) = inbox {
+            inbox.drain(&mut queue);
+        }
         // Bounded: a client reads the earliest few, and repeats of a periodic
         // timer follow from its period.
         let pending: Vec<_> = queue
@@ -6850,7 +7513,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
             let snapshot = || ExecutionState {
                 version: checkpoint::FORMAT,
                 completed_tag: completed,
-                queue: queued(&queue),
+                queue: snapshot_queue(&queue),
                 outputs: outputs.clone(),
                 state_vars: store.clone(),
                 elapsed_ns: elapsed().as_nanos() as u64,
@@ -6860,7 +7523,7 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
             if shutting_down {
                 Boundary::Continue
             } else {
-                settle_boundary(deployment_dir, checkpointer, observer, &snapshot)?
+                settle_boundary(deployment_dir, checkpointer, observer, &snapshot, inbox)?
             }
         };
         match settled {
@@ -6883,6 +7546,14 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
             }
         }
         let Some((&tag, next_events)) = queue.first_key_value() else {
+            // Waiting on the outside: a beat at a time, so a stop or pause
+            // at this boundary is still honoured promptly.
+            if awaits_events && !shutting_down {
+                if let Some(inbox) = inbox {
+                    inbox.wait(Duration::from_millis(250));
+                }
+                continue;
+            }
             // Nothing left to happen is an end too, and `shutdown` hears of it.
             if shutting_down || !arm_shutdown(state, &mut queue, completed)? {
                 break;
@@ -6914,12 +7585,12 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                     let snapshot = || ExecutionState {
                         version: checkpoint::FORMAT,
                         completed_tag: completed,
-                        queue: queued(&queue),
+                        queue: snapshot_queue(&queue),
                         outputs: outputs.clone(),
                         state_vars: store.clone(),
                         elapsed_ns: elapsed().as_nanos() as u64,
                     };
-                    settle_boundary(deployment_dir, checkpointer, observer, &snapshot)?
+                    settle_boundary(deployment_dir, checkpointer, observer, &snapshot, inbox)?
                 };
                 match settled {
                     Boundary::Continue => {}
@@ -6940,7 +7611,22 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
                         })
                     }
                 }
-                thread::sleep(remaining.min(Duration::from_millis(250)));
+                // An event may arrive for an earlier moment than the one
+                // awaited; then that one runs first.
+                match inbox {
+                    Some(inbox) => {
+                        inbox.wait(remaining.min(Duration::from_millis(250)));
+                        if inbox.drain(&mut queue) {
+                            continue 'run;
+                        }
+                    }
+                    None => thread::sleep(remaining.min(Duration::from_millis(250))),
+                }
+            }
+        }
+        if let Some(inbox) = inbox {
+            if !inbox.start(&mut queue, tag) {
+                continue 'run;
             }
         }
         let Some((tag, events)) = queue.pop_first() else {
@@ -7154,6 +7840,9 @@ fn run_event_loop_controlled<E: ReactionExecutor>(
         // one more microstep for `shutdown`.
         if stop_requested {
             queue.clear();
+            if let Some(inbox) = inbox {
+                inbox.discard();
+            }
             if !arm_shutdown(state, &mut queue, completed)? {
                 break;
             }
@@ -7293,14 +7982,49 @@ fn next_task_id() -> Result<u64> {
     }
 }
 
+/// How a task's message ends when a reply finishes it.
+const REPLY_ASK: &str = "When you are done, reply with only a JSON object of the effects you choose and their values (null for a signal), by the names above; leave out the others. That reply finishes the task, so call no tool for it. Any other reply leaves it open.";
+
+/// What agents that finish tasks with a reply are told besides `AGENT_PROTOCOL`.
+const REPLY_PROTOCOL: &str =
+    " When an invocation asks for a reply, finish it with that reply and no OMAR tool.";
+
+/// Whether this backend's agents finish tasks with a reply. Codex sends a
+/// tool's answer back to the model, which reads the whole conversation again
+/// just to end its turn.
+fn replies(backend: &str) -> bool {
+    use crate::backend::{by_name, protocol_workflow_agents, Kind};
+    by_name(canonical_backend(backend))
+        .map(|backend| backend.kind())
+        .is_some_and(|kind| kind == Kind::Codex && protocol_workflow_agents(kind))
+}
+
+/// Whether a reply finishes this task. Not one that may set state, which a
+/// reply does not carry, nor one with a check, which its agent retries within
+/// the turn.
+fn takes_reply(backend: &str, invocation: &InvocationSpec) -> bool {
+    replies(backend) && invocation.state_types.is_empty() && invocation.check.is_none()
+}
+
+/// The task `message` asks its agent to finish with a reply, if it does.
+pub(crate) fn reply_task(message: &str) -> Option<u64> {
+    let asked = message.trim_end().strip_suffix(REPLY_ASK)?;
+    let (_, task) = asked.split_once("OMAR INVOCATION\ntask_id: ")?;
+    task.lines().next()?.parse().ok()
+}
+
 /// The message an agent is handed, with `rendered` as its prompt.
 ///
 /// The header is one `key: value` per line up to the first blank line, which
 /// is what the stub agent parses. Effects are spelled as the program declared
 /// them, and `types` maps each name used back to the type the runtime checks.
 /// What the schema said about a type follows the header, where the agent
-/// reads it as prose.
-fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<String> {
+/// reads it as prose. `by_reply` is whether a reply finishes the task.
+fn invocation_message(
+    invocation: &InvocationSpec,
+    rendered: &str,
+    by_reply: bool,
+) -> Result<String> {
     let mut header = format!(
         "OMAR INVOCATION\ntask_id: {}\ntriggers: {}\neffects: {}\n",
         invocation.id,
@@ -7320,6 +8044,9 @@ fn invocation_message(invocation: &InvocationSpec, rendered: &str) -> Result<Str
         described.push('\n');
     }
     header.push_str(&format!("contract: {}\n", invocation.contract));
+    if by_reply {
+        return Ok(format!("{header}\n{described}{rendered}\n\n{REPLY_ASK}"));
+    }
     let mut state_note = String::new();
     // A context this agent shares is set out on its own line, with how to
     // keep it, and not repeated as state.
@@ -7359,7 +8086,10 @@ fn describe_type(name: &str, declared: &TypeState) -> String {
             let options: Vec<String> = allowed.iter().map(|o| json!(o).to_string()).collect();
             format!("Type {name} is one of {}.", options.join(", "))
         }
-        None => format!("Type {name} is {}.", declared.ty),
+        None => match declared.ty.strip_prefix("json schema ") {
+            Some(schema) => format!("Type {name} must satisfy JSON Schema {schema}. Write a JSON value, not a JSON-encoded string."),
+            None => format!("Type {name} is {}.", declared.ty),
+        },
     };
     if let Some(title) = declared
         .title
@@ -7851,7 +8581,7 @@ mod tests {
         assert!(error.contains("decision.json"), "{error}");
         fs::write(
             &schema,
-            r#"{"type":"string","enum":["approved"],"minLength":20}"#,
+            r#"{"type":"string","enum":["approved"],"format":"email"}"#,
         )
         .unwrap();
         let error = load_program_with(&source, Some(&compiler))
@@ -8036,6 +8766,498 @@ mod tests {
         assert!(error.contains("does not enforce"), "{error}");
     }
 
+    /// `w.ping` is physical; one reaction copies it to `w.seen`. `extra` adds
+    /// instructions before the commit.
+    fn physical_bytecode(extra: &str) -> Bytecode {
+        serde_json::from_str(&format!(
+            r#"{{
+              "version": 5,
+              "team": "W",
+              "instructions": [
+                {{"op":"begin_plan","team":"W"}},
+                {{"op":"declare_instance","name":"w","parent":"","team":"W"}},
+                {{"op":"define_port","instance":"w","kind":"action","name":"w.ping","type":"int","physical":true}},
+                {{"op":"define_port","instance":"w","kind":"output","name":"w.seen","type":"int"}},
+                {extra}
+                {{"op":"install_reaction","instance":"w","id":"w.reaction.0","agent":"",
+                  "triggers":["w.ping"],"effects":["w.seen"],
+                  "contract":"w.seen ?","prompt":"","body":"unused"}},
+                {{"op":"commit_plan"}}
+              ]
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    /// Records each invocation's trigger values, in the order they ran.
+    #[derive(Default)]
+    struct Echo {
+        seen: Mutex<Vec<BTreeMap<String, Value>>>,
+    }
+    impl ReactionExecutor for Echo {
+        fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+            let ping = invocation.trigger_values.get("w.ping").cloned();
+            self.seen.lock().unwrap().push(invocation.trigger_values);
+            Ok(ping
+                .into_iter()
+                .map(|value| ("w.seen".to_string(), value))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_physical_event_is_tagged_at_arrival_and_never_before_a_started_tag() {
+        let state = verify(&physical_bytecode("")).unwrap();
+        let inbox = Inbox::default();
+        assert_eq!(inbox.accept("w.ping", json!(1)), Err(Refusal::NotRunning));
+        // A resumed run whose last completed tag is (10s, 0).
+        let ten = 10_000_000_000;
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::ZERO,
+            Some(Tag {
+                timestamp: ten,
+                microstep: 0,
+            }),
+            &BTreeMap::new(),
+        );
+        assert_eq!(inbox.accept("w.ping", json!(1)), Ok((ten, 1)));
+        assert_eq!(inbox.accept("w.ping", json!(2)), Ok((ten, 2)));
+        assert_eq!(inbox.accept("w.seen", json!(3)), Err(Refusal::UnknownPort));
+        assert!(matches!(
+            inbox.accept("w.ping", json!("three")),
+            Err(Refusal::Invalid(_))
+        ));
+        // Text is read by the port's type, as `--input` is.
+        assert_eq!(inbox.accept_text("w.ping", "3"), Ok((ten, 3)));
+        assert!(matches!(
+            inbox.accept_text("w.ping", "three"),
+            Err(Refusal::Invalid(_))
+        ));
+        // A checkpoint sees what was accepted, before the loop drained it.
+        let queued = inbox.queued(&BTreeMap::new());
+        assert_eq!(queued.len(), 3);
+        assert_eq!(queued[2].events["w.ping"], json!(3));
+        // Closed and opened again: no tag repeats.
+        inbox.close();
+        assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
+        assert_eq!(inbox.accept("w.ping", json!(4)), Ok((ten, 4)));
+        // Past those, an event takes its own arrival time.
+        inbox.close();
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::from_secs(20),
+            None,
+            &BTreeMap::new(),
+        );
+        let (timestamp, microstep) = inbox.accept("w.ping", json!(5)).unwrap();
+        assert!(timestamp >= 20_000_000_000 && microstep == 0);
+    }
+
+    /// Events count from their arrival until their tag starts, wherever they
+    /// wait, and those a checkpoint restored count but are never dropped.
+    #[test]
+    fn a_run_holds_a_bounded_number_and_size_of_events_it_has_not_run() {
+        let state = verify(&physical_bytecode(
+            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.text","type":"string","physical":true},"#,
+        ))
+        .unwrap();
+        let fill = |inbox: &Inbox, events: usize| {
+            for n in 0..events {
+                inbox.accept("w.ping", json!(n)).unwrap();
+            }
+        };
+        let inbox = Inbox::default();
+        inbox.begin(&state);
+        fill(&inbox, MAX_HELD_EVENTS / 2);
+        // In the loop's queue they still count.
+        let mut queue = BTreeMap::new();
+        inbox.drain(&mut queue);
+        fill(&inbox, MAX_HELD_EVENTS - MAX_HELD_EVENTS / 2);
+        assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+        assert_eq!(inbox.accept("w.text", json!("")), Err(Refusal::Full));
+        // What a wrong request is told does not depend on room.
+        assert!(matches!(
+            inbox.accept("w.ping", json!("x")),
+            Err(Refusal::Invalid(_))
+        ));
+        // One started: room for one.
+        inbox.drain(&mut queue);
+        let first = *queue.keys().next().unwrap();
+        assert!(inbox.start(&mut queue, first));
+        queue.remove(&first);
+        fill(&inbox, 1);
+        assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+
+        // By size: whatever fits in the rest, and no more.
+        let inbox = Inbox::default();
+        inbox.begin(&state);
+        let half = json!("x".repeat(MAX_HELD_BYTES / 2));
+        inbox.accept("w.text", half.clone()).unwrap();
+        assert_eq!(inbox.accept("w.text", half), Err(Refusal::Full));
+        fill(&inbox, 1);
+
+        // Resumed with more than the limit: all kept, no more taken until
+        // enough of them ran.
+        let mut queue: BTreeMap<_, _> = (0..MAX_HELD_EVENTS + 1)
+            .map(|n| {
+                let tag = Tag {
+                    timestamp: n as u64,
+                    microstep: 0,
+                };
+                (tag, BTreeMap::from([("w.ping".to_string(), json!(n))]))
+            })
+            .collect();
+        let inbox = Inbox::default();
+        inbox.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        for left in [MAX_HELD_EVENTS + 1, MAX_HELD_EVENTS] {
+            assert_eq!(inbox.queued(&queue).len(), left);
+            assert_eq!(inbox.accept("w.ping", json!(0)), Err(Refusal::Full));
+            let next = *queue.keys().next().unwrap();
+            assert!(inbox.start(&mut queue, next));
+            queue.remove(&next);
+        }
+        fill(&inbox, 1);
+    }
+
+    /// A stop acknowledged before the loop starts, while a run starts or
+    /// resumes: it accepts nothing, runs nothing and ends as stopped, though
+    /// the request is gone (a starting run clears it).
+    #[test]
+    fn a_run_stopped_before_its_loop_starts_never_accepts_an_event() {
+        let state = verify(&physical_bytecode("")).unwrap();
+        let resumed = LoopStart::Resume(ExecutionState {
+            version: checkpoint::FORMAT,
+            completed_tag: Some((5, 0)),
+            queue: vec![QueuedTag {
+                timestamp: 6,
+                microstep: 0,
+                events: BTreeMap::from([("w.ping".into(), json!(1))]),
+            }],
+            outputs: BTreeMap::new(),
+            state_vars: BTreeMap::new(),
+            elapsed_ns: 5,
+        });
+        for start in [LoopStart::Fresh(BTreeMap::new()), resumed] {
+            let dir = tempfile::tempdir().unwrap();
+            let inbox = Inbox::default();
+            inbox.stop();
+            inbox.begin(&state);
+            assert_eq!(inbox.accept("w.ping", json!(1)), Err(Refusal::NotRunning));
+            let echo = Echo::default();
+            let end = run_event_loop_with_inbox(
+                &state,
+                start,
+                &echo,
+                &NoopTopologyObserver,
+                Pace::RealTime,
+                Some(dir.path()),
+                None,
+                Some(&inbox),
+            );
+            assert!(matches!(end.unwrap(), LoopEnd::Stopped(_)));
+            assert!(echo.seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// `request_stop()` ends a run with a physical action: what is queued never
+    /// happens, and nothing more is accepted.
+    #[test]
+    fn a_requested_stop_ends_a_run_with_a_physical_action() {
+        type Accepted = std::result::Result<(u64, u64), Refusal>;
+        struct Stops<'a>(&'a Inbox, Mutex<Vec<Accepted>>);
+        impl ReactionExecutor for Stops<'_> {
+            fn invoke(&self, _: InvocationSpec) -> Result<BTreeMap<String, Value>> {
+                let during = self.0.accept("w.ping", json!(2));
+                self.1.lock().unwrap().push(during);
+                Ok(BTreeMap::from([(
+                    crate::reaction::STOP.to_string(),
+                    Value::Null,
+                )]))
+            }
+        }
+        // A `shutdown` reaction, so the run passes through one more tag, which
+        // the event accepted above would otherwise share.
+        let mut bytecode = physical_bytecode(
+            r#"{"op":"declare_timer","instance":"w","name":"w.shutdown","offset":0,"period":0,"shutdown":true},"#,
+        );
+        for instruction in &mut bytecode.instructions {
+            if let Instruction::InstallReaction { triggers, .. } = instruction {
+                triggers.push("w.shutdown".into());
+            }
+        }
+        let state = verify(&bytecode).unwrap();
+        let inbox = Inbox::default();
+        let stops = Stops(&inbox, Mutex::default());
+        thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_event_loop_with_inbox(
+                    &state,
+                    LoopStart::Fresh(BTreeMap::new()),
+                    &stops,
+                    &NoopTopologyObserver,
+                    Pace::RealTime,
+                    None,
+                    None,
+                    Some(&inbox),
+                )
+            });
+            while inbox.accept("w.ping", json!(1)) == Err(Refusal::NotRunning) {
+                assert!(!run.is_finished(), "the run ended before accepting");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(matches!(
+                run.join().unwrap().unwrap(),
+                LoopEnd::Completed(_)
+            ));
+        });
+        // The tag that stopped the run, then `shutdown`, already closed.
+        let during = stops.1.into_inner().unwrap();
+        assert_eq!(during.len(), 2, "{during:?}");
+        assert!(during[0].is_ok() && during[1] == Err(Refusal::NotRunning));
+    }
+
+    /// Lingua Franca's rule: tag = arrival + min delay, whatever is pending on
+    /// other actions. A delayed event must not push an undelayed one after it.
+    #[test]
+    fn a_pending_event_on_a_delayed_action_does_not_hold_back_another_action() {
+        let state = verify(&physical_bytecode(
+            r#"{"op":"define_port","instance":"w","kind":"action","name":"w.slow","type":"int","physical":true,"delay":5000000000},"#,
+        ))
+        .unwrap();
+        let five = 5_000_000_000;
+        let inbox = Inbox::default();
+        inbox.open(
+            &state,
+            Instant::now(),
+            Duration::ZERO,
+            None,
+            &BTreeMap::new(),
+        );
+        let slow = inbox.accept("w.slow", json!(1)).unwrap();
+        assert!(slow.0 >= five && slow.1 == 0, "{slow:?}");
+        let quick = inbox.accept("w.ping", json!(2)).unwrap();
+        assert!(
+            quick.0 < five && quick.1 == 0,
+            "{quick:?} waited for {slow:?}"
+        );
+        // On one action, events keep their order.
+        assert!(inbox.accept("w.slow", json!(3)).unwrap() > slow);
+
+        // Resumed from a checkpoint with a slow event still queued: only the
+        // next slow event is held after it, and none repeats its tag.
+        let mut queue = BTreeMap::new();
+        inbox.drain(&mut queue);
+        let resumed = Inbox::default();
+        let last = *queue.keys().last().unwrap();
+        let slower = Tag {
+            timestamp: last.timestamp + five,
+            microstep: 0,
+        };
+        let events = queue.remove(&last).unwrap();
+        queue.insert(slower, events);
+        resumed.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        assert!(resumed.accept("w.ping", json!(4)).unwrap().0 < five);
+        assert_eq!(
+            resumed.accept("w.slow", json!(5)),
+            Ok((slower.timestamp, 1))
+        );
+        // Nothing lands on or before a tag already started.
+        let mut queue = BTreeMap::from([(slower, BTreeMap::from([("w.x".into(), json!(0))]))]);
+        let started = Inbox::default();
+        started.open(&state, Instant::now(), Duration::ZERO, None, &queue);
+        assert!(started.start(&mut queue, slower));
+        assert_eq!(
+            started.accept("w.ping", json!(6)),
+            Ok((slower.timestamp, 1))
+        );
+        assert_eq!(
+            started.accept("w.slow", json!(7)),
+            Ok((slower.timestamp, 1))
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_physical_action_handles_events_in_order_and_waits_until_stopped() {
+        let state = verify(&physical_bytecode("")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(Inbox::default());
+        let echo = Echo::default();
+        thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_event_loop_with_inbox(
+                    &state,
+                    LoopStart::Fresh(BTreeMap::new()),
+                    &echo,
+                    &NoopTopologyObserver,
+                    Pace::RealTime,
+                    Some(dir.path()),
+                    None,
+                    Some(&inbox),
+                )
+            });
+            // The loop opens the inbox once its clock starts.
+            let first = loop {
+                match inbox.accept("w.ping", json!(1)) {
+                    Err(Refusal::NotRunning) if !run.is_finished() => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    accepted => break accepted.expect("the run accepts events"),
+                }
+            };
+            let second = inbox.accept("w.ping", json!(2)).unwrap();
+            let third = inbox.accept("w.ping", json!(3)).unwrap();
+            assert!(
+                first < second && second < third,
+                "{first:?} {second:?} {third:?}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while echo.seen.lock().unwrap().len() < 3 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // An empty queue is not the end: the run waits for the outside.
+            thread::sleep(Duration::from_millis(400));
+            assert!(
+                !run.is_finished(),
+                "a run with a physical action ended on its own"
+            );
+            let pings: Vec<_> = echo
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|values| values["w.ping"].clone())
+                .collect();
+            assert_eq!(pings, [json!(1), json!(2), json!(3)]);
+            deploy::request(dir.path(), ControlOp::Stop).unwrap();
+            let LoopEnd::Stopped(settled) = run.join().unwrap().unwrap() else {
+                panic!("a stop ends the run as stopped");
+            };
+            assert_eq!(settled.outputs["w.seen"], json!(3));
+        });
+        assert_eq!(inbox.accept("w.ping", json!(4)), Err(Refusal::NotRunning));
+    }
+
+    #[test]
+    fn an_event_arriving_before_an_awaited_tag_runs_first() {
+        // A one-shot timer at one second also triggers the reaction; an event
+        // accepted at once is due long before it, so it runs first.
+        let mut bytecode = physical_bytecode(
+            r#"{"op":"declare_timer","instance":"w","name":"w.tick","offset":1000000000,"period":0},"#,
+        );
+        for instruction in &mut bytecode.instructions {
+            if let Instruction::InstallReaction { triggers, .. } = instruction {
+                triggers.push("w.tick".into());
+            }
+        }
+        let state = verify(&bytecode).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Arc::new(Inbox::default());
+        let echo = Echo::default();
+        thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_event_loop_with_inbox(
+                    &state,
+                    LoopStart::Fresh(BTreeMap::new()),
+                    &echo,
+                    &NoopTopologyObserver,
+                    Pace::RealTime,
+                    Some(dir.path()),
+                    None,
+                    Some(&inbox),
+                )
+            });
+            while inbox.accept("w.ping", json!(7)) == Err(Refusal::NotRunning) {
+                assert!(!run.is_finished(), "the run ended before accepting");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while echo.seen.lock().unwrap().len() < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            deploy::request(dir.path(), ControlOp::Stop).unwrap();
+            run.join().unwrap().unwrap();
+        });
+        let seen = echo.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].get("w.ping"), Some(&json!(7)));
+        assert!(seen[1].contains_key("w.tick"));
+    }
+
+    #[test]
+    fn only_the_outside_writes_a_physical_action() {
+        let written = physical_bytecode(
+            r#"{"op":"install_reaction","instance":"w","id":"w.reaction.1","agent":"",
+                "triggers":["w.ping"],"effects":["w.ping"],"contract":"w.ping ?","prompt":"","body":"unused"},"#,
+        );
+        let error = verify(&written).unwrap_err().to_string();
+        assert!(error.contains("a reaction cannot write it"), "{error}");
+        let connected =
+            physical_bytecode(r#"{"op":"connect_ports","source":"w.seen","target":"w.ping"},"#);
+        let error = verify(&connected).unwrap_err().to_string();
+        assert!(error.contains("a connection cannot write it"), "{error}");
+        let input = physical_bytecode(
+            r#"{"op":"define_port","instance":"w","kind":"input","name":"w.other","type":"int","physical":true},"#,
+        );
+        let error = verify(&input).unwrap_err().to_string();
+        assert!(
+            error.contains("is physical but is not an action"),
+            "{error}"
+        );
+    }
+
+    /// The runtime resolves a source before the run starts, as it does an
+    /// agent's backend, and keeps webhook tokens from agents.
+    #[test]
+    fn a_physical_actions_sources_are_resolved_and_a_webhook_token_is_not_an_agents() {
+        let program = |ty: &str, name: &str, arg: &str| {
+            verify(&physical_bytecode(&format!(
+                r#"{{"op":"define_port","instance":"w","kind":"action","name":"w.go","type":"{ty}",
+                    "physical":true,"title":"Go","sources":[{{"name":"{name}","args":["{arg}"]}}]}},"#
+            )))
+        };
+        let state = program("string", "GITHUB", "Omar-OS/omar").unwrap();
+        let hooks: Vec<_> = state.ports["w.go"].hooks().collect();
+        assert_eq!(hooks, [Hook::GitHub("omar-os/omar".into())]);
+        assert_eq!(state.ports["w.go"].title.as_deref(), Some("Go"));
+        for (ty, name, arg, said) in [
+            (
+                "string",
+                "GitLab",
+                "a/b",
+                "the sources are Webhook(\"NAME\")",
+            ),
+            ("string", "GitHub", "omar", "write it OWNER/REPO"),
+            (
+                "string",
+                "Webhook",
+                "github/a/b",
+                "use GitHub(\"OWNER/REPO\")",
+            ),
+            ("int", "GitHub", "omar-os/omar", "arrives as JSON text"),
+        ] {
+            let error = format!("{:#}", program(ty, name, arg).unwrap_err());
+            assert!(error.contains("physical action 'w.go'"), "{error}");
+            assert!(error.contains(said), "{error}");
+        }
+        let error = verify(&physical_bytecode(
+            r#"{"op":"spawn_agent","instance":"w","name":"w.a","backend":"claude",
+                "env":[{"name":"T","vault":"webhooks/review-button"}]},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("OMAR's own (webhooks/*)"), "{error}");
+    }
+
     #[test]
     fn a_port_takes_one_incoming_connection() {
         let mut program = body_with_enum("input", r#"["decision"]"#, r#"["memo"]"#);
@@ -8138,7 +9360,7 @@ mod tests {
         .unwrap();
         assert_eq!(spec.effect_names["out"], "B");
         assert_eq!(spec.types.keys().collect::<Vec<_>>(), vec!["B"]);
-        let message = invocation_message(&spec, "p").unwrap();
+        let message = invocation_message(&spec, "p", false).unwrap();
         assert!(message.contains(r#"effects: {"out":"B"}"#), "{message}");
         assert!(
             message.contains("Type B is one of \"x\", \"y\". the second."),
@@ -8183,7 +9405,7 @@ mod tests {
             workspace: None,
             tag: Tag::default(),
         };
-        let message = invocation_message(&spec, "Decide.").unwrap();
+        let message = invocation_message(&spec, "Decide.", false).unwrap();
         let header: Vec<&str> = message
             .lines()
             .take_while(|line| !line.is_empty())
@@ -8217,7 +9439,7 @@ mod tests {
             effect_names: BTreeMap::from([("memo".to_string(), "string".to_string())]),
             ..spec
         };
-        let message = invocation_message(&plain, "Decide.").unwrap();
+        let message = invocation_message(&plain, "Decide.", false).unwrap();
         assert!(!message.contains("types:"), "{message}");
         assert!(
             message.contains(
@@ -8484,6 +9706,9 @@ mod tests {
                     declared: None,
                     delay: None,
                     instance: String::new(),
+                    physical: false,
+                    sources: Vec::new(),
+                    title: None,
                 },
             );
         }
@@ -8827,6 +10052,91 @@ mod tests {
         assert!(error.contains("undeclared parent 'b'"), "{error}");
     }
 
+    /// A parent writes a contained instance's input directly, as a Lingua
+    /// Franca reaction writes `inner.in`; nobody else may, an action may not
+    /// relay to a port in its place, and no connection reaches an action.
+    #[test]
+    fn only_a_parent_writes_a_contained_input() {
+        let program = |extra: &str| -> Bytecode {
+            serde_json::from_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "team": "Nest",
+                  "instructions": [
+                    {{"op":"begin_plan","team":"Nest"}},
+                    {{"op":"declare_instance","name":"b","team":"B","parent":""}},
+                    {{"op":"declare_instance","name":"b.a","team":"A","parent":"b"}},
+                    {{"op":"declare_instance","name":"c","team":"C","parent":""}},
+                    {{"op":"spawn_agent","name":"b.lead","backend":"Codex","instance":"b"}},
+                    {{"op":"spawn_agent","name":"c.lead","backend":"Codex","instance":"c"}},
+                    {{"op":"define_port","kind":"input","name":"b.go","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"action","name":"b.relay","type":"int","instance":"b"}},
+                    {{"op":"define_port","kind":"input","name":"b.a.inp","type":"int","instance":"b.a"}},
+                    {{"op":"define_port","kind":"input","name":"c.go","type":"int","instance":"c"}},
+                    {extra}
+                    {{"op":"commit_plan"}}
+                  ]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let state = verify(&program(
+            r#"{"op":"install_reaction","id":"b.reaction.0","agent":"b.lead","triggers":["b.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"b"},"#,
+        ))
+        .unwrap();
+        // The parent drives it, so the operator has nothing to supply.
+        assert!(!open_inputs(&state).contains(&"b.a.inp".to_string()));
+        let inputs = parse_inputs(&state, &["b.go=1".into(), "c.go=2".into()]).unwrap();
+        assert!(!inputs.contains_key("b.a.inp"));
+
+        let error = verify(&program(
+            r#"{"op":"install_reaction","id":"c.reaction.0","agent":"c.lead","triggers":["c.go"],"effects":["b.a.inp"],"contract":"b.a.inp","prompt":"x","instance":"c"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot affect input 'b.a.inp'"), "{error}");
+
+        let error = verify(&program(
+            r#"{"op":"connect_ports","source":"b.relay","target":"b.a.inp"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from action 'b.relay' to port 'b.a.inp'"),
+            "{error}"
+        );
+
+        let error = verify(&program(
+            r#"{"op":"define_port","kind":"output","name":"b.a.done","type":"int","instance":"b.a"},
+               {"op":"connect_ports","source":"b.a.done","target":"b.relay"},"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("connection from output 'b.a.done' to action 'b.relay'; an output port cannot schedule an action"),
+            "{error}"
+        );
+
+        // Nor may anything else reach an action: `retry -> relay after 0`,
+        // `go -> relay`. No connection has an action at either end.
+        let retry =
+            r#"{"op":"define_port","kind":"action","name":"b.retry","type":"int","instance":"b"},"#;
+        for (source, define) in [("b.retry", retry), ("b.go", "")] {
+            let error = verify(&program(&format!(
+                r#"{define}{{"op":"connect_ports","source":"{source}","target":"b.relay","delay":0}},"#
+            )))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "connection from '{source}' to action 'b.relay'; actions are scheduled only by reactions"
+                )),
+                "{error}"
+            );
+        }
+    }
+
     /// One reaction under a contract of the caller's choosing, with or without
     /// a deadline the program set for itself.
     fn deadline_spec(contract: &str, within: Option<u64>) -> InvocationSpec {
@@ -8931,7 +10241,7 @@ mod tests {
         // An older runtime would drop the handler; the version makes it refuse.
         let error = program(2, r#","within":1"#).unwrap_err().to_string();
         assert!(error.contains("needs bytecode version 3"), "{error}");
-        assert!(program(5, r#","within":1"#).is_err());
+        assert!(program(6, r#","within":1"#).is_err());
     }
 
     /// Answers nothing, which is what an expired deadline does to a contract
@@ -9130,6 +10440,104 @@ mod tests {
         assert!(!is_web_backend("Stub"));
     }
 
+    /// An agent still printing (tool calls, a spinner) is working, however
+    /// long it leaves its invocation unanswered: it is neither told again nor
+    /// restarted. A silent one is told again, then restarted.
+    #[test]
+    fn a_busy_agent_is_not_retried_and_a_silent_one_is() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            return;
+        }
+        let run = |label: &str, command: &str, answer_after: Option<Duration>| {
+            let server = InvocationServer::start().unwrap();
+            let bytecode: Bytecode = serde_json::from_str(
+                r#"{
+                  "version": 1,
+                  "team": "Desk",
+                  "instructions": [
+                    {"op":"begin_plan","team":"Desk"},
+                    {"op":"spawn_agent","name":"panel","backend":"Stub"},
+                    {"op":"define_port","kind":"input","name":"topic","type":"string"},
+                    {"op":"define_port","kind":"output","name":"verdict","type":"string"},
+                    {"op":"install_reaction","id":"reaction.0","agent":"panel",
+                     "triggers":["topic"],"effects":["verdict"],
+                     "contract":"verdict","prompt":"Decide on $(topic)"},
+                    {"op":"commit_plan"}
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let state = verify(&bytecode).unwrap();
+            let client = TmuxClient::new(format!("omar-test-busy-{label}-{}-", std::process::id()));
+            let session = client.session_for("panel");
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool");
+            client.new_session(&session, command, None).unwrap();
+            client.set_session_backend(&session, "stub").unwrap();
+            client
+                .set_session_delivery(&session, &crate::backend::spool::stamp(&spool))
+                .unwrap();
+            let executor = AgentReactionExecutor {
+                client: client.clone(),
+                team: state.team.clone(),
+                registry: server.registry.clone(),
+                retry: Duration::from_secs(1),
+                // A restart fails, so any restart shows in the outcome.
+                launcher: None,
+                agents: state.agents.clone(),
+                web: BTreeSet::new(),
+                scoped: None,
+            };
+            let context = TopologyMcpContext {
+                team: state.team.clone(),
+                agent: "panel".into(),
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                effect_schemas: Default::default(),
+                attempt: None,
+                run: None,
+            };
+            let answerer = answer_after.map(|after| {
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let waiting = pending_invocations(&context).unwrap();
+                    let id = waiting["pending"][0]["task_id"].as_u64().unwrap();
+                    mcp_set_port(
+                        &context,
+                        json!({"task_id": id, "port": "verdict", "value": "ship"}),
+                    )
+                    .unwrap();
+                    mcp_complete(&context, json!({"task_id": id})).unwrap();
+                })
+            });
+            let outcome = run_event_loop(
+                &state,
+                BTreeMap::from([("topic".to_string(), json!("x"))]),
+                &executor,
+            );
+            if let Some(answerer) = answerer {
+                answerer.join().unwrap();
+            }
+            let _ = client.kill_session(&session);
+            (outcome, fs::read_to_string(&spool).unwrap_or_default())
+        };
+
+        // Unanswered for several retry periods, printing all along.
+        let (outcome, delivered) = run(
+            "working",
+            "while :; do date +%N; sleep 0.2; done",
+            Some(Duration::from_millis(3500)),
+        );
+        assert_eq!(outcome.unwrap()["verdict"], json!("ship"));
+        assert!(!delivered.contains("OMAR REMINDER"), "{delivered}");
+
+        // Silent: told again after one period, restarted after the next.
+        let (outcome, delivered) = run("silent", "sleep 60", None);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("could not restart it"), "{error}");
+        assert!(delivered.contains("OMAR REMINDER"), "{delivered}");
+    }
+
     #[test]
     fn a_web_agent_is_answered_through_the_registry() {
         // Nothing is spawned for a web agent, so the registration is the whole
@@ -9171,7 +10579,9 @@ mod tests {
             agent: "panel".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         };
 
         let person = thread::spawn(move || {
@@ -9282,7 +10692,7 @@ mod tests {
                 {{"op":"begin_plan","team":"Desk"}},
                 {{"op":"spawn_agent","name":"clerk","backend":"Codex"}},
                 {{"op":"define_port","kind":"input","name":"topic","type":"string"}},
-                {{"op":"define_port","kind":"action","name":"staged","type":"string"}},
+                {{"op":"define_port","kind":"output","name":"staged","type":"string"}},
                 {{"op":"define_port","kind":"output","name":"memo","type":"string"}},
                 {{"op":"connect_ports","source":"staged","target":"memo","delay":{delay}}},
                 {{"op":"install_reaction","id":"reaction.0","agent":"clerk",
@@ -10107,10 +11517,11 @@ mod tests {
                 .push(invocation.reaction_id.clone());
             let writes = match invocation.reaction_id.as_str() {
                 "reaction.0" => {
-                    BTreeMap::from([("immediate".into(), json!(7)), ("fixed".into(), json!(7))])
+                    BTreeMap::from([("connected".into(), json!(7)), ("fixed".into(), json!(7))])
                 }
                 "reaction.1" => BTreeMap::from([("fixed_result".into(), json!(7))]),
                 "reaction.2" => BTreeMap::from([("connected_result".into(), json!(7))]),
+                "reaction.3" => BTreeMap::from([("relayed_result".into(), json!(7))]),
                 other => panic!("unexpected reaction {other}"),
             };
             validate_contract(&invocation.contract, &writes)?;
@@ -10132,13 +11543,15 @@ mod tests {
                 {"op":"define_port","kind":"input","name":"start","type":"int"},
                 {"op":"define_port","kind":"output","name":"fixed_result","type":"int"},
                 {"op":"define_port","kind":"output","name":"connected_result","type":"int"},
-                {"op":"define_port","kind":"action","name":"immediate","type":"int"},
+                {"op":"define_port","kind":"output","name":"relayed_result","type":"int"},
+                {"op":"define_port","kind":"input","name":"relayed","type":"int"},
                 {"op":"define_port","kind":"action","name":"fixed","type":"int","delay":2},
-                {"op":"define_port","kind":"action","name":"connected","type":"int","delay":1},
-                {"op":"connect_ports","source":"immediate","target":"connected","delay":3},
-                {"op":"install_reaction","id":"reaction.0","agent":"producer","triggers":["start"],"effects":["immediate","fixed"],"contract":"immediate , fixed","prompt":"produce"},
+                {"op":"define_port","kind":"action","name":"connected","type":"int"},
+                {"op":"connect_ports","source":"connected_result","target":"relayed","delay":3},
+                {"op":"install_reaction","id":"reaction.0","agent":"producer","triggers":["start"],"effects":["connected","fixed"],"contract":"connected , fixed","prompt":"produce"},
                 {"op":"install_reaction","id":"reaction.1","agent":"fixed_consumer","triggers":["fixed"],"effects":["fixed_result"],"contract":"fixed_result","prompt":"fixed"},
                 {"op":"install_reaction","id":"reaction.2","agent":"connected_consumer","triggers":["connected"],"effects":["connected_result"],"contract":"connected_result","prompt":"connected"},
+                {"op":"install_reaction","id":"reaction.3","agent":"connected_consumer","triggers":["relayed"],"effects":["relayed_result"],"contract":"relayed_result","prompt":"relayed"},
                 {"op":"commit_plan"}
               ]
             }"#,
@@ -10160,11 +11573,14 @@ mod tests {
             BTreeMap::from([
                 ("connected_result".into(), json!(7)),
                 ("fixed_result".into(), json!(7)),
+                ("relayed_result".into(), json!(7)),
             ])
         );
+        // `connected` lands a microstep later at (0, 1), `fixed` at (2, 0),
+        // and `connected_result` reaches `relayed` 3ns on, at (3, 0).
         assert_eq!(
             *executor.calls.lock().unwrap(),
-            vec!["reaction.0", "reaction.1", "reaction.2"]
+            vec!["reaction.0", "reaction.2", "reaction.1", "reaction.3"]
         );
 
         // Delays are where a re-implementation would drift first: a fixed port
@@ -10719,7 +12135,7 @@ mod tests {
         };
         let record = invocation_record("Shared", &spec).unwrap();
         assert_eq!(record.prompt, "Notes: old");
-        let message = invocation_message(&spec, &record.prompt).unwrap();
+        let message = invocation_message(&spec, &record.prompt, false).unwrap();
         assert!(
             message.contains("state: {\"t.notes\":\"old\"}\n"),
             "{message}"
@@ -10771,7 +12187,7 @@ mod tests {
     impl ReactionExecutor for ContextKeepers {
         fn invoke(&self, invocation: InvocationSpec) -> Result<BTreeMap<String, Value>> {
             let record = invocation_record("Ctx", &invocation)?;
-            let message = invocation_message(&invocation, &record.prompt)?;
+            let message = invocation_message(&invocation, &record.prompt, false)?;
             let completion = self.registry.register(record)?;
             let agent = invocation.agent.clone();
             let pending = self
@@ -11093,7 +12509,9 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         };
         let record = InvocationRecord {
             id: 1,
@@ -11124,6 +12542,90 @@ mod tests {
         server.registry.remove(&1);
     }
 
+    /// Asked of Codex agents only, and not for a task that may set state or has
+    /// a check. A reminder's reply counts too.
+    #[test]
+    fn a_task_asks_for_a_reply_when_one_can_finish_it() {
+        let mut spec = deadline_spec("memo", None);
+        let message = invocation_message(&spec, "Decide.", true).unwrap();
+        assert!(message.ends_with(REPLY_ASK), "{message}");
+        assert_eq!(reply_task(&message), Some(spec.id));
+        assert_eq!(
+            reply_task(&format!("OMAR REMINDER\n\n{message}")),
+            Some(spec.id)
+        );
+        let message = invocation_message(&spec, "Decide.", false).unwrap();
+        assert_eq!(reply_task(&message), None);
+
+        assert!(takes_reply("Codex", &spec));
+        assert!(!takes_reply("Claude", &spec) && !takes_reply("Stub", &spec));
+        spec.check = Some("true".into());
+        assert!(!takes_reply("Codex", &spec));
+        spec.check = None;
+        spec.state_types.insert("seen".into(), "int".into());
+        assert!(!takes_reply("Codex", &spec));
+    }
+
+    /// A reply finishes its task as `omar_complete` would. A refused one is
+    /// answered with why, and leaves the task open for the next.
+    #[test]
+    fn a_reply_finishes_its_task_and_a_refused_one_is_asked_again() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Recovery".into(),
+            agent: "worker".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            effect_schemas: Default::default(),
+            attempt: None,
+            run: None,
+        };
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 7,
+                team: "Recovery".into(),
+                agent: "worker".into(),
+                reaction: "reaction.0".into(),
+                contract: "count".into(),
+                allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Words are no answer, and are left alone.
+        for reply in [
+            "Seven, OK?",
+            r#"7 or {"count": 8}"#,
+            r#"{"count": 7} Shall I send this?"#,
+        ] {
+            assert_eq!(finish_by_reply(&context, 7, reply), None);
+        }
+        let wrong = r#"{"count": "seven"}"#;
+        for (reply, why) in [
+            (wrong, "expected int"),
+            ("{}", "not satisfied"),
+            (r#"{"count": 7,}"#, "trailing comma"),
+            (r#"{"count": 7"#, "EOF"),
+            (r#"{"count": 7]"#, "expected `,` or `}`"),
+            (r#"{"count": 7}}"#, "one JSON object"),
+            (r#"{"count": 7} {"count""#, "one JSON object"),
+        ] {
+            let again = finish_by_reply(&context, 7, reply).unwrap();
+            assert!(again.contains(why), "{again}");
+            assert_eq!(reply_task(&again), Some(7));
+        }
+        assert!(!server.registry.answered(&7));
+
+        let right = "```JSON\n{\"count\": 7}\n```";
+        assert_eq!(finish_by_reply(&context, 7, right), None);
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(writes["count"], json!(7));
+        // Whatever is said after that changes nothing.
+        assert_eq!(finish_by_reply(&context, 7, wrong), None);
+        server.registry.remove(&7);
+    }
+
     /// One call carries the effects and the completion. A refused value stops
     /// it before the completion, so the agent reads why and sends it again.
     #[test]
@@ -11134,7 +12636,9 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         };
         let completion = server
             .registry
@@ -11172,15 +12676,62 @@ mod tests {
         server.registry.remove(&5);
     }
 
+    /// Of `(yes | no)` a task sets one. A completion refused for setting both
+    /// keeps neither, in every such group, so the right ones, sent next, go
+    /// through. What else it set is kept.
     #[test]
-    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+    fn a_completion_that_set_both_exclusive_ports_can_be_corrected() {
+        let server = InvocationServer::start().unwrap();
+        let context = TopologyMcpContext {
+            team: "Desk".into(),
+            agent: "clerk".into(),
+            endpoint: server.endpoint.clone(),
+            token: server.token.clone(),
+            effect_schemas: Default::default(),
+            attempt: None,
+            run: None,
+        };
+        let port = |name: &str| (name.to_string(), "string".to_string());
+        let completion = server
+            .registry
+            .register(InvocationRecord {
+                id: 6,
+                team: "Desk".into(),
+                agent: "clerk".into(),
+                contract: "( yes | no ) , ( now | later ) , note".into(),
+                allowed_effects: ["yes", "no", "now", "later", "note"].map(port).into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let answer = |effects| mcp_complete(&context, json!({"task_id": 6, "effects": effects}));
+        let all = json!({"yes": "a", "no": "b", "now": "c", "later": "d", "note": "e"});
+        let error = answer(all).unwrap_err().to_string();
+        for ports in ["yes, no", "now, later"] {
+            let why = format!("only one of {ports} may be set");
+            assert!(error.contains(&why), "{error}");
+        }
+        answer(json!({"yes": "a", "now": "c"})).unwrap();
+        let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(json!(writes), json!({"yes": "a", "now": "c", "note": "e"}));
+        server.registry.remove(&6);
+    }
+
+    fn assert_port_write_recovery(
+        port: &str,
+        ty: &str,
+        invalid: &[Value],
+        valid: Value,
+        error_fragments: &[&str],
+    ) {
         let server = InvocationServer::start().unwrap();
         let context = TopologyMcpContext {
             team: "Recovery".into(),
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         };
         let completion = server
             .registry
@@ -11188,70 +12739,205 @@ mod tests {
                 id: 4,
                 team: "Recovery".into(),
                 agent: "worker".into(),
-                reaction: "reaction.0".into(),
-                contract: "decision".into(),
-                allowed_effects: BTreeMap::from([(
-                    "decision".into(),
-                    r#"string in ["continue","stop"]"#.into(),
-                )]),
-                trigger_values: BTreeMap::new(),
-                prompt: "Choose a permitted decision.".into(),
-                writes: BTreeMap::new(),
-                completed: false,
+                contract: port.into(),
+                allowed_effects: BTreeMap::from([(port.into(), ty.into())]),
                 ..Default::default()
             })
             .unwrap();
 
-        // Exercise the real socket path, not just validate_value.
-        let error = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision",
-                "value": "this is a terminal record, not a forward"
-            }),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("decision"), "{error}");
-        assert!(error.contains("expected one of"), "{error}");
-        assert!(error.contains("\"continue\""), "{error}");
-        assert!(error.contains("\"stop\""), "{error}");
-
-        // Rejection must not satisfy the required output or release a result.
-        let error = mcp_complete(&context, json!({"task_id": 4}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("effect contract 'decision' is not satisfied"),
-            "{error}"
-        );
+        // Use the real socket. Every refusal must leave the task pending.
+        for value in invalid {
+            let error = mcp_set_port(&context, json!({"task_id":4,"port":port,"value":value}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(port), "{error}");
+            for &fragment in error_fragments {
+                assert!(error.contains(fragment), "{error}");
+            }
+            let error = mcp_complete(&context, json!({"task_id":4}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("effect contract '{port}' is not satisfied")),
+                "{error}"
+            );
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(!server.registry.answered(&4));
+        }
+        let response =
+            mcp_set_port(&context, json!({"task_id":4,"port":port,"value":valid})).unwrap();
+        assert_eq!(response["status"], "buffered");
         assert!(matches!(
             completion.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
-        assert!(!server.registry.answered(&4));
-
-        let response = mcp_set_port(
-            &context,
-            json!({
-                "task_id": 4, "port": "decision", "value": "continue"
-            }),
-        )
-        .unwrap();
-        assert_eq!(response["status"], json!("buffered"));
-        assert!(matches!(
-            completion.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        let response = mcp_complete(&context, json!({"task_id": 4})).unwrap();
-        assert_eq!(response["status"], json!("complete"));
+        let response = mcp_complete(&context, json!({"task_id":4})).unwrap();
+        assert_eq!(response["status"], "complete");
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
-            BTreeMap::from([("decision".into(), json!("continue"))])
+            BTreeMap::from([(port.into(), valid)])
         );
         assert!(server.registry.answered(&4));
         server.registry.remove(&4);
+    }
+
+    #[test]
+    fn a_rejected_refinement_can_be_corrected_over_the_invocation_protocol() {
+        assert_port_write_recovery(
+            "decision",
+            r#"string in ["continue","stop"]"#,
+            &[json!("this is a terminal record, not a forward")],
+            json!("continue"),
+            &["expected one of", "\"continue\"", "\"stop\""],
+        );
+    }
+
+    #[test]
+    fn port_schemas_forward_contracts_without_rewriting_enum_data() {
+        let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
+            "type":"object","required":["$schema","items"],"additionalProperties":false,
+            "enum":[{"$schema":"data","items":[]}],
+            "properties":{"$schema":{"type":"string"},"items":{"type":"array","maxItems":5,
+                "items":{"$schema":"http://json-schema.org/draft-07/schema#","type":"string","minLength":1}}}});
+        let ty = format!("json schema {schema}");
+        let sent = port_json_schema(&ty).unwrap();
+        assert!(sent.get("$schema").is_none());
+        assert!(sent["properties"]["items"]["items"]
+            .get("$schema")
+            .is_none());
+        assert_eq!(sent["enum"], schema["enum"]);
+        assert_eq!(sent["properties"]["$schema"], json!({"type":"string"}));
+        assert_eq!(sent["properties"]["items"]["maxItems"], 5);
+        assert_eq!(sent["properties"]["items"]["items"]["minLength"], 1);
+        assert_eq!(
+            port_json_schema("list<option<int>>").unwrap(),
+            json!({"type":"array","items":{"anyOf":[{"type":"integer"},{"type":"null"}]}})
+        );
+        assert_eq!(port_json_schema("signal").unwrap(), json!({"type":"null"}));
+        assert_eq!(
+            port_json_schema(r#"string in ["go","stop"]"#).unwrap(),
+            json!({"type":"string","enum":["go","stop"]})
+        );
+    }
+
+    #[test]
+    fn reference_contracts_keep_their_root_inside_port_wrappers() {
+        let source = r##"{"$defs":{"T":{"type":"string"}},"$ref":"#/$defs/T"}"##;
+        for ty in [
+            format!("json schema {source}"),
+            format!("list<option<json schema {source}>>"),
+        ] {
+            let schema = port_json_schema(&ty).unwrap();
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            let (valid, invalid) = if ty.starts_with("list") {
+                (json!([null, "ok"]), json!([42]))
+            } else {
+                (json!("ok"), json!(42))
+            };
+            assert!(validator.is_valid(&valid), "{schema}");
+            assert!(!validator.is_valid(&invalid), "{schema}");
+        }
+    }
+
+    #[test]
+    fn generation_schemas_are_agent_scoped_and_omit_ambiguous_short_names() {
+        let report = format!(
+            "json schema {}",
+            json!({"type":"array","maxItems":5,"items":{"type":"string"}})
+        );
+        let mut state: VmState = serde_json::from_value(json!({"version":1,"team":"Demo","agents":{},
+            "ports":{"a.report":{"kind":"output","type":report},"a.request":{"kind":"input","type":"string"},
+                "b.secret":{"kind":"output","type":"string"}},"connections":[],
+            "reactions":{"a.task":{"order":0,"agent":"a.worker","triggers":["a.request"],"effects":["a.report"],"contract":"a.report","prompt":"p"},
+                "b.task":{"order":1,"agent":"b.worker","triggers":[],"effects":["b.secret"],"contract":"b.secret","prompt":"p"}}
+        })).unwrap();
+        let schemas = agent_effect_schemas(&state, "a.worker");
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas["a.report"]["maxItems"], 5);
+        assert_eq!(schemas["report"], schemas["a.report"]);
+        assert!(agent_effect_schemas(&state, "unknown").is_empty());
+        state
+            .ports
+            .insert("nested.report".into(), state.ports["a.report"].clone());
+        let mut next = state.reactions["a.task"].clone();
+        next.effects = vec!["nested.report".into()];
+        state.reactions.insert("a.second".into(), next);
+        let schemas = agent_effect_schemas(&state, "a.worker");
+        assert_eq!(schemas.len(), 2);
+        assert!(!schemas.contains_key("report"));
+    }
+
+    #[test]
+    fn rich_schema_wrappers_and_agent_contracts() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        check_type("port", "report", ty).unwrap();
+        let wrapped = format!("list<option<{ty}>>");
+        check_type("port", "reports", &wrapped).unwrap();
+        validate_value(&wrapped, &json!([null, {"title":"雪"}])).unwrap();
+        assert!(validate_value(&wrapped, &json!([{"title":42}])).is_err());
+        assert!(validate_value(ty, &json!("{\"title\":\"x\"}")).is_err());
+        assert_eq!(
+            parse_input_value(ty, r#"{"title":"x"}"#).unwrap(),
+            json!({"title":"x"})
+        );
+        let declared = TypeState {
+            ty: ty.into(),
+            title: Some("Report".into()),
+            description: None,
+        };
+        let prompt = describe_type("Report", &declared);
+        assert!(prompt.contains("must satisfy JSON Schema"));
+        assert!(prompt.contains("not a JSON-encoded string"));
+        assert!(check_type(
+            "port",
+            "bad",
+            r#"json schema {"type":"object","$ref":"file:///etc/passwd"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_schema_port_error_names_the_declared_type_not_the_schema() {
+        let ty = r#"json schema {"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#;
+        let list = format!("list<{ty}>");
+        let bytecode: Bytecode = serde_json::from_value(json!({
+            "version": 1,
+            "team": "Desk",
+            "instructions": [
+                {"op":"begin_plan","team":"Desk"},
+                {"op":"define_type","name":"Report","type":ty},
+                {"op":"define_port","kind":"input","name":"reports","type":list,
+                 "declared":"list<Report>"},
+                // Hand-written bytecode may leave the spelling out.
+                {"op":"define_port","kind":"input","name":"raw","type":list},
+                {"op":"commit_plan"}
+            ]
+        }))
+        .unwrap();
+        let state = verify(&bytecode).unwrap();
+        for (input, shown) in [
+            ("reports=5", "expected list<Report>"),
+            ("reports=[5]", "invalid element 0 of list<Report>"),
+            ("raw=5", "expected list<JSON Schema object>"),
+        ] {
+            let error = format!("{:#}", parse_inputs(&state, &[input.into()]).unwrap_err());
+            assert!(error.contains(shown), "{input} gave {error}");
+            assert!(!error.contains("json schema {"), "{input} gave {error}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_json_object_can_be_corrected_over_the_invocation_protocol() {
+        assert_port_write_recovery(
+            "report",
+            r#"json schema {"type":"object","required":["title"],"properties":{"title":{"type":"string","minLength":1}},"additionalProperties":false}"#,
+            &[json!({"title":42}), json!({"title":""})],
+            json!({"title":"News"}),
+            &["JSON Schema validation"],
+        );
     }
 
     #[test]
@@ -11262,7 +12948,9 @@ mod tests {
             agent: "worker".into(),
             endpoint: server.endpoint.clone(),
             token: server.token.clone(),
+            effect_schemas: Default::default(),
             attempt: None,
+            run: None,
         };
         let record = InvocationRecord {
             id: 2,
@@ -13035,6 +14723,7 @@ mod tests {
             &state,
             &bytecode,
             TopologyRunConfig {
+                run_id: None,
                 ea_id: 0,
                 omar_dir: &root,
                 generated: dir.path(),
@@ -13051,6 +14740,7 @@ mod tests {
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: None,
+                inbox: None,
                 trace_path: None,
                 secrets: Default::default(),
             },
@@ -13309,7 +14999,7 @@ mod tests {
             assert!(unknown.is_err(), "{lifetime}");
         }
         // Nor does a newer version pass.
-        assert!(verify(&lifetime_program(5, "Claude", per("tag", 1))).is_err());
+        assert!(verify(&lifetime_program(6, "Claude", per("tag", 1))).is_err());
     }
 
     /// Which window each of an agent's invocations, at `tags`, falls in: the
@@ -13356,6 +15046,7 @@ mod tests {
             .agents
             .insert("t.other".into(), state.agents["t.coder"].clone());
         let launcher = AgentLauncher {
+            run_id: None,
             evidence_directory: None,
             client: TmuxClient::on_socket(socket_parent.join("socket").display().to_string()),
             team: state.team.clone(),
@@ -13366,6 +15057,7 @@ mod tests {
             health_idle_warning: 15,
             endpoint: String::new(),
             token: String::new(),
+            effect_schemas: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             resumed: String::new(),
             setups: BTreeSet::new(),

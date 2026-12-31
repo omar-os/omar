@@ -55,14 +55,55 @@ export function shortTaskText(text: string, maxCharacters: number): string {
     : `${characters.slice(0, Math.max(0, maxCharacters - 1)).join("").trimEnd()}…`;
 }
 
-/** Two title lines keep action and object visible without widening the graph. */
+/**
+ * East Asian wide characters (CJK, kana, hangul, fullwidth forms) and emoji
+ * take a full em, about twice a Latin letter's advance.
+ */
+const WIDE_CHAR = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+
+/** A character's advance in Latin letters: about two for a wide one. */
+export function charUnits(char: string): number {
+  return WIDE_CHAR.test(char) ? 1.85 : 1;
+}
+
+function units(text: string): number {
+  return Array.from(text).reduce((sum, char) => sum + charUnits(char), 0);
+}
+
+/** Cut to `limit` Latin-letter units, ending in an ellipsis. */
+function fitUnits(text: string, limit: number): string {
+  if (units(text) <= limit) return text;
+  let kept = "";
+  let used = 1; // the ellipsis
+  for (const char of Array.from(text)) {
+    used += charUnits(char);
+    if (used > limit) break;
+    kept += char;
+  }
+  return `${kept.trimEnd()}…`;
+}
+
+/**
+ * Two title lines keep action and object visible without widening the graph.
+ * Measured in letter units, so a CJK title (often one unbroken run) stays
+ * inside too.
+ */
 export function taskTitleLines(title: string, width: number): string[] {
   const limit = Math.max(8, Math.floor(width / 8.1));
   const words = title.split(/\s+/);
   let first = "";
-  while (words.length && Array.from(`${first} ${words[0]}`.trim()).length <= limit) {
+  while (words.length && units(`${first} ${words[0]}`.trim()) <= limit) {
     first = `${first} ${words.shift()}`.trim();
   }
-  if (!first) first = shortTaskText(words.shift() ?? title, limit);
-  return words.length ? [first, shortTaskText(words.join(" "), limit)] : [first];
+  if (!first) {
+    // One run longer than a line: break it inside rather than cut it short.
+    const run = Array.from(words.shift() ?? title);
+    let used = 0;
+    while (run.length && used + charUnits(run[0]) <= limit) {
+      used += charUnits(run[0]);
+      first += run.shift();
+    }
+    if (run.length) words.unshift(run.join(""));
+  }
+  return words.length ? [first, fitUnits(words.join(" "), limit)] : [first];
 }

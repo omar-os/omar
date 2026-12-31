@@ -25,8 +25,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    // The theme attribute is added on the client before paint, so the server
-    // markup is allowed to differ from it.
+    // The theme attribute and the language are set on the client before
+    // paint, so the server markup is allowed to differ from them.
     <html lang="en" suppressHydrationWarning>
       <head>
         <script
@@ -36,7 +36,9 @@ export default function RootLayout({
           // module does.
           dangerouslySetInnerHTML={{
             __html:
-              'try{if(localStorage.getItem("omar.theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}',
+              'try{if(localStorage.getItem("omar.theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}' +
+              // The language: LANGUAGE_KEY and resolveLanguage in lib/i18n.ts.
+              'try{var l=null;try{l=localStorage.getItem("omar.language")}catch(e){}if(l!=="en"&&l!=="zh")l=/^zh/i.test(navigator.language||"")?"zh":"en";document.documentElement.lang=l==="zh"?"zh-CN":"en"}catch(e){}',
           }}
         />
       </head>

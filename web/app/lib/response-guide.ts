@@ -1,3 +1,4 @@
+import { english, type Translate } from "./i18n.ts";
 import type { PendingInvocation } from "./protocol";
 
 export function readableValue(value: unknown): unknown {
@@ -23,13 +24,13 @@ export function fieldLabel(port: string): string {
   return name.replace(/[_-]/g, " ").replace(/^./, c => c.toUpperCase());
 }
 /** Generic copy for a manual step, derived only from the invocation itself. */
-export function responseGuide(invocation: PendingInvocation) {
+export function responseGuide(invocation: PendingInvocation, t: Translate = english) {
   const promptSummary = invocation.prompt.split(/\n|(?<=[.!?])\s/)[0].trim();
   const fields = Object.keys(invocation.allowed_effects);
   return {
-    title: fields.length === 1 ? `Provide ${fieldLabel(fields[0]).toLowerCase()}` : "Submit a response",
-    summary: promptSummary.length <= 220 ? promptSummary : "Complete the task in Full instructions, then submit its result below.",
-    instructions: ["Complete this manual step using the full instructions below.", "Return here and submit the requested result, or describe what prevents completion."],
-    next: "Submitting completes this step. The workflow continues along the selected output connection.",
+    title: fields.length === 1 ? t("guide.provide", { field: fieldLabel(fields[0]).toLowerCase() }) : t("guide.submit"),
+    summary: promptSummary.length <= 220 ? promptSummary : t("guide.summary"),
+    instructions: [t("guide.step1"), t("guide.step2")],
+    next: t("guide.next"),
   };
 }

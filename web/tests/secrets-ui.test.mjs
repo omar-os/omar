@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before, describe } from "node:test";
 
@@ -77,6 +77,7 @@ team Payments[coder : Claude, reviewer : Claude] {
     timer hourly(1h, 1h)
     action change : string
     output verdict : string
+    physical action go : string from Webhook("review-button")
 
     env STRIPE_KEY(coder) = vault("stripe/api_key")
     env STRIPE_MODE(coder, reviewer) = "test"
@@ -182,15 +183,15 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     assert.match(await dialog.getByRole("note").innerText(), /Isolation holds only in the sandbox/);
 
     // No password yet: set one, and the page says who signs in.
-    await dialog.getByLabel("New password for root").fill(PASSWORD);
+    await dialog.getByLabel("New password", { exact: true }).fill(PASSWORD);
     await dialog.getByLabel("Again").fill(PASSWORD);
     await dialog.getByRole("button", { name: "Set a password" }).click();
-    await dialog.getByRole("status").filter({ hasText: "username root" }).waitFor({ timeout: 30_000 });
+    await dialog.getByRole("status").filter({ hasText: `username ${userInfo().username}` }).waitFor({ timeout: 30_000 });
     // This browser was signed in by it; others now need the password.
     assert.equal((await fetch(`${url}/v1/secrets`)).status, 401);
 
     // Add.
-    await dialog.getByLabel("Name").fill("stripe/api_key");
+    await dialog.getByLabel("Name", { exact: true }).fill("stripe/api_key");
     await dialog.getByLabel("Value").fill(FIRST);
     await dialog.getByRole("button", { name: "Add" }).click();
     const row = dialog.locator('li[data-name="stripe/api_key"]');
@@ -222,10 +223,87 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     await context.close();
   });
 
+  test("a webhook token is generated, shown once with its URL, replaced and deleted", async () => {
+    const { context, page } = await open("webhook-tokens");
+    await page.getByLabel("Username").fill(userInfo().username);
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("list", { name: "Saved chats" }).getByRole("listitem").first().waitFor({ timeout: 15_000 });
+    await closeBackends(page);
+    await menu(page, "Secrets…");
+    const dialog = page.getByRole("dialog", { name: "Secrets" });
+    const form = dialog.getByRole("form", { name: "Webhook tokens" });
+    const deliver = async (token) => (await fetch(`${url}/hooks/review-button`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "go" })).status;
+
+    await form.getByLabel("Token name").fill("review-button");
+    await form.getByRole("button", { name: "Generate" }).click();
+    const row = dialog.getByRole("list", { name: "Webhook tokens" }).locator('li[data-name="webhooks/review-button"]');
+    const made = row.locator(".hook-made");
+    await made.waitFor();
+    const first = await made.locator("code").innerText();
+    assert.match(first, /^[A-Za-z0-9_-]{43}$/);
+    await row.getByText(`${url}/hooks/review-button`).waitFor();
+    await row.getByText("Not reachable from the internet").waitFor();
+    // The saved workflow that admits it is named; no run takes it yet.
+    await row.getByText("Read by Payments").waitFor();
+    assert.equal(await deliver(first), 503);
+    assert.equal(await deliver("wrong"), 401);
+    if (VIDEO) await page.waitForTimeout(2000);
+
+    // A name in use is refused, and the page still says why once it reloaded.
+    await form.getByLabel("Token name").fill("review-button");
+    await form.getByRole("button", { name: "Generate" }).click();
+    await dialog.getByRole("alert").filter({ hasText: "already exists" }).waitFor();
+    await page.waitForTimeout(500);
+    assert.ok(await dialog.getByRole("alert").filter({ hasText: "already exists" }).isVisible());
+    assert.equal(await deliver(first), 503);
+
+    // OMAR's prefix is not part of a name.
+    await form.getByLabel("Token name").fill("webhooks/review-button");
+    await form.getByRole("button", { name: "Generate" }).click();
+    await dialog.getByRole("alert").filter({ hasText: "write it without the prefix, 'review-button'" }).waitFor();
+    assert.equal(await dialog.getByRole("list", { name: "Webhook tokens" }).getByRole("listitem").count(), 1);
+
+    // A new token replaces it at once.
+    await row.getByRole("button", { name: "Rotate webhooks/review-button" }).click();
+    await row.getByRole("button", { name: "Generate a new token for webhooks/review-button" }).click();
+    await page.waitForFunction((old) => {
+      const code = document.querySelector(".hook-made code");
+      return code && code.textContent !== old;
+    }, first);
+    const second = await made.locator("code").innerText();
+    assert.equal(await deliver(first), 401);
+    assert.equal(await deliver(second), 503);
+
+    // GitHub: its settings page and what to enter there.
+    await form.getByLabel("Caller").selectOption("github");
+    await form.getByLabel("GitHub repository").fill("Omar-OS/omar");
+    await form.getByRole("button", { name: "Generate" }).click();
+    const repo = dialog.locator('li[data-name="webhooks/github/omar-os/omar"]');
+    await repo.getByRole("link", { name: "github.com/omar-os/omar/settings/hooks/new" }).waitFor();
+    await repo.getByText("application/json").waitFor();
+    if (VIDEO) await page.waitForTimeout(2000);
+
+    // Fits a phone, with room for a finger.
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.ok(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth), "the page overflows");
+    for (const button of await repo.getByRole("button").all()) assert.ok((await button.boundingBox()).height >= 44);
+    if (VIDEO) await page.waitForTimeout(1500);
+
+    // Deleted: the URL answers as if it never was. No value came back.
+    await repo.getByRole("button", { name: "Delete webhooks/github/omar-os/omar", exact: true }).click();
+    await repo.getByRole("button", { name: "Delete webhooks/github/omar-os/omar for good" }).click();
+    await repo.waitFor({ state: "detached" });
+    assert.ok(!(await shown(page)).includes(second), "a token is still shown after the next action");
+    for (const body of bodies) assert.ok(!body.includes(first) && !body.includes(second), "the daemon sent a token back");
+    await context.close();
+  });
+
   test("the Backends page keeps an API key in the vault as the backend's key", async () => {
     const { context, page } = await open("backend-key");
     // A new browser signs in first.
-    await page.getByLabel("Username").fill("root");
+    await page.getByLabel("Username").fill(userInfo().username);
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.getByRole("list", { name: "Saved chats" }).getByRole("listitem").first().waitFor({ timeout: 15_000 });
@@ -247,8 +325,7 @@ describe("the Secrets page", { skip: AVAILABLE ? false : "no bundled runtime" },
     await field.fill(BACKEND);
     await backends.getByRole("button", { name: "Save" }).click();
     await backends.getByText("Claude Code's API key works").waitFor();
-    await backends.getByText("API key in the vault …5555").waitFor();
-    await backends.getByText("ANTHROPIC_API_KEY").first().waitFor();
+    await backends.getByText("My API key …5555").waitFor();
     assertNeverShown(await shown(page));
     if (VIDEO) await page.waitForTimeout(1500);
     await backends.getByRole("button", { name: "Close" }).click();

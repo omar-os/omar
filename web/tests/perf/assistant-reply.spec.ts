@@ -1,12 +1,9 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-
 import { expect, test } from "@playwright/test";
 
-import { DESIGN, SHORT, history } from "./chat-fixtures.mjs";
+import { DESIGN, SHORT, history, shownOnOpen } from "./chat-fixtures.mjs";
 import { openTabs, settleOn } from "./mission-control";
 import { record } from "./results";
-import { startRuntime, type Runtime } from "./runtime";
+import { assistantToken, startRuntime, type Runtime } from "./runtime";
 
 /**
  * The assistant answers (`omar_reply`, i.e. POST /v1/agent/reply with the
@@ -19,19 +16,6 @@ const PORT = Number(process.env.PERF_PORT ?? 7473);
 const REPS = Number(process.env.PERF_REPS ?? 3);
 const messageCount = (id: string) => history().conversations.find((chat) => chat.id === id)!.messages.length;
 
-/** The serve token handed to the assistant of OMAR agent `ea`. */
-function assistantToken(runtime: Runtime, ea: number): string | null {
-  const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
-    entry.isDirectory() ? walk(resolve(dir, entry.name)) : entry.name.endsWith(".json") ? [resolve(dir, entry.name)] : []);
-  for (const file of walk(resolve(runtime.state, "mcp"))) {
-    try {
-      const context = JSON.parse(readFileSync(file, "utf8"));
-      if (context.ea_id === ea && context.serve?.token) return context.serve.token;
-    } catch { /* not a context file */ }
-  }
-  return null;
-}
-
 let runtime: Runtime;
 test.beforeAll(async () => { runtime = await startRuntime(PORT); });
 test.afterAll(async () => { await runtime?.close(); });
@@ -40,7 +24,7 @@ test("assistant reply on a large chat: visible to the operator", async ({ browse
   const { context, pages } = await openTabs(browser, runtime.origin, 1, "visible", SHORT.title);
   const page = pages[0];
   try {
-    await settleOn(page, DESIGN.title, messageCount(DESIGN.id));
+    await settleOn(page, DESIGN.title, shownOnOpen(DESIGN.id));
     const chats = await (await fetch(`${runtime.origin}/v1/chats`)).json();
     const ea = chats.conversations.find((chat: { id: string }) => chat.id === DESIGN.id).ea_id;
     // The chat's assistant is (re)started when its stream connects.

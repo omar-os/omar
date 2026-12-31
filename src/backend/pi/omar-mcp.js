@@ -29,6 +29,36 @@ export function jsonSchemaForPi(inputSchema) {
   return inputSchema;
 }
 
+// Keywords every strict provider Pi supports accepts. Pi forwards the rest as
+// they are, and Claude refuses numeric and array bounds with a 400.
+const STRICT_KEYWORDS = new Set(["type", "title", "description", "enum", "const", "anyOf",
+  "items", "properties", "required", "additionalProperties", "minLength", "maxLength"]);
+
+function strictSafe(schema) {
+  return schema !== null && typeof schema === "object" &&
+    Object.keys(schema).every((key) => STRICT_KEYWORDS.has(key)) &&
+    (schema.type !== undefined || schema.anyOf !== undefined) &&
+    [...Object.values(schema.properties ?? {}), ...(schema.anyOf ?? []),
+      ...(schema.items === undefined ? [] : [schema.items])].every(strictSafe);
+}
+
+function acceptsNull(schema) {
+  return schema.type === "null" || (schema.anyOf ?? []).some(acceptsNull);
+}
+
+/**
+ * The completion parameters to generate strictly, or undefined to leave the
+ * tool ordinary. Strict generation fills in every port name, alias included,
+ * and Pi drops only the nulls a port could not mean: a port that accepts null
+ * would be written with them.
+ */
+export function strictCompletion(inputSchema) {
+  const ports = Object.values(inputSchema?.properties?.effects?.properties ?? {});
+  if (!ports.length || !ports.every((port) => strictSafe(port) && !acceptsNull(port))) return undefined;
+  const { minimum: _, ...task_id } = inputSchema.properties.task_id ?? {};
+  return { ...inputSchema, properties: { ...inputSchema.properties, task_id } };
+}
+
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }

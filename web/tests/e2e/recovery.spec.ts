@@ -2,6 +2,11 @@ import { expect, test } from "@playwright/test";
 import { startFakeServe } from "../fake-serve.mjs";
 import { FAKE_SERVE_PORT } from "../../playwright.config";
 
+// These drive agents' terminals, which Settings → Advanced → Show terminal turns on.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("omar.showTerminal", "on"));
+});
+
 test("automatic recovery reports progress without runtime notices ending the turn", async ({ page }) => {
   const fake = await startFakeServe({ port: FAKE_SERVE_PORT });
   const errors: string[] = [];

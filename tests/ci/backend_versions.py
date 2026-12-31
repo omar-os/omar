@@ -3,7 +3,7 @@
 
 The ledger (backend_versions.json, beside this file) records, per backend and
 per CLI release, whether OMAR's contract suite passed on it, when, at which
-OMAR commit, and in which CI run. `src/backend/<backend>.rs` declares the
+OMAR commit, and in which CI run. The backend's module declares the
 range; its `max` is the newest compatible release recorded here
 (`version::tests::ci_pins_stay_in_each_backends_tested_range` checks).
 
@@ -81,15 +81,21 @@ def new_versions(published, entry, limit=NIGHTLY_LIMIT):
     return fresh[:limit]
 
 
+def source(backend):
+    """The backend's module: src/backend/<backend>/mod.rs, or <backend>.rs."""
+    folder = ROOT / "src/backend" / backend / "mod.rs"
+    return folder if folder.exists() else ROOT / "src/backend" / f"{backend}.rs"
+
+
 def declared(backend):
-    """The (min, max) src/backend/<backend>.rs declares."""
-    text = (ROOT / "src/backend" / f"{backend}.rs").read_text()
+    """The (min, max) the backend's module declares."""
+    text = source(backend).read_text()
     found = re.search(r'min: "([^"]+)",\s*max: "([^"]+)"', text)
     return found.groups()
 
 
 def declare_max(backend, version):
-    path = ROOT / "src/backend" / f"{backend}.rs"
+    path = source(backend)
     text = path.read_text()
     path.write_text(re.sub(r'(min: "[^"]+",\s*max: ")[^"]+(")', rf"\g<1>{version}\g<2>", text, count=1))
 

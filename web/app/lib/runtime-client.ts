@@ -3,6 +3,7 @@ import {
   assertChatMessage,
   assertDiagramSnapshot,
   assertRunRecord,
+  type ChatFile,
   type ChatMessage,
   type ConversationSummary,
   type DiagramEvent,
@@ -16,6 +17,7 @@ import {
 import { attachmentName } from "./composer.ts";
 import { whileVisible } from "./while-visible.ts";
 import { parseChatAgents, type ChatAgent } from "./agents.ts";
+import { parseRecord, type AgentRecord } from "./agent-events.ts";
 
 export function normalizeRuntimeUrl(value: string): string {
   const parsed = new URL(value.trim());
@@ -34,12 +36,17 @@ export function normalizeRuntimeUrl(value: string): string {
 export function terminalUrlFor(serveUrl: string, agent: string): string {
   const base = new URL(normalizeRuntimeUrl(serveUrl));
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  const root = base.toString().replace(/\/$/, "");
-  // The assistant is not one of the agents — its tmux session is named
-  // differently — so it has a route of its own.
-  if (agent === ASSISTANT) return `${root}/v1/agent/terminal`;
-  // An agent name is instance-qualified, so it has to survive the path.
-  return `${root}/v1/agents/${encodeURIComponent(agent)}/terminal`;
+  return `${agentRoutes(base.toString(), agent)}/terminal`;
+}
+
+/**
+ * Where `agent`'s routes live under `root`. The assistant is not one of the
+ * agents — its tmux session is named differently — so it has routes of its
+ * own; an agent name is instance-qualified, so it has to survive the path.
+ */
+function agentRoutes(root: string, agent: string): string {
+  root = root.replace(/\/$/, "");
+  return agent === ASSISTANT ? `${root}/v1/agent` : `${root}/v1/agents/${encodeURIComponent(agent)}`;
 }
 
 /** The terminal a backend's sign-in runs in. */
@@ -101,6 +108,24 @@ export async function checkSignIn(
   if (!response.ok) throw new Error(await readError(response));
 }
 
+/**
+ * Keeps which credential `backend`'s agents run on (in the user's config, as
+ * it is no secret) and answers with its credentials as they now stand.
+ */
+export async function chooseCredential(
+  serveUrl: string,
+  backend: string,
+  choice: CredentialChoice,
+): Promise<Credentials> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(
+    `${base}/v1/backends/${encodeURIComponent(backend)}/credential`,
+    { method: "POST", body: JSON.stringify({ choice }) },
+  );
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as Credentials;
+}
+
 /** Stands for the assistant wherever an agent name is expected. */
 export const ASSISTANT = "\u0000assistant";
 
@@ -112,6 +137,20 @@ export type AgentBackends = {
   sandboxDefault: boolean;
   /** Whether Docker Sandboxes is installed, so there is a sandbox to offer. */
   sandboxInstalled: boolean;
+  /** The CLI the assistant runs, when it is not installed; null when it is. */
+  missing: string | null;
+  /** What it runs on; null from older runtimes and the public view port. */
+  credential: ChatCredential | null;
+};
+
+/** What the chat's assistant runs on: never a key itself. */
+export type ChatCredential = {
+  /** Null when nothing says, as for an assistant an older OMAR started. */
+  source: CredentialSource | null;
+  available: boolean;
+  last4: string | null;
+  /** It is running on this; false, its next start would. */
+  live: boolean;
 };
 
 export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
@@ -126,6 +165,8 @@ export async function fetchBackends(serveUrl: string): Promise<AgentBackends> {
     available: Array.isArray(body.available) ? body.available : [],
     sandboxDefault: body.sandbox?.default === true,
     sandboxInstalled: body.sandbox?.installed === true,
+    missing: typeof body.missing === "string" ? body.missing : null,
+    credential: body.credential ?? null,
   };
 }
 
@@ -143,7 +184,37 @@ export type BackendStatus = Connection & {
   tested?: { min: string; max: string };
   /** Set when `version` is older than supported (error) or newer than tested. */
   version_warning?: { level: "error" | "warning"; message: string };
+  /**
+   * Its key variables provided where this OMAR runs (`OMAR_PROVIDED_KEYS`),
+   * by name; never a value. Absent when none, or from older runtimes.
+   */
+  provided?: string[];
+  /** Which credential its agents run on; absent from older runtimes. */
+  credentials?: Credentials;
 };
+
+/** What a backend's agents can run on: never a key itself. */
+export type CredentialSource = "provided" | "own_key" | "subscription";
+export type CredentialChoice = "automatic" | CredentialSource;
+
+/** A backend's credentials, as the user chose and as they stand. */
+export type Credentials = {
+  choice: CredentialChoice;
+  /** Which it has: a key provided by the admin, the user's own key in the vault, their own sign-in. */
+  available: { provided: boolean; own_key: boolean; subscription: boolean };
+  /** What its next agents run on; null when it has none. */
+  active: CredentialSource | null;
+  /** The choices this backend offers, `automatic` first. */
+  options: CredentialChoice[];
+  /**
+   * What a workflow run on this host would give its agents, or `locked`: it
+   * would not start. Absent from older runtimes and the public view port.
+   */
+  workflows?: { state: "ready" | "missing" | "locked"; source: CredentialSource; last4: string | null };
+};
+
+/** A key provided where this OMAR runs: its variable and whose key it is. */
+export type ProvidedKey = { var: string; provider: string };
 
 type Connection = {
   status: "connected" | "signed_out" | "not_installed" | "unknown";
@@ -161,14 +232,28 @@ export async function fetchBackendStatus(
   /** Ask each CLI now rather than take the runtime's cached answer. */
   fresh = false,
 ): Promise<BackendStatus[] | null> {
+  return (await fetchBackendListing(serveUrl, fresh))?.backends ?? null;
+}
+
+/**
+ * [`fetchBackendStatus`], with the keys provided where this OMAR runs;
+ * `null` from a runtime that predates the endpoint.
+ */
+export async function fetchBackendListing(
+  serveUrl: string,
+  fresh = false,
+): Promise<{ backends: BackendStatus[]; provided: ProvidedKey[] } | null> {
   const base = normalizeRuntimeUrl(serveUrl);
   const response = await fetch(
     `${base}/v1/agent/backends${fresh ? "?fresh=1" : ""}`,
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
-  const body = (await response.json()) as { backends?: unknown };
-  return Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [];
+  const body = (await response.json()) as { backends?: unknown; provided?: unknown };
+  return {
+    backends: Array.isArray(body.backends) ? (body.backends as BackendStatus[]) : [],
+    provided: Array.isArray(body.provided) ? (body.provided as ProvidedKey[]) : [],
+  };
 }
 
 /**
@@ -195,6 +280,11 @@ export async function switchBackend(
     runtime did not answer. */
 const UNREACHABLE = /^(load failed|failed to fetch|networkerror\b|network error)/i;
 
+/** Whether a failed call never reached the runtime. */
+export function isUnreachable(cause: unknown): boolean {
+  return UNREACHABLE.test(cause instanceof Error ? cause.message : String(cause));
+}
+
 /** What to show for a failed call: the runtime's own message, or one plain
     sentence when the request never reached it. */
 export function describeError(cause: unknown): string {
@@ -216,6 +306,10 @@ async function readError(response: Response): Promise<string> {
   return `Runtime returned HTTP ${response.status}.`;
 }
 
+/** A message the assistant did not get because it could not be started or
+ * reached: restarting it may help. The runtime says which failures are. */
+export class AssistantUnreachable extends Error {}
+
 /** Send an operator message to the OMAR agent. Replies arrive on the chat stream. */
 export async function sendChat(
   serveUrl: string,
@@ -232,8 +326,20 @@ export async function sendChat(
     signal,
   });
   if (!response.ok) {
+    const restart = await response.clone().json().then((body) => body?.restart === true, () => false);
+    throw new (restart ? AssistantUnreachable : Error)(await readError(response));
+  }
+}
+
+/** Restart the chat's assistant in its saved conversation, interrupting a
+ * turn in progress. Answers once it is up, with whether it is answering
+ * messages that waited behind that turn, or fails with why it is not. */
+export async function restartAssistant(serveUrl: string): Promise<{ busy: boolean }> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/agent/restart`, { method: "POST" });
+  if (!response.ok) {
     throw new Error(await readError(response));
   }
+  return { busy: (await response.json())?.busy === true };
 }
 
 /** Stop waiting on the assistant's turn. Its terminal is left as it is. */
@@ -301,21 +407,65 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Subscribe to the operator/OMAR agent conversation. The stream replays history on
- * connect, so a reload does not lose the thread.
+ * Messages a chat opens with: about a screen, so a switch replays ~5 KB and
+ * renders only what is in view, against ~870 KB and ~1 s for a
+ * 1,200-message chat replayed whole.
  */
+export const CHAT_OPEN = 7;
+
+/**
+ * Messages each older page adds as the operator scrolls up: a few screens,
+ * so scrolling rarely waits and a long chat takes few requests (24 for
+ * 1,200 messages, where pages of 7 would take ~170).
+ */
+export const CHAT_PAGE = 50;
+
+/**
+ * Subscribe to the operator/OMAR agent conversation. The stream replays the
+ * newest `CHAT_OPEN` messages on connect, so a reload does not lose the
+ * thread; `fetchChatPage` pages in older ones. `onProposal` gets the newest
+ * proposal when it is older than that replay, to restore without showing.
+ */
+/**
+ * The assistant's event records ride the chat stream, so a tab holds one
+ * connection rather than two (a browser allows six per host, shared by every
+ * tab). `seq` is the last one seen: a stream reopened after hiding resumes there.
+ */
+const assistantListeners = new Set<(data: string) => void>();
+let assistantSeq: number | undefined;
+
+/** Hears the assistant's records from the chat stream; `after`, the last one already held. */
+export function followAssistant(listener: (data: string) => void, after: number | undefined): () => void {
+  if (after !== undefined) assistantSeq = Math.max(assistantSeq ?? after, after);
+  assistantListeners.add(listener);
+  return () => assistantListeners.delete(listener);
+}
+
 export function subscribeToChat(
   serveUrl: string,
   onMessage: (message: ChatMessage) => void,
   onConnectionChange: (connected: boolean) => void,
   onConversation?: (conversation: ConversationSummary) => void,
   onState?: (conversation: ConversationSummary) => void,
+  onProposal?: (message: ChatMessage) => void,
+  /** The newest message already shown, which a reopened stream resumes after. */
+  resumeAfter?: () => number | undefined,
 ): () => void {
   // Every tab holds this stream; a hidden one gives its connection back.
-  return whileVisible(() => {
-    const stream = new EventSource(
-      `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events`,
-    );
+  return whileVisible(() => keepOpen(() => {
+    const assistant = assistantSeq === undefined ? "agent=1" : `agent_after=${assistantSeq}`;
+    const after = resumeAfter?.();
+    return `${normalizeRuntimeUrl(serveUrl)}/v1/chat/events?tail=${CHAT_OPEN}&${assistant}${after ? `&after=${after}` : ""}`;
+  }, (stream) => {
+    stream.addEventListener("agent_event", (raw) => {
+      const data = (raw as MessageEvent<string>).data;
+      const seq = Number((raw as MessageEvent<string>).lastEventId);
+      if (Number.isFinite(seq) && seq > 0) assistantSeq = Math.max(assistantSeq ?? seq, seq);
+      for (const listener of assistantListeners) listener(data);
+    });
+    stream.addEventListener("latest_proposal", (raw) => {
+      onProposal?.(assertChatMessage(JSON.parse((raw as MessageEvent<string>).data)));
+    });
     stream.addEventListener("conversation", (raw) => {
       onConversation?.(
         JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
@@ -326,8 +476,6 @@ export function subscribeToChat(
         JSON.parse((raw as MessageEvent<string>).data) as ConversationSummary,
       );
     });
-    stream.onopen = () => onConnectionChange(true);
-    stream.onerror = () => onConnectionChange(false);
     for (const kind of ["message", "design_proposed"]) {
       stream.addEventListener(kind, (raw) => {
         onMessage(
@@ -335,8 +483,103 @@ export function subscribeToChat(
         );
       });
     }
-    return () => stream.close();
-  }, () => onConnectionChange(false));
+  }, onConnectionChange), () => onConnectionChange(false));
+}
+
+/** The first wait before reopening a dropped stream, and the longest. */
+const RETRY_FIRST_MS = 500;
+const RETRY_MAX_MS = 5_000;
+
+/**
+ * How long to wait before attempt `attempt` (from 0): doubling up to the cap,
+ * then a random point in its upper half, so tabs that lost the runtime
+ * together do not all knock at once when it comes back.
+ */
+export function retryDelay(attempt: number, random: () => number = Math.random): number {
+  const ceiling = Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** attempt);
+  return ceiling / 2 + random() * (ceiling / 2);
+}
+
+/** Streams waiting to reopen, so a sign-in, the network's return or the
+    runtime answering again reopens them at once. */
+const reopening = new Set<() => void>();
+
+/** Reopen every dropped stream now rather than at its next retry. */
+export function reconnectNow(): void {
+  for (const reopen of [...reopening]) reopen();
+}
+
+if (typeof window !== "undefined") window.addEventListener("online", reconnectNow);
+
+/**
+ * An EventSource that reopens itself in place when it drops, with backoff.
+ *
+ * The browser's own retry is not enough: it reconnects to the URL it first
+ * opened, so it cannot resume after what was seen since, and it gives up for
+ * good on any answer but a stream, such as the 401 a restarted runtime gives
+ * until the operator signs in again, or a proxy's 502. Here every reopen
+ * asks `url` afresh. `listen` adds the stream's listeners each time it opens.
+ */
+export function keepOpen(
+  url: () => string,
+  listen: (stream: EventSource) => void,
+  onConnectionChange: (connected: boolean) => void,
+): () => void {
+  let stream: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let attempt = 0;
+  const reopen = () => {
+    clearTimeout(timer);
+    reopening.delete(now);
+    open();
+  };
+  // Told the runtime is back: at once, and from the shortest wait again.
+  const now = () => {
+    attempt = 0;
+    reopen();
+  };
+  const open = () => {
+    const current = new EventSource(url());
+    stream = current;
+    listen(current);
+    current.onopen = () => {
+      attempt = 0;
+      onConnectionChange(true);
+    };
+    current.onerror = () => {
+      if (stream !== current) return;
+      current.close();
+      stream = null;
+      onConnectionChange(false);
+      reopening.add(now);
+      timer = setTimeout(reopen, retryDelay(attempt++));
+    };
+  };
+  open();
+  return () => {
+    clearTimeout(timer);
+    reopening.delete(now);
+    stream?.close();
+    stream = null;
+  };
+}
+
+/** Older messages of a chat, oldest first, and whether there are more. */
+export type ChatPage = { conversation_id: string; messages: ChatMessage[]; more: boolean };
+
+/** Up to `CHAT_PAGE` messages sent before sequence `before`. */
+export async function fetchChatPage(serveUrl: string, before: number, signal?: AbortSignal): Promise<ChatPage> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/messages?before=${before}&limit=${CHAT_PAGE}`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const body = (await response.json()) as { conversation_id: string; messages: unknown[]; more: boolean };
+  return { conversation_id: body.conversation_id, messages: body.messages.map(assertChatMessage), more: body.more };
+}
+
+/** Every file the assistant attached in this chat, including pages not loaded. */
+export async function fetchChatFiles(serveUrl: string, signal?: AbortSignal): Promise<ChatFile[]> {
+  const response = await fetch(`${normalizeRuntimeUrl(serveUrl)}/v1/chat/files`, { signal });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return ((await response.json()) as { files: ChatFile[] }).files;
 }
 
 /** A view port serves the same pages but refuses every write. */
@@ -349,7 +592,7 @@ export type ServeAccess = "full" | "view";
 export async function checkServeHealth(
   serveUrl: string,
   signal?: AbortSignal,
-): Promise<{ ok: true; access: ServeAccess } | { ok: false; reason: string }> {
+): Promise<{ ok: true; access: ServeAccess; credentialed?: true } | { ok: false; reason: string }> {
   try {
     const base = normalizeRuntimeUrl(serveUrl);
     const response = await fetch(`${base}/health`, { signal });
@@ -359,6 +602,7 @@ export async function checkServeHealth(
     const body = (await response.json()) as {
       protocol_version?: unknown;
       access?: unknown;
+      credentialed?: unknown;
     };
     if (body.protocol_version !== SERVE_PROTOCOL_VERSION) {
       return {
@@ -367,7 +611,10 @@ export async function checkServeHealth(
       };
     }
     // A daemon that predates view ports does not say, and is full access.
-    return { ok: true, access: body.access === "view" ? "view" : "full" };
+    const access = body.access === "view" ? "view" : "full";
+    // A view asked for with the daemon's own token also shows what the public
+    // view port leaves out.
+    return body.credentialed === true ? { ok: true, access, credentialed: true } : { ok: true, access };
   } catch (cause) {
     return {
       ok: false,
@@ -524,6 +771,17 @@ export async function answerPanel(
       signal,
     },
   );
+  if (!response.ok) throw new Error(await readError(response));
+}
+
+/** Send a run's physical action an event, with a value of its type. */
+export async function scheduleAction(serveUrl: string, runId: string, action: string, value: unknown): Promise<void> {
+  const base = normalizeRuntimeUrl(serveUrl);
+  const response = await fetch(`${base}/v1/runs/${encodeURIComponent(runId)}/actions/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
   if (!response.ok) throw new Error(await readError(response));
 }
 
@@ -1020,6 +1278,57 @@ export async function fetchChatAgents(serveUrl: string): Promise<ChatAgent[] | n
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(await readError(response));
   return parseChatAgents(await response.json());
+}
+
+/** Where `agent`'s event log and controls are served; `ASSISTANT` is the chat's own. */
+export function agentEventsBase(serveUrl: string, agent: string): string {
+  return agentRoutes(normalizeRuntimeUrl(serveUrl), agent);
+}
+
+/** The newest `limit` events of an agent before `before`, oldest first; `null` where the runtime has no event log. */
+export async function fetchAgentEvents(
+  serveUrl: string,
+  agent: string,
+  { before, limit = 100 }: { before?: number; limit?: number } = {},
+): Promise<{ events: AgentRecord[]; more: boolean } | null> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (before !== undefined) query.set("before", String(before));
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/events?${query}`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { events?: unknown[]; more?: unknown };
+  const events = (body.events ?? []).map(parseRecord).filter((record): record is AgentRecord => record !== null);
+  return { events, more: body.more === true };
+}
+
+/** What became of a message sent to a running agent: `unsupported` says why
+ * its backend could not take it mid-turn (from the backend's declared
+ * capabilities), so it waits for the next turn. */
+export type SteerReply = { accepted?: string; steered?: boolean; queued?: boolean; unsupported?: string };
+
+async function postAgent<T>(serveUrl: string, agent: string, action: string, body: object): Promise<T> {
+  const response = await fetch(`${agentEventsBase(serveUrl, agent)}/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as T;
+}
+
+/** Send the operator's message: into the running turn (`steered`) or for the next (`queued`). */
+export function steerAgent(serveUrl: string, agent: string, text: string): Promise<SteerReply> {
+  return postAgent(serveUrl, agent, "message", { text });
+}
+
+/** Stop the agent's running turn; throws when it is idle or not under the protocol runner. */
+export async function interruptAgent(serveUrl: string, agent: string): Promise<void> {
+  await postAgent(serveUrl, agent, "interrupt", {});
+}
+
+/** Answer an approval the agent asked for. */
+export async function answerApproval(serveUrl: string, agent: string, id: string, decision: "allow" | "deny"): Promise<void> {
+  await postAgent(serveUrl, agent, "approval", { id, decision });
 }
 
 /** How an agent's name is spelled in its tmux session, as serve flattens it. */

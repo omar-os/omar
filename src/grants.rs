@@ -32,6 +32,15 @@ pub(crate) fn backend_key_var(backend: &dyn crate::backend::Backend) -> Option<&
         .flatten()
 }
 
+/// Whether `backend`'s agents may run on the user's key from the vault: not
+/// when they chose another credential for it (`crate::credential`).
+fn own_key_chosen(backend: &dyn crate::backend::Backend) -> bool {
+    matches!(
+        crate::credential::choice(backend),
+        crate::credential::Choice::Automatic | crate::credential::Choice::OwnKey
+    )
+}
+
 /// The backend behind an agent, by any alias.
 fn agent_backend(agent: &AgentState) -> Option<&'static dyn crate::backend::Backend> {
     crate::backend::by_name(&agent.backend)
@@ -153,8 +162,8 @@ pub fn save_backend_key(
     Ok(saved)
 }
 
-/// The vault entries a program's `env NAME(...) = vault("id")` lines name,
-/// read from its source without compiling it, for the Secrets page to say
+/// The vault entries a program's `env NAME(...) = vault("id")` lines and
+/// `from` sources name, read from its source without compiling it, for the Secrets page to say
 /// which saved workflows use a secret. Like `topology::imports_of`, a scan:
 /// omarc is the authority, and a line this misses only goes unlisted.
 pub fn vault_ids_in_source(source: &str) -> BTreeSet<String> {
@@ -170,10 +179,12 @@ pub fn vault_ids_in_source(source: &str) -> BTreeSet<String> {
             let (id, _) = id.split_once('"')?;
             (!id.is_empty()).then(|| id.to_string())
         })
+        .chain(crate::webhooks::entries_in_source(source))
         .collect()
 }
 
-/// The vault entries a run of `state` reads: every `vault(...)` grant, and,
+/// The vault entries a run of `state` needs: every `vault(...)` grant, the
+/// token of each source its physical actions admit, and,
 /// on the host, each agent's own backend key where the vault holds one
 /// (`stored`: the vault's record names). In a sandbox backend keys go through
 /// sbx's proxy, so none is read.
@@ -182,6 +193,12 @@ pub fn vault_reads(state: &VmState, stored: &[String], sandboxed: bool) -> BTree
         .agents
         .values()
         .flat_map(|agent| agent.env.iter().filter_map(|var| var.vault.clone()))
+        .chain(
+            state
+                .ports
+                .values()
+                .flat_map(|port| port.hooks().map(|hook| hook.entry())),
+        )
         .collect();
     if !sandboxed {
         reads.extend(
@@ -231,7 +248,10 @@ fn list(names: &[String]) -> String {
 fn set(names: &[String]) -> String {
     names
         .iter()
-        .map(|name| format!("omar secret set {name}"))
+        .map(|name| match crate::webhooks::Hook::from_entry(name) {
+            Ok(Some(hook)) => hook.command(false),
+            _ => format!("omar secret set {name}"),
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -279,10 +299,19 @@ impl Secrets {
         if !missing.is_empty() {
             return Err(Refusal::Missing(missing).into());
         }
-        if !vault.is_unlocked() {
-            return Err(Refusal::Locked(wanted).into());
+        // Opened, not only held: a key from before `omar passwd` opens nothing.
+        match vault.read(&[]) {
+            Ok(_) => Ok(wanted),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::vault::VaultError>(),
+                    Some(crate::vault::VaultError::Locked)
+                ) =>
+            {
+                Err(Refusal::Locked(wanted).into())
+            }
+            Err(error) => Err(error),
         }
-        Ok(wanted)
     }
 
     /// Read whatever `state` needs that is not held yet, all or nothing.
@@ -292,7 +321,10 @@ impl Secrets {
         state: &VmState,
         sandboxed: bool,
     ) -> Result<()> {
-        let wanted = self.wanted(vault, state, sandboxed)?;
+        let mut wanted = self.wanted(vault, state, sandboxed)?;
+        // Only the daemon checks deliveries, reading the token as each arrives:
+        // the run has to have one, not hold it.
+        wanted.retain(|entry| !entry.starts_with(crate::webhooks::ENTRIES));
         if wanted.is_empty() {
             return Ok(());
         }
@@ -371,6 +403,22 @@ impl Secrets {
             .collect()
     }
 
+    /// Where `agent`'s own backend key comes from when OMAR delivers it from
+    /// the vault, as [`Secrets::environment`] decides: `vault:<entry>`. A
+    /// label, never the value.
+    pub fn credential_source(&self, agent: &AgentState, sandboxed: bool) -> Option<String> {
+        let backend = agent_backend(agent)?;
+        let var = backend_key_var(backend)?;
+        // A grant of the key's own variable replaces the vault's backend key.
+        if let Some(granted) = agent.env.iter().find(|granted| granted.name == var) {
+            return granted.vault.as_ref().map(|entry| format!("vault:{entry}"));
+        }
+        let entry = backend_entry(agent)?;
+        let values = self.values.lock().unwrap();
+        (!sandboxed && values.contains_key(&entry) && own_key_chosen(backend))
+            .then(|| format!("vault:{entry}"))
+    }
+
     /// What OMAR sets in `agent`'s environment beyond what every agent gets:
     /// its grants, in order, and on the host its backend's key if the vault
     /// holds one and no grant names that variable.
@@ -403,9 +451,10 @@ impl Secrets {
         if !sandboxed {
             if let (Some(backend), Some(entry)) = (agent_backend(agent), backend_entry(agent)) {
                 let var = backend_key_var(backend).expect("backend_entry has a key variable");
-                if let (Some(value), false) = (
+                if let (Some(value), false, true) = (
                     values.get(&entry),
                     agent.env.iter().any(|granted| granted.name == var),
+                    own_key_chosen(backend),
                 ) {
                     environment.push((var.to_string(), value.clone()));
                 }
@@ -501,12 +550,17 @@ team Payments[coder : Claude, reviewer : Claude] {
     env  GH (coder, reviewer)=vault ( "github/token" ) // why
     env STRIPE_MODE(coder) = "test"
     // env OLD(coder) = vault("old/key")
+    physical action pr : string from GitHub("omar-os/omar")
     task coder(hourly) -> change "Never read vault("prompt/text") here."
     environment = vault("not/an_env_line")
 }"#;
         assert_eq!(
             vault_ids_in_source(source),
-            BTreeSet::from(["github/token".into(), "stripe/api_key".into()])
+            BTreeSet::from([
+                "github/token".into(),
+                "stripe/api_key".into(),
+                "webhooks/github/omar-os/omar".into()
+            ])
         );
     }
 
@@ -585,6 +639,88 @@ team Payments[coder : Claude, reviewer : Claude] {
             vault_reads(&state, &stored, true),
             BTreeSet::from(["app/stripe_key".into()])
         );
+        // A source's token, wherever the agents run.
+        state
+            .ports
+            .insert("t.pr".into(), hooked("GitHub", "Omar-OS/omar"));
+        assert_eq!(
+            vault_reads(&state, &stored, true),
+            BTreeSet::from([
+                "app/stripe_key".into(),
+                "webhooks/github/omar-os/omar".into()
+            ])
+        );
+    }
+
+    /// A physical action `from name(arg)`.
+    fn hooked(name: &str, arg: &str) -> crate::topology::PortState {
+        serde_json::from_value(serde_json::json!({
+            "kind": "action", "type": "string", "physical": true,
+            "sources": [{"name": name, "args": [arg]}]
+        }))
+        .unwrap()
+    }
+
+    /// Each delivery would find the vault locked, so the run does not start.
+    #[test]
+    fn a_run_that_needs_only_tokens_is_refused_after_the_password_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = || crate::vault::Vault::at(dir.path());
+        let holder = crate::vault::Holder::new(vault());
+        holder.create("pw").unwrap();
+        holder.set("webhooks/button", b"t0ken").unwrap();
+        let mut state = empty_state();
+        state
+            .ports
+            .insert("t.go".into(), hooked("Webhook", "button"));
+        vault().change_password("root", "pw", "pw2").unwrap();
+        assert!(holder.is_unlocked(), "it holds the old key");
+        let refused = check(&holder, &state, false).unwrap_err().to_string();
+        assert!(refused.starts_with(LOCKED), "{refused}");
+        let secrets = Secrets::default();
+        let refused = secrets.resolve(&holder, &state, false).unwrap_err();
+        assert!(refused.to_string().starts_with(LOCKED), "{refused}");
+        holder.unlock("pw2").unwrap();
+        secrets.resolve(&holder, &state, false).unwrap();
+        assert!(secrets.values.lock().unwrap().is_empty());
+    }
+
+    /// A run needs a source's token to be there, and never holds it.
+    #[test]
+    fn a_run_is_refused_without_its_webhook_token_and_does_not_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::vault::Vault::at(dir.path()).create("pw").unwrap();
+        let holder = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
+        let mut state = empty_state();
+        state
+            .ports
+            .insert("t.go".into(), hooked("Webhook", "review-button"));
+        state
+            .ports
+            .insert("t.pr".into(), hooked("GitHub", "Omar-OS/omar"));
+        let resolve = |holder: &crate::vault::Holder| {
+            let secrets = Secrets::default();
+            secrets.resolve(holder, &state, false).map(|()| secrets)
+        };
+        let missing = resolve(&holder).err().unwrap().to_string();
+        assert!(
+            missing.ends_with(
+                "Store it: omar secret webhook --github omar-os/omar; omar secret webhook review-button"
+            ),
+            "{missing}"
+        );
+        holder.unlock("pw").unwrap();
+        holder.set("webhooks/review-button", b"token").unwrap();
+        holder
+            .set("webhooks/github/omar-os/omar", b"token")
+            .unwrap();
+        assert!(resolve(&holder).unwrap().values.lock().unwrap().is_empty());
+        let locked = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
+        assert!(resolve(&locked)
+            .err()
+            .unwrap()
+            .to_string()
+            .starts_with(LOCKED));
     }
 
     #[test]
@@ -665,6 +801,12 @@ team Payments[coder : Claude, reviewer : Claude] {
 
     #[test]
     fn the_vault_holds_a_backend_key_for_the_host_only() {
+        // Credential choices (`crate::credential`) are read from a home of
+        // its own, which no other test changes meanwhile.
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("OMAR_HOME");
+        std::env::set_var("OMAR_HOME", home.path());
         let dir = tempfile::tempdir().unwrap();
         crate::vault::Vault::at(dir.path()).create("pw").unwrap();
         let holder = crate::vault::Holder::new(crate::vault::Vault::at(dir.path()));
@@ -711,5 +853,66 @@ team Payments[coder : Claude, reviewer : Claude] {
             .environment("t.a", &state.agents["t.a"], true)
             .unwrap()
             .is_empty());
+        // Usage names where each key came from, never the key.
+        let source = |agent: &AgentState, sandboxed| secrets.credential_source(agent, sandboxed);
+        assert_eq!(
+            source(&state.agents["t.a"], false).as_deref(),
+            Some("vault:backends/claude")
+        );
+        assert_eq!(source(&state.agents["t.a"], true), None);
+        assert_eq!(source(&state.agents["t.c"], false), None);
+        let granted = agent("claude", vec![vault("ANTHROPIC_API_KEY")]);
+        assert_eq!(
+            source(&granted, true).as_deref(),
+            Some("vault:app/anthropic_api_key")
+        );
+        let literal = EnvVar {
+            name: "ANTHROPIC_API_KEY".into(),
+            vault: None,
+            value: Some("sk-ant-literal".into()),
+        };
+        assert_eq!(source(&agent("claude", vec![literal]), false), None);
+        // A grant of another variable leaves the vault's backend key, and
+        // its label, in place, as `environment` does.
+        let other = EnvVar {
+            name: "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            vault: None,
+            value: Some("x".into()),
+        };
+        assert_eq!(
+            source(&agent("claude", vec![other]), false).as_deref(),
+            Some("vault:backends/claude")
+        );
+        // Not when the user chose another credential for Claude
+        // (`crate::credential`): their sign-in, or the admin's key.
+        let claude = crate::backend::by_name("claude").unwrap();
+        let mut chosen = Vec::new();
+        for choice in [
+            crate::credential::Choice::Subscription,
+            crate::credential::Choice::Provided,
+            crate::credential::Choice::OwnKey,
+        ] {
+            crate::credential::set_choice(claude, choice).unwrap();
+            chosen.push((
+                secrets
+                    .environment("t.a", &state.agents["t.a"], false)
+                    .unwrap()
+                    .len(),
+                // Its usage label goes with the key.
+                source(&state.agents["t.a"], false),
+            ));
+        }
+        match previous {
+            Some(value) => std::env::set_var("OMAR_HOME", value),
+            None => std::env::remove_var("OMAR_HOME"),
+        }
+        assert_eq!(
+            chosen,
+            [
+                (0, None),
+                (0, None),
+                (1, Some("vault:backends/claude".into()))
+            ]
+        );
     }
 }

@@ -240,6 +240,59 @@ describe("wire conformance between the fake and the real daemon", { skip: WIRE_S
         assert.equal(typeof backend.login, "string");
       }
     }
+    // And of the credentials each runs on.
+    const shape = (body) => {
+      const { credentials } = body.backends[0];
+      return [credentials, credentials.workflows].map((value) => Object.keys(value).sort());
+    };
+    assert.deepEqual(shape(f.body), shape(r.body));
+  });
+
+  test("the assistant's credential has the same shape", async () => {
+    const { real: r, fake: f } = await both("/v1/agent");
+    assert.equal(r.status, 200);
+    assert.deepEqual(Object.keys(f.body.credential).sort(), Object.keys(r.body.credential).sort());
+  });
+
+  test("a credentialed view answers and refuses alike on both", async () => {
+    // The daemon takes the view as a credential on its own port; the fake
+    // serves what a proxy sending it would show.
+    const token = (await readFile(join(real.stateDir, "serve.token"), "utf8")).trim();
+    const view = await startFakeServe({ viewPort: 0, credentialed: true });
+    try {
+      const ask = async (path, method) => {
+        const [r, f] = await Promise.all([
+          fetch(`${real.url}${path}`, { method, headers: { authorization: `OMAR-View ${token}` } }),
+          fetch(`${view.viewUrl}${path}`, { method }),
+        ]);
+        return [r, f];
+      };
+      const [health, fakeHealth] = await ask("/health", "GET");
+      const said = await health.json();
+      assert.deepEqual(said, { status: "ok", protocol_version: 1, access: "view", credentialed: true });
+      assert.deepEqual(await fakeHealth.json(), said);
+      for (const [method, path, status] of [
+        ["GET", "/v1/usage", 200],
+        ["GET", "/v1/secrets", 200],
+        ["GET", "/v1/agent", 200],
+        ["GET", "/v1/workflows", 403],
+        ["GET", "/v1/memory", 403],
+        ["GET", "/v1/workspaces", 403],
+        ["POST", "/v1/secrets", 403],
+        ["POST", "/v1/chats", 403],
+      ]) {
+        const [r, f] = await ask(path, method);
+        assert.equal(r.status, status, `real ${method} ${path}`);
+        assert.equal(f.status, status, `fake ${method} ${path}`);
+        const [realBody, fakeBody] = [await r.json(), await f.json()];
+        if (status === 403) assert.deepEqual(fakeBody, realBody);
+        else assert.deepEqual(Object.keys(fakeBody).sort(), Object.keys(realBody).filter((key) => key !== "missing").sort());
+      }
+      const forged = await fetch(`${real.url}/health`, { headers: { authorization: "OMAR-View forged" } });
+      assert.equal(forged.status, 401);
+    } finally {
+      await view.close();
+    }
   });
 
   test("an empty run listing has the same shape", async () => {
@@ -594,7 +647,7 @@ test("two chats run the same topology independently and retain their live panels
     assert.notEqual(pa.task_id, pb.task_id);
     await request(`/v1/chats/${first.id}/activate`, post({}));
     const listing = await request("/v1/chats");
-    for (const chat of listing.conversations) assert.equal(chat.run.status, "running");
+    for (const chat of listing.conversations.filter((chat) => !chat.main)) assert.equal(chat.run.status, "running");
     assert.equal((await fetch(`${real.url}${secondBase}/v1/runs/${a.run_id}`)).status, 404);
     const answer = (base, run, panel, value) => request(`${base}/v1/runs/${run.run_id}/panel`, post({ task_id: panel.task_id, agent: panel.agent, values: { "flow.answer": value } }));
     await answer(firstBase, a, pa, "First result");
