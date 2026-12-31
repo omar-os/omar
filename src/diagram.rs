@@ -175,6 +175,27 @@ pub struct DiagramPort {
     pub value: Option<Value>,
     pub last_tag: Option<DiagramTag>,
     pub instance: String,
+    /// A physical action: a client may send it events while the run executes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub physical: bool,
+    /// What the program calls a physical action (`// @title`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    /// Who else may send it events: a physical action's `from`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<DiagramSource>>")]
+    pub sources: Vec<DiagramSource>,
+}
+
+/// One source of a physical action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DiagramSource {
+    /// As the program spells it, team parameters replaced.
+    pub name: String,
+    /// Where it delivers, on this daemon's address.
+    pub path: String,
 }
 
 /// A trigger the runtime fires from its own clock.
@@ -331,6 +352,17 @@ impl DiagramSnapshot {
                 value: None,
                 last_tag: None,
                 instance: port.instance.clone(),
+                physical: port.physical,
+                title: port.title.clone(),
+                sources: port
+                    .sources
+                    .iter()
+                    .zip(port.hooks())
+                    .map(|(source, hook)| DiagramSource {
+                        name: source.to_string(),
+                        path: hook.path(),
+                    })
+                    .collect(),
             })
             .collect();
         let timers = state
@@ -1170,6 +1202,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -1180,6 +1215,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
             ]),
@@ -1217,6 +1255,9 @@ mod tests {
             declared: None,
             delay: None,
             instance: instance.to_string(),
+            physical: false,
+            sources: Vec::new(),
+            title: None,
         };
         VmState {
             version: 1,
@@ -1287,6 +1328,49 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    /// What a client needs to offer a physical action, or say who may send to it.
+    #[test]
+    fn a_physical_action_is_drawn_with_its_title_and_resolved_sources() {
+        let port = |value: Value| serde_json::from_value::<PortState>(value).unwrap();
+        let mut state: VmState = serde_json::from_value(serde_json::json!({
+            "version": 5, "team": "T", "agents": {}, "ports": {}, "connections": [], "reactions": {}
+        }))
+        .unwrap();
+        let action = |more: Value| {
+            let mut port = serde_json::json!({"kind": "action", "type": "string"});
+            port.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            port
+        };
+        for (name, more) in [
+            ("a", serde_json::json!({"physical": true, "title": "Go"})),
+            (
+                "b",
+                serde_json::json!({"physical": true, "sources": [{"name": "Github", "args": ["Omar-OS/omar"]}]}),
+            ),
+            ("c", serde_json::json!({})),
+        ] {
+            state.ports.insert(name.into(), port(action(more)));
+        }
+        let ports = DiagramSnapshot::from_vm_state(&state).ports;
+        let drawn: Vec<_> = ports
+            .iter()
+            .map(|port| (port.physical, port.title.as_deref(), port.sources.len()))
+            .collect();
+        assert_eq!(
+            drawn,
+            [(true, Some("Go"), 0), (true, None, 1), (false, None, 0)]
+        );
+        assert_eq!(
+            ports[1].sources[0],
+            DiagramSource {
+                name: "Github(\"Omar-OS/omar\")".into(),
+                path: "/hooks/github/omar-os/omar".into()
+            }
+        );
     }
 
     #[test]

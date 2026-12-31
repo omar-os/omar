@@ -32,6 +32,8 @@ use crate::topology::{self, PortKind, TopologyRunConfig, VmState};
 
 #[path = "serve_admin.rs"]
 mod admin;
+#[path = "serve_hooks.rs"]
+mod hooks;
 #[path = "serve_recovery.rs"]
 mod recovery;
 use recovery::WorkflowFollowup;
@@ -266,6 +268,15 @@ fn default_retry_seconds() -> u64 {
 
 type Runs = Arc<Mutex<BTreeMap<String, RunRecord>>>;
 type Panels = Arc<Mutex<BTreeMap<String, topology::PanelAccess>>>;
+
+/// A run in progress, as events from outside reach it.
+struct Live {
+    inbox: Arc<topology::Inbox>,
+    /// The sources each physical action admits.
+    hooks: BTreeMap<String, Vec<crate::webhooks::Hook>>,
+}
+
+type LiveRuns = Arc<Mutex<BTreeMap<String, Live>>>;
 
 /// Who spoke. Two parties, and a client draws them differently, so this is a
 /// vocabulary rather than free text.
@@ -504,6 +515,9 @@ struct Workspaces {
     key_check: Mutex<crate::grants::KeyChecker>,
     /// The administrator's policy (`crate::managed`); unset is none.
     managed: std::sync::OnceLock<crate::managed::Managed>,
+    /// `omar up --url https://...`: where browsers and webhook senders
+    /// elsewhere reach this daemon.
+    public_url: std::sync::OnceLock<String>,
     /// When this daemon started, for its uptime.
     started: Instant,
 }
@@ -538,6 +552,10 @@ struct Context_ {
     /// whose program has no `Web` agent, which is what makes the panel routes
     /// 404 rather than offer an empty panel.
     panels: Panels,
+    /// Where each live run accepts events for its physical actions. Present
+    /// for every run while its thread is alive; the inbox itself says
+    /// whether it is accepting right now.
+    live: LiveRuns,
     /// Mutations waiting for their run to pause: the new program, compiled,
     /// and the directory its source is staged in.
     mutations: Mutex<BTreeMap<String, (topology::Bytecode, PathBuf)>>,
@@ -912,6 +930,7 @@ impl Serve {
                     context.agent_token.lock().unwrap().clear();
                     context.chat.lock().unwrap().subscribers.clear();
                     context.panels.lock().unwrap().clear();
+                    context.live.lock().unwrap().clear();
                 }
                 Ok(())
             },
@@ -1052,6 +1071,25 @@ impl Serve {
         Ok(value)
     }
 
+    /// `omar schedule`: an event for a run's physical action.
+    pub(crate) fn session_schedule(
+        &self,
+        ea: EaId,
+        selector: &str,
+        port: &str,
+        text: Option<String>,
+    ) -> Result<Value> {
+        let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
+        let event = text.map_or(Scheduled::Value(Value::Null), Scheduled::Text);
+        let (status, value) = schedule_event(&context, &id, port, event);
+        anyhow::ensure!(
+            status < 400,
+            "{}",
+            value["error"].as_str().unwrap_or("refused")
+        );
+        Ok(value)
+    }
+
     pub(crate) fn session_hard_stop(&self, ea: EaId, selector: &str) -> Result<Value> {
         let (context, id) = self.session_find(ea, selector, |run| run.status.holds_team())?;
         let (status, value) = hard_stop_run(&context, &id);
@@ -1188,6 +1226,11 @@ impl Serve {
                         context.ea_id,
                         &run.team,
                     ))?;
+                    if let Some(record) = context.runs.lock().unwrap().get_mut(&run.run_id) {
+                        if record.status.is_active() {
+                            acknowledge_stop(&context, record);
+                        }
+                    }
                 }
             }
         }
@@ -1286,6 +1329,7 @@ impl Serve {
             sandbox: config.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -1331,6 +1375,7 @@ impl Serve {
             login: Arc::new(crate::login::Login::new(vault, omar_dir)?),
             key_check: Mutex::new(crate::backend::connection::check_key),
             managed: std::sync::OnceLock::new(),
+            public_url: std::sync::OnceLock::new(),
             started: Instant::now(),
         });
         let shared_workspaces = workspaces.clone();
@@ -1414,6 +1459,14 @@ impl Serve {
         let inner_address = inner.local_addr()?;
         self.accept(inner, Access::Full, Listener::Https)?;
         crate::tls::serve(listen, inner_address, tls, self.running.clone())
+    }
+
+    /// The HTTPS address [`Self::serve_https`] answers at. Once only.
+    pub fn set_public_url(&self, url: &str) {
+        let _ = self
+            .workspaces
+            .public_url
+            .set(url.trim_end_matches('/').to_string());
     }
 
     /// Serve Mission Control on the Unix socket `path` (`crate::http_socket`)
@@ -1973,10 +2026,16 @@ fn handle_client(
     // predates it finds no credential rather than full access.
     let mut view_token = None;
     let cookie_name = format!("{COOKIE}_{}", workspaces.settings.address.port());
+    let hook = access == Access::Full && path.starts_with(crate::webhooks::PATH);
+    let mut hook_headers = hooks::Headers::default();
+    let mut hook_length = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
+        }
+        if hook {
+            hook_headers.push(&line);
         }
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("x-attachment-extension:") {
@@ -1993,6 +2052,7 @@ fn handle_client(
         }
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
+            hook_length = value.trim().parse().ok();
         }
         // Loopback binding does not stop a page the operator visits from
         // calling this, so only loopback origins are granted CORS.
@@ -2032,6 +2092,19 @@ fn handle_client(
                 view_token = Some(Zeroizing::new(token.trim().to_string()));
             }
         }
+    }
+    // Before anything a sign-in or a body gets: a delivery is let in by its
+    // own secret, and gets nothing but its answer.
+    if hook {
+        let (status, answer) = hooks::deliver(
+            &workspaces,
+            &method,
+            &path,
+            &hook_headers,
+            hook_length,
+            &mut reader,
+        )?;
+        return write_json(&mut stream, status, &answer, None);
     }
     // Over HTTPS the page's own origin is the one it was served from; the
     // certificate already ties that name to this server.
@@ -2143,6 +2216,7 @@ fn handle_client(
                 rest,
                 &body,
                 || saved_workflows(&workspaces),
+                &workspaces.address(),
                 check,
             ) {
                 crate::vault::web::Reply::Json(status, value) => {
@@ -2181,6 +2255,7 @@ fn handle_client(
                 "",
                 &[],
                 || saved_workflows(&workspaces),
+                &workspaces.address(),
                 check,
             ) else {
                 unreachable!("listing signs nobody in");
@@ -3103,6 +3178,20 @@ fn handle_client(
                 stop_run(&context, &id)
             }
         }
+        ("POST", rest) if rest.starts_with("/v1/runs/") && rest.contains("/actions/") => {
+            let (id, port) = rest
+                .trim_start_matches("/v1/runs/")
+                .split_once("/actions/")
+                .expect("route has /actions/");
+            // A page the operator visits must not send events for them.
+            if !same_origin {
+                (403, json!({"error": "origin rejected"}))
+            } else if content_length > MAX_BODY_BYTES {
+                (413, json!({"error": "event too large"}))
+            } else {
+                schedule_physical(&context, id, port, &read_body(content_length)?)
+            }
+        }
         ("POST", rest) if rest.starts_with("/v1/runs/") && rest.ends_with("/panel") => {
             let id = rest
                 .trim_start_matches("/v1/runs/")
@@ -3346,6 +3435,16 @@ fn login_cookie(cookie_name: &str, token: &str) -> Zeroizing<String> {
         "Set-Cookie: {cookie_name}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}\r\nCache-Control: no-store\r\n",
         crate::login::LOGIN_SECONDS
     ))
+}
+
+impl Workspaces {
+    /// Where webhook deliveries reach this daemon.
+    fn address(&self) -> crate::webhooks::Address {
+        crate::webhooks::Address {
+            public: self.public_url.get().cloned(),
+            local: format!("http://{}", self.settings.address),
+        }
+    }
 }
 
 /// Every saved workflow's program, for the Secrets page: each chat's own
@@ -4578,6 +4677,7 @@ impl Workspaces {
             sandbox: self.settings.sandbox.clone(),
             runs: Arc::new(Mutex::new(parked)),
             panels: Panels::default(),
+            live: LiveRuns::default(),
             mutations: Mutex::default(),
             chat: Arc::new(Mutex::new(Chat {
                 latest_run: latest_parked,
@@ -6558,6 +6658,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
 
     context.chat.lock().expect("chat poisoned").latest_run = Some(run_id.clone());
     let (ready_sender, ready_receiver) = mpsc::channel();
+    let inbox = register_live(context, &run_id, &state);
     spawn_run_thread(
         context,
         &run_id,
@@ -6566,6 +6667,7 @@ fn start_run_locked(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         inputs,
         &request,
         secrets,
+        inbox,
         ready_sender,
     );
 
@@ -6921,6 +7023,7 @@ fn spawn_run_thread(
     inputs: Vec<String>,
     request: &StartRunRequest,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // The panel's credentials arrive on their own channel, and only for a run
@@ -6979,6 +7082,7 @@ fn spawn_run_thread(
                 checkpoint_policy,
                 keep_workspaces,
                 program_path: Some(&program_path),
+                inbox: Some(inbox),
                 secrets,
                 run_id: Some(run_id.clone()),
             },
@@ -7059,6 +7163,9 @@ fn clear_stale_hard_stop(context: &Context_, team: &str) -> Result<()> {
 /// Answers with the run record, like every other run route: 202 that the stop
 /// was accepted, 200 that the run had already ended -- a race with it
 /// finishing, and the outcome is the same either way.
+///
+/// The answer also ends the run's hearing from outside: see
+/// `acknowledge_stop`.
 fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     let team = {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -7094,14 +7201,30 @@ fn stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
         // Re-checked because the run may have ended while the request was being
         // written, and a finished status must not be walked back to stopping.
         Some(record) if record.status.is_active() => {
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) => (200, json!(record)),
         None => (404, json!({"error": "unknown run"})),
     }
+}
+
+/// Record that an active run was asked to stop, and refuse it events from
+/// here: one accepted before it reaches its boundary would be dropped. Called
+/// under the runs lock with the request written, so a run that has yet to
+/// register its inbox finds itself stopping (`register_live`).
+fn acknowledge_stop(context: &Context_, record: &mut RunRecord) {
+    if let Some(live) = context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .get(&record.run_id)
+    {
+        live.inbox.stop();
+    }
+    record.status = RunStatus::Stopping;
+    record.activity_at = activity_now();
+    persist_run(context, record);
 }
 
 /// End a run now, without waiting for the tag in flight: `omar stop --hard`.
@@ -7128,9 +7251,7 @@ fn hard_stop_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
             if let Err(error) = crate::deploy::request_hard_stop(&dir) {
                 return (500, json!({"error": format!("{error:#}")}));
             }
-            record.status = RunStatus::Stopping;
-            record.activity_at = activity_now();
-            persist_run(context, record);
+            acknowledge_stop(context, record);
             (202, json!(record))
         }
         Some(record) if record.status == RunStatus::Paused => {
@@ -7745,11 +7866,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     // Read again: a paused run let go of its values. Refused here, the run
     // stays paused, to resume once the vault is unlocked.
     let secrets = Arc::new(crate::grants::Secrets::default());
-    if let Err(error) = topology::paused_program(&context.omar_dir, context.ea_id, &team)
-        .and_then(|(state, sandboxed)| secrets.resolve(&context.vault, &state, sandboxed))
-    {
-        return (409, json!({"error": format!("{error:#}")}));
-    }
+    let resolved = topology::paused_program(&context.omar_dir, context.ea_id, &team).and_then(
+        |(state, sandboxed)| {
+            secrets.resolve(&context.vault, &state, sandboxed)?;
+            Ok(state)
+        },
+    );
+    let state = match resolved {
+        Ok(state) => state,
+        Err(error) => return (409, json!({"error": format!("{error:#}")})),
+    };
     {
         let mut runs = context.runs.lock().expect("serve runs poisoned");
         if let Some(active) = find_active_run(&runs, &team).filter(|other| other.run_id != id) {
@@ -7771,7 +7897,16 @@ fn resume_run(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
     context.chat.lock().expect("chat poisoned").latest_run = Some(id.to_string());
     let (ready_sender, ready_receiver) = mpsc::channel();
-    spawn_resume_thread(context, id, &team, program_path, secrets, ready_sender);
+    let inbox = register_live(context, id, &state);
+    spawn_resume_thread(
+        context,
+        id,
+        &team,
+        program_path,
+        secrets,
+        inbox,
+        ready_sender,
+    );
     match ready_receiver.recv_timeout(DIAGRAM_READY_TIMEOUT) {
         Ok(diagram_address) => {
             let mut runs = context.runs.lock().expect("serve runs poisoned");
@@ -8060,6 +8195,116 @@ fn run_program(context: &Arc<Context_>, id: &str) -> (u16, Value) {
     }
 }
 
+/// Make a run that is about to start or resume reachable from outside. Its
+/// loop opens the inbox once its clock starts; until then events are refused.
+/// Never, for a run already asked to stop.
+fn register_live(context: &Arc<Context_>, run_id: &str, state: &VmState) -> Arc<topology::Inbox> {
+    let inbox = Arc::new(topology::Inbox::default());
+    let live = Live {
+        inbox: inbox.clone(),
+        hooks: state
+            .ports
+            .iter()
+            .filter(|(_, port)| !port.sources.is_empty())
+            .map(|(name, port)| (name.clone(), port.hooks().collect()))
+            .collect(),
+    };
+    // Held, so that a stop lands before this, and shows, or after it.
+    let runs = context.runs.lock().expect("serve runs poisoned");
+    if runs
+        .get(run_id)
+        .is_some_and(|record| record.status == RunStatus::Stopping)
+    {
+        inbox.stop();
+    }
+    context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .insert(run_id.to_string(), live);
+    inbox
+}
+
+/// `POST /v1/runs/<id>/actions/<port>`: an event for a physical action, tagged
+/// at its arrival (spec §4.4). The body is `{"value": ...}`.
+fn schedule_physical(
+    context: &Arc<Context_>,
+    run_id: &str,
+    port: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Event {
+        #[serde(default)]
+        value: Value,
+    }
+    let event: Event = match serde_json::from_slice(body) {
+        Ok(event) => event,
+        Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
+    };
+    schedule_event(context, run_id, port, Scheduled::Value(event.value))
+}
+
+/// What an event carries: a JSON value (HTTP), or text read by the port's
+/// type (the CLI, as `--input` is read).
+enum Scheduled {
+    Value(Value),
+    Text(String),
+}
+
+fn schedule_event(
+    context: &Arc<Context_>,
+    run_id: &str,
+    port: &str,
+    event: Scheduled,
+) -> (u16, Value) {
+    let inbox = context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .get(run_id)
+        .map(|live| live.inbox.clone());
+    let Some(inbox) = inbox else {
+        return match context
+            .runs
+            .lock()
+            .expect("serve runs poisoned")
+            .contains_key(run_id)
+        {
+            true => (409, json!({"error": "run is not running"})),
+            false => (404, json!({"error": "unknown run"})),
+        };
+    };
+    let accepted = match event {
+        Scheduled::Value(value) => inbox.accept(port, value),
+        Scheduled::Text(text) => inbox.accept_text(port, &text),
+    };
+    match accepted {
+        Ok((timestamp, microstep)) => (
+            202,
+            json!({"run_id": run_id, "port": port, "tag": {"timestamp": timestamp, "microstep": microstep}}),
+        ),
+        Err(topology::Refusal::NotRunning) => {
+            (409, json!({"error": "run is not accepting events now"}))
+        }
+        Err(topology::Refusal::UnknownPort) => (
+            404,
+            json!({"error": format!("'{port}' is not a physical action of this run")}),
+        ),
+        Err(topology::Refusal::Invalid(error)) => (400, json!({"error": error})),
+        Err(topology::Refusal::Full) => (
+            429,
+            json!({"error": format!(
+                "the run holds as many accepted events as it may before running them ({} events, \
+                 or {} MiB); send this one again later",
+                topology::MAX_HELD_EVENTS,
+                topology::MAX_HELD_BYTES >> 20
+            )}),
+        ),
+    }
+}
+
 /// What the daemon records once a run's loop returns, however it returned.
 fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::RunOutcome>) {
     // The run is over, so its invocation service is gone with it. Leaving
@@ -8069,22 +8314,30 @@ fn finish_run(context: &Arc<Context_>, run_id: &str, outcome: Result<topology::R
         .lock()
         .expect("serve panels poisoned")
         .remove(run_id);
+    context
+        .live
+        .lock()
+        .expect("serve live runs poisoned")
+        .remove(run_id);
     let mut runs = context.runs.lock().expect("serve runs poisoned");
     if let Some(record) = runs.get_mut(run_id) {
         record.activity_at = activity_now();
         record.finished_at = Some(now_unix());
         match outcome {
             Ok(outcome) => {
+                let stopping = record.status == RunStatus::Stopping;
                 record.status = match outcome.end {
                     topology::RunEnd::Completed => RunStatus::Completed,
                     topology::RunEnd::Stopped => RunStatus::Stopped,
                     topology::RunEnd::Paused => RunStatus::Paused,
                     topology::RunEnd::HardStopped => RunStatus::HardStopped,
                 };
-                // A hard stop accepted after the runner settled on pausing:
+                // A stop accepted after the runner settled on pausing:
                 // the run is given up, as one asked of a paused run is.
                 let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, &record.team);
-                if record.status == RunStatus::Paused && crate::deploy::hard_stop_requested(&dir) {
+                if record.status == RunStatus::Paused
+                    && (stopping || crate::deploy::hard_stop_requested(&dir))
+                {
                     record.status = RunStatus::Stopped;
                     let _ = crate::deploy::clear_hard_stop(&dir);
                 }
@@ -8129,6 +8382,7 @@ fn spawn_resume_thread(
     team: &str,
     program_path: std::path::PathBuf,
     secrets: Arc<crate::grants::Secrets>,
+    inbox: Arc<topology::Inbox>,
     ready_sender: mpsc::Sender<SocketAddr>,
 ) {
     // A resumed run answers web agents through the panel too: its credentials
@@ -8175,6 +8429,7 @@ fn spawn_resume_thread(
                 checkpoint_policy: None,
                 keep_workspaces: false,
                 program_path: Some(&program_path),
+                inbox: Some(inbox),
                 secrets,
                 run_id: Some(run_id.clone()),
             },
@@ -8911,6 +9166,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -8921,6 +9179,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
                 (
@@ -8931,6 +9192,9 @@ mod tests {
                         declared: None,
                         delay: None,
                         instance: String::new(),
+                        physical: false,
+                        sources: Vec::new(),
+                        title: None,
                     },
                 ),
             ]),
@@ -10182,6 +10446,40 @@ mod tests {
         crate::deploy::request_hard_stop(&dir).unwrap();
         clear_stale_hard_stop(context, "Racer").unwrap();
         assert!(!crate::deploy::hard_stop_requested(&dir));
+    }
+
+    /// So is a graceful one: also over a mutation's pause, whose resume would
+    /// otherwise have the stopped run accept events again.
+    #[test]
+    fn a_stop_accepted_as_the_run_pauses_gives_it_up() {
+        let server = test_server();
+        let context = &server.context;
+        let mut pausing = record("Racer", RunStatus::Pausing);
+        pausing.run_id = "racer".into();
+        context
+            .runs
+            .lock()
+            .unwrap()
+            .insert(pausing.run_id.clone(), pausing);
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "Racer");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(stop_run(context, "racer").0, 202);
+        // As the runner does once its pause is captured.
+        crate::deploy::clear_stop(&dir).unwrap();
+        finish_run(
+            context,
+            "racer",
+            Ok(topology::RunOutcome {
+                end: topology::RunEnd::Paused,
+                outputs: BTreeMap::new(),
+                state: BTreeMap::new(),
+                diagram: None,
+            }),
+        );
+        assert_eq!(
+            context.runs.lock().unwrap()["racer"].status,
+            RunStatus::Stopped
+        );
     }
 
     /// The daemon died after the runner recorded a hard stop and before the
@@ -12699,6 +12997,335 @@ while True:
         assert!(request(server.address(), "POST", "/v1/chats", Some("{}")).contains(" 200 "));
     }
 
+    /// `W`, with physical actions from several sources.
+    fn hook_state() -> VmState {
+        let action = |name: &str, ty: &str, sources: Value| {
+            json!({"op":"define_port","instance":"w","kind":"action","name":name,"type":ty,
+                   "physical":true,"sources":sources})
+        };
+        topology::verify(
+            &serde_json::from_value(json!({"version":5,"team":"W","instructions":[
+                {"op":"begin_plan","team":"W"},
+                {"op":"declare_instance","name":"w","parent":"","team":"W"},
+                action("w.pr", "string", json!([{"name":"github","args":["Omar-OS/omar"]}])),
+                action("w.go", "string", json!([{"name":"Webhook","args":["button"]},
+                                                {"name":"Webhook","args":["app"]}])),
+                action("w.count", "int", json!([{"name":"Webhook","args":["button"]}])),
+                action("w.app", "signal", json!([{"name":"Webhook","args":["app"]}])),
+                action("w.inside", "signal", json!([])),
+                {"op":"commit_plan"}]}))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A run `id` of `W` in progress on `server`, accepting events.
+    fn live_run(server: &Serve, id: &str) -> Arc<topology::Inbox> {
+        let state = hook_state();
+        let context = &server.context;
+        let mut run = record("W", RunStatus::Running);
+        run.run_id = id.into();
+        context.runs.lock().unwrap().insert(id.into(), run);
+        let inbox = register_live(context, id, &state);
+        inbox.begin(&state);
+        inbox
+    }
+
+    fn github_headers(key: &str, event: &str, body: &str) -> String {
+        let signature: String = hooks::hmac_sha256(key.as_bytes(), body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("X-GitHub-Event: {event}\r\nX-GitHub-Delivery: d-1\r\nX-Hub-Signature-256: sha256={signature}\r\n")
+    }
+
+    /// `POST` as a webhook sender: status and body.
+    fn deliver(address: SocketAddr, path: &str, headers: &str, body: &str) -> (u16, Value) {
+        let response = request_with(address, "POST", path, headers, body);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        (status(&response), serde_json::from_str(body).unwrap())
+    }
+
+    const PR: &str = "/hooks/github/omar-os/omar";
+    const BUTTON: &str = "Authorization: Bearer t0ken-button\r\n";
+
+    /// A server whose vault holds tokens for `W`'s sources, and one no run uses.
+    fn hook_server() -> Serve {
+        let server = test_server();
+        server.vault().create("pw").unwrap();
+        for (name, token) in [
+            ("webhooks/github/omar-os/omar", "t0ken-github"),
+            ("webhooks/button", "t0ken-button"),
+            ("webhooks/app", "t0ken-app"),
+            ("webhooks/idle", "t0ken-idle"),
+        ] {
+            server.vault().set(name, token.as_bytes()).unwrap();
+        }
+        server
+    }
+
+    #[test]
+    fn a_delivery_is_let_in_only_by_its_sources_token_and_learns_nothing_else() {
+        let server = hook_server();
+        let address = server.address();
+        let body = r#"{"action":"opened","repository":{"full_name":"Omar-OS/omar"},"pull_request":{"number":1,"head":{"sha":"a"}}}"#;
+        let good = github_headers("t0ken-github", "pull_request", body);
+        let inbox = live_run(&server, "r");
+        // What every stranger is told, whether or not the source exists.
+        let unproven = deliver(address, "/hooks/none", BUTTON, body);
+        assert_eq!(unproven.0, 401);
+        for (path, headers) in [
+            (PR, ""),
+            (PR, github_headers("wrong", "pull_request", body).as_str()),
+            (
+                PR,
+                github_headers("t0ken-github", "pull_request", "other").as_str(),
+            ),
+            (PR, "Authorization: Bearer t0ken-github\r\n"),
+            (PR, format!("{good}{good}").as_str()),
+            ("/hooks/github/omar-os/other", good.as_str()),
+            ("/hooks/button", ""),
+            ("/hooks/button", "Authorization: Bearer wrong\r\n"),
+            // Another name's token.
+            ("/hooks/button", "Authorization: Bearer t0ken-app\r\n"),
+            ("/hooks/button", "Authorization: t0ken-button\r\n"),
+            ("/hooks/button", good.as_str()),
+            // The dummy an unknown source is checked against is no token.
+            ("/hooks/none", "Authorization: Bearer \0\r\n"),
+            ("/hooks/", BUTTON),
+            ("/hooks/../v1/secrets", BUTTON),
+            ("/hooks/github/x", good.as_str()),
+        ] {
+            assert_eq!(
+                deliver(address, path, headers, body),
+                unproven,
+                "{path} {headers}"
+            );
+        }
+        // The token opens nothing else.
+        let inside = request_with(address, "GET", "/v1/secrets", BUTTON, "");
+        assert_eq!(status(&inside), 401);
+        // Signed, but another repository's; its ping says so too.
+        for event in ["pull_request", "ping"] {
+            let other = body.replace("Omar-OS/omar", "omar-os/web");
+            let headers = github_headers("t0ken-github", event, &other);
+            let (code, answer) = deliver(address, PR, &headers, &other);
+            assert_eq!(code, 403);
+            assert!(
+                answer["error"].as_str().unwrap().contains("omar-os/omar"),
+                "{answer}"
+            );
+        }
+        let form = github_headers("t0ken-github", "push", "payload=%7B%7D");
+        assert_eq!(deliver(address, PR, &form, "payload=%7B%7D").0, 400);
+        // A ping is answered, not scheduled.
+        for ping in [body, r#"{"zen":"hi"}"#] {
+            let headers = github_headers("t0ken-github", "ping", ping);
+            assert_eq!(deliver(address, PR, &headers, ping).0, 200);
+        }
+        assert!(inbox.accepted().is_empty());
+
+        // Proven, by any spelling of the repository.
+        let (code, answer) = deliver(address, "/hooks/github/Omar-OS/Omar", &good, body);
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"][0]["action"], "w.pr");
+        let accepted = inbox.accepted();
+        assert_eq!(accepted.len(), 1);
+        let summary: Value = serde_json::from_str(accepted[0].1.as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary,
+            json!({"event":"pull_request","delivery":"d-1","action":"opened","repo":"Omar-OS/omar","pr":1,"sha":"a"})
+        );
+
+        // Bounded, a POST with a length, and nothing on the view port.
+        for (header, expected) in [
+            (format!("Content-Length: {}", hooks::MAX_BODY + 1), 413),
+            ("Transfer-Encoding: chunked".to_string(), 411),
+        ] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "POST {PR} HTTP/1.1\r\n{header}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert_eq!(status(&response), expected);
+        }
+        assert_eq!(status(&request(address, "GET", PR, None)), 405);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!(status(&request_with(view, "POST", PR, &good, body)), 403);
+    }
+
+    #[test]
+    fn a_delivery_reaches_every_action_that_admits_its_source_in_every_live_run() {
+        let server = hook_server();
+        let address = server.address();
+        let accepted = |inbox: &topology::Inbox| {
+            let names = inbox.accepted().into_iter().map(|(name, _)| name);
+            names.collect::<Vec<_>>()
+        };
+        // Known, but nobody to hear it: the sender may try again.
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 503);
+        let one = live_run(&server, "one");
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "7");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert!(answer["events"][1]["tag"]["timestamp"].is_u64(), "{answer}");
+        assert_eq!(accepted(&one), ["w.count", "w.go"]);
+        assert_eq!(one.accepted()[0].1, json!(7));
+        assert_eq!(one.accepted()[1].1, json!("7"));
+        // A second source of the same action, at the same URL for both runs.
+        let two = live_run(&server, "two");
+        let app = "Authorization: Bearer t0ken-app\r\n";
+        let (code, answer) = deliver(address, "/hooks/app", app, "");
+        assert_eq!((code, answer["events"].as_array().unwrap().len()), (202, 4));
+        assert_eq!(accepted(&two), ["w.app", "w.go"]);
+        // One value may fit one action and not another: the answer says so.
+        let (code, answer) = deliver(address, "/hooks/button", BUTTON, "seven");
+        assert_eq!(code, 202);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2);
+        assert_eq!(answer["refused"][0]["action"], "w.count");
+        let idle = "Authorization: Bearer t0ken-idle\r\n";
+        assert_eq!(deliver(address, "/hooks/idle", idle, "").0, 503);
+
+        // A new token counts at once, and the old one no more.
+        server.vault().set("webhooks/button", b"t0ken-new").unwrap();
+        assert_eq!(deliver(address, "/hooks/button", BUTTON, "7").0, 401);
+        let new = "Authorization: Bearer t0ken-new\r\n";
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 202);
+        // Stopped.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(deliver(address, "/hooks/button", new, "7").0, 503);
+        // Locked, as after `omar passwd`: later, whoever asks and for whatever.
+        crate::vault::Vault::at(&vault_home(&server.context.omar_dir))
+            .change_password("root", "pw", "pw2")
+            .unwrap();
+        let locked = deliver(address, "/hooks/button", new, "7");
+        assert_eq!(locked.0, 503);
+        assert!(locked.1["error"].as_str().unwrap().contains("locked"));
+        assert_eq!(deliver(address, "/hooks/none", "", "7"), locked);
+    }
+
+    /// From the answer to a stop on, no event is accepted only to be dropped,
+    /// however the run is stopped and whatever the event comes by.
+    #[test]
+    fn no_event_is_accepted_once_a_stop_is_acknowledged() {
+        let server = hook_server();
+        let context = &server.context;
+        let dir = crate::deploy::dir_for(&context.omar_dir, context.ea_id, "W");
+        fs::create_dir_all(&dir).unwrap();
+        type Stop = fn(&Serve, &str) -> Value;
+        let stops: [Stop; 5] = [
+            |server, id| stop_run(&server.context, id).1,
+            |server, id| hard_stop_run(&server.context, id).1,
+            |server, id| server.session_stop(server.context.ea_id, id).unwrap(),
+            |server, id| server.session_hard_stop(server.context.ea_id, id).unwrap(),
+            // Over a pause, which leaves the run accepting until its boundary.
+            |server, id| {
+                assert_eq!(pause_run(&server.context, id).0, 202);
+                assert_eq!(
+                    deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                    202
+                );
+                stop_run(&server.context, id).1
+            },
+        ];
+        for (index, stop) in stops.into_iter().enumerate() {
+            let id = format!("run-{index}");
+            let inbox = live_run(&server, &id);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                202
+            );
+            let before = inbox.accepted().len();
+            assert_eq!(stop(&server, &id)["status"], "stopping", "{index}");
+            let before = before.max(inbox.accepted().len());
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503,
+                "{index}"
+            );
+            let api = schedule_physical(context, &id, "w.inside", b"{}");
+            assert_eq!(api.0, 409, "{index}");
+            assert_eq!(inbox.accepted().len(), before, "{index}");
+            context.live.lock().unwrap().clear();
+            context.runs.lock().unwrap().clear();
+            crate::deploy::clear_stop(&dir).unwrap();
+            crate::deploy::clear_hard_stop(&dir).unwrap();
+        }
+        // Asked while the run starts, before anything could reach it.
+        for stop in [stop_run, hard_stop_run] {
+            let mut starting = record("W", RunStatus::Starting);
+            starting.run_id = "starting".into();
+            let state = hook_state();
+            let runs = || context.runs.lock().unwrap();
+            runs().insert("starting".into(), starting);
+            assert_eq!(stop(context, "starting").0, 202);
+            register_live(context, "starting", &state).begin(&state);
+            assert_eq!(
+                deliver(server.address(), "/hooks/button", BUTTON, "7").0,
+                503
+            );
+            runs().clear();
+        }
+    }
+
+    #[test]
+    fn a_full_run_refuses_for_now_and_the_others_still_get_the_delivery() {
+        let server = hook_server();
+        let full = live_run(&server, "full");
+        for _ in 0..topology::MAX_HELD_EVENTS {
+            full.accept("w.inside", Value::Null).unwrap();
+        }
+        let send = |body| deliver(server.address(), "/hooks/button", BUTTON, body);
+        let (code, answer) = send("7");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("again later"),
+            "{answer}"
+        );
+        // Also when the value would never fit one of the actions.
+        assert_eq!(send("seven").0, 429);
+        let (code, answer) = schedule_physical(&server.context, "full", "w.inside", b"{}");
+        assert_eq!(code, 429, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("1000 events"),
+            "{answer}"
+        );
+
+        let free = live_run(&server, "roomy");
+        let (code, answer) = send("7");
+        assert_eq!(code, 202, "{answer}");
+        assert_eq!(answer["events"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(answer["refused"].as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(free.accepted().len(), 2);
+        assert_eq!(full.accepted().len(), topology::MAX_HELD_EVENTS);
+    }
+
+    #[test]
+    fn the_api_schedules_every_physical_action_whatever_its_sources() {
+        let server = test_server();
+        let inbox = live_run(&server, "r");
+        let address = server.address();
+        let post = |action: &str, headers: &str, body: &str| {
+            let path = format!("/v1/runs/{action}");
+            status(&request_with(address, "POST", &path, headers, body))
+        };
+        assert_eq!(post("r/actions/w.pr", "", r#"{"value":"now"}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":3}"#), 202);
+        assert_eq!(post("r/actions/w.inside", "", r#"{"value":null}"#), 202);
+        assert_eq!(post("r/actions/w.count", "", r#"{"value":"x"}"#), 400);
+        assert_eq!(post("r/actions/w.none", "", "{}"), 404);
+        assert_eq!(post("none/actions/w.inside", "", "{}"), 404);
+        // Another site's page cannot, nor can a viewer.
+        let evil = "Origin: https://evil.example\r\n";
+        assert_eq!(post("r/actions/w.inside", evil, "{}"), 403);
+        let view = server.start_viewer("127.0.0.1:0".parse().unwrap()).unwrap();
+        let viewed = request(view, "POST", "/v1/runs/r/actions/w.inside", Some("{}"));
+        assert!(viewed.contains("read-only view"), "{viewed}");
+        assert_eq!(inbox.accepted().len(), 3);
+        // Over: refused, as not running.
+        server.context.live.lock().unwrap().clear();
+        assert_eq!(post("r/actions/w.inside", "", "{}"), 409);
+    }
+
     #[test]
     fn the_upgrade_api_reports_this_build() {
         let server = test_server();
@@ -13983,6 +14610,48 @@ while True:
         );
         assert!(out.contains(&format!("Set-Cookie: {name}=; ")), "{out}");
         assert_eq!(get(&with_cookie), 401);
+    }
+
+    /// Two browsers saving one new name: one is told it exists, so neither
+    /// shows a value that was replaced.
+    #[test]
+    fn of_two_first_saves_at_once_one_is_refused() {
+        let server = test_server();
+        server.vault().create("pw").unwrap();
+        let address = server.workspaces.address();
+        let barrier = std::sync::Barrier::new(2);
+        let save = |name: &str, value: &str| {
+            let form = json!({"name": name, "value": value}).to_string();
+            barrier.wait();
+            let reply = crate::vault::web::handle(
+                &server.workspaces.login,
+                "POST",
+                "",
+                form.as_bytes(),
+                Vec::new,
+                &address,
+                |_, _| panic!("no backend's key here"),
+            );
+            match reply {
+                crate::vault::web::Reply::Json(status, _) => status,
+                _ => panic!("no sign-in here"),
+            }
+        };
+        for round in 0..10 {
+            for name in [format!("webhooks/hook-{round}"), format!("app/key-{round}")] {
+                let codes = thread::scope(|scope| {
+                    let one = scope.spawn(|| save(&name, "one"));
+                    let two = scope.spawn(|| save(&name, "two"));
+                    [one.join().unwrap(), two.join().unwrap()]
+                });
+                let kept = server.vault().read(&[&name]).unwrap().remove(0).unwrap();
+                match codes {
+                    [200, 409] => assert_eq!(&kept[..], b"one", "{name}"),
+                    [409, 200] => assert_eq!(&kept[..], b"two", "{name}"),
+                    codes => panic!("{name}: {codes:?}"),
+                }
+            }
+        }
     }
 
     #[test]

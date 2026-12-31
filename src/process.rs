@@ -386,6 +386,16 @@ pub(crate) fn tcp_listeners(port: u16) -> anyhow::Result<BTreeSet<u32>> {
     }
 }
 
+/// Ask `tree` to end, and kill what of it is still there after half a second.
+pub(crate) fn end_tree(tree: &[(u32, String)]) {
+    signal_tree(tree, "-TERM");
+    let asked = std::time::Instant::now();
+    while asked.elapsed() < std::time::Duration::from_millis(500) && tree_alive(tree) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    signal_tree(tree, "-KILL");
+}
+
 pub(crate) fn signal_tree(tree: &[(u32, String)], signal: &str) {
     let live = process_snapshot();
     for (pid, started) in tree {
@@ -424,6 +434,20 @@ mod tests {
         assert_eq!(super::child_exited(&child).unwrap(), Some(false));
         assert_eq!(super::child_exited(&child).unwrap(), Some(false));
         assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn a_tree_that_does_not_end_when_asked_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut deaf = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo set; while :; do sleep 1; done"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 4];
+        std::io::Read::read_exact(deaf.stdout.as_mut().unwrap(), &mut said).unwrap();
+        super::end_tree(&super::process_tree(deaf.id()));
+        assert_eq!(deaf.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     /// A background process whose parent exits is in no tree, but is still

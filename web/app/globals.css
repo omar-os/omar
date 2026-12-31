@@ -2359,6 +2359,22 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   font-weight: 600;
 }
 
+/* Placed by script, which keeps them on the screen and clear of the keyboard. */
+.quote-selection.by-touch,
+.quote-comment.by-touch {
+  transform: none;
+}
+
+.quote-selection.by-touch {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+/* iOS zooms into fields set under 16px. */
+.quote-comment.by-touch textarea {
+  font-size: 1rem;
+}
+
 ::highlight(quote-pending) {
   background-color: var(--purple-soft);
 }
@@ -4872,4 +4888,127 @@ dialog.port-panel::backdrop { background: rgba(6, 6, 9, .72); }
   margin: 8px 0 4px;
   color: var(--text-3);
   font-size: 0.82rem;
+}
+
+/* A run's physical actions, above the topology they are in. */
+.run-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 24px;
+  /* However many sources, the diagram below keeps most of the pane. */
+  max-height: 35dvh;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--line);
+}
+
+.run-actions > button {
+  height: auto;
+  min-height: 34px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.run-actions > button small {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
+.run-actions > p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.run-actions > p.failed,
+.hook-warning {
+  color: var(--danger, #d05a5a);
+}
+
+.port-field select,
+.port-field input:not([type="checkbox"]) {
+  width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.run-sources {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.run-sources small {
+  margin-left: 6px;
+  color: var(--muted);
+}
+
+/* What to enter at a webhook token's caller, in its row on the Secrets page. */
+.hook-setup {
+  margin: 6px 0 0;
+  font-size: 0.875rem;
+}
+
+.hook-setup > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 2px 0;
+}
+
+.hook-setup dt {
+  min-width: 86px;
+  color: var(--text-3);
+}
+
+.hook-setup dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.hook-setup code,
+.hook-setup a {
+  overflow-wrap: anywhere;
+}
+
+.hook-made {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--purple);
+  border-radius: 8px;
+}
+
+.hook-made p,
+.hook-warning {
+  margin: 0;
+}
+
+.secrets-add select {
+  height: 30px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+@media (max-width: 760px) {
+  .run-actions { padding: 10px 12px; }
+  .run-actions > button,
+  .run-sources button,
+  .port-panel-close,
+  .port-response-footer > button,
+  .secrets-panel button { min-height: 44px; }
+  .secrets-add { flex-direction: column; }
+  .secrets-add input,
+  .secrets-add select { flex: none; height: 44px; }
+  .secrets-panel li { flex-wrap: wrap; }
 }

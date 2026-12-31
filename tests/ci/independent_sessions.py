@@ -164,6 +164,17 @@ with tempfile.TemporaryDirectory(prefix="omar-sessions-") as folder:
         plain = json.loads(cli("up", "-s", "url", "--json", "--url", f"http://localhost:{plain_port}"))
         assert plain["url"] == f"http://127.0.0.1:{plain_port}" and "https_url" not in plain, plain
         cli("down", "-s", "url")
+        # Started and restarted, the terminal names the account to sign in with: this one, not root.
+        account = subprocess.check_output(["id", "-un"], text=True).strip()
+        named = f"HTTPS:  {secure['https_url']} (sign in as {account})"
+        said = cli("up", "-s", "named", "--no-ea", "--url", secure["https_url"])
+        sessions.append(info("named")["session"])
+        assert named in said, said
+        cli("down", "-s", "named")
+        said = cli("up", "-s", "named")
+        assert named in said, said
+        cli("rm", "-s", "named")
+        sessions.pop()
         # A session saved by `omar serve --listen` still restarts, its HTTPS now a URL.
         launch_file = Path(secure["directory"]) / "launch.json"
         saved = json.loads(launch_file.read_text())

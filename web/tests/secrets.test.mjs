@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { backendKeyNote, deleteWarning, describeChanged, hint, managedNote } from "../app/lib/secrets-client.ts";
+import { backendKeyNote, deleteWarning, describeChanged, hint, hookEntry, hookUrl, managedNote, newToken } from "../app/lib/secrets-client.ts";
 
 test("a secret is hinted at by its last four, a short one not at all", () => {
   assert.equal(hint({ last4: "1234" }), "…1234");
@@ -64,4 +64,24 @@ test("a saved backend key says whether its test prompt answered", () => {
     backendKeyNote("Claude", { saved: "backends/claude", untested: "no answer within 90s" }),
     "Saved Claude's API key in the vault, but could not test it: no answer within 90s",
   );
+});
+
+test("a webhook's URL is the public one, else a proxy's, else marked local", () => {
+  const local = { publicUrl: null, localUrl: "http://127.0.0.1:7340", reachable: false };
+  const path = "/hooks/review-button";
+  const at = (address, page) => hookUrl(address, page, path);
+  const open = { ...local, publicUrl: "https://omar.example.com", reachable: true };
+  assert.deepEqual(at(open, "http://127.0.0.1:7340"), { url: `https://omar.example.com${path}`, reachable: true });
+  // The daemon knows this one is private, whatever page asks.
+  const lan = { ...local, publicUrl: "https://192.168.1.5" };
+  assert.deepEqual(at(lan, "https://192.168.1.5"), { url: `https://192.168.1.5${path}`, reachable: false });
+  assert.deepEqual(at(local, "https://omar.example.com/chats/1"), { url: `https://omar.example.com${path}`, reachable: true });
+  assert.deepEqual(at(local, "http://127.0.0.1:7340/chats/1"), { url: `http://127.0.0.1:7340${path}`, reachable: false });
+});
+
+test("a webhook token is stored under its source's name, long and new each time", () => {
+  assert.equal(hookEntry("any", " review-button "), "webhooks/review-button");
+  assert.equal(hookEntry("github", "Omar-OS/omar"), "webhooks/github/omar-os/omar");
+  assert.match(newToken(), /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(newToken(), newToken());
 });

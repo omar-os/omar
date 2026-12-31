@@ -143,11 +143,11 @@ test("a credentialed view also shows backends, secrets and usage, with every cha
       return dialog;
     };
     /** Everything but Close is there, and disabled. */
-    const disabled = async (dialog: ReturnType<typeof page.getByRole>, names: string[]) => {
+    const disabled = async (dialog: ReturnType<typeof page.getByRole>, names: string[], harmless: string[] = []) => {
       for (const name of names) await expect(dialog.getByRole("button", { name, exact: true })).toBeDisabled();
       const controls = dialog.locator("button, input, select");
       expect(await controls.count()).toBeGreaterThan(names.length);
-      await expect(dialog.locator("button:enabled, input:enabled, select:enabled")).toHaveText(["Close"]);
+      await expect(dialog.locator("button:enabled, input:enabled, select:enabled")).toHaveText(["Close", ...harmless]);
       // It fits the screen, sideways.
       expect(await dialog.locator(".backends-panel").evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -175,7 +175,7 @@ test("a credentialed view also shows backends, secrets and usage, with every cha
 
     const secrets = await open("Secrets…", "Secrets");
     await expect(secrets.getByText("…9876")).toBeVisible();
-    await disabled(secrets, ["Add", "Rotate stripe/api_key", "Delete stripe/api_key"]);
+    await disabled(secrets, ["Add", "Rotate stripe/api_key", "Delete stripe/api_key", "Generate", "Rotate webhooks/review-button"], ["Copy"]);
     await secrets.getByRole("button", { name: "Close" }).click();
 
     const usage = await open("Tokens and cost…", "Usage");
@@ -248,5 +248,15 @@ test.describe("on a phone", () => {
     expect((await note.innerText()).trim()).toBe("View only: typing here is not sent. Closing detaches.");
     // Longer notes are cut after two lines.
     expect(await note.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
+  });
+
+  test("highlighted chat text offers no quote", async ({ page }) => {
+    await post("/v1/chat", { text: "Prepare a product launch" });
+    await page.goto("/");
+    const text = page.locator(".message.operator .message-body").first();
+    await expect(text).toBeVisible();
+    await text.evaluate((element) => window.getSelection()!.selectAllChildren(element));
+    await page.waitForTimeout(600);
+    await expect(page.getByRole("button", { name: "Chat about this" })).toHaveCount(0);
   });
 });

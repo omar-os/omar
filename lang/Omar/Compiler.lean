@@ -240,9 +240,9 @@ private partial def lexChars : List Char -> Except String (List Token)
       let tokens ← lexChars tail
       if title.isNone && description.isNone then return tokens
       let (keyword, _) := takeWhile isWordRest tail
-      if ["task", "reaction"].contains (String.ofList keyword) then
+      if ["task", "reaction", "physical"].contains (String.ofList keyword) then
         return Token.annotation title description :: tokens
-      dbg_trace "warning: documentation annotation is not followed by a task or reaction"
+      dbg_trace "warning: documentation annotation is not followed by a task, reaction or physical action"
       return tokens
   | '/' :: '*' :: rest => do
       lexChars (← skipBlockComment 1 rest)
@@ -350,6 +350,21 @@ inductive PortKind where
   | input | output | action
   deriving Repr, BEq
 
+/-- An argument of a physical action's source: a string, or, until the team is
+    instantiated, the name of the team parameter that holds one. -/
+inductive SourceArg where
+  | text (value : String)
+  | param (name : String)
+  deriving Repr, BEq
+
+/-- One source a physical action is `from`: `GitHub("omar-os/omar")`. Which
+    names exist and what they take is the runtime's to say, as it is for an
+    agent's backend, so a new source is no change to the language. -/
+structure EventSource where
+  name : String
+  args : Array SourceArg
+  deriving Repr, BEq
+
 structure Port where
   name : String
   kind : PortKind
@@ -360,6 +375,13 @@ structure Port where
       `list<Decision>` where `type` is the expanded refinement. The VM checks
       `type`; this is how the agent is told the name the program used. -/
   declared : Option String := none
+  /-- A `physical action`: scheduled only from outside the run, and tagged at
+      its arrival (spec §4.4). -/
+  physical : Bool := false
+  /-- Who may deliver to a physical action without access to OMAR. -/
+  sources : Array EventSource := #[]
+  /-- `// @title` above a physical action: what a client calls it. -/
+  title : Option String := none
   deriving Repr
 
 /-- `timer t(offset, period)`.
@@ -907,9 +929,10 @@ def validVaultId (id : String) : Bool :=
 
 /-- Vault entries that are OMAR's, never a program's to hand out: its own
     records (`omar/`, the browser logins), the messaging tokens (`slack/`),
-    and backend API keys (`backends/`), which each agent gets only for its
-    own backend, implicitly. -/
-def vaultReserved : Array String := #["omar/", "slack/", "backends/"]
+    backend API keys (`backends/`), which each agent gets only for its own
+    backend, implicitly, and the tokens webhook deliveries are checked against
+    (`webhooks/`), which a program names by its `from`. -/
+def vaultReserved : Array String := #["omar/", "slack/", "backends/", "webhooks/"]
 
 /-- Prefixes of well-known credentials. A literal starting with one is most
     likely a secret written into the source, where anyone who reads the
@@ -917,6 +940,38 @@ def vaultReserved : Array String := #["omar/", "slack/", "backends/"]
 def credentialPrefixes : Array String := #[
   "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "ghp_", "gho_", "ghs_", "github_pat_",
   "xoxb-", "xoxp-", "xoxa-", "AKIA"]
+
+private partial def parseSourceArgs (what : String) (acc : Array SourceArg) :
+    Parser (Array SourceArg) := fun tokens => do
+  let expected := s!"{what} takes strings or team parameters, separated by commas"
+  let (arg, rest) ← match tokens with
+    | Token.text value :: rest => pure (SourceArg.text value, rest)
+    | Token.word name :: rest => pure (SourceArg.param name, rest)
+    | _ => throw expected
+  match rest with
+  | Token.sym "," :: rest => parseSourceArgs what (acc.push arg) rest
+  | Token.sym ")" :: rest => pure (acc.push arg, rest)
+  | _ => throw expected
+
+private partial def parseSources (what : String) (acc : Array EventSource) :
+    Parser (Array EventSource) := fun tokens => do
+  let (name, args, rest) ← match tokens with
+    | Token.word name :: Token.sym "(" :: Token.sym ")" :: rest => pure (name, #[], rest)
+    | Token.word name :: Token.sym "(" :: rest => do
+        let (args, rest) ← parseSourceArgs s!"{what}: {name}(…)" #[] rest
+        pure (name, args, rest)
+    | Token.word name :: _ => throw s!"{what}: a source takes its arguments in parentheses, \
+        e.g. from {name}(\"NAME\")"
+    | _ => throw s!"{what}: after `from`, name a source, e.g. from Webhook(\"NAME\")"
+  match rest with
+  | Token.sym "," :: rest => parseSources what (acc.push { name, args }) rest
+  | rest => pure (acc.push { name, args }, rest)
+
+/-- `from S(...), S(...)` after a physical action, if it is there. A port may
+    itself be named `from`, so the word counts only before another. -/
+private def parseFrom (what : String) : Parser (Array EventSource)
+  | Token.word "from" :: Token.word name :: rest => parseSources what #[] (Token.word name :: rest)
+  | rest => pure (#[], rest)
 
 private partial def parseDeclarations
     (aliases : Array (String × String))
@@ -955,9 +1010,29 @@ private partial def parseDeclarations
       parseDeclarations aliases reactionIndex
         (ports.push { name, kind := .output, type, declared := declaredName type spelled })
         timers connections reactions instances states setup envs rest
+  | Token.word "physical" :: Token.word "action" :: rest => do
+      let (name, rest) ← word rest
+      let what := s!"physical action '{name}'"
+      if description.isSome then
+        throw s!"{what} takes // @title only; say the rest in a plain comment"
+      let (delay, rest) ← parseActionDelay rest
+      let ((type, spelled), rest) ← match rest with
+        | Token.sym ":" :: tail => parseType aliases tail
+        | _ => pure (("signal", "signal"), rest)
+      let (sources, rest) ← parseFrom what rest
+      parseDeclarations aliases reactionIndex
+        (ports.push { name, kind := .action, type, delay, declared := declaredName type spelled,
+                      physical := true, sources, title })
+        timers connections reactions instances states setup envs rest
   | Token.word "action" :: rest => do
       let (name, rest) ← word rest
       let (delay, rest) ← parseActionDelay rest
+      let bare ← match rest with
+        | Token.sym ":" :: tail => (·.2) <$> parseType aliases tail
+        | _ => pure rest
+      if let Token.word "from" :: Token.word _ :: _ := bare then
+        throw s!"action '{name}' has a `from`; only a physical action hears from outside, \
+          so declare it `physical action {name}`"
       match rest with
       | Token.sym ":" :: tail =>
           let ((type, spelled), tail) ← parseType aliases tail
@@ -1381,6 +1456,8 @@ private def validate (program : Program) : Except String Program := do
           if port.kind == .input then contained port.instance_
           else port.instance_ == reaction.instance_
       if !valid then throw s!"unknown output/action production '{effect}'"
+      if program.ports.any (fun port => port.name == effect && port.physical) then
+        throw s!"physical action '{effect}' is scheduled from outside the run; a reaction cannot write it"
   for connection in program.connections do
     let source ← match program.ports.find? (·.name == connection.source) with
       | some port => pure port
@@ -1390,6 +1467,8 @@ private def validate (program : Program) : Except String Program := do
       | none => throw s!"connection names unknown target port '{connection.target}'"
     if source.type != target.type then
       throw s!"connection type mismatch from '{connection.source}' to '{connection.target}'"
+    if target.physical then
+      throw s!"physical action '{connection.target}' is scheduled from outside the run; a connection cannot write it"
     -- An action relaying to a port is a hop with nothing in it: the reaction
     -- that sets the action can write the port itself.
     if source.kind == .action && target.kind != .action then
@@ -1492,6 +1571,21 @@ private def boundParams (decl : TeamDecl) (inst : Instance) (path : String) :
     { name := qualify path param.name, type := param.type, value := arg,
       instance_ := path }
 
+/-- A physical action's source with the team parameters it names replaced by
+    what `inst` supplies for them. -/
+private def bindSource (decl : TeamDecl) (inst : Instance) (port : String) (source : EventSource) :
+    Except String EventSource := do
+  let args ← source.args.mapM fun
+    | .text value => pure (.text value)
+    | .param name =>
+        match (decl.params.zip inst.args).find? (·.1.name == name) with
+        | some (_, .str value) => pure (.text value)
+        | some (param, _) => throw s!"physical action '{port}': {source.name}({name}) takes a \
+            string, but parameter '{name}' is {param.type}"
+        | none => throw s!"physical action '{port}': {source.name}({name}) names '{name}', which \
+            is not a parameter of team '{decl.name}'; quote it if it is the value itself"
+  pure { source with args }
+
 /-- Everything one instantiation contributes, its nested instantiations
     included. -/
 structure Elaborated where
@@ -1539,8 +1633,9 @@ private partial def elaborateInstance
   ensureUnique "instance" (decl.instances.map (·.name))
   let agents := decl.agents.map fun agent =>
     { agent with name := qualify path agent.name, instance_ := path }
-  let ports := decl.ports.map fun port =>
-    { port with name := qualify path port.name, instance_ := path }
+  let ports ← decl.ports.mapM fun port => do
+    let sources ← port.sources.mapM (bindSource decl inst port.name)
+    pure { port with name := qualify path port.name, instance_ := path, sources }
   let timers := decl.timers.map fun timer =>
     { timer with name := qualify path timer.name, instance_ := path }
   let states := decl.states.map fun var =>
@@ -1688,7 +1783,14 @@ def instructionTexts (program : Program) : Array String :=
       | none => []) ++ match port.delay with
       | some delay => [("delay", toJson delay)]
       | none => []
-    instruction "define_port" fields
+    instruction "define_port" (fields ++
+      (if port.physical then [("physical", toJson true)] else []) ++
+      (if port.sources.isEmpty then [] else
+        [("sources", Json.arr (port.sources.map fun source => Json.mkObj [
+          ("name", toJson source.name),
+          -- Elaboration replaced every parameter by its value.
+          ("args", jsonStringArray (source.args.map fun | .text value | .param value => value))]))]) ++
+      port.title.toList.map (fun title => ("title", toJson title)))
   let timers := program.timers.map fun timer =>
     instruction "declare_timer" ([
       ("instance", toJson timer.instance_),
@@ -1752,9 +1854,11 @@ def instructionTexts (program : Program) : Array String :=
     away. Version 3 adds deadline handlers, on the same terms: a runtime that
     dropped one would fail or skip a tag the program said to handle. Version 4
     adds agents' `env`: a runtime that dropped it would start agents without
-    what the program grants them. -/
+    what the program grants them. Version 5 adds physical actions: a runtime
+    that dropped `physical` would accept no event, and end the run at once. -/
 def bytecodeVersion (program : Program) : Nat :=
-  if program.agents.any (!·.env.isEmpty) then 4
+  if program.ports.any (·.physical) then 5
+  else if program.agents.any (!·.env.isEmpty) then 4
   else if program.reactions.any (·.handler.isSome) then 3
   else if program.agents.any (·.lifetime.isSome) then 2 else 1
 

@@ -61,6 +61,7 @@ mod upgrade;
 mod usage;
 mod vault;
 mod web_assets;
+mod webhooks;
 mod workspace;
 
 use std::io;
@@ -299,6 +300,15 @@ enum Commands {
         /// a run stuck mid-tag, e.g. agents out of credits
         #[arg(long)]
         hard: bool,
+    },
+    /// Send an event to a running topology's physical action; it is tagged at its arrival
+    Schedule {
+        /// Run id (or team name)
+        deployment: String,
+        /// The physical action, by its full name, e.g. `intake.pr_event`
+        action: String,
+        /// The value, read by the action's type as `--input` is: a `string` takes the text as is. Omit for a signal
+        value: Option<String>,
     },
 
     /// Show a deployment's lifecycle state
@@ -712,6 +722,7 @@ async fn async_main(mut cli: Cli) -> Result<()> {
             | Commands::Rm
             | Commands::Run(_)
             | Commands::Runs { .. }
+            | Commands::Schedule { .. }
             | Commands::Memory
             | Commands::Pause { .. }
             | Commands::Resume { .. }
@@ -1003,6 +1014,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
             "runs",
             "status",
             "stop",
+            "schedule",
             "pause",
             "resume",
             "mutate",

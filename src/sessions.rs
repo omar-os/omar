@@ -762,6 +762,23 @@ pub fn rpc(session: &Session, operation: impl Serialize, timeout: Duration) -> R
     Ok(response["result"].clone())
 }
 
+/// The state of a run that is being watched, or none yet: a busy computer can
+/// take longer than `patience` over one answer while the run goes on. Only a
+/// session that is gone, or refuses, ends the watching.
+fn watch(session: &Session, ea: Value, run: &Value, patience: Duration) -> Result<Option<Value>> {
+    let late = |error: &anyhow::Error| {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| matches!(cause.kind(), TimedOut | WouldBlock))
+    };
+    match rpc(session, json!({"op":"status","ea":ea,"run":run}), patience) {
+        Err(error) if late(&error) && daemon_running(session.pid) => Ok(None),
+        answer => answer.map(Some),
+    }
+}
+
 /// Run before Tokio starts threads. A fresh launch never inherits parent routing.
 pub fn prepare_process(cli: &Cli) -> Result<()> {
     crate::tmux::restore();
@@ -1611,6 +1628,14 @@ fn handle_operation(
             target.id,
             operation["run"].as_str().context("run id required")?,
         ),
+        "schedule" => server.session_schedule(
+            target.id,
+            operation["run"].as_str().context("run id required")?,
+            operation["action"]
+                .as_str()
+                .context("physical action required")?,
+            operation["text"].as_str().map(String::from),
+        ),
         "resume" => server.session_resume(
             target.id,
             operation["run"].as_str().context("run id required")?,
@@ -1772,6 +1797,7 @@ async fn daemon(directory: &Path) -> Result<()> {
                 );
             }
             server.serve_https(listen, source)?;
+            server.set_public_url(&url);
             Some(url)
         }
         None => None,
@@ -2064,10 +2090,14 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
             println!("View:   {view_url} (read-only, no credential)");
         }
         if let Some(https_url) = &session.https_url {
-            println!("HTTPS:  {https_url} (sign in as root)");
+            println!("HTTPS:  {https_url} (sign in as {})", crate::login::user());
         }
         if let Some(socket) = &session.http_socket {
-            println!("Socket: {} (sign in as root)", socket.display());
+            println!(
+                "Socket: {} (sign in as {})",
+                socket.display(),
+                crate::login::user()
+            );
         }
         println!(
             "TUI:    omar attach -s {} --tui\nWeb:    omar attach -s {} --web\nStop:   omar down -s {}",
@@ -2109,10 +2139,14 @@ fn print_started(session: &Session, previous: Option<&Session>, json_output: boo
         println!("View:   {view_url} (read-only, no credential)");
     }
     if let Some(https_url) = &session.https_url {
-        println!("HTTPS:  {https_url} (sign in as root)");
+        println!("HTTPS:  {https_url} (sign in as {})", crate::login::user());
     }
     if let Some(socket) = &session.http_socket {
-        println!("Socket: {} (sign in as root)", socket.display());
+        println!(
+            "Socket: {} (sign in as {})",
+            socket.display(),
+            crate::login::user()
+        );
     }
     if paused.is_empty() {
         println!("No paused workflows.");
@@ -2441,7 +2475,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
                     eprintln!("\nDetached; {team} keeps running in session {}. omar status {team} -s {} shows it, omar stop {team} -s {} stops it", s.name, s.name, s.name);
                     return Ok(());
                 }
-                let state=rpc(&s,json!({"op":"status","ea":ea,"run":run["run_id"]}),Duration::from_secs(5))?;
+                let Some(state)=watch(&s,json!(ea),&run["run_id"],Duration::from_secs(5))? else { continue };
                 // Any ending, hard_stopped included, not a list that drifts.
                 match serde_json::from_value::<crate::serve::RunStatus>(state["status"].clone()) {
                     Ok(status) if !status.is_active() => break state,
@@ -2473,6 +2507,10 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
         Some(Commands::Runs { all_eas }) => target(cli).and_then(|s|rpc(&s,json!({"op":"runs","ea":ea_selector(cli),"all_eas":all_eas}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Status { deployment }) => target(cli).and_then(|s|rpc(&s,json!({"op":"status","ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
         Some(Commands::Stop { deployment, hard }) => target(cli).and_then(|s|rpc(&s,json!({"op":if *hard {"hard_stop"} else {"stop"},"ea":ea_selector(cli),"run":deployment}),Duration::from_secs(5))).and_then(print_value),
+        Some(Commands::Schedule { deployment, action, value }) => target(cli).and_then(|s| {
+            // Read by the action's type, as `--input` is; omitted is a signal.
+            rpc(&s, json!({"op":"schedule","ea":ea_selector(cli),"run":deployment,"action":action,"text":value}), Duration::from_secs(5))
+        }).and_then(print_value),
         Some(Commands::Pause { deployment, wait }) => target(cli).and_then(|s| {
             let ea = ea_selector(cli);
             let mut state = rpc(&s,json!({"op":"pause","ea":ea,"run":deployment}),Duration::from_secs(5))?;
@@ -2481,7 +2519,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             let deadline = Instant::now() + Duration::from_secs(420);
             while *wait && state["status"] == "pausing" && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
-                state = rpc(&s,json!({"op":"status","ea":ea,"run":state["run_id"]}),Duration::from_secs(5))?;
+                if let Some(now) = watch(&s,json!(ea),&state["run_id"],Duration::from_secs(5))? { state = now; }
             }
             if *wait { anyhow::ensure!(state["status"] == "paused", "run ended {} instead of pausing", state["status"]); }
             print_value(state)
@@ -2498,7 +2536,7 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
             let deadline = Instant::now() + Duration::from_secs(420);
             while *wait && state["mutation"]["status"] == "pending" && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
-                state = rpc(&s,json!({"op":"status","ea":ea,"run":state["run_id"]}),Duration::from_secs(5))?;
+                if let Some(now) = watch(&s,json!(ea),&state["run_id"],Duration::from_secs(5))? { state = now; }
             }
             if *wait && state.get("mutation").is_some() {
                 anyhow::ensure!(state["mutation"]["status"] == "applied", "mutation {}: {}", state["mutation"]["status"], state["mutation"]["error"]);
@@ -2529,6 +2567,52 @@ pub async fn dispatch(cli: &Cli) -> Option<Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_answer_does_not_end_the_watching_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut session: Session = serde_json::from_value(json!({
+            "name":"s","protocol":PROTOCOL,"incarnation":"i","state":"ready","url":"",
+            "pid":std::process::id(),"socket":socket,"directory":dir.path(),"executable":"",
+            "source_executable":"","version":"","build_id":"","tmux_server":""
+        }))
+        .unwrap();
+        let daemon = std::thread::spawn(move || {
+            // The first question gets no answer; the second does; the third is refused.
+            let (unanswered, _) = listener.accept().unwrap();
+            for said in [
+                json!({"result":{"status":"running"}}),
+                json!({"error":"no such run"}),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_frame_bytes(&stream).unwrap();
+                let mut answer = json!({"id":"s","incarnation":"i"});
+                for (key, value) in said.as_object().unwrap() {
+                    answer[key] = value.clone();
+                }
+                stream.write_all(&encode_frame(&answer).unwrap()).unwrap();
+            }
+            drop(unanswered);
+        });
+        let ask =
+            |session: &Session| watch(session, json!(0), &json!("r"), Duration::from_millis(200));
+        // A late answer hands control back, so that Ctrl-C and deadlines still count.
+        assert!(ask(&session).unwrap().is_none());
+        assert_eq!(ask(&session).unwrap().unwrap()["status"], "running");
+        assert!(ask(&session)
+            .unwrap_err()
+            .to_string()
+            .contains("no such run"));
+        daemon.join().unwrap();
+        // Nobody listens any more, or the session's process is gone.
+        assert!(ask(&session).is_err());
+        session.pid = u32::MAX / 2;
+        let _silent = std::os::unix::net::UnixListener::bind(dir.path().join("t.sock")).unwrap();
+        session.socket = dir.path().join("t.sock");
+        assert!(ask(&session).is_err());
+    }
 
     #[test]
     fn a_failed_start_shows_this_attempts_last_error() {

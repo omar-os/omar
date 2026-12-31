@@ -355,6 +355,47 @@ def testDelayUnits : IO Unit := do
         (program.connections.any (·.delay == none)) true
   | .error message => throw (IO.userError s!"plain connection: {message}")
 
+  -- A physical action is an action the outside schedules: a reaction may
+  -- trigger on it, and the bytecode marks it so the runtime accepts events.
+  match lex (wireTeam "physical action ping(delay=5ms) : int reaction(ping) -> dst {= dst = ping; =}")
+      >>= parse "Wire" with
+  | .ok program => do
+      assertEqual "a physical action is an action"
+        (program.ports.any fun port => port.name == "w.ping" && port.kind == .action
+          && port.physical && port.delay == some 5000000) true
+      assertEqual "an ordinary action is not physical"
+        (program.ports.any fun port => port.name == "w.dst" && port.physical) false
+  | .error message => throw (IO.userError s!"physical action: {message}")
+  -- Its sources travel in the bytecode as written, in order, the same kind
+  -- more than once, for the runtime to resolve; a team parameter arrives as
+  -- its value. Version 5 makes an older runtime refuse it. A comma goes on
+  -- only to another source: the declaration after it is its own.
+  match compileSource "Wire" "team Wire(repo : string) {
+      output dst : int
+      // @title Review a PR
+      physical action go : string from Webhook(\"review-button\"), Webhook(\"mobile-app\"), github(repo)
+      physical action ping
+      physical action bare : int
+      reaction(go, ping, bare) -> dst {= dst = Some(1); =}
+    } main { w = Wire(\"omar-os/omar\") }" with
+  | .ok bytecode =>
+      let json ← IO.ofExcept (Json.parse bytecode)
+      let ports := ((json.getObjValAs? (Array Json) "instructions").toOption.getD #[]).filter
+        fun op => (op.getObjVal? "physical").toOption == some (toJson true)
+      let field name := ports.map fun op => ((op.getObjVal? name).toOption.map (·.compress)).getD "-"
+      assertEqual "sources in bytecode" (field "sources") #[
+        "[{\"args\":[\"review-button\"],\"name\":\"Webhook\"},{\"args\":[\"mobile-app\"],\"name\":\"Webhook\"},\
+          {\"args\":[\"omar-os/omar\"],\"name\":\"github\"}]", "-", "-"]
+      assertEqual "physical action types" (field "type") #["\"string\"", "\"signal\"", "\"int\""]
+      assertEqual "physical action title" (field "title") #["\"Review a PR\"", "-", "-"]
+      assertEqual "physical action version" (mentions bytecode "\"version\": 5") true
+  | .error message => throw (IO.userError s!"physical bytecode: {message}")
+  -- `from` is a word only where a source may follow: a port may be named it.
+  match compileSource "Wire" "team Wire { input from : int output dst : int action a : int
+      physical action p from -> dst reaction(a, p) -> a {= =} } main { w = Wire() }" with
+  | .ok _ => pure ()
+  | .error message => throw (IO.userError s!"a port named from: {message}")
+
   match lex (wireTeam "src -> dst after 0 timer t(0, 10ns)") >>= parse "Wire" with
   | .ok program => do
       assertEqual "timer offset" (program.timers.any (·.offset == 0)) true
@@ -413,6 +454,29 @@ def rejectionCases : Array (String × String × String) := #[
     nodeTeam ++ " main { a = Node(\"one\") }", "passes string to parameter"),
   ("unknown instance in a connection",
     nodeTeam ++ " main { a = Node(1) a.out -> b.token }", "unknown instance 'b'"),
+  -- Only the outside schedules a physical action, so its tag is its arrival.
+  ("a reaction writing a physical action",
+    wireTeam "physical action ping : int reaction(src) -> ping {= ping = src; =}",
+    "physical action 'w.ping' is scheduled from outside the run; a reaction cannot write it"),
+  ("a connection into a physical action",
+    wireTeam "physical action ping : int src -> ping",
+    "physical action 'w.ping' is scheduled from outside the run; a connection cannot write it"),
+  -- `from` names sources, which the runtime resolves; omarc checks their form.
+  ("a source without parentheses", wireTeam "physical action ping from Webhook",
+    "a source takes its arguments in parentheses"),
+  ("a source missing after a comma",
+    wireTeam "physical action ping from Webhook(\"a\"), -> dst", "after `from`, name a source"),
+  ("a source argument that is a number", wireTeam "physical action ping from Webhook(1)",
+    "takes strings or team parameters"),
+  ("a source argument that is no parameter", wireTeam "physical action ping from Webhook(name)",
+    "names 'name', which is not a parameter of team 'Wire'"),
+  ("a source argument that is no string",
+    "team Wire(n : int) { physical action ping from Webhook(n) } main { w = Wire(1) }",
+    "takes a string, but parameter 'n' is int"),
+  ("a from on a logical action", wireTeam "action ping : int from Webhook(\"a\")",
+    "only a physical action hears from outside"),
+  ("a description on a physical action",
+    wireTeam "// @title Ping\n// @desc Pings.\nphysical action ping\n", "takes // @title only"),
   ("duplicate instance",
     nodeTeam ++ " main { a = Node(1) a = Node(2) }", "duplicate instance 'a'"),
   -- A port holds one value per tag: two connections into it would keep the
@@ -522,6 +586,8 @@ def rejectionCases : Array (String × String × String) := #[
     contextTeam "env S(a) = vault(\"slack/bot_token\")", "is OMAR's own (slack/*)"),
   ("an env grant of a backend's key",
     contextTeam "env K(a) = vault(\"backends/codex\")", "is OMAR's own (backends/*)"),
+  ("an env of a webhook token",
+    contextTeam "env K(a) = vault(\"webhooks/review-button\")", "is OMAR's own (webhooks/*)"),
   ("an env grant of a malformed vault name",
     contextTeam "env K(a) = vault(\"stripe//key\")", "is not a vault entry name"),
   ("an env grant of a vault name that climbs",
