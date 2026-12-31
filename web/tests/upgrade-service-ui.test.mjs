@@ -160,6 +160,10 @@ describe("Upgrade OMAR through an upgrade service", { skip: SKIP }, () => {
     });
     const page = await context.newPage();
     await page.goto(url);
+    return { context, page, dialog: await show(page) };
+  }
+
+  async function show(page) {
     // With no backend signed in (as on CI), Mission Control opens the Backends page first.
     const backends = page.getByRole("dialog", { name: "Backends" });
     await backends.waitFor({ timeout: 5_000 }).then(
@@ -168,7 +172,7 @@ describe("Upgrade OMAR through an upgrade service", { skip: SKIP }, () => {
     );
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("menuitem", { name: "Upgrade OMAR…" }).click();
-    return { context, page, dialog: page.getByRole("dialog", { name: "Upgrade OMAR" }) };
+    return page.getByRole("dialog", { name: "Upgrade OMAR" });
   }
 
   const shot = (page, name) => (VIDEO ? page.screenshot({ path: join(VIDEO, `${name}.png`) }) : undefined);
@@ -302,6 +306,50 @@ describe("Upgrade OMAR through an upgrade service", { skip: SKIP }, () => {
     release[1]();
     await dialog.getByRole("alert").filter({ hasText: "the retry failed" }).waitFor({ timeout: 15_000 });
     await context.close();
+  });
+
+  test("the dialog opened before the reloaded page has its answer changes nothing", async () => {
+    service.upgrade = async () => {};
+    const { context, page, dialog } = await open("early", DESKTOP);
+    let held = null;
+    await requests(page, "GET", async (route) => {
+      const answer = await route.fetch();
+      const lost = held ? await new Promise((release) => held.push(release)) : false;
+      await (lost ? route.abort() : route.fulfill({ response: answer })).catch(() => {});
+    });
+    // The page asks on load, and the dialog when opened; the dialog's answer comes first.
+    const reopen = async () => {
+      await page.goto("about:blank");
+      stage("done", { message: "Installed v9.9.9" });
+      held = [];
+      await page.goto(url);
+      while (held.length < 1) await sleep(50);
+      await show(page);
+      while (held.length < 2) await sleep(50);
+      const [load, opened] = held;
+      held = null;
+      opened();
+      await dialog.getByRole("button", { name: "Upgrade" }).and(page.locator(":enabled")).waitFor();
+      return load;
+    };
+    const begin = async () => {
+      await dialog.getByRole("button", { name: "Upgrade" }).click();
+      await dialog.getByText("Waiting for another upgrade…").waitFor();
+    };
+    await begin();
+    (await reopen())(false);
+    await dialog.getByRole("status").filter({ hasText: "Installed v9.9.9. Now running" }).waitFor({ timeout: 5_000 });
+    assert.equal(await watched(page), null);
+    // Lost, after the next upgrade was started: that one is followed.
+    await begin();
+    const load = await reopen();
+    await begin();
+    load(true);
+    await sleep(4_000);
+    assert.equal(await watched(page), service.status.id);
+    assert.equal(await dialog.getByText("The result of your upgrade is not available").count(), 0);
+    await context.close();
+    stage("failed", { error: "over" });
   });
 
   test("an upgrade another one replaced is let go, and the page says so", async () => {

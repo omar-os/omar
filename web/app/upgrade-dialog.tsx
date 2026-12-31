@@ -79,10 +79,13 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
     if (!id) return;
     const ask = ++asked.current;
     let cancelled = false;
+    // Opening the dialog asks again, but only this answer says how `id` went:
+    // it counts until the page follows another upgrade.
+    const settled = () => cancelled || remembered() !== id;
     void fetchUpgrade(url)
       .then((current) => {
-        if (cancelled || ask !== asked.current) return;
-        setInfo(current);
+        if (settled()) return;
+        if (ask === asked.current) setInfo(current);
         if (current.status?.id !== id) return replaced(current.status);
         if (!upgradeFinished(current.status)) {
           setWatching(id);
@@ -97,7 +100,7 @@ export function UpgradeDialog({ url, open, onClose }: { url: string; open: boole
         show();
       })
       .catch(() => {
-        if (cancelled) return;
+        if (settled()) return;
         // Still restarting: keep following it.
         setOffline(true);
         setWatching(id);
