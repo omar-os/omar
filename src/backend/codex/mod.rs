@@ -283,8 +283,7 @@ fn tui_launch(launch: &Launch<'_>) -> String {
     let protocol = (|| -> Result<String> {
         let (mut command, initial_session) = codex_exec_command(launch.base_command)?;
         let overrides = codex_mcp_overrides(mcp_context).context("cannot configure Codex MCP")?;
-        command.push(' ');
-        command.push_str(&overrides);
+        command.push_str(&format!(" {overrides} -c {NO_PLUGIN_OFFERS}"));
         managed_agent_command("codex", &command, &rendered, mcp_context, initial_session)
     })();
     protocol.unwrap_or_else(|error| failed_launch(&format!("{error:#}")))
@@ -471,6 +470,25 @@ fn is_attempt(context: &McpLaunchContext) -> bool {
 const NO_MEMORIES: &str =
     " -c features.memories=false -c memories.use_memories=false -c memories.generate_memories=false";
 
+/// A workflow agent hands its work on through OMAR, as on the other backends
+/// (`BACKEND_NATIVE_AGENT_TOOLS`). Codex's own team also has every model call
+/// carry its tools and a role as its lead: 1,568 tokens with codex-cli 0.162.
+/// The assistant keeps it: without it, plain questions take it a third more calls.
+/// Codex knows the key since 0.147; before, it does not start with it.
+const NO_SUBAGENTS: &str = "agents.enabled=false";
+
+/// A goal has a thread go on by itself. A workflow agent works when the
+/// runtime gives it a task, and each of its calls carries 616 tokens for the
+/// goal tools with codex-cli 0.162.
+const NO_GOALS: &str = "features.goals=false";
+
+/// Codex offers to install a plugin on its own screen; a session that OMAR
+/// drives has none. With the offer on, codex-cli 0.162 reads its plugin
+/// catalogue before every turn, once it has it (some three minutes after its
+/// very first start): 388 MB, a second or more and up to 1.6 GB of memory.
+/// Plugins the operator has installed stay.
+const NO_PLUGIN_OFFERS: &str = "features.tool_suggest=false";
+
 /// Where a protocol runner leaves its thread as `thread/start` gave it: next
 /// to its socket.
 pub(crate) fn thread_file(socket: &Path) -> PathBuf {
@@ -580,8 +598,12 @@ pub(crate) fn codex_mcp_overrides(context: &McpLaunchContext) -> Option<String> 
     // Under `approval_policy="never"` (every OMAR launch) Codex fails an MCP
     // call that would need approval ("MCP tool call requires approval",
     // codex-cli 0.163) unless the server's tools are approved up front.
+    let unused = match context.topology {
+        Some(_) => format!(" -c {NO_SUBAGENTS} -c {NO_GOALS}"),
+        None => String::new(),
+    };
     Some(format!(
-        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {}",
+        "-c {} -c {} -c mcp_servers.omar.tool_timeout_sec={} -c {}{unused}",
         shell_single_quote(&command_arg),
         shell_single_quote(&args_arg),
         MCP_TOOL_TIMEOUT_SEC,
@@ -791,7 +813,7 @@ pub(crate) fn app_server_command(base_command: &str, context: &McpLaunchContext)
     line.extend(flags);
     line.push(codex_mcp_overrides(context)?);
     Some(format!(
-        "{}{}",
+        "{} -c {NO_PLUGIN_OFFERS}{}",
         line.join(" "),
         if is_attempt(context) { NO_MEMORIES } else { "" }
     ))
@@ -1231,11 +1253,28 @@ mod tests {
     /// exits before binding its socket; 0.163 and earlier ignored such keys.
     /// No codex has a `features.scheduled_tasks` flag, so the override OMAR
     /// once passed here did nothing on old versions and broke new ones.
+    /// tests/ci/codex_event_wake.py has a real codex take the ones passed now.
     #[test]
-    fn codex_mcp_overrides_pass_no_feature_flags() {
+    fn a_workflow_agent_starts_without_a_team_and_a_goal_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let overrides = codex_mcp_overrides(&test_mcp_context(dir.path())).unwrap();
+        let mut context = test_mcp_context(dir.path());
+        let overrides = codex_mcp_overrides(&context).unwrap();
+        assert!(!overrides.contains("agents.enabled"), "{overrides}");
         assert!(!overrides.contains("features."), "{overrides}");
+        context.topology = Some(crate::manager::TopologyMcpContext {
+            run: None,
+            team: "Demo".into(),
+            agent: "t.coder".into(),
+            endpoint: "localhost:1".into(),
+            token: "t".into(),
+            effect_schemas: Default::default(),
+            attempt: None,
+        });
+        let overrides = codex_mcp_overrides(&context).unwrap();
+        assert!(
+            overrides.ends_with(" -c agents.enabled=false -c features.goals=false"),
+            "{overrides}"
+        );
     }
 
     #[test]
@@ -1973,7 +2012,8 @@ mod tests {
             line("FOO=a\\ b codex --dangerously-bypass-approvals-and-sandbox --model=o3 -c model_reasoning_effort='\"high\"' --enable x --strict-config --dangerously-bypass-hook-trust --no-alt-screen").unwrap(),
             format!(
                 "FOO='a b' 'codex' {HOOK_TRUST} app-server {NO_APPROVALS} -c 'model=\"o3\"' \
-                 -c 'model_reasoning_effort=\"high\"' --enable 'x' --strict-config {overrides}"
+                 -c 'model_reasoning_effort=\"high\"' --enable 'x' --strict-config {overrides} \
+                 -c {NO_PLUGIN_OFFERS}"
             )
         );
         for refused in [

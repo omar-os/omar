@@ -6,7 +6,8 @@ Uses an isolated CODEX_HOME and a loopback-only mock provider; no model calls
 or user credentials are needed. The ordinary Rust socket tests exercise OMAR's
 implementation; this optional integration check verifies the server semantics.
 It also checks what a `per`-lifetime attempt relies on: the server knows
-the keys that turn memories off (under --strict-config), and a new thread
+the keys that turn memories off, and those that turn Codex's own team and
+goals off for OMAR's agents (under --strict-config), and a new thread
 reads back, without turns, as not forked, no subagent's, holding no message,
 and created now.
 """
@@ -27,7 +28,7 @@ http = HTTPServer(('127.0.0.1', 0), Mock)
 threading.Thread(target=http.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory(prefix='omar-wake-check-') as work:
     env = dict(os.environ, CODEX_HOME=work)
-    no_memories = ['-c', 'features.memories=false', '-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false']
+    no_memories = ['-c', 'features.memories=false', '-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false', '-c', 'agents.enabled=false', '-c', 'features.goals=false', '-c', 'features.tool_suggest=false']
     args = ['codex', 'app-server', '--strict-config', '--listen', 'stdio://', *no_memories, '-c', 'model_provider="wake_test"', '-c', 'model="wake-test"', '-c', 'model_providers.wake_test.name="Local wake test"', '-c', f'model_providers.wake_test.base_url="http://127.0.0.1:{http.server_port}/v1"', '-c', 'model_providers.wake_test.wire_api="responses"', '-c', 'model_providers.wake_test.requires_openai_auth=false', '-c', 'model_providers.wake_test.supports_websockets=false']
     err = open(work+'/stderr', 'w')
     proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
