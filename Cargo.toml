@@ -11,7 +11,7 @@ version = "0.5.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Agent dashboard for tmux"
-license = "MIT"
+license = "BSD-3-Clause"
 default-run = "omar"
 
 [dependencies]
