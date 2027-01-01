@@ -451,7 +451,13 @@ fn open_task(topology: &crate::manager::TopologyMcpContext, input: &Value) -> Op
         return None;
     }
     let owed = crate::topology::pending_invocations(topology).ok()?;
-    let task = owed["pending"].as_array()?.first()?["task_id"].as_u64()?;
+    let owed = owed["pending"].as_array()?.first()?;
+    // A reply that finishes the task is handed in once the turn is over.
+    let words = input["last_assistant_message"].as_str().unwrap_or("");
+    if owed["by_reply"] == true && crate::topology::effects_in(words).is_some() {
+        return None;
+    }
+    let task = owed["task_id"].as_u64()?;
     Some(format!(
         "OMAR REMINDER: invocation {task} is still unanswered, and nobody reads what you write \
          outside the OMAR tools. Finish it and answer it with them; if the work is done, answer now."
@@ -1238,7 +1244,9 @@ mod tests {
         }))
         .unwrap();
         std::thread::spawn(move || {
-            for owed in [json!([{"task_id":4}]), json!([])] {
+            let owed = json!([{"task_id":4,"by_reply":true}]);
+            let others = [json!([{"task_id":4}]), json!([])];
+            for owed in std::iter::repeat_n(owed, 4).chain(others) {
                 let (mut stream, _) = runner.accept().unwrap();
                 let mut asked = String::new();
                 BufReader::new(stream.try_clone().unwrap())
@@ -1257,10 +1265,24 @@ mod tests {
         ] {
             assert_eq!(answer(quiet), json!({}));
         }
-        let stop = json!({"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[]});
+        let mut stop =
+            json!({"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[]});
         let told = answer(stop.clone());
         assert_eq!(told["decision"], "block");
         assert!(told["reason"].as_str().unwrap().contains("invocation 4 "));
+        // Its reply is left alone, also one that OMAR will refuse, but not with
+        // words after it: nobody would hand that in.
+        for (reply, alone) in [
+            ("```json\n{\"done\":null}\n```", true),
+            ("{\"done\":", true),
+            ("{\"done\":null} Done.", false),
+        ] {
+            stop["last_assistant_message"] = json!(reply);
+            assert_eq!(answer(stop.clone()) == json!({}), alone, "{reply}");
+        }
+        // Nor is any where no reply finishes the task.
+        stop["last_assistant_message"] = json!("{\"done\":null}");
+        assert_eq!(answer(stop.clone())["decision"], "block");
         // Nothing owed, and then no runner to ask.
         assert_eq!(answer(stop.clone()), json!({}));
         assert_eq!(answer(stop), json!({}));

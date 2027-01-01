@@ -1732,6 +1732,8 @@ struct InvocationRecord {
     /// Set while a retry replaces the worker: no call may answer it, so the
     /// old worker cannot slip an answer in before the new one has it.
     restarting: bool,
+    /// Whether its agent was asked to finish it with a reply.
+    by_reply: bool,
 }
 
 /// A task's completion check, and where and until when it runs.
@@ -1774,6 +1776,9 @@ struct PendingInvocation {
     /// The contexts its agent shares: each one's directive and value.
     #[serde(default)]
     contexts: BTreeMap<String, Value>,
+    /// Whether its agent was asked to finish it with a reply.
+    #[serde(default)]
+    by_reply: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2139,6 +2144,7 @@ impl InvocationRegistry {
                         state: entry.record.state_values.clone(),
                         state_types: entry.record.state_types.clone(),
                         contexts: context_view(&entry.record.contexts, &entry.record.state_values),
+                        by_reply: entry.record.by_reply,
                     })
                     .collect();
                 Ok(json!({ "pending": pending }))
@@ -2513,6 +2519,37 @@ pub(crate) fn mcp_complete(context: &TopologyMcpContext, mut arguments: Value) -
     send_invocation_command(context, InvocationCommand::Complete(complete))
 }
 
+/// A reply without the code fence some models put JSON in, which may name the
+/// language.
+pub(crate) fn without_fence(reply: &str) -> &str {
+    let reply = reply.trim().trim_matches('`');
+    let label = reply
+        .get(..4)
+        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
+    if label { &reply[4..] } else { reply }.trim()
+}
+
+/// What a `reply` gives the task it is to finish: its JSON object of effects,
+/// or why what looks like one is none. Nothing if it only says something. With
+/// words after the object it may be a question, as words alone may be.
+pub(crate) fn effects_in(reply: &str) -> Option<Result<Value>> {
+    let reply = without_fence(reply);
+    if !reply.starts_with('{') {
+        return None;
+    }
+    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
+    let object = objects.next()?;
+    let rest = reply[objects.byte_offset()..].trim_start();
+    match object {
+        Ok(effects) if rest.is_empty() => Some(Ok(effects)),
+        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => Some(Err(anyhow::anyhow!(
+            "it must be one JSON object and nothing else"
+        ))),
+        Ok(_) => None,
+        Err(error) => Some(Err(error.into())),
+    }
+}
+
 /// Finish task `task_id`, as `omar_complete` would, if its agent's `reply` is a
 /// JSON object of effects. One that is refused or does not parse returns the
 /// message that says why and asks again. Any other reply leaves the task open,
@@ -2523,29 +2560,9 @@ pub(crate) fn finish_by_reply(
     task_id: u64,
     reply: &str,
 ) -> Option<String> {
-    // Some models put JSON in a code fence, which may name the language.
-    let reply = reply.trim().trim_matches('`');
-    let label = reply
-        .get(..4)
-        .is_some_and(|l| l.eq_ignore_ascii_case("json"));
-    let reply = if label { &reply[4..] } else { reply }.trim();
-    if !reply.starts_with('{') {
-        return None;
-    }
-    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
-    let object = objects.next()?;
-    let rest = reply[objects.byte_offset()..].trim_start();
-    let error = match object {
-        Ok(effects) if rest.is_empty() => {
-            mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
-        }
-        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => {
-            anyhow::anyhow!("it must be one JSON object and nothing else")
-        }
-        // With words after it, it may be a question, as words alone may be.
-        Ok(_) => return None,
-        Err(error) => error.into(),
-    };
+    let error = effects_in(reply)?
+        .and_then(|effects| mcp_complete(context, json!({"task_id": task_id, "effects": effects})))
+        .err()?;
     // A task that is over needs nothing: its agent may have used the tool.
     let pending = pending_invocations(context).ok()?;
     let mut open = pending["pending"].as_array()?.iter();
@@ -3190,6 +3207,7 @@ fn invocation_record(team: &str, invocation: &InvocationSpec) -> Result<Invocati
         check: None,
         attempt: None,
         restarting: false,
+        by_reply: false,
     })
 }
 
@@ -3251,6 +3269,7 @@ impl ReactionExecutor for AgentReactionExecutor {
         let mut record = invocation_record(&self.team, &invocation)?;
         record.attempt = attempt.map(|attempt| attempt.key.clone());
         record.check = check;
+        record.by_reply = self.by_reply(&invocation);
         let rendered = record.prompt.clone();
         let completion = self.registry.register(record)?;
         let answer = |restart: &mut dyn FnMut() -> Result<Option<String>>| {
@@ -3292,10 +3311,7 @@ impl AgentReactionExecutor {
         // and the registry does not care which kind it is waiting on. Nor is
         // it retried: a person answering it is not stalled.
         let pane = !self.web.contains(&invocation.agent);
-        let by_reply = self
-            .agents
-            .get(&invocation.agent)
-            .is_some_and(|agent| takes_reply(&agent.backend, invocation));
+        let by_reply = self.by_reply(invocation);
         let message = invocation_message(invocation, rendered, by_reply)?;
         let deliver = |text: &str| -> Result<()> {
             let session = self.client.session_for(&invocation.agent);
@@ -3403,6 +3419,13 @@ impl AgentReactionExecutor {
                 }
             }
         }
+    }
+
+    /// Whether the invocation asks its agent for a reply, which finishes it.
+    fn by_reply(&self, invocation: &InvocationSpec) -> bool {
+        self.agents
+            .get(&invocation.agent)
+            .is_some_and(|agent| takes_reply(&agent.backend, invocation))
     }
 
     /// Seconds since the agent's pane last showed output, if that was within
@@ -7970,12 +7993,14 @@ const REPLY_PROTOCOL: &str =
 
 /// Whether this backend's agents finish tasks with a reply. Codex sends a
 /// tool's answer back to the model, which reads the whole conversation again
-/// just to end its turn.
+/// just to end its turn, and Claude writes three times as much to call a tool.
 fn replies(backend: &str) -> bool {
     use crate::backend::{by_name, protocol_workflow_agents, Kind};
     by_name(canonical_backend(backend))
         .map(|backend| backend.kind())
-        .is_some_and(|kind| kind == Kind::Codex && protocol_workflow_agents(kind))
+        .is_some_and(|kind| {
+            matches!(kind, Kind::Codex | Kind::Claude) && protocol_workflow_agents(kind)
+        })
 }
 
 /// Whether a reply finishes this task. Not one that may set state, which a
@@ -12513,8 +12538,8 @@ mod tests {
         server.registry.remove(&1);
     }
 
-    /// Asked of Codex agents only, and not for a task that may set state or has
-    /// a check. A reminder's reply counts too.
+    /// Asked of Codex and Claude agents only, and not for a task that may set
+    /// state or has a check. A reminder's reply counts too.
     #[test]
     fn a_task_asks_for_a_reply_when_one_can_finish_it() {
         let mut spec = deadline_spec("memo", None);
@@ -12529,7 +12554,7 @@ mod tests {
         assert_eq!(reply_task(&message), None);
 
         assert!(takes_reply("Codex", &spec));
-        assert!(!takes_reply("Claude", &spec) && !takes_reply("Stub", &spec));
+        assert!(takes_reply("Claude", &spec) && !takes_reply("Stub", &spec));
         spec.check = Some("true".into());
         assert!(!takes_reply("Codex", &spec));
         spec.check = None;
