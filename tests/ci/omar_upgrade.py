@@ -17,6 +17,8 @@ id differs. omar is "installed" in a directory of its own, as a user's would be.
 - `dev` builds main with make before stopping anything, then runs only
   make's install recipe while the sessions are down; the build already
   installed is a no-op, but a different build of the same version is not.
+- `dev` without the tools the build needs names every missing one, in the
+  terminal and in the status Mission Control shows, before fetching anything.
 - From inside a session it refuses, since the restart would end it.
 """
 import hashlib
@@ -207,6 +209,22 @@ def main():
             # 2. From inside a session it refuses: the restart would end it.
             inside = omar("upgrade", check=False, extra_env={"OMAR_SESSION_ID": alpha["name"], "OMAR_STATE_DIR": alpha["directory"]})
             assert inside.returncode != 0 and "outside OMAR" in inside.stderr, inside
+
+            # dev names every missing build tool at once, before fetching.
+            # Mission Control shows upgrade.json's error.
+            tools = root / "tools"
+            tools.mkdir()
+            for tool in ("git", "tmux"):
+                (tools / tool).symlink_to(shutil.which(tool))
+            # Executable by others, but not by its owner, who runs this.
+            (tools / "make").write_text("#!/bin/sh\n")
+            (tools / "make").chmod(0o611)
+            lacking = omar("upgrade", "dev", check=False, extra_env={"PATH": str(tools)})
+            named = "needs make, cargo, node, npm, lake on PATH; nothing was changed"
+            assert lacking.returncode != 0 and named in lacking.stderr, lacking
+            shown = json.loads((home / ".omar/upgrade.json").read_text())
+            assert shown["stage"] == "failed" and named in shown["error"], shown
+            assert not (home / ".omar/src").exists(), "it fetched main first"
 
             # 3. The latest release.
             before = log_lines("alpha")
