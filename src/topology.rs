@@ -5992,6 +5992,10 @@ fn run_setups(
 /// Static generation hints cover all this agent's tasks, because harnesses may
 /// cache MCP tools at launch. Actual write permissions remain invocation-local.
 fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value> {
+    let claude = state
+        .agents
+        .get(agent)
+        .is_some_and(|agent| canonical_backend(&agent.backend) == "claude");
     let types: BTreeMap<_, _> = state
         .reactions
         .values()
@@ -6001,12 +6005,14 @@ fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value>
         .collect();
     let mut schemas = BTreeMap::new();
     for (name, ty) in &types {
-        // The invocation says all there is to a plain type. Without hints for
-        // those, most agents get the same tools, which a model's cache reuses.
-        if matches!(
-            ty.as_str(),
-            "string" | "int" | "float" | "bool" | "path" | "bytes" | "signal"
-        ) {
+        // Claude can share cached tools across agents and read plain types
+        // from the invocation. Pi needs those schemas for strict completion.
+        if claude
+            && matches!(
+                ty.as_str(),
+                "string" | "int" | "float" | "bool" | "path" | "bytes" | "signal"
+            )
+        {
             continue;
         }
         if let Some(schema) = port_json_schema(ty) {
@@ -12923,7 +12929,8 @@ mod tests {
             "json schema {}",
             json!({"type":"array","maxItems":5,"items":{"type":"string"}})
         );
-        let mut state: VmState = serde_json::from_value(json!({"version":1,"team":"Demo","agents":{},
+        let mut state: VmState = serde_json::from_value(json!({"version":1,"team":"Demo",
+            "agents":{"a.worker":{"backend":"Claude"},"b.worker":{"backend":"Pi"}},
             "ports":{"a.report":{"kind":"output","type":report},"a.request":{"kind":"input","type":"string"},
                 "b.secret":{"kind":"output","type":"string"}},"connections":[],
             "reactions":{"a.task":{"order":0,"agent":"a.worker","triggers":["a.request"],"effects":["a.report"],"contract":"a.report","prompt":"p"},
@@ -12934,10 +12941,11 @@ mod tests {
         assert_eq!(schemas["a.report"]["maxItems"], 5);
         assert_eq!(schemas["report"], schemas["a.report"]);
         assert!(agent_effect_schemas(&state, "unknown").is_empty());
-        assert!(
-            agent_effect_schemas(&state, "b.worker").is_empty(),
-            "a plain type needs no hint"
-        );
+        let pi = agent_effect_schemas(&state, "b.worker");
+        assert_eq!(pi.get("b.secret"), Some(&json!({"type":"string"})));
+        assert_eq!(pi["secret"], pi["b.secret"]);
+        state.agents.get_mut("b.worker").unwrap().backend = "Claude-Code".into();
+        assert!(agent_effect_schemas(&state, "b.worker").is_empty());
         state
             .ports
             .insert("nested.report".into(), state.ports["a.report"].clone());

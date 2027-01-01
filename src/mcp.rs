@@ -4329,6 +4329,9 @@ mod tests {
         assert!(complete["inputSchema"]["properties"]["effects"]
             .get("properties")
             .is_none());
+        let validator = jsonschema::validator_for(&complete["inputSchema"]).unwrap();
+        assert!(validator.is_valid(&json!({"task_id":1,"effects":{"answer":"hello"}})));
+        assert!(!validator.is_valid(&json!({"task_id":1,"answer":"hello"})));
     }
 
     #[test]
