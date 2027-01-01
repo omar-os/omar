@@ -2529,6 +2529,27 @@ pub(crate) fn without_fence(reply: &str) -> &str {
     if label { &reply[4..] } else { reply }.trim()
 }
 
+/// What a `reply` gives the task it is to finish: its JSON object of effects,
+/// or why what looks like one is none. Nothing if it only says something. With
+/// words after the object it may be a question, as words alone may be.
+pub(crate) fn effects_in(reply: &str) -> Option<Result<Value>> {
+    let reply = without_fence(reply);
+    if !reply.starts_with('{') {
+        return None;
+    }
+    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
+    let object = objects.next()?;
+    let rest = reply[objects.byte_offset()..].trim_start();
+    match object {
+        Ok(effects) if rest.is_empty() => Some(Ok(effects)),
+        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => Some(Err(anyhow::anyhow!(
+            "it must be one JSON object and nothing else"
+        ))),
+        Ok(_) => None,
+        Err(error) => Some(Err(error.into())),
+    }
+}
+
 /// Finish task `task_id`, as `omar_complete` would, if its agent's `reply` is a
 /// JSON object of effects. One that is refused or does not parse returns the
 /// message that says why and asks again. Any other reply leaves the task open,
@@ -2539,24 +2560,9 @@ pub(crate) fn finish_by_reply(
     task_id: u64,
     reply: &str,
 ) -> Option<String> {
-    let reply = without_fence(reply);
-    if !reply.starts_with('{') {
-        return None;
-    }
-    let mut objects = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
-    let object = objects.next()?;
-    let rest = reply[objects.byte_offset()..].trim_start();
-    let error = match object {
-        Ok(effects) if rest.is_empty() => {
-            mcp_complete(context, json!({"task_id": task_id, "effects": effects})).err()?
-        }
-        Ok(_) if rest.starts_with(['{', '}', '[', ']', ',']) => {
-            anyhow::anyhow!("it must be one JSON object and nothing else")
-        }
-        // With words after it, it may be a question, as words alone may be.
-        Ok(_) => return None,
-        Err(error) => error.into(),
-    };
+    let error = effects_in(reply)?
+        .and_then(|effects| mcp_complete(context, json!({"task_id": task_id, "effects": effects})))
+        .err()?;
     // A task that is over needs nothing: its agent may have used the tool.
     let pending = pending_invocations(context).ok()?;
     let mut open = pending["pending"].as_array()?.iter();
