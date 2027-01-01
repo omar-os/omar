@@ -116,7 +116,14 @@ pub(crate) const BACKEND_NATIVE_AGENT_TOOLS: &[&str] = &[
     "agent",
     "subagent",
     "dispatch_agent",
+    // Claude Code's messages between sessions, the operator's own included.
+    "ListAgents",
+    "SendMessage",
 ];
+
+// Shows a review's findings in Claude Code's own app, which nobody has open
+// here. Denied, they are written out where OMAR's agents answer.
+pub(crate) const BACKEND_NATIVE_SCREEN_TOOLS: &[&str] = &["ReportFindings"];
 
 /// Embedded prompt files, keyed by filename.
 const EMBEDDED_PROMPTS: &[(&str, &str)] = &[
@@ -163,12 +170,13 @@ pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// CSV of every backend-native tool name OMAR wants denied (wake + subagent
-/// dispatchers). Used by `--disallowedTools` style flags that take a flat list.
+/// CSV of every backend-native tool name OMAR wants denied (wake, subagent
+/// dispatchers, screen). Used by `--disallowedTools` style flags that take a flat list.
 pub(crate) fn backend_native_disallowed_tools_csv() -> String {
     BACKEND_NATIVE_WAKE_TOOLS
         .iter()
         .chain(BACKEND_NATIVE_AGENT_TOOLS.iter())
+        .chain(BACKEND_NATIVE_SCREEN_TOOLS.iter())
         .copied()
         .collect::<Vec<_>>()
         .join(",")

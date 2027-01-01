@@ -6001,6 +6001,14 @@ fn agent_effect_schemas(state: &VmState, agent: &str) -> BTreeMap<String, Value>
         .collect();
     let mut schemas = BTreeMap::new();
     for (name, ty) in &types {
+        // The invocation says all there is to a plain type. Without hints for
+        // those, most agents get the same tools, which a model's cache reuses.
+        if matches!(
+            ty.as_str(),
+            "string" | "int" | "float" | "bool" | "path" | "bytes" | "signal"
+        ) {
+            continue;
+        }
         if let Some(schema) = port_json_schema(ty) {
             schemas.insert(name.clone(), schema.clone());
             if let Some((_, short)) = name.rsplit_once('.') {
@@ -6078,6 +6086,8 @@ struct AgentLauncher {
     workspaces: BTreeMap<String, (PathBuf, PathBuf)>,
     /// What every agent of a resumed run is told; empty for a fresh run.
     resumed: String,
+    /// The agents that are done after a single task.
+    one_task: BTreeSet<String>,
     /// Instances with a `setup`, whose workspace may hold Codex hooks.
     setups: BTreeSet<String>,
     /// Codex project trust this run added, removed when the run ends.
@@ -6148,6 +6158,7 @@ impl AgentLauncher {
                 })
                 .collect(),
             resumed,
+            one_task: one_task_agents(state),
             setups: state
                 .instances
                 .iter()
@@ -6247,6 +6258,15 @@ impl AgentLauncher {
                 "OMAR_TRACE_EVIDENCE_DIR".into(),
                 directory.to_string_lossy().into_owned(),
             ));
+        }
+        // Claude Code can keep what an agent has read cached for an hour, for a
+        // higher price than for five minutes. An agent done after one task needs
+        // no more than Claude Code's own subagents, which get the five. Nor has
+        // it use for a memory: Claude Code keeps one for each repository, and
+        // the next run's workspace is another repository.
+        if resolved.kind() == crate::backend::Kind::Claude && self.one_task.contains(name) {
+            environment.push(("FORCE_PROMPT_CACHING_5M".into(), "1".into()));
+            environment.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
         }
         // So what the attempt leaves running can be found once it stops.
         if let Some(attempt) = attempt {
@@ -8056,6 +8076,34 @@ fn invocation_message(
         "{header}\n{described}{rendered}\n\nCall omar_complete exactly once, with the effects you choose: omar_complete(task_id, effects: {{\"port\": value}}). Pass the integer task_id above. For a signal effect, set its value to null.{state_note}{context_note} Do not address another agent directly."
     ))
 }
+
+/// The agents with one task that comes once, by the program's own timeline.
+fn one_task_agents(state: &VmState) -> BTreeSet<String> {
+    let inputs = state
+        .ports
+        .iter()
+        .filter(|(name, port)| port.kind == PortKind::Input && !driven(state, name));
+    let inputs = inputs.map(|(name, _)| name.clone()).collect();
+    let (steps, goes_on) = timeline(state, &inputs, ONE_TASK_STEPS);
+    // Not on it: events from outside, which can keep coming, and the run's end.
+    let more = state.ports.values().any(|port| port.physical)
+        || state.timers.values().any(|timer| timer.shutdown);
+    if goes_on || more {
+        return BTreeSet::new();
+    }
+    let mut tasks: BTreeMap<&str, usize> = BTreeMap::new();
+    let run = steps.iter().flat_map(|step| &step.reactions);
+    for reaction in run.filter_map(|id| state.reactions.get(id)) {
+        if reaction.body.is_none() {
+            *tasks.entry(&reaction.agent).or_default() += 1;
+        }
+    }
+    let once = tasks.into_iter().filter(|(_, count)| *count == 1);
+    once.map(|(agent, _)| agent.to_string()).collect()
+}
+
+/// A program that takes more steps than this counts as one that goes on.
+const ONE_TASK_STEPS: usize = 1000;
 
 /// One line saying what a named type admits and what its schema said.
 fn describe_type(name: &str, declared: &TypeState) -> String {
@@ -12597,6 +12645,62 @@ mod tests {
         server.registry.remove(&7);
     }
 
+    /// `a` and `b` each write a draft when a timer fires, and `c` joins the two.
+    /// One whose task comes again may need its context much later in the run.
+    #[test]
+    fn an_agent_is_done_after_one_task_that_comes_once() {
+        let once = |timers: &[(u64, u64)], draft_delay: u64, more: Value| {
+            let names: Vec<_> = (0..timers.len()).map(|n| format!("t{n}")).collect();
+            let task = |id: &str, agent: &str, triggers: &[String], effect: &str| {
+                json!({"op": "install_reaction", "id": id, "agent": agent, "triggers": triggers,
+                    "effects": [effect], "contract": effect, "prompt": "Write."})
+            };
+            let mut code = vec![json!({"op": "begin_plan", "team": "Desk"})];
+            for name in ["a", "b", "c"] {
+                code.push(json!({"op": "spawn_agent", "name": name, "backend": "Claude"}));
+            }
+            for (name, (offset, period)) in names.iter().zip(timers) {
+                code.push(json!({"op": "declare_timer", "name": name, "offset": offset, "period": period}));
+            }
+            for (name, kind, delay) in [
+                ("x", "action", 0),
+                ("y", "action", draft_delay),
+                ("out", "output", 0),
+                ("more", "output", 0),
+            ] {
+                let mut port =
+                    json!({"op": "define_port", "kind": kind, "name": name, "type": "string"});
+                if delay > 0 {
+                    port["delay"] = json!(delay);
+                }
+                code.push(port);
+            }
+            code.extend([
+                task("r0", "a", &names, "x"),
+                task("r1", "b", &names, "y"),
+                task("r2", "c", &["x".into(), "y".into()], "out"),
+            ]);
+            code.extend(more.as_array().unwrap().clone());
+            code.push(json!({"op": "commit_plan"}));
+            let program =
+                json!({"version": PHYSICAL_BYTECODE, "team": "Desk", "instructions": code});
+            let state = verify(&serde_json::from_value(program).unwrap()).unwrap();
+            one_task_agents(&state).into_iter().collect::<String>()
+        };
+        let none = || json!([]);
+        assert_eq!(once(&[(1, 0)], 0, none()), "abc");
+        // A second timer, a repeating one, and drafts that arrive apart.
+        assert_eq!(once(&[(1, 0), (600, 0)], 0, none()), "");
+        assert_eq!(once(&[(1, 600)], 0, none()), "");
+        assert_eq!(once(&[(1, 0)], 600, none()), "ab");
+        // Another task, and events from outside.
+        let second = json!({"op": "install_reaction", "id": "r3", "agent": "a", "triggers": ["x"],
+            "effects": ["more"], "contract": "more", "prompt": "Write."});
+        assert_eq!(once(&[(1, 0)], 0, json!([second])), "bc");
+        let outside = json!({"op": "define_port", "kind": "action", "name": "ping", "type": "string", "physical": true});
+        assert_eq!(once(&[(1, 0)], 0, json!([outside])), "");
+    }
+
     /// One call carries the effects and the completion. A refused value stops
     /// it before the completion, so the agent reads why and sends it again.
     #[test]
@@ -12830,6 +12934,10 @@ mod tests {
         assert_eq!(schemas["a.report"]["maxItems"], 5);
         assert_eq!(schemas["report"], schemas["a.report"]);
         assert!(agent_effect_schemas(&state, "unknown").is_empty());
+        assert!(
+            agent_effect_schemas(&state, "b.worker").is_empty(),
+            "a plain type needs no hint"
+        );
         state
             .ports
             .insert("nested.report".into(), state.ports["a.report"].clone());
@@ -15031,6 +15139,7 @@ mod tests {
             effect_schemas: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             resumed: String::new(),
+            one_task: BTreeSet::new(),
             setups: BTreeSet::new(),
             trusted: Arc::new(Mutex::new(crate::backend::codex::TrustedProjects::at(None))),
             abort: Arc::default(),

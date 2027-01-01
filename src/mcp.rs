@@ -735,9 +735,8 @@ impl OmarMcpServer {
         }
 
         let response = match request.method.as_str() {
-            "initialize" => ok_response(
-                id,
-                json!({
+            "initialize" => {
+                let mut about = json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": { "listChanged": false }
@@ -746,9 +745,13 @@ impl OmarMcpServer {
                         "name": "omar",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": SERVER_INSTRUCTIONS,
-                }),
-            ),
+                });
+                // They are about tools that a workflow's agents do not have.
+                if self.context.topology.is_none() {
+                    about["instructions"] = json!(SERVER_INSTRUCTIONS);
+                }
+                ok_response(id, about)
+            }
             "tools/list" => {
                 let mut tools = if let Some(topology) = &self.context.topology {
                     let mut tools = topology_tool_definitions();
@@ -769,6 +772,9 @@ impl OmarMcpServer {
                             }
                         }
                     }
+                    // With `omar_pending` among them, agents ask for the task
+                    // they were just given.
+                    load_first(&mut tools, &["omar_complete", "omar_set_state"]);
                     tools
                 } else {
                     let mut tools = tool_definitions();
@@ -784,6 +790,7 @@ impl OmarMcpServer {
                         if serve.main {
                             tools.extend(main_chat_tool_definitions());
                         }
+                        load_first(&mut tools, &["omar_reply", "omar_propose_design"]);
                     }
                     tools
                 };
@@ -3211,6 +3218,17 @@ fn topology_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Claude Code gets the named tools with its first message and searches for
+/// the others when it needs one.
+fn load_first(tools: &mut [Value], names: &[&str]) {
+    for tool in tools {
+        let first = tool["name"]
+            .as_str()
+            .is_some_and(|name| names.contains(&name));
+        tool["_meta"] = json!({"anthropic/alwaysLoad": first});
+    }
+}
+
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     json!({
         "name": name,
@@ -3334,6 +3352,21 @@ mod tests {
 
     fn listed_tools(context: McpLaunchContext) -> Vec<String> {
         listed_tools_of(&OmarMcpServer::new(context))
+    }
+
+    fn workflow_agent_context() -> McpLaunchContext {
+        McpLaunchContext {
+            topology: Some(crate::manager::TopologyMcpContext {
+                team: "T".into(),
+                agent: "a".into(),
+                endpoint: "127.0.0.1:1".into(),
+                token: "t".into(),
+                effect_schemas: Default::default(),
+                attempt: None,
+                run: None,
+            }),
+            ..test_context()
+        }
     }
 
     fn ea_context() -> McpLaunchContext {
@@ -4168,6 +4201,22 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_searches_only_for_what_not_every_session_uses() {
+        let first = |context| -> Vec<_> {
+            tool_list(&OmarMcpServer::new(context))
+                .iter()
+                .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(first(ea_context()), ["omar_reply", "omar_propose_design"]);
+        assert_eq!(
+            first(workflow_agent_context()),
+            ["omar_set_state", "omar_complete"]
+        );
+    }
+
+    #[test]
     fn topology_scope_exposes_only_port_protocol_tools() {
         let names: Vec<_> = topology_tool_definitions()
             .into_iter()
@@ -4743,24 +4792,26 @@ mod tests {
     }
 
     #[test]
-    fn initialize_response_includes_server_instructions() {
-        let server = OmarMcpServer::new(test_context());
-        let response = server
-            .handle_request(JsonRpcRequest {
-                jsonrpc: JSONRPC_VERSION.to_string(),
-                id: Some(json!(1)),
-                method: "initialize".to_string(),
-                params: json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "1.0"},
-                }),
-            })
-            .expect("initialize should produce a response");
-
-        let result = response.result.expect("initialize should return a result");
-        assert_eq!(result["instructions"], json!(SERVER_INSTRUCTIONS));
-        assert_eq!(result["protocolVersion"], json!(PROTOCOL_VERSION));
+    fn only_agents_with_the_tools_are_told_about_them() {
+        let introduced = |context| {
+            let response = OmarMcpServer::new(context)
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(json!(1)),
+                    method: "initialize".to_string(),
+                    params: json!({
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    }),
+                })
+                .expect("initialize should produce a response");
+            let result = response.result.expect("initialize should return a result");
+            assert_eq!(result["protocolVersion"], json!(PROTOCOL_VERSION));
+            result.get("instructions").cloned()
+        };
+        assert_eq!(introduced(test_context()), Some(json!(SERVER_INSTRUCTIONS)));
+        assert_eq!(introduced(workflow_agent_context()), None);
     }
 
     #[test]
