@@ -101,3 +101,20 @@ test("markdown image syntax places an attached file with its caption", () => {
     '<p>Before</p>\n<p>[f-chart|Build times]</p>\n<p>gone now</p>[f-plan|]',
   );
 });
+
+test("an image that is not an attached file is its alt text, wherever it stands", () => {
+  for (const [text, html] of [
+    ["![remote](https://example.com/logo.svg)", "<p>remote</p>"],
+    ["![relative](out/a.png) and ![root](/a.png)", "<p>relative and root</p>"],
+    ["**![bold](https://example.com/a.png)**", "<p><strong>bold</strong></p>"],
+    ["[![linked](https://example.com/a.png)](https://example.com)", '<p><a href="https://example.com">linked</a></p>'],
+    ["[![nested](https://example.com/a.png)](file:gone.pdf)", "<p>nested</p>"],
+    ["![ref][r]\n\n[r]: https://example.com/a.png", "<p>ref</p>"],
+  ]) assert.equal(render(text, []), html);
+});
+
+test("a link around a placed file gives way to it, and its other words stay", () => {
+  assert.equal(render("[![plan](<file:ios plan.pdf>)](?chat=another)", [plan]), "<p>[BANNER ios plan.pdf]</p>");
+  assert.equal(render("[see **![plan](<file:ios plan.pdf>)**](https://example.com)", [plan]), "<p>see <strong>[BANNER ios plan.pdf]</strong></p>");
+  assert.equal(render("[![plan](<file:ios plan.pdf>)](file:gone.pdf)", [plan]), "<p>[BANNER ios plan.pdf]</p>");
+});

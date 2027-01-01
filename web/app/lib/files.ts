@@ -60,32 +60,38 @@ type Node = { type: string; tagName?: string; properties?: Record<string, unknow
 /**
  * A rehype plugin: each `file:` link or image that names an attached file
  * becomes that file where it stands. One naming no attached file is left as
- * its text, since its target opens nothing. Files the text doesn't place
- * follow it, so none is lost.
+ * its text, since its target opens nothing. So is every other image: only an
+ * attached file is ever loaded. A link around a placed file is dropped, as the
+ * file has controls of its own. Files the text doesn't place follow it, so
+ * none is lost.
  */
 export function placeFiles(files: ChatFile[]) {
   return () => (tree: Node) => {
     const placed = new Set<string>();
     const place = (file: ChatFile, alt?: unknown): Node => ({ type: "element", tagName: FILE_TAG, properties: { dataFileId: file.id, dataAlt: alt }, children: [] });
+    const holdsFile = (node: Node): boolean => node.tagName === FILE_TAG || !!node.children?.some(holdsFile);
     const walk = (node: Node) => {
       if (!node.children) return;
       node.children = node.children.flatMap((child) => {
         const href = child.type === "element" && child.tagName === "a" ? child.properties?.href : undefined;
         if (typeof href === "string" && href.startsWith("file:")) {
           const file = linkedFile(href, files);
-          if (!file) return child.children ?? [];
+          if (!file) {
+            walk(child);
+            return child.children ?? [];
+          }
           placed.add(file.id);
           return [place(file)];
         }
-        const src = child.type === "element" && child.tagName === "img" ? child.properties?.src : undefined;
-        if (typeof src === "string" && src.startsWith("file:")) {
+        if (child.type === "element" && child.tagName === "img") {
           const alt = child.properties?.alt;
-          const file = linkedFile(src, files);
+          const file = linkedFile(child.properties?.src, files);
           if (!file) return [{ type: "text", value: String(alt ?? "") }];
           placed.add(file.id);
           return [place(file, alt)];
         }
         walk(child);
+        if (child.tagName === "a" && holdsFile(child)) return child.children ?? [];
         return [child];
       });
     };

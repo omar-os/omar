@@ -114,6 +114,34 @@ test("the pop-up enlarges the image, downloads it, and closes three ways back to
   }
 });
 
+test("the second of two images opens by keyboard as itself, and gets the focus back", async ({ page }) => {
+  const message = await reply(page, "Two:", { "one.png": await draw(page, 300, 200), "two.png": await draw(page, 200, 300) });
+  const second = message.getByRole("button", { name: "Enlarge two.png" });
+  await second.focus();
+  await page.keyboard.press("Enter");
+  const popup = page.getByRole("dialog", { name: "two.png" });
+  await expect(popup.getByRole("img")).toHaveAttribute("src", (await second.locator("img").getAttribute("src"))!);
+  // Close has the focus.
+  await page.keyboard.press("Enter");
+  await expect(popup).toHaveCount(0);
+  await expect(second).toBeFocused();
+});
+
+test("an image inside a chat link enlarges and stays open, and the chat stays", async ({ page }) => {
+  const message = await reply(page, "Results:\n\n[![Chart](file:chart.png)](?chat=another)", { "chart.png": await draw(page, 400, 200) });
+  const before = page.url();
+  const opened: string[] = [];
+  page.on("request", (request) => { if (request.url().includes("another")) opened.push(request.url()); });
+  await message.getByRole("button", { name: "Enlarge Chart" }).click();
+  const popup = page.getByRole("dialog", { name: "Chart" });
+  await expect(popup).toBeVisible();
+  await reply(page, "Anything else?", {});
+  await expect(popup).toBeVisible();
+  await expect(message).toBeVisible();
+  expect(page.url()).toBe(before);
+  expect(opened).toEqual([]);
+});
+
 test("a new image does not push the end of the thread out of view", async ({ page }) => {
   const message = await reply(page, `${"Line\n\n".repeat(40)}![Chart](file:chart.png)\n\nThe end.`, { "chart.png": await draw(page, 800, 800) });
   await expect.poll(async () => (await message.locator(".chat-image img").boundingBox())!.height).toBeGreaterThan(300);
@@ -123,9 +151,9 @@ test("a new image does not push the end of the thread out of view", async ({ pag
 test("the pop-up takes Esc, so the assistant is not interrupted", async ({ page }) => {
   const message = await reply(page, "Results:", { "chart.png": await draw(page, 400, 200) });
   await message.getByRole("button", { name: "Enlarge chart.png" }).click();
-  const prevented = page.evaluate(() => new Promise((resolve) => window.addEventListener("keydown", (event) => resolve(event.defaultPrevented), { once: true })));
+  await page.evaluate(() => window.addEventListener("keydown", (event) => { document.body.dataset.escTaken = String(event.defaultPrevented); }));
   await page.keyboard.press("Escape");
-  expect(await prevented).toBe(true);
+  await expect(page.locator("body")).toHaveAttribute("data-esc-taken", "true");
   await expect(page.locator(".image-popup")).toHaveCount(0);
 });
 
@@ -135,6 +163,9 @@ test("an image the operator sent opens in the same pop-up, not a new tab", async
   await page.getByLabel("Describe a workflow").fill("What is this?");
   await page.keyboard.press("Enter");
   const image = page.locator(".message.operator").last().getByRole("button", { name: "Enlarge Attached image" });
+  // The frame is as wide as the picture.
+  await expect.poll(async () => (await image.locator("img").boundingBox())!.width).toBe(240);
+  expect((await image.boundingBox())!.width).toBe(242);
   await image.click();
   const popup = page.getByRole("dialog", { name: "Attached image" });
   await expect(popup.getByRole("img")).toBeInViewport({ ratio: 1 });
@@ -146,6 +177,27 @@ test("an image the operator sent opens in the same pop-up, not a new tab", async
 
 test.describe("phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("a tap in the thin gap around the pop-up closes it, and presses nothing in it", async ({ page }) => {
+    const message = await reply(page, "Results:", { "phone.png": await draw(page, 1170, 2532) });
+    const image = message.getByRole("button", { name: "Enlarge phone.png" });
+    const popup = page.getByRole("dialog", { name: "phone.png" });
+    let downloads = 0;
+    page.on("download", () => { downloads += 1; });
+    await image.tap();
+    const box = (await popup.boundingBox())!;
+    const download = (await popup.getByRole("link", { name: "Download phone.png" }).boundingBox())!;
+    await popup.getByRole("img").tap();
+    await expect(popup).toBeVisible();
+    await page.keyboard.press("Escape");
+    for (const [x, y] of [[195, 4], [195, 8], [195, 838], [box.x - 5, 400], [box.x + box.width + 5, 400], [download.x + download.width / 2, 8]]) {
+      await image.tap();
+      await expect(popup).toBeVisible();
+      await page.touchscreen.tap(x, y);
+      await expect(popup, `tap at ${x},${y}`).toHaveCount(0);
+    }
+    expect(downloads).toBe(0);
+  });
 
   for (const theme of ["dark", "light"]) {
     test(`image and pop-up fit the screen, in Chinese and ${theme}`, async ({ page }) => {

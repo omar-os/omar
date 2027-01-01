@@ -24,8 +24,7 @@ export function ChatImage({ name, size, alt, src, downloadHref }: {
   const label = alt || name;
   return (
     <>
-      {/* preventDefault: a reply can put the image inside a link. */}
-      <button ref={button} type="button" className="chat-image" aria-haspopup="dialog" aria-label={t("image.enlarge", { name: label })} onClick={(event) => { event.preventDefault(); setOpen(true); }}>
+      <button ref={button} type="button" className="chat-image" aria-haspopup="dialog" aria-label={t("image.enlarge", { name: label })} onClick={() => setOpen(true)}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src={src} alt={label} loading="lazy" onError={() => setFailed(true)} />
       </button>
@@ -44,8 +43,11 @@ function ImagePopup({ name, label, src, downloadHref, onClose }: {
 }) {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const pressedOutside = useRef(false);
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
+    closeButton.current?.focus();
   }, []);
   const close = () => dialog.current?.close();
   // In the body, as a dialog cannot stand inside a reply's paragraph.
@@ -55,7 +57,18 @@ function ImagePopup({ name, label, src, downloadHref, onClose }: {
       className="image-popup"
       aria-label={label}
       onClose={onClose}
-      onClick={(event) => { if (event.target === event.currentTarget) close(); }}
+      // By where the press began, not its target: a browser moves a tap near
+      // the pop-up onto the pop-up, even onto one of its buttons.
+      onPointerDown={({ clientX: x, clientY: y, currentTarget }) => {
+        const box = currentTarget.getBoundingClientRect();
+        pressedOutside.current = x < box.left || x > box.right || y < box.top || y > box.bottom;
+      }}
+      onClickCapture={(event) => {
+        if (!pressedOutside.current) return;
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }}
       // Taken here, so Esc does not also interrupt the assistant.
       onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); close(); } }}
     >
@@ -66,7 +79,7 @@ function ImagePopup({ name, label, src, downloadHref, onClose }: {
           {/* An image the operator sent has no download address: where
               `download` is ignored (another origin), it opens in a new tab. */}
           <a href={downloadHref} download={name} target={downloadHref === src ? "_blank" : undefined} rel="noreferrer" aria-label={t("file.downloadName", { name })}>{t("file.download")}</a>
-          <button type="button" onClick={close} autoFocus>{t("common.close")}</button>
+          <button ref={closeButton} type="button" onClick={close}>{t("common.close")}</button>
         </header>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src={src} alt={label} />
