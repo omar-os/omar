@@ -448,7 +448,7 @@ describe("wire conformance between the fake and the real daemon", { skip: WIRE_S
     assert.equal(typeof token, "string", "serve wrote its token into the context");
 
     const plain = await fetch(`${real.url}/v1/agent/proposals`, {
-      ...post({ token, program: UNRESOLVABLE, summary: "plain", inputs: {} }),
+      ...post({ token, program: UNRESOLVABLE, summary: "plain", inputs: { "only.go": "hello" } }),
     });
     assert.equal(plain.status, 202);
 
@@ -459,7 +459,7 @@ describe("wire conformance between the fake and the real daemon", { skip: WIRE_S
       `// @title ${title}\n// @desc ${description}\ntask worker(go) -> done`,
     );
     const response = await fetch(`${real.url}/v1/agent/proposals`, {
-      ...post({ token, program, summary: "conformance", inputs: {} }),
+      ...post({ token, program, summary: "conformance", inputs: { "only.go": "hello" } }),
     });
     const responseBody = await response.text();
     assert.equal(response.status, 202, `proposal rejected: ${responseBody}`);
