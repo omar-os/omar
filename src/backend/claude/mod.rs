@@ -267,7 +267,7 @@ impl Backend for Claude {
                 base_command,
                 shell_single_quote(&prompt_file.display().to_string()),
                 shell_single_quote(&mcp_config.display().to_string()),
-                shell_single_quote(&backend_native_disallowed_tools_csv()),
+                shell_single_quote(&ea_disallowed_tools_csv()),
                 omar_agent_flag(context).unwrap_or_default(),
             ),
             None => format!(
@@ -393,6 +393,13 @@ fn tui_launch(launch: &Launch<'_>) -> String {
     format!("{}{command}", worker_env(launch.context))
 }
 
+/// The OMAR agent asks its operator with `omar_reply`. Claude Code's own
+/// question reaches Mission Control as a permission to grant, and granting it
+/// answers nothing.
+fn ea_disallowed_tools_csv() -> String {
+    format!("{},AskUserQuestion", backend_native_disallowed_tools_csv())
+}
+
 /// The OMAR agent's launch under the protocol runner: its line as the
 /// terminal UI would take it, minus the conversation flags, which the runner
 /// chooses (resuming the chat's saved conversation when it still exists).
@@ -408,7 +415,7 @@ fn ea_protocol_launch(
         with_coordination_hooks(base_command, context),
         shell_single_quote(&prompt_file.display().to_string()),
         shell_single_quote(&mcp_config.display().to_string()),
-        shell_single_quote(&backend_native_disallowed_tools_csv()),
+        shell_single_quote(&ea_disallowed_tools_csv()),
         omar_agent_flag(context).unwrap_or_default(),
     );
     managed_agent_command("claude", &command, prompt_file, context, None)
@@ -1005,6 +1012,41 @@ mod tests {
     }
 
     #[test]
+    fn claude_leaves_tool_loading_to_the_individual_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |context: &McpLaunchContext| {
+            let path = materialize_claude_mcp_config(context).unwrap();
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            // A server-wide true loads every tool in some versions of Claude
+            // Code. A server-wide false defers even the named ones in others.
+            assert!(config["mcpServers"]["omar"].get("alwaysLoad").is_none());
+        };
+        let plain = || crate::manager::tests::test_mcp_context(dir.path());
+        check(&plain());
+        check(&McpLaunchContext {
+            serve: Some(crate::manager::ServeMcpContext {
+                endpoint: "127.0.0.1:1".into(),
+                token: "t".into(),
+                main: false,
+            }),
+            ..plain()
+        });
+        check(&McpLaunchContext {
+            topology: Some(crate::manager::TopologyMcpContext {
+                team: "T".into(),
+                agent: "a".into(),
+                endpoint: "127.0.0.1:1".into(),
+                token: "t".into(),
+                effect_schemas: Default::default(),
+                attempt: None,
+                run: None,
+            }),
+            ..plain()
+        });
+    }
+
+    #[test]
     fn only_the_ea_runs_workflows_and_routes_agents_to_a_held_omar_server() {
         let dir = tempfile::tempdir().unwrap();
         let mut context = crate::manager::tests::test_mcp_context(dir.path());
@@ -1025,6 +1067,7 @@ mod tests {
                 .to_owned()
         };
         assert!(!denied(&ea).contains("Workflow"), "{ea}");
+        assert!(denied(&ea).ends_with(",ListAgents,SendMessage,ReportFindings,AskUserQuestion"));
         let words = shlex::split(&ea).unwrap();
         let agents = words.iter().position(|w| w == "--agents").unwrap() + 1;
         let agent: serde_json::Value = serde_json::from_str(&words[agents]).unwrap();
