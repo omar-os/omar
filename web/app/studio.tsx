@@ -925,6 +925,12 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
     if (thread.scrollTop < NEAR_TOP) void loadOlder();
   }
 
+  /** An image has no height until it loads; stay at the newest message when it does. */
+  function followImage() {
+    const thread = threadRef.current;
+    if (thread && pinnedRef.current) thread.scrollTop = thread.scrollHeight;
+  }
+
   // The files panel lists every file shared in the chat, not only those in
   // the messages loaded so far.
   useEffect(() => {
@@ -2397,7 +2403,7 @@ function StudioWorkspace({ serveUrl = "", historyUrl, designAgent, selectedId, o
             // page stays as it is, draft and all, and catches up once it is back.
             <p className="stream-reconnecting" role="status"><i aria-hidden="true" />{t("studio.reconnecting")}</p>
           ) : null}
-          <div className="messages" ref={threadRef} inert={switchingChat} onScroll={followThread}>
+          <div className="messages" ref={threadRef} inert={switchingChat} onScroll={followThread} onLoadCapture={followImage}>
             {older !== "done" ? (
               <div className="history-older" role="status">{older === "loading" ? t("studio.loadingOlder") : null}</div>
             ) : messages.length > 0 ? <div className="date-divider">{t("studio.conversation")}</div> : null}
