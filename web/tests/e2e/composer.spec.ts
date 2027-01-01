@@ -151,7 +151,7 @@ test("mixed attachments are uploaded and their saved paths sent with the message
     const link = sentMessage.locator(".message-images a[download]");
     await expect(link).toHaveAttribute("href", /\.pdf$/);
     expect(await (await page.request.get((await link.getAttribute("href"))!)).body()).toEqual(pdf);
-    await expect(sentMessage.locator(".message-images a:has(img)")).toHaveAttribute("href", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
+    await expect(image).toHaveAttribute("src", /\/v1\/chat\/attachments\/[0-9a-f-]+\.png$/);
   }
 });
 

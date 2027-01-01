@@ -2423,13 +2423,83 @@ p.connection-error { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; 
   margin-top: 6px;
 }
 
-.message-images img {
-  display: block;
-  max-width: 240px;
-  max-height: 180px;
+/* An image in the chat, which opens the pop-up. Fits the column. */
+.chat-image {
+  display: grid;
+  place-items: center;
+  width: fit-content;
+  min-width: 44px;
+  max-width: 100%;
+  min-height: 44px;
+  margin: 8px 0;
+  padding: 0;
   border: 1px solid var(--line-2);
   border-radius: 8px;
-  object-fit: contain;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.chat-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 7px;
+}
+
+.message-images .chat-image { margin: 0; }
+.message-images .chat-image img { max-width: min(240px, 100%); max-height: 180px; }
+
+.image-popup {
+  max-width: calc(100dvw - 24px);
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.image-popup::backdrop { background: rgba(6, 6, 9, 0.72); }
+.image-popup > div { min-width: min(320px, calc(100dvw - 26px)); outline: 0; }
+.image-popup header { display: flex; align-items: center; gap: 8px; padding: 8px; }
+
+/* Zero width, so a long name never makes the pop-up wider than its image. */
+.image-popup header span {
+  flex: 1;
+  width: 0;
+  padding-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-popup header a,
+.image-popup header button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.image-popup header a:hover,
+.image-popup header button:hover { border-color: var(--purple); }
+
+/* The window less the margins, borders and the 60px header. */
+.image-popup img {
+  display: block;
+  max-width: calc(100dvw - 26px);
+  max-height: calc(100dvh - 86px);
+  margin: 0 auto;
 }
 
 /* A file to save, in a reply or the Files dialog. Spans, so it can sit inside

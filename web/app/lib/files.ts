@@ -29,6 +29,11 @@ export function fileKind(name: string): FileKind {
   return "other";
 }
 
+/** Whether the chat shows this file as an image: the types the runtime serves for display, so not SVG. */
+export function isShownImage(name: string): boolean {
+  return ["png", "jpg", "jpeg", "gif", "webp"].includes(extension(name));
+}
+
 /** The type as the banner reads it: the extension, such as "PDF", else "File". */
 export function fileTypeLabel(name: string): string {
   return extension(name).toUpperCase() || "File";
@@ -47,21 +52,21 @@ export function linkedFile(href: unknown, files: ChatFile[]): ChatFile | null {
   return files.find((file) => file.name === name) ?? null;
 }
 
-/** The tag a placed file renders as; `ChatMessage` maps it to the banner. */
+/** The tag a placed file renders as; `ChatMessage` maps it to the image or banner. */
 export const FILE_TAG = "chat-file";
 
 type Node = { type: string; tagName?: string; properties?: Record<string, unknown>; children?: Node[]; value?: string };
 
 /**
- * A rehype plugin: each `file:` link that names an attached file becomes a
- * banner where it stands. A `file:` link naming no attached file is left as
+ * A rehype plugin: each `file:` link or image that names an attached file
+ * becomes that file where it stands. One naming no attached file is left as
  * its text, since its target opens nothing. Files the text doesn't place
  * follow it, so none is lost.
  */
 export function placeFiles(files: ChatFile[]) {
   return () => (tree: Node) => {
     const placed = new Set<string>();
-    const banner = (file: ChatFile): Node => ({ type: "element", tagName: FILE_TAG, properties: { dataFileId: file.id }, children: [] });
+    const place = (file: ChatFile, alt?: unknown): Node => ({ type: "element", tagName: FILE_TAG, properties: { dataFileId: file.id, dataAlt: alt }, children: [] });
     const walk = (node: Node) => {
       if (!node.children) return;
       node.children = node.children.flatMap((child) => {
@@ -70,13 +75,21 @@ export function placeFiles(files: ChatFile[]) {
           const file = linkedFile(href, files);
           if (!file) return child.children ?? [];
           placed.add(file.id);
-          return [banner(file)];
+          return [place(file)];
+        }
+        const src = child.type === "element" && child.tagName === "img" ? child.properties?.src : undefined;
+        if (typeof src === "string" && src.startsWith("file:")) {
+          const alt = child.properties?.alt;
+          const file = linkedFile(src, files);
+          if (!file) return [{ type: "text", value: String(alt ?? "") }];
+          placed.add(file.id);
+          return [place(file, alt)];
         }
         walk(child);
         return [child];
       });
     };
     walk(tree);
-    tree.children = [...(tree.children ?? []), ...files.filter((file) => !placed.has(file.id)).map(banner)];
+    tree.children = [...(tree.children ?? []), ...files.filter((file) => !placed.has(file.id)).map((file) => place(file))];
   };
 }

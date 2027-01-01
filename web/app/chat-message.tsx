@@ -1,11 +1,12 @@
 "use client";
 
-import { type ComponentProps, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentProps, createContext, useContext, useLayoutEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { ChatMessage as ChatMessageModel } from "./lib/protocol";
+import type { ChatFile, ChatMessage as ChatMessageModel } from "./lib/protocol";
 import { isImageAttachment, splitAttachments, splitQuotes } from "./lib/composer";
-import { FILE_TAG, placeFiles } from "./lib/files";
+import { FILE_TAG, isShownImage, placeFiles } from "./lib/files";
+import { ChatImage } from "./chat-image";
 import { FileWidget } from "./file-widget";
 import { useT } from "./lib/i18n";
 
@@ -60,6 +61,25 @@ export function MessageLink({ node, onOpenChat, ...link }: ComponentProps<"a"> &
   return <a {...link} {...(/^(#|mailto:|ircs?:|xmpp:)/i.test(link.href) ? {} : { target: "_blank", rel: "noopener noreferrer" })} />;
 }
 
+type FileUrl = (id: string, download: boolean) => string;
+const ReplyFiles = createContext<{ files: ChatFile[]; fileUrl?: FileUrl }>({ files: [] });
+
+/**
+ * A file where the reply places it: an image as itself, any other as a banner.
+ * Defined once and fed by context: a component made while rendering would be
+ * remounted each time, closing the image's pop-up.
+ */
+function ReplyFile({ node }: { node?: { properties?: Record<string, unknown> } }) {
+  const { files, fileUrl } = useContext(ReplyFiles);
+  const file = files.find((f) => f.id === node?.properties?.dataFileId);
+  if (!file) return null;
+  const href = fileUrl?.(file.id, false);
+  const downloadHref = fileUrl?.(file.id, true);
+  return href && downloadHref && isShownImage(file.name)
+    ? <ChatImage key={href} name={file.name} size={file.size} alt={String(node?.properties?.dataAlt ?? "")} src={href} downloadHref={downloadHref} />
+    : <FileWidget name={file.name} size={file.size} href={href} downloadHref={downloadHref} />;
+}
+
 /**
  * Chat messages are markdown — participants write bold, inline code, fenced
  * diagrams and lists, and reads as noise unrendered.
@@ -77,13 +97,13 @@ export function MessageLink({ node, onOpenChat, ...link }: ComponentProps<"a"> &
  * `fileUrl`: where to open, or with `download` save, a file the assistant
  * attached; without it the file is listed but offers no actions. A file shows
  * where the reply links it (`[the plan](file:plan.pdf)`), and any it doesn't
- * place follows the text.
+ * place follows the text. An image shows as itself, anything else as a banner.
  */
 export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpenChat, onRestart }: {
   message: ChatMessageModel;
   queued?: boolean;
   imageUrl?: (path: string) => string | null;
-  fileUrl?: (id: string, download: boolean) => string;
+  fileUrl?: FileUrl;
   /** Opens a chat a reply links to as `[name](?chat=<id>)`, in place. */
   onOpenChat?: (id: string) => void;
   /** Restarts the assistant, offered under a notice that it stopped. */
@@ -124,32 +144,30 @@ export function ChatMessage({ message, queued = false, imageUrl, fileUrl, onOpen
           // Kept on the message so the thread still shows what "this one" meant.
           <p className="message-selection">[{message.selection.join(", ")}]</p>
         ) : null}
-        {parts.map((part, index) => part.kind === "quote"
+        <ReplyFiles.Provider value={{ files, fileUrl }}>{parts.map((part, index) => part.kind === "quote"
           ? <MessageQuote key={index} text={part.text} />
           : (
             <div key={index} className="message-body">
               <Markdown
                 remarkPlugins={[remarkGfm]}
                 rehypePlugins={[placeFiles(files)]}
-                components={{ [FILE_TAG]: ({ node }: { node?: { properties?: Record<string, unknown> } }) => {
-                  const file = files.find((f) => f.id === node?.properties?.dataFileId);
-                  return file ? <FileWidget name={file.name} size={file.size} href={fileUrl?.(file.id, false)} downloadHref={fileUrl?.(file.id, true)} /> : null;
-                }, a: (props: ComponentProps<"a">) => <MessageLink {...props} onOpenChat={onOpenChat} /> } as Components}
+                components={{ [FILE_TAG]: ReplyFile, a: (props: ComponentProps<"a">) => <MessageLink {...props} onOpenChat={onOpenChat} /> } as Components}
               >{part.text}</Markdown>
             </div>
-          ))}
+          ))}</ReplyFiles.Provider>
         {onRestart ? (
           <button type="button" className="restart-button" onClick={onRestart}>{t("backend.restartAssistant")}</button>
         ) : null}
         {attachments.some((image) => image.url) ? (
           <div className="message-images">
-            {attachments.map(({ path, url }) => url ? (
-              // Images open full size. Other files download.
-              <a key={path} href={url} download={isImageAttachment(path) ? undefined : true} target="_blank" rel="noreferrer" title={path}>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                {isImageAttachment(path) ? <img src={url} alt={t("message.attachedImage")} loading="lazy" /> : <span>{path.split(/[\\/]/).pop()}</span>}
-              </a>
-            ) : null)}
+            {attachments.map(({ path, url }) => {
+              if (!url) return null;
+              const name = path.split(/[\\/]/).pop() ?? path;
+              // Images enlarge in place. Other files download.
+              return isImageAttachment(path)
+                ? <ChatImage key={url} name={name} alt={t("message.attachedImage")} src={url} downloadHref={url} />
+                : <a key={path} href={url} download target="_blank" rel="noreferrer" title={path}><span>{name}</span></a>;
+            })}
           </div>
         ) : null}
         {attachments.filter((image) => !image.url).map(({ path }) => (

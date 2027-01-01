@@ -1729,7 +1729,7 @@ function readBody(request) {
 
 /** A file to open or, with `download`, save; typed by name as the runtime does. */
 function sendFile(response, name, bytes, download) {
-  const types = { pdf: "application/pdf", txt: "text/plain; charset=utf-8", png: "image/png" };
+  const types = { pdf: "application/pdf", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
   const type = types[name.split(".").pop().toLowerCase()];
   response.writeHead(200, {
     "content-type": type ?? "application/octet-stream",
