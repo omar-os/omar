@@ -652,6 +652,22 @@ fn digest(path: &Path) -> Result<String> {
 /// incremental; it is omar's own, and local changes in it are discarded.
 /// Returns it and the commit built.
 fn build_main() -> Result<(PathBuf, String)> {
+    // What `make build omarc` runs, and git to fetch it. Not rustc: cargo
+    // finds it, by RUSTC or its config if not on PATH.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let missing: Vec<&str> = ["git", "make", "cargo", "node", "npm", "lake"]
+        .into_iter()
+        .filter(|tool| {
+            !std::env::split_paths(&path)
+                .map(|dir| dir.join(tool))
+                .any(|file| file.is_file() && allowed(&file, libc::X_OK))
+        })
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "omar upgrade dev needs {} on PATH; nothing was changed",
+        missing.join(", ")
+    );
     let source = std::env::var("OMAR_SOURCE_URL").unwrap_or_else(|_| SOURCE.into());
     let tree = sessions::home_root().join("src/omar");
     let git = |args: &[&str]| -> Result<String> {
@@ -880,12 +896,17 @@ fn restart(executable: &Path, paused: &[Paused]) -> Vec<String> {
 }
 
 fn writable(directory: &Path) -> bool {
+    allowed(directory, libc::W_OK)
+}
+
+/// Whether this user may access `path` as `mode` says.
+fn allowed(path: &Path, mode: libc::c_int) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `path` is a valid NUL-terminated string for the call's duration.
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    unsafe { libc::access(path.as_ptr(), mode) == 0 }
 }
 
 /// Whether this terminal is a pane of a session's own tmux server, which a
