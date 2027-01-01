@@ -6439,6 +6439,56 @@ fn driven(state: &VmState, port: &str) -> bool {
             .any(|reaction| reaction.effects.iter().any(|effect| effect == port))
 }
 
+/// Refuse a program with tasks that nothing ever starts, given these inputs:
+/// its run would end, or wait, without them. A physical action may start one
+/// at any time.
+pub(crate) fn check_tasks_start(state: &VmState, inputs: &BTreeMap<String, Value>) -> Result<()> {
+    let outside = state.ports.iter().filter(|(_, port)| port.physical);
+    let first = state.timers.keys().chain(inputs.keys());
+    let started = set_off(state, first.chain(outside.map(|(name, _)| name)));
+    let waiting: Vec<String> = state
+        .reactions
+        .iter()
+        .filter(|(id, reaction)| reaction.body.is_none() && !started.contains(id.as_str()))
+        .map(|(_, task)| match task.triggers.join(", ") {
+            on if on.is_empty() => format!("'{}' on nothing", task.agent),
+            on => format!("'{}' on {on}", task.agent),
+        })
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "these tasks never start: {}. Nothing writes what they wait for, or only tasks that wait too. Start the first with a timer, such as `timer start(1s, 0)`, or an input with a value",
+        waiting.join("; ")
+    )
+}
+
+/// The reactions that a value on these ports or timers sets off, however far
+/// down the line.
+fn set_off<'a>(
+    state: &'a VmState,
+    from: impl IntoIterator<Item = &'a String>,
+) -> BTreeSet<&'a str> {
+    let (mut names, mut reactions) = (BTreeSet::new(), BTreeSet::new());
+    let mut left: Vec<&str> = from.into_iter().map(String::as_str).collect();
+    while let Some(name) = left.pop() {
+        if !names.insert(name) {
+            continue;
+        }
+        let connections = state.connections.iter().filter(|c| c.source == name);
+        left.extend(connections.map(|c| c.target.as_str()));
+        for (id, reaction) in &state.reactions {
+            if reaction.triggers.iter().any(|trigger| trigger == name)
+                && reactions.insert(id.as_str())
+            {
+                left.extend(reaction.effects.iter().map(String::as_str));
+            }
+        }
+    }
+    reactions
+}
+
 pub fn parse_inputs(state: &VmState, raw_inputs: &[String]) -> Result<BTreeMap<String, Value>> {
     let mut inputs = BTreeMap::new();
     for raw in raw_inputs {
@@ -12194,6 +12244,59 @@ mod tests {
             message.contains("change any of it with omar_set_state"),
             "{message}"
         );
+    }
+
+    /// `t.a` and `t.b` wait for each other. A value for one of them, or a timer
+    /// on the way, starts both.
+    #[test]
+    fn a_program_whose_tasks_never_start_is_refused() {
+        let program = |timer: bool| {
+            let mut instructions = vec![
+                json!({"op": "begin_plan", "team": "Loop"}),
+                json!({"op": "declare_instance", "name": "t", "parent": "", "team": "T"}),
+                json!({"op": "spawn_agent", "instance": "t", "name": "t.a", "backend": "stub"}),
+                json!({"op": "spawn_agent", "instance": "t", "name": "t.b", "backend": "stub"}),
+                json!({"op": "declare_timer", "instance": "t", "name": "t.start", "offset": 1, "period": 0}),
+            ];
+            for (name, kind) in [
+                ("t.ask", "input"),
+                ("t.draft", "output"),
+                ("t.next", "input"),
+                ("t.note", "output"),
+            ] {
+                instructions.push(json!({"op": "define_port", "instance": "t", "kind": kind, "name": name, "type": "string"}));
+            }
+            let first = if timer {
+                vec!["t.start", "t.ask"]
+            } else {
+                vec!["t.ask"]
+            };
+            instructions.extend([
+                json!({"op": "connect_ports", "source": "t.draft", "target": "t.next"}),
+                json!({"op": "connect_ports", "source": "t.note", "target": "t.ask", "delay": 0}),
+                json!({"op": "install_reaction", "instance": "t", "id": "t.reaction.0", "agent": "t.a",
+                    "triggers": first, "effects": ["t.draft"], "contract": "t.draft", "prompt": "Write."}),
+                json!({"op": "install_reaction", "instance": "t", "id": "t.reaction.1", "agent": "t.b",
+                    "triggers": ["t.next"], "effects": ["t.note"], "contract": "t.note", "prompt": "Review."}),
+                json!({"op": "commit_plan"}),
+            ]);
+            let bytecode = json!({"version": 1, "team": "Loop", "instructions": instructions});
+            verify(&serde_json::from_value(bytecode).unwrap()).unwrap()
+        };
+        let refused = check_tasks_start(&program(false), &BTreeMap::new()).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("these tasks never start: 't.a' on t.ask; 't.b' on t.next. "),
+            "{refused}"
+        );
+        let seeded = BTreeMap::from([("t.ask".to_string(), json!("Begin."))]);
+        check_tasks_start(&program(false), &seeded).unwrap();
+        check_tasks_start(&program(true), &BTreeMap::new()).unwrap();
+        // So does an event from outside the run.
+        let mut outside = program(false);
+        outside.ports.get_mut("t.ask").unwrap().physical = true;
+        check_tasks_start(&outside, &BTreeMap::new()).unwrap();
     }
 
     /// Three agents of one instance; `a` and `b` share the context `ops`,

@@ -2965,7 +2965,7 @@ fn ea_tool_definitions() -> Vec<Value> {
                     "program":{"type":"string","description":"Complete .omar source (program.omar)"},
                     "files":{"type":"object","additionalProperties":{"type":"string"},"description":"Companion files keyed by relative path, e.g. schemas/decision.json. Include every imported schema."},
                     "summary":{"type":"string","description":"One or two sentences on what it does"},
-                    "inputs":{"type":"object","description":"Values for the program's declared input ports"},
+                    "inputs":{"type":"object","description":"Values for the inputs main leaves open, named instance.port, e.g. {\"run.brief\": \"...\"}"},
                     "lemmas":{"type":"string","description":"Lean declarations the properties share"},
                     "properties":property_schema()
                 },

@@ -407,7 +407,8 @@ a time, so two designs sharing a name cannot run together.
 Propose closed systems: no dangling ports. An input nothing writes to never
 triggers its tasks, and an output nothing reads is information no one uses.
 Before proposing, check every port, nested instances' included. Each input is
-connected from an output, or is a run input whose value you give in `inputs`.
+connected from an output, or is a run input whose value you give in `inputs`
+under its full name: `{"n1.token": 1}` for the first program above.
 Every output must feed an input or a reaction; the only exception is a final
 deliverable meant for the operator, which you name as such in the proposal. A
 parallel branch whose output nothing merges is a bug, not a deliverable. Wire

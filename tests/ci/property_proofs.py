@@ -81,7 +81,7 @@ def main():
             status, _ = call("POST", "/v1/agent/properties", dict(check, token="wrong"))
             assert status == 403, status
 
-            proposal = {"token": token, "program": DESK, "summary": "A trading desk.",
+            proposal = {"token": token, "program": DESK, "summary": "A trading desk.", "inputs": {"a.brief": "Trade."},
                         "lemmas": REQUEST["lemmas"], "properties": REQUEST["properties"]}
             status, answer = call("POST", "/v1/agent/proposals", proposal)
             assert status == 202, answer

@@ -526,6 +526,20 @@ def rejectionCases : Array (String × String × String) := #[
   ("a parameter named like a state variable",
     "team Wire(n : int) { input src : int output dst : int state n : int = 0 }
      main { w = Wire(1) }", "is also a port, timer or state"),
+  -- What a program most often lacks is named, not what the parser met instead.
+  ("a team not closed before main",
+    "team T[a : Codex] { input go : int output out : int task a(go) -> out \"Go.\" main M { t = T() }",
+    "missing '}' at the end of the team, before 'main'"),
+  ("a team not closed before another",
+    "team T[a : Codex] { input go : int output out : int task a(go) -> out \"Go.\" team U { } main { t = T() }",
+    "missing '}' at the end of the team, before 'team U'"),
+  ("a program that ends inside a team",
+    "team T[a : Codex] { input go : int output out : int task a(go) -> out \"Go.\"",
+    "missing '}' at the end of the team"),
+  ("a task without a prompt",
+    notesTeam "task a(go) -> out", "the task of 'a' has no prompt"),
+  ("a task waiting for its own team's output",
+    notesTeam "task a(go) -> out \"Go.\" task a(out) -> out \"Check.\"", "'t.out' is an output"),
   -- A setup is one bash script that says something.
   ("an empty setup",
     wireTeam "setup {=bash =}", "setup script is empty"),
@@ -1320,6 +1334,19 @@ def testContracts : IO Unit := do
       { alternatives := [{ port := "a.ok", constant := some "false" }, { port := "a.why" }],
         optional := true }])
   assertEqual "no effects" (show_ "") "[]"
+  let compiled (effects : String) := elaborateSourceWithSchemas "T" (s!"team T[a : Codex] \{
+    input i : int output x : int output y : int output z : int
+    task a(i) -> {effects} \"p\" } main \{ t = T() }") #[]
+  for (effects, contract) in [
+      ("(x, y)", "t.x , t.y"), ("(x, (y | z)?)", "t.x , ( t.y | t.z ) ?"),
+      ("(x | y), (z)", "( t.x | t.y ) , ( t.z )"), ("(x | y)", "( t.x | t.y )")] do
+    match compiled effects with
+    | .ok program => assertEqual effects (program.reactions.map (·.contract)) #[contract]
+    | .error message => throw (IO.userError s!"{effects}: {message}")
+  for effects in ["(x, y | z)", "(x, y)?", "x, (y, z)"] do
+    match compiled effects with
+    | .ok _ => throw (IO.userError s!"{effects}: a contract nothing can meet compiled")
+    | .error message => assertEqual effects (mentions message "comma inside brackets") true
 
 /-- What is checked is Lean's to decide; this runs Lean, as `omarc` does. -/
 def runLean (file : System.FilePath) (source : String) : IO (UInt32 × String) := do
