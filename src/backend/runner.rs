@@ -1191,6 +1191,10 @@ async fn serve(
     result
 }
 
+/// How long an answer waits for a chat that cannot be reached. The agent takes
+/// no other message meanwhile.
+const CHAT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// What the operator reads if `serve` took no answer of the agent's.
 const NO_ANSWER: &str = "My answer could not be delivered. Please ask again.";
 
@@ -1205,6 +1209,7 @@ async fn answer(
     ask_again: bool,
 ) -> Option<String> {
     let serve = context.serve.clone()?;
+    let give_up = std::time::Instant::now() + CHAT_WAIT;
     loop {
         let (to, said) = (serve.clone(), words.clone());
         let sent =
@@ -1213,6 +1218,9 @@ async fn answer(
         if error.root_cause().is::<std::io::Error>() {
             // `serve` may be restarting, and nobody else has the answer.
             eprintln!("The chat does not have the answer yet: {error:#}");
+            if std::time::Instant::now() >= give_up {
+                return None;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         } else if ask_again {
             let ask = crate::mcp::ANSWER_ASK;

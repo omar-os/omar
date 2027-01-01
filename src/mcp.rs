@@ -3054,23 +3054,37 @@ pub(crate) fn close_turn(
 pub(crate) const ANSWER_ASK: &str = "When you are done, make your final message only a JSON object: first `working`, in which you work out every figure and check every fact you are going to state, for yourself; then `text`, your answer to the operator in Markdown; and `files`, the absolute path of each file that goes with it, if any. OMAR puts your answer in the chat from there, so do not send it with `omar_reply`.";
 
 /// The answer and its files in the object that `ANSWER_ASK` asks for, or nothing
-/// if `said` holds no such object. One that cannot be read is an error, for its
-/// `working` is not for the operator. The words a turn is `closing` with were
-/// asked for as this object, so part of it is enough to tell.
+/// if `said` is something else, to be shown as it is. The words a turn is
+/// `closing` with were asked for as this object, so part of it is enough to
+/// tell, and one that cannot be read is an error: its `working` is not for the
+/// operator. Some send it with `omar_reply` instead, whose other messages may
+/// hold any JSON, so there it has to be exactly this.
 pub(crate) fn answer_in(said: &str, closing: bool) -> Result<Option<(String, Vec<PathBuf>)>> {
     #[derive(Deserialize)]
     struct Answer {
         text: String,
         files: Option<Vec<PathBuf>>,
     }
-    let mut after = said.split("\"working\"").skip(1);
-    let has_working = after.any(|rest| rest.trim_start().starts_with(':'));
     let object = crate::topology::without_fence(said);
-    if !has_working || !(closing || object.starts_with('{')) {
+    let fields: serde_json::Map<String, Value> = serde_json::from_str(object).unwrap_or_default();
+    let only_ours = fields.contains_key("text")
+        && fields
+            .keys()
+            .all(|name| matches!(name.as_str(), "working" | "text" | "files"));
+    let meant = if closing {
+        let mut after = said.split("\"working\"").skip(1);
+        only_ours || after.any(|rest| rest.trim_start().starts_with(':'))
+    } else {
+        only_ours && fields.get("working").is_some_and(Value::is_string)
+    };
+    if !meant {
         return Ok(None);
     }
-    let answer: Answer = serde_json::from_str(object)?;
-    Ok(Some((answer.text, answer.files.unwrap_or_default())))
+    match serde_json::from_str::<Answer>(object) {
+        Ok(answer) => Ok(Some((answer.text, answer.files.unwrap_or_default()))),
+        Err(error) if closing => Err(error.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `post_json`, waiting up to `timeout` for the answer, which it returns.

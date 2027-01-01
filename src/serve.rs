@@ -10105,10 +10105,30 @@ mod tests {
         assert_eq!(agent_reply(&context, own.to_string().as_bytes()).0, 202);
         assert_eq!(last().as_deref(), Some(part));
 
-        ask("What does it say?");
-        let example = r#"Such as {"working": true, "text": "Hi"}."#;
-        assert_eq!(say(example, false, false), 202);
-        assert_eq!(last().as_deref(), Some(example));
+        // Without its working, too. Other JSON is what the operator asked for.
+        ask("What is 40 + 2?");
+        let bare = r#"{"text": "42", "files": []}"#;
+        assert_eq!(say(bare, false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        ask("Only JSON, please.");
+        let other = r#"{"text": "42", "count": 1}"#;
+        assert_eq!(say(other, false, true), 202);
+        assert_eq!(last().as_deref(), Some(other));
+
+        // Sent with the tool it counts as well, but any other JSON is a message.
+        ask("And now?");
+        assert_eq!(say(said, false, false), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        for example in [
+            r#"Such as {"working": true, "text": "Hi"}."#,
+            r#"{"working": true, "text": "Hi", "count": 5}"#,
+            r#"{"working": "yes", "text": 5}"#,
+            r#"{"working": "#,
+        ] {
+            ask("What does it say?");
+            assert_eq!(say(example, false, false), 202);
+            assert_eq!(last().as_deref(), Some(example));
+        }
 
         // The operator writes again while a turn runs: its words answer what it
         // took in, whether that waited for a turn of its own or joined it.
