@@ -6077,19 +6077,17 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.closing && !context.awaits_answer() {
         return (200, json!({"status": "answered"}));
     }
-    let answer = if reply.closing && !reply.asked {
-        // Not that object, whatever it looks like.
+    let answer = if reply.progress || reply.question || (reply.closing && !reply.asked) {
+        // Notes, questions and unprompted closing words can quote any JSON.
         Ok(None)
     } else {
         crate::mcp::answer_in(&reply.text, reply.closing)
     };
     match answer {
         Ok(None) => {}
-        // Its agent can still be asked for a file, as after `omar_reply`.
         Ok(Some((text, files))) => {
             reply.text = text;
             reply.files.extend(files);
-            reply.closing = false;
         }
         Err(error) => {
             return (
@@ -6098,9 +6096,10 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
             );
         }
     }
-    // The answer ends the turn, so a file it forgot could not follow it.
+    // A tool call or a requested final answer can still supply a missing file.
+    let can_retry = !reply.closing || reply.asked;
     let links_a_file = reply.text.contains("](file:") || reply.text.contains("](<file:");
-    if links_a_file && reply.files.is_empty() && !reply.progress && !reply.closing {
+    if links_a_file && reply.files.is_empty() && !reply.progress && can_retry {
         let error =
             "the text links a file, but none is attached: give its absolute path in `files`";
         return (400, json!({ "error": error }));
@@ -10056,6 +10055,24 @@ mod tests {
     }
 
     #[test]
+    fn notes_and_questions_can_quote_a_complete_answer() {
+        let server = test_server();
+        let example = r#"{"working":"example","text":"hello","files":[]}"#;
+        for (progress, question) in [(true, false), (false, true)] {
+            let reply = json!({"token":server.agent_token, "text":example,
+                "progress":progress, "question":question});
+            assert_eq!(
+                agent_reply(&server.context, reply.to_string().as_bytes()).0,
+                202
+            );
+            let history = server.context.history.lock().unwrap();
+            let last = history.active().messages.last().unwrap();
+            assert_eq!(last.text, example);
+            assert_eq!((last.progress, last.question), (progress, question));
+        }
+    }
+
+    #[test]
     fn closing_words_are_the_answer_only_when_none_was_sent() {
         let server = test_server();
         let context = server.context.clone();
@@ -10079,7 +10096,9 @@ mod tests {
 
         ask("Is it done?");
         assert_eq!(say("Looking.", true, false), 202);
-        assert_eq!(say("It is [done](file:done.txt).", false, true), 202);
+        // A legacy close cannot be asked again for a missing attachment.
+        let legacy = json!({"token":server.agent_token, "text":"It is [done](file:done.txt).", "closing":true});
+        assert_eq!(agent_reply(&context, legacy.to_string().as_bytes()).0, 202);
         assert_eq!(last().as_deref(), Some("It is [done](file:done.txt)."));
         assert!(!context.chat.lock().unwrap().busy);
 
@@ -10093,8 +10112,15 @@ mod tests {
         let said = r#"{"working": "40 + 2", "text": "42", "files": []}"#;
         let part = r#"Here it is: {"working": "40 + 2"}"#;
         let no_file = r#"{"working": "", "text": "[It](file:it.txt)"}"#;
-        for refused in [part, &format!("Here it is: {said}"), no_file] {
-            assert_eq!(say(refused, false, true), 400);
+        for refused in [
+            part,
+            &format!("Here it is: {said}"),
+            no_file,
+            "It is [done](file:done.txt).",
+            "{}",
+            r#"{"text":"42""#,
+        ] {
+            assert_eq!(say(refused, false, true), 400, "{refused}");
         }
         assert_eq!(say(&format!("```json\n{said}\n```"), false, true), 202);
         assert_eq!(last().as_deref(), Some("42"));
@@ -10110,6 +10136,12 @@ mod tests {
         let bare = r#"{"text": "42", "files": []}"#;
         assert_eq!(say(bare, false, true), 202);
         assert_eq!(last().as_deref(), Some("42"));
+        ask("The number only.");
+        assert_eq!(say("42", false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        ask("Which set?");
+        assert_eq!(say("{1, 2}", false, true), 202);
+        assert_eq!(last().as_deref(), Some("{1, 2}"));
         ask("Only JSON, please.");
         let other = r#"{"text": "42", "count": 1}"#;
         assert_eq!(say(other, false, true), 202);

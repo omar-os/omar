@@ -1414,7 +1414,9 @@ mod protocol_tests {
             // The first time `serve` goes away without a word.
             chat.accept().unwrap().0.peek(&mut [0]).unwrap();
             let refused = "400 Bad Request";
-            ["202 Accepted", refused, refused, "202 Accepted"].map(|status| {
+            // It can also close cleanly after reading the request, before
+            // sending a status line. Retry the same answer in both cases.
+            ["", "202 Accepted", refused, refused, "202 Accepted"].map(|status| {
                 let (mut stream, _) = chat.accept().unwrap();
                 let (mut request, mut part) = (String::new(), [0; 1024]);
                 while !request.ends_with('}') {
@@ -1423,7 +1425,9 @@ mod protocol_tests {
                 }
                 let answer = r#"{"error":"no `text`"}"#;
                 let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}", answer.len());
-                write!(stream, "{head}\r\n\r\n{answer}").unwrap();
+                if !status.is_empty() {
+                    write!(stream, "{head}\r\n\r\n{answer}").unwrap();
+                }
                 let body = &request[request.find('{').unwrap()..];
                 serde_json::from_str::<Value>(body).unwrap()["text"].clone()
             })
@@ -1435,7 +1439,7 @@ mod protocol_tests {
         assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
         // Asked often enough: the operator is told.
         assert_eq!(answer(&fake.context, "{}".into(), true, false).await, None);
-        assert_eq!(got.join().unwrap(), ["42", "{}", "{}", NO_ANSWER]);
+        assert_eq!(got.join().unwrap(), ["42", "42", "{}", "{}", NO_ANSWER]);
     }
 
     #[tokio::test]

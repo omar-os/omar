@@ -3066,18 +3066,25 @@ pub(crate) fn answer_in(said: &str, closing: bool) -> Result<Option<(String, Vec
         files: Option<Vec<PathBuf>>,
     }
     let object = crate::topology::without_fence(said);
-    let fields: serde_json::Map<String, Value> = serde_json::from_str(object).unwrap_or_default();
-    let only_ours = fields.contains_key("text")
-        && fields
-            .keys()
-            .all(|name| matches!(name.as_str(), "working" | "text" | "files"));
-    let meant = if closing {
-        let mut after = said.split("\"working\"").skip(1);
-        only_ours || after.any(|rest| rest.trim_start().starts_with(':'))
-    } else {
-        only_ours && fields.get("working").is_some_and(Value::is_string)
+    let meant = match serde_json::from_str::<serde_json::Map<String, Value>>(object) {
+        Ok(fields) => {
+            (closing || fields.get("working").is_some_and(Value::is_string))
+                && fields
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "working" | "text" | "files"))
+        }
+        // A truncated object needs a correction. Plain answers like 42 or
+        // {1, 2} can stand.
+        Err(_) => {
+            closing
+                && object
+                    .strip_prefix('{')
+                    .is_some_and(|rest| rest.trim_start().starts_with('"') || rest.is_empty())
+        }
     };
-    if !meant {
+    // Even with words around the object, keep its working out of the chat.
+    let mut after = said.split("\"working\"").skip(1);
+    if !meant && (!closing || !after.any(|rest| rest.trim_start().starts_with(':'))) {
         return Ok(None);
     }
     match serde_json::from_str::<Answer>(object) {
@@ -3114,6 +3121,15 @@ fn post_json_within(
     let mut reader = BufReader::new(&mut stream);
     let mut status = String::new();
     reader.read_line(&mut status)?;
+    if !status.ends_with('\n') {
+        // A restart before the status line is a lost connection, not a
+        // refusal that the model should try to correct.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "omar serve closed before sending a status",
+        )
+        .into());
+    }
     let accepted = status.contains(" 200") || status.contains(" 201") || status.contains(" 202");
 
     // The body is the whole point of a rejection. `omar serve` compiles a
