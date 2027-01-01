@@ -482,7 +482,7 @@ pub fn hook_response(context: &crate::manager::McpLaunchContext, input: &Value) 
         {
             if !words.trim().is_empty() {
                 // Without `serve` there is no chat left to answer.
-                let _ = crate::mcp::close_turn(serve, words);
+                let _ = crate::mcp::close_turn(serve, words, false);
             }
         }
         return Ok(json!({}));
@@ -1296,7 +1296,7 @@ mod tests {
         let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
         assert_eq!(
             body,
-            json!({"token":"t","text":"It is done.","closing":true})
+            json!({"token":"t","text":"It is done.","closing":true,"asked":false})
         );
     }
 

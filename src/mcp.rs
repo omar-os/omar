@@ -3039,9 +3039,13 @@ fn post_json(endpoint: &str, path: &str, body: &Value) -> Result<()> {
 }
 
 /// Give the chat the words the OMAR agent's turn ended with. They are its answer
-/// if it sent none with `omar_reply`.
-pub(crate) fn close_turn(serve: &crate::manager::ServeMcpContext, words: &str) -> Result<()> {
-    let reply = json!({"token": serve.token, "text": words, "closing": true});
+/// if it sent none with `omar_reply`. `asked` is whether it was sent `ANSWER_ASK`.
+pub(crate) fn close_turn(
+    serve: &crate::manager::ServeMcpContext,
+    words: &str,
+    asked: bool,
+) -> Result<()> {
+    let reply = json!({"token": serve.token, "text": words, "closing": true, "asked": asked});
     post_json(&serve.endpoint, "/v1/agent/reply", &reply)
 }
 

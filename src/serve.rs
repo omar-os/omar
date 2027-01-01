@@ -443,6 +443,9 @@ struct AgentReply {
     /// These are the words the turn ended with: the answer, if none was sent.
     #[serde(default)]
     closing: bool,
+    /// Its agent was asked for these words as `mcp::ANSWER_ASK` does.
+    #[serde(default)]
+    asked: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6074,7 +6077,13 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.closing && !context.awaits_answer() {
         return (200, json!({"status": "answered"}));
     }
-    match crate::mcp::answer_in(&reply.text, reply.closing) {
+    let answer = if reply.closing && !reply.asked {
+        // Not that object, whatever it looks like.
+        Ok(None)
+    } else {
+        crate::mcp::answer_in(&reply.text, reply.closing)
+    };
+    match answer {
         Ok(None) => {}
         // Its agent can still be asked for a file, as after `omar_reply`.
         Ok(Some((text, files))) => {
@@ -10051,7 +10060,7 @@ mod tests {
         let server = test_server();
         let context = server.context.clone();
         let say = |text: &str, progress: bool, closing: bool| {
-            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "closing": closing});
+            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "closing": closing, "asked": closing});
             agent_reply(&context, reply.to_string().as_bytes()).0
         };
         let ask = |text: &str| {
@@ -10090,6 +10099,12 @@ mod tests {
         assert_eq!(say(&format!("```json\n{said}\n```"), false, true), 202);
         assert_eq!(last().as_deref(), Some("42"));
         assert_eq!(say(r#"{"working": "40 + 2"}"#, false, true), 200);
+        // Claude was not asked for that object, so its words stay as they are.
+        ask("Show me the format.");
+        let own = json!({"token": server.agent_token, "text": part, "closing": true});
+        assert_eq!(agent_reply(&context, own.to_string().as_bytes()).0, 202);
+        assert_eq!(last().as_deref(), Some(part));
+
         ask("What does it say?");
         let example = r#"Such as {"working": true, "text": "Hi"}."#;
         assert_eq!(say(example, false, false), 202);

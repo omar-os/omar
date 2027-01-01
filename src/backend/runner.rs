@@ -1150,7 +1150,8 @@ async fn serve(
                 }
                 // Claude Code's Stop hook has seen to it.
                 (None, _, Some(reply)) if config.backend != "claude" => {
-                    answer(context, reply, refused < REPLY_RETRIES).await
+                    let asked = config.backend == "codex";
+                    answer(context, reply, asked, refused < REPLY_RETRIES).await
                 }
                 _ => None,
             };
@@ -1200,12 +1201,14 @@ const NO_ANSWER: &str = "My answer could not be delivered. Please ask again.";
 async fn answer(
     context: &crate::manager::McpLaunchContext,
     mut words: String,
+    asked: bool,
     ask_again: bool,
 ) -> Option<String> {
     let serve = context.serve.clone()?;
     loop {
         let (to, said) = (serve.clone(), words.clone());
-        let sent = tokio::task::spawn_blocking(move || crate::mcp::close_turn(&to, &said)).await;
+        let sent =
+            tokio::task::spawn_blocking(move || crate::mcp::close_turn(&to, &said, asked)).await;
         let error = sent.map_err(Into::into).and_then(|sent| sent).err()?;
         if error.root_cause().is::<std::io::Error>() {
             // `serve` may be restarting, and nobody else has the answer.
@@ -1417,11 +1420,13 @@ mod protocol_tests {
                 serde_json::from_str::<Value>(body).unwrap()["text"].clone()
             })
         });
-        assert_eq!(answer(&fake.context, "42".into(), true).await, None);
-        let refused = answer(&fake.context, "{}".into(), true).await.unwrap();
+        assert_eq!(answer(&fake.context, "42".into(), true, true).await, None);
+        let refused = answer(&fake.context, "{}".into(), true, true)
+            .await
+            .unwrap();
         assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
         // Asked often enough: the operator is told.
-        assert_eq!(answer(&fake.context, "{}".into(), false).await, None);
+        assert_eq!(answer(&fake.context, "{}".into(), true, false).await, None);
         assert_eq!(got.join().unwrap(), ["42", "{}", "{}", NO_ANSWER]);
     }
 
