@@ -774,19 +774,41 @@ private def delayValue : Parser Nat
   | Token.nat 0 :: rest => pure (0, rest)
   | tokens => duration tokens
 
-/-- Everything between `->` and the prompt string or code body. -/
-private partial def takeContract (acc : List Token) : List Token -> Except String (List Token × List Token)
-  | [] => throw "expected prompt string or code block after production contract"
-  | tokens@(Token.text _ :: _) => pure (acc.reverse, tokens)
-  | tokens@(Token.code _ :: _) => pure (acc.reverse, tokens)
+/-- Brackets in an effect list hold a choice, `(a | b)`. Around the whole list,
+    as in `-> (a, b)`, they add nothing and are dropped. A comma in any other
+    has no meaning: no completion could meet that contract. -/
+private def effectList (what : String) (tokens : List Token) : Except String (List Token) := do
+  let scan (tokens : List Token) : Nat × Bool × Bool :=
+    tokens.foldl (init := (0, false, false)) fun (depth, nested, choice) token =>
+      match token with
+      | Token.sym "(" => (depth + 1, nested, choice)
+      | Token.sym ")" => (depth - 1, nested, choice)
+      | Token.sym "," => (depth, nested || depth > 0, choice)
+      | Token.sym "|" => (depth, nested, choice || depth == 0)
+      | _ => (depth, nested, choice)
+  let inner := (tokens.drop 1).dropLast
+  let (open_, _, choice) := scan inner
+  let bracketed := tokens.head? == some (Token.sym "(") && tokens.getLast? == some (Token.sym ")")
+  let tokens := if bracketed && open_ == 0 && !choice then inner else tokens
+  if (scan tokens).2.1 then
+    throw s!"{what} has a comma inside brackets in its effects: \
+      `a, b` sets both, `(a | b)` sets one of them"
+  pure tokens
+
+/-- Everything between `->` and the prompt string or code body of `what`. -/
+private partial def takeContract (what : String) (acc : List Token) :
+    List Token -> Except String (List Token × List Token)
+  | [] | Token.sym "}" :: _ => throw s!"{what} has no prompt or code block after its effects"
+  | tokens@(Token.text _ :: _) => do pure (← effectList what acc.reverse, tokens)
+  | tokens@(Token.code _ :: _) => do pure (← effectList what acc.reverse, tokens)
   | Token.shell _ :: _ => throw "a reaction body is Rust: only a task's `check` or a team's `setup` runs bash"
   | Token.word "within" :: _ =>
       throw "`within(...)` follows the prompt or code body: \
         `task a(x) -> y \"...\" within(30s) {= ... =}`"
   -- `inner.brief`, a contained instance's input, is one effect name.
   | Token.word head :: Token.sym "." :: Token.word member :: rest =>
-      takeContract (Token.word s!"{head}.{member}" :: acc) rest
-  | token :: rest => takeContract (token :: acc) rest
+      takeContract what (Token.word s!"{head}.{member}" :: acc) rest
+  | token :: rest => takeContract what (token :: acc) rest
 
 /-- `within(30s) {= ... =}` after a task's prompt or a reaction's body. The
     handler is required: it, not the contract, says what expiry means. -/
@@ -1107,7 +1129,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "(" rest
       let (triggers, rest) ← parseDependencies #[] rest
       let (_, rest) ← expectSym "->" rest
-      let (contractTokens, rest) ← takeContract [] rest
+      let (contractTokens, rest) ← takeContract s!"the task of '{agent}'" [] rest
       let (prompt, rest) ← match rest with
         | Token.text prompt :: tail => pure (prompt, tail)
         | _ => throw "expected the task's prompt string after the production contract"
@@ -1126,7 +1148,7 @@ private partial def parseDeclarations
       let (_, rest) ← expectSym "(" rest
       let (triggers, rest) ← parseDependencies #[] rest
       let (_, rest) ← expectSym "->" rest
-      let (contractTokens, rest) ← takeContract [] rest
+      let (contractTokens, rest) ← takeContract "a reaction" [] rest
       let (body, rest) ← match rest with
         | Token.code body :: tail => pure (body, tail)
         | _ => throw "expected code block after production contract"
@@ -1144,6 +1166,12 @@ private partial def parseDeclarations
         handler, title, description
       }
       parseDeclarations aliases (reactionIndex + 1) ports timers connections (reactions.push reaction) instances states setup envs rest
+  -- What follows a team is not part of it, so its closing brace is missing.
+  | Token.word "main" :: Token.sym "{" :: _
+  | Token.word "main" :: Token.word _ :: Token.sym "{" :: _ =>
+      throw "missing '}' at the end of the team, before 'main'"
+  | Token.word "team" :: Token.word next :: _ =>
+      throw s!"missing '}' at the end of the team, before 'team {next}'"
   | Token.word first :: rest => do
       -- An endpoint is either a port of this team or `instance.port` of one it
       -- instantiated. Both are one name once the instance path is prepended,
@@ -1161,7 +1189,7 @@ private partial def parseDeclarations
         | _ => pure (none, rest)
       parseDeclarations aliases reactionIndex ports timers (connections.push { source, target, delay }) reactions instances states setup envs rest
   | token :: _ => throw s!"unexpected token in team body: {reprStr token}"
-  | [] => throw "unterminated team body"
+  | [] => throw "missing '}' at the end of the team"
 
 /-- Check a team's `env` lines and give each listed agent its variables. Only
     this team's agents can be listed, so a grant never reaches a nested or a
@@ -1431,7 +1459,11 @@ private def validate (program : Program) : Except String Program := do
         port.name == trigger &&
           (port.kind != .output || port.instance_ != reaction.instance_)) ||
         containsName timerNames trigger
-      if !valid then throw s!"unknown input/action dependency '{trigger}'"
+      if !valid then
+        if program.ports.any (·.name == trigger) then
+          throw s!"'{trigger}' is an output, so nothing in its own team can wait for it; \
+            what one task hands to the next is an action, such as `action draft : string`"
+        throw s!"unknown input/action dependency '{trigger}'"
     if reaction.body.isNone then
       for name in ← promptReads reaction.prompt do
         let ownState := program.states.any fun var =>

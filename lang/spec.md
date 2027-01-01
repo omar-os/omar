@@ -69,7 +69,8 @@ duration    = natural, unit ;
 unit        = "ns" | "us" | "ms" | "s" | "sec" | "min" | "h" | "hr" ;
 triggers    = endpoint, { ",", endpoint } ;
 
-effects     = effect, { ",", effect } ;
+effects     = effect-list | "(", effect-list, ")" ;
+effect-list = effect, { ",", effect } ;
 effect      = atom, [ "?" ]
             | "(", atom, { "|", atom }, ")", [ "?" ] ;
 atom        = endpoint, [ "=", literal ] ;
@@ -550,7 +551,8 @@ The expression after `->` declares the ports a reaction may set:
 -> inner.brief
 ```
 
-- `a, b` requires both effects.
+- `a, b` requires both effects. `(a, b)`, with the whole list in brackets, is
+  the same.
 - `(a | b)` requires exactly one effect.
 - `a?` makes an effect optional.
 - `a = value` supplies a constant effect.

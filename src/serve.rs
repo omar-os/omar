@@ -6108,6 +6108,21 @@ fn agent_proposal(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         Ok(state) => state,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
+    // The same for inputs a run would be refused for. A change to a live run
+    // needs none: that run has its inputs.
+    let live = find_active_run(
+        &context.runs.lock().expect("serve runs poisoned"),
+        &state.team,
+    )
+    .is_some();
+    if !live {
+        if let Err(error) = encode_inputs(&state, &proposal.inputs)
+            .and_then(|inputs| topology::parse_inputs(&state, &inputs))
+            .and_then(|inputs| topology::check_tasks_start(&state, &inputs))
+        {
+            return (400, json!({"error": format!("{error:#}")}));
+        }
+    }
     // Proved here rather than taken on trust: the operator is shown Lean's
     // verdict on this program, whatever the assistant believed.
     let properties = if proposal.properties.is_empty() {
@@ -9283,6 +9298,31 @@ mod tests {
         .unwrap();
         assert_eq!(first_message(&restarted, &chat), "Keep this");
         assert!(!crate::ea::ea_state_dir(0, dir.path()).exists());
+    }
+
+    #[test]
+    #[ignore = "requires omarc"]
+    fn a_proposal_with_inputs_it_cannot_start_with_goes_back_to_the_assistant() {
+        let server = test_server();
+        let token = server.context.agent_token.lock().unwrap().clone();
+        let propose = |inputs: Value| {
+            let proposal = json!({"token": token, "inputs": inputs, "summary": "Payments", "program":
+                "team Clerk[clerk : Claude] { input brief : string output done : string task clerk(brief) -> done \"Pay.\" }\nmain Pay { run = Clerk() }"});
+            agent_proposal(&server.context, &serde_json::to_vec(&proposal).unwrap())
+        };
+        for (inputs, problem) in [
+            (json!({"brief": "today"}), "unknown input port 'brief'"),
+            (json!({}), "missing input 'run.brief'"),
+        ] {
+            assert_eq!(propose(inputs), (400, json!({"error": problem})));
+        }
+        assert_eq!(propose(json!({"run.brief": "today"})).0, 202);
+        // One that waits for events from outside can start.
+        let proposal = json!({"token": token, "inputs": {}, "summary": "Notes", "program":
+            "team Clerk[clerk : Claude] { physical action ping : string output done : string task clerk(ping) -> done \"Note it.\" }\nmain Wait { run = Clerk() }"});
+        let (status, answer) =
+            agent_proposal(&server.context, &serde_json::to_vec(&proposal).unwrap());
+        assert_eq!(status, 202, "{answer}");
     }
 
     #[test]
