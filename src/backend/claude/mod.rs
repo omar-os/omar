@@ -599,9 +599,6 @@ pub(crate) fn materialize_claude_mcp_config(context: &McpLaunchContext) -> Optio
                 // Per-server tool-call timeout in ms; overrides
                 // MCP_TOOL_TIMEOUT, which the operator's env may shorten.
                 "timeout": MCP_TOOL_TIMEOUT_SEC * 1000,
-                // Otherwise every agent spends a model call on searching for
-                // the tool it hands its work in with.
-                "alwaysLoad": context.topology.is_some() || context.serve.is_some(),
             }
         }
     });
@@ -1015,25 +1012,27 @@ mod tests {
     }
 
     #[test]
-    fn workflow_agents_and_the_omar_agent_start_with_their_tools() {
+    fn claude_leaves_tool_loading_to_the_individual_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let always = |context: &McpLaunchContext| {
+        let check = |context: &McpLaunchContext| {
             let path = materialize_claude_mcp_config(context).unwrap();
             let config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            config["mcpServers"]["omar"]["alwaysLoad"] == true
+            // A server-wide true loads every tool in some versions of Claude
+            // Code. A server-wide false defers even the named ones in others.
+            assert!(config["mcpServers"]["omar"].get("alwaysLoad").is_none());
         };
         let plain = || crate::manager::tests::test_mcp_context(dir.path());
-        assert!(!always(&plain()));
-        assert!(always(&McpLaunchContext {
+        check(&plain());
+        check(&McpLaunchContext {
             serve: Some(crate::manager::ServeMcpContext {
                 endpoint: "127.0.0.1:1".into(),
                 token: "t".into(),
                 main: false,
             }),
             ..plain()
-        }));
-        assert!(always(&McpLaunchContext {
+        });
+        check(&McpLaunchContext {
             topology: Some(crate::manager::TopologyMcpContext {
                 team: "T".into(),
                 agent: "a".into(),
@@ -1044,7 +1043,7 @@ mod tests {
                 run: None,
             }),
             ..plain()
-        }));
+        });
     }
 
     #[test]
