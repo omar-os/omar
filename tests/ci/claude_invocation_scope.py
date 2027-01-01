@@ -11,8 +11,9 @@ worktree) is untrusted and no dialog was ever accepted: a TUI launch would
 stop at the trust dialog.
 
 The model is a local deterministic Messages API, so no credentials are
-needed: it answers each invocation by calling OMAR's tools, and records every
-request, which is the whole conversation the model was shown. With
+needed: it answers each invocation with the reply its message asks for, or
+else by calling OMAR's tools, and records every request, which is the whole
+conversation the model was shown. With
 `--live`, the real model answers instead, signed in with a copy of the
 operator's Claude credentials only (OMAR_LIVE_CLAUDE_CREDENTIALS, default
 ~/.claude/.credentials.json); the outputs are then checked for shape only.
@@ -29,6 +30,7 @@ Checked:
   still holds its first, so the check can tell;
 - a completion the task's check refuses returns to the model, and an
   accepted one ends the turn (OMAR's PostToolUse hook, in print mode);
+- a reply finishes its task, and OMAR's Stop hook asks for nothing more;
 - two attempts, each in the conversation OMAR chose for it (a UUID,
   verified as `chosen`), and stopped.
 """
@@ -89,9 +91,9 @@ def shown(request):
 
 
 def answer(request):
-    """The next step for the latest task Claude was handed: its port, then
-    `omar_complete`. OMAR's PostToolUse hook ends the turn at an accepted
-    completion, so no closing message is asked for."""
+    """The next step for the latest task Claude was handed: the reply it asks
+    for, or its port, then `omar_complete`. OMAR's PostToolUse hook ends the
+    turn at an accepted completion, so no closing message is asked for."""
     names = {t['name'] for t in request.get('tools', [])}
     if SET not in names:
         return {'type': 'text', 'text': 'OK'}  # a side request (title, summary)
@@ -130,6 +132,8 @@ def answer(request):
         'Keeper one': ('kmid', 'k'),
         'Keeper two': ('kept', 'remembered' if 'Keeper one' in text else 'forgot'),
     }[step]
+    if 'reply with only a JSON object' in text[text.rindex('task_id: '):]:
+        return {'type': 'text', 'text': json.dumps({port: value})}
     return {'type': 'tool_use', 'id': f'set_{n}', 'name': SET,
             'input': {'task_id': task, 'port': port, 'value': value}}
 
@@ -262,6 +266,7 @@ def main():
         # The check refused coder's first completion; the model saw it and
         # completed again. No accepted completion left the turn running.
         assert completions == {'refused': 1, 'asked_after_accepted': 0}, completions
+        assert 'OMAR REMINDER' not in json.dumps(requests), requests
         assert 'Output p.kept = "remembered"' in output, output
     finished = [a for a in attempts if a['outcome'] != 'started']
     assert [(a['outcome'], a['cleanup_status']) for a in finished] == \
