@@ -3,8 +3,8 @@
 <img src="https://omar.rs/img/full-black-banner.jpg" alt="OMAR" width="250">
 
 <p align="center">
-<strong>Say no to agent “swarms”.<br>
-Deploy deterministic, verifiable, programmable agentic workflows.</strong>
+<strong>Bring your AI agents into one workflow.<br>
+System-level determinism keeps handoffs predictable.</strong>
 </p>
 
 <p align="center">
@@ -26,23 +26,25 @@ Mission Control
 
 </div>
 
-OMAR (Open Multi-Agent Runtime) coordinates coding agents through programmable workflows. Describe a task in Mission Control, review the team diagram, and deploy it with live visibility and terminal access. Compiled `.omar` programs define typed inputs, outputs, and handoffs with deterministic scheduling; model responses and tool actions can still vary. See the [language specification](lang/spec.md).
+OMAR (Open Multi-Agent Runtime) coordinates AI agents on your machine. Your workflow defines when each task can start, which tasks can run in parallel, and who receives each result.
+
+Given the same inputs and agent decisions, OMAR schedules the same tasks and routes results to the same recipients. Independent tasks can finish in either order. Model responses and tool actions can still vary.
 
 ## Features
 
-- 📜 **Explicit coordination contracts**: Declare typed inputs and outputs, triggers, and permitted output writes. OMAR provides system-level determinism for scheduling and handoffs, with compiler validation and runtime enforcement of output contracts.
+- 📜 **Define the handoffs.** Describe the work in Mission Control and review the diagram before you start. The underlying [`.omar` program](lang/spec.md) specifies which inputs trigger each task and which outputs it can write.
 
-- 🤝 **Mixed agent teams**: Put Claude Code, Codex, Cursor, OpenCode, Antigravity, and Pi in the same workflow. Choose a backend for each role using the [supported agent backends](#supported-agent-backends).
+- 🔎 **Verify workflow rules.** Formal verification checks whether a rule holds across every run the workflow model allows. In [ReviewFlow](https://omar.rs/#verification), OMAR proves that the final answer requires the reviewer’s feedback. You still judge the quality of that feedback.
 
-- 🪆 **Teams within teams**: Compose reusable, parameterized teams into deeper hierarchies. Build pipelines, parallel branches, and feedback loops with explicit connections between them.
+- 🤝 **Choose an agent for each role.** Use one [backend](#supported-agent-backends) for several roles or mix agents and models. For example, Claude Code can draft a report and Codex can check it against your sources.
 
-- 🔎 **Live visibility and direct access**: Follow execution status and values in Mission Control's live diagram. Open an individual agent's terminal to inspect its session and interact directly.
+- 🧠 **Request human review.** Send a draft to Mission Control and make the next task wait for your response.
 
-- 🧠 **Model heterogeneity**: Combine fast System I models such as Jev with System II reasoning models in the same workflow.
+- 🪆 **Reuse teams.** Define a review team once. Run two copies in parallel so one checks the figures in a report while the other checks the sources.
 
-- ⏯️ **Checkpointed workflows**: Pause and resume workflows at well-defined checkpoints between logical tags.
+- 🛠️ **Inspect a run.** Open the trace in Mission Control to see what each agent received, what it returned, and how long it took. You can also open a running agent’s terminal from the diagram or through `tmux`.
 
-- 🛠️ **Flexible sessions and familiar tools**: Run long-lived or task-specific agents, with terminal access and the `tmux` controls you already use.
+- ⏯️ **Pause and resume.** Pause at a checkpoint and continue later without restarting the workflow. Closing your browser leaves the session running.
 
 ## Installation
 
