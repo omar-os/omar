@@ -10,9 +10,9 @@ HOME and every XDG directory are new and empty, and the workspace is OMAR's
 fresh git worktree.
 
 The model is a local deterministic OpenAI-compatible API (the only provider
-enabled), so no credentials are needed: it answers each invocation by calling
-OMAR's tools, and records every request, which is the whole conversation the
-model was shown.
+enabled), so no credentials are needed: it answers each invocation with the
+reply its message asks for, or else by calling OMAR's tools, and records every
+request, which is the whole conversation the model was shown.
 
 Checked:
 - each agent ran opencode's headless server under the protocol runner (the
@@ -87,8 +87,8 @@ def conversation(request):
 
 
 def answer(request):
-    """The next step for the latest task: its port, then `omar_complete`,
-    then a closing word once a completion is accepted."""
+    """The next step for the latest task: the reply it asks for, or its port,
+    then `omar_complete`, then a closing word once a completion is accepted."""
     names = {t['function']['name'] for t in request.get('tools', [])}
     if SET not in names:
         return {'content': 'OK'}  # a side request (title)
@@ -113,6 +113,8 @@ def answer(request):
         'Keeper one': ('kmid', 'k'),
         'Keeper two': ('kept', 'remembered' if 'Keeper one' in shown else 'forgot'),
     }[step]
+    if 'reply with only a JSON object' in shown[shown.rindex('task_id: '):]:
+        return {'content': json.dumps({port: value})}
     return {'call': (f'set_{n}', SET, {'task_id': task, 'port': port, 'value': value})}
 
 

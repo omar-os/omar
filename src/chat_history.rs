@@ -192,6 +192,8 @@ impl Conversation {
     /// The operator's message that `delivered`, as an assistant was handed it,
     /// carries at its end. `None` for one that never was in the chat.
     pub fn delivered_as(&self, delivered: &str) -> Option<&ChatMessage> {
+        let asked = format!("\n\n{}", crate::mcp::ANSWER_ASK);
+        let delivered = delivered.strip_suffix(asked.as_str()).unwrap_or(delivered);
         self.messages
             .iter()
             .filter(|m| m.role == ChatRole::Operator)
@@ -846,6 +848,21 @@ pub fn sort_chats(chats: &mut [ConversationSummary]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivered_message_is_known_by_its_words_with_or_without_the_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::load(dir.path().join("chats.json")).unwrap();
+        let id = history.active_id.clone();
+        history.append_to(&id, message("Ship it")).unwrap();
+        let chat = history.conversation(&id);
+        for ask in ["", "\n\n", "\n\nAn event"] {
+            let known = chat.delivered_as(&format!("OMAR MISSION CONTROL\n\nShip it{ask}"));
+            assert_eq!(known.is_some(), ask.is_empty());
+        }
+        let asked = format!("\n\nShip it\n\n{}", crate::mcp::ANSWER_ASK);
+        assert_eq!(chat.delivered_as(&asked).unwrap().text, "Ship it");
+    }
 
     #[test]
     fn the_main_chat_is_added_once_and_cannot_be_archived_renamed_or_deleted() {

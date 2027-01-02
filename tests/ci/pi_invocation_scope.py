@@ -8,9 +8,9 @@ PI_BINARY) and OMAR's own extension. Nothing here starts pi itself: the
 launch line is the one production builds (`build_agent_command`), the pane
 runs `omar backend-runner`, and the runner starts pi in its RPC mode. HOME is
 new and empty, and the workspace is OMAR's fresh, untrusted git worktree. The model is a local deterministic Responses
-server, so no credentials are needed: it answers each invocation by calling
-OMAR's tools, and records every request pi sent it, which is the whole
-conversation the model was shown.
+server, so no credentials are needed: it answers each invocation with the reply
+its message asks for, or else by calling OMAR's tools, and records every request
+pi sent it, which is the whole conversation the model was shown.
 
 A second scenario runs two coder invocations of one tag under `per tag`, and
 checks they shared one window, one native conversation and one worker.
@@ -81,9 +81,9 @@ modes = []  # each request's `x-omar-pi-mode`: `rpc` under the runner
 
 
 def turn(request):
-    """The next tool call answering the latest task pi was handed, one per
-    turn so they run in order: its port, then `omar_complete`, then a closing
-    message."""
+    """What answers the latest task pi was handed: the reply it asks for, or the
+    next tool call, one per turn so they run in order: its port, then
+    `omar_complete`, then a closing message."""
     text = json.dumps(request.get('input', []))
     last = request['input'][-1] if request['input'] else {}
     done = last.get('call_id', '') if last.get('type') == 'function_call_output' else ''
@@ -111,6 +111,8 @@ def turn(request):
         'Keeper one': ('kmid', 'k'),
         'Keeper two': ('kept', 'remembered' if 'Keeper one' in text else 'forgot'),
     }[step]
+    if 'reply with only a JSON object' in text[text.rindex('task_id: '):]:
+        return json.dumps({port: value})
     return [('call_set', 'omar_set_port', {'task_id': task, 'port': port, 'value': value})]
 
 
@@ -126,7 +128,10 @@ class Responses(BaseHTTPRequestHandler):
         # (`omar_set_port`), as its extension adds `omar_` to the bare MCP name.
         tools = {'omar_' + t['name'].removeprefix('omar_').removeprefix('omar_'): t['name']
                  for t in request.get('tools', []) if t.get('name', '').startswith('omar_')}
-        calls = [(kind, tools[name], args) for kind, name, args in turn(request)]
+        answer = turn(request)
+        said = answer if isinstance(answer, str) else 'done'
+        calls = [] if isinstance(answer, str) else \
+            [(kind, tools[name], args) for kind, name, args in answer]
         n = len(requests)
         if calls:
             output = [{'id': f'fc_{n}', 'type': 'function_call', 'status': 'completed',
@@ -135,7 +140,7 @@ class Responses(BaseHTTPRequestHandler):
         else:
             output = [{'id': f'msg_{n}', 'type': 'message', 'role': 'assistant',
                        'status': 'completed',
-                       'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}]}]
+                       'content': [{'type': 'output_text', 'text': said, 'annotations': []}]}]
         response = {'id': f'resp_{n}', 'object': 'response', 'created_at': int(time.time()),
                     'status': 'completed', 'model': 'tree', 'output': output,
                     'usage': {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2,
@@ -152,7 +157,7 @@ class Responses(BaseHTTPRequestHandler):
                                'arguments': item['arguments']})
             else:
                 events.append({'type': 'response.output_text.done', 'output_index': index,
-                               'item_id': item['id'], 'content_index': 0, 'text': 'done'})
+                               'item_id': item['id'], 'content_index': 0, 'text': said})
             events.append({'type': 'response.output_item.done', 'output_index': index,
                            'item': item})
         events.append({'type': 'response.completed', 'response': response})
