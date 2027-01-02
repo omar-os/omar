@@ -22,6 +22,10 @@ pub struct Config {
     #[serde(default)]
     pub metrics: MetricsConfig,
 
+    /// When a run stops short of a usage limit (`crate::limits`).
+    #[serde(default, skip_serializing_if = "crate::limits::Policy::is_off")]
+    pub limits: crate::limits::Policy,
+
     /// Which credential each backend's agents run on (`crate::credential`),
     /// kept here so saving other settings keeps it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

@@ -127,6 +127,13 @@ impl Mapper {
                 id: id(),
                 text: format!("> {}\n", params["stdin"].as_str().unwrap_or_default()),
             }],
+            "account/rateLimits/updated" => {
+                let windows = crate::limits::codex(&params["rateLimits"]);
+                if windows.is_empty() {
+                    return Vec::new();
+                }
+                vec![Event::Limits { windows }]
+            }
             "thread/tokenUsage/updated" => {
                 let last = &params["tokenUsage"]["last"];
                 self.used[0] += last["inputTokens"].as_u64().unwrap_or(0);
@@ -515,7 +522,7 @@ mod tests {
         ),
         (
             "account/rateLimits/updated",
-            "quota bookkeeping; a limit that stops a turn arrives as an error",
+            "one without windows (an API key's), or another limit than the account's",
         ),
         ("account/updated", "the sign-in, checked at launch"),
         (
@@ -642,12 +649,14 @@ mod tests {
                 cost_usd: None,
             }]
         );
-        // Another thread's (a subagent's) notifications are not this turn's.
+        // Another thread's (a subagent's) notifications are not this turn's;
+        // the usage limits are the account's, whichever thread spends them.
         let mut other = Mapper::new("other", None);
         assert!(
             include_str!("../../../tests/fixtures/protocol/codex/full_detail.jsonl")
                 .lines()
-                .all(|line| other.map(&serde_json::from_str(line).unwrap()).is_empty())
+                .flat_map(|line| other.map(&serde_json::from_str(line).unwrap()))
+                .all(|event| matches!(event, Event::Limits { .. }))
         );
     }
 

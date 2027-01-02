@@ -4863,6 +4863,9 @@ fn excuse_cut_cleanup(outcome: &Result<LoopEnd>, cleanup: Result<()>) -> (Result
 /// deployment. The event loop asks it at tag boundaries; it never interrupts
 /// a tag.
 struct RunCheckpointer<'a> {
+    /// When a usage limit pauses the run.
+    limits: crate::limits::Policy,
+    limit_scopes: Vec<crate::limits::Scope>,
     omar_dir: &'a Path,
     dir: PathBuf,
     store: checkpoint::Store,
@@ -4928,6 +4931,7 @@ impl<'a> RunCheckpointer<'a> {
         bytecode: &Bytecode,
         config: &TopologyRunConfig<'_>,
         resumed_from: Option<&checkpoint::Manifest>,
+        invocation_token: &str,
     ) -> Result<Self> {
         let store = checkpoint::Store::new(dir);
         // A fresh run starts its own lineage: an earlier run's checkpoints
@@ -4980,6 +4984,18 @@ impl<'a> RunCheckpointer<'a> {
             },
         };
         Ok(Self {
+            limits: crate::limits::Policy::load(omar_dir)?,
+            limit_scopes: state
+                .agents
+                .iter()
+                .map(|(name, agent)| {
+                    crate::limits::workflow_scope(
+                        canonical_backend(&agent.backend),
+                        invocation_token,
+                        name,
+                    )
+                })
+                .collect(),
             omar_dir,
             dir: dir.to_path_buf(),
             store,
@@ -5035,6 +5051,15 @@ impl<'a> RunCheckpointer<'a> {
 }
 
 impl Checkpointer for RunCheckpointer<'_> {
+    fn limit_reached(&self) -> Option<String> {
+        crate::limits::pause_reason(
+            self.limits,
+            self.omar_dir,
+            &self.limit_scopes,
+            deploy::now_unix(),
+        )
+    }
+
     fn due(&self, state: &ExecutionState) -> bool {
         let Ok(mut schedule) = self.schedule.lock() else {
             return false;
@@ -5666,6 +5691,7 @@ fn launch(
         bytecode,
         &config,
         resumed_from.as_ref(),
+        &invocation_server.token,
     ) {
         Ok(checkpointer) => checkpointer,
         Err(error) => {
@@ -5827,6 +5853,10 @@ fn launch(
         for failure in &cleanup_failures {
             eprintln!("warning: session not cleaned up: {failure}");
         }
+        let limit = checkpointer
+            .limit_reached()
+            .map(|why| format!(" ({why})"))
+            .unwrap_or_default();
         let checkpoint_id = {
             let mut guard = record
                 .lock()
@@ -5843,7 +5873,7 @@ fn launch(
             guard.next_checkpoint_at = None;
             guard.advance(
                 DeploymentState::Paused,
-                Some(&format!("paused at checkpoint {id}")),
+                Some(&format!("paused at checkpoint {id}{limit}")),
             )?;
             guard.save(&runtime_dir)?;
             id
@@ -5857,7 +5887,7 @@ fn launch(
             .map(|(t, m)| format!("({t}, {m})"))
             .unwrap_or_else(|| "none".to_string());
         println!(
-            "Topology '{}' paused at checkpoint {checkpoint_id}; next tag {next}; resume with `omar resume {}`",
+            "Topology '{}' paused at checkpoint {checkpoint_id}{limit}; next tag {next}; resume with `omar resume {}`",
             state.team, state.team
         );
         for (port, value) in &paused.outputs {
@@ -7226,6 +7256,11 @@ pub(crate) trait Checkpointer {
     /// A capture attempt failed. `held` says the internal retries are spent
     /// and the run now waits at its boundary for an operator.
     fn capture_failed(&self, error: &anyhow::Error, attempt: u32, held: bool);
+    /// Why nothing new may start: a usage limit the run's agents share is
+    /// nearly spent (`crate::limits`).
+    fn limit_reached(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What a boundary decided.
@@ -7281,6 +7316,14 @@ fn settle_boundary(
         // stays for a runner that can. Tests and projections land here.
         return Ok(Boundary::Continue);
     };
+    // Parked with work left, as an operator's pause would; a run with none
+    // left just ends.
+    if trigger != Some(Trigger::Pause)
+        && checkpointer.limit_reached().is_some()
+        && !snapshot().queue.is_empty()
+    {
+        trigger = Some(Trigger::Pause);
+    }
     if trigger.is_none() && checkpointer.due(&snapshot()) {
         trigger = Some(Trigger::Automatic);
     }
@@ -13519,6 +13562,8 @@ mod tests {
         fail_first: Mutex<u32>,
         failures: Mutex<u32>,
         expect_hold: Mutex<bool>,
+        limit_after: Option<usize>,
+        asked: Mutex<usize>,
     }
     impl Recorder {
         fn new() -> Self {
@@ -13528,10 +13573,20 @@ mod tests {
                 fail_first: Mutex::new(0),
                 failures: Mutex::new(0),
                 expect_hold: Mutex::new(false),
+                limit_after: None,
+                asked: Mutex::new(0),
             }
         }
     }
     impl Checkpointer for Recorder {
+        /// The limit is reached from the `limit_after`th boundary on.
+        fn limit_reached(&self) -> Option<String> {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 1;
+            self.limit_after
+                .is_some_and(|after| *asked > after)
+                .then(|| "claude's 5-hour limit is 85% used".into())
+        }
         fn due(&self, _state: &ExecutionState) -> bool {
             std::mem::take(&mut *self.due_once.lock().unwrap())
         }
@@ -13551,6 +13606,46 @@ mod tests {
             );
             *self.failures.lock().unwrap() += 1;
         }
+    }
+
+    /// Near a usage limit the step in progress ends, nothing new starts, and
+    /// what was next is saved. A run with nothing left just completes.
+    #[test]
+    fn a_usage_limit_pauses_the_run_between_tags() {
+        let state = verify(&counter_bytecode("")).unwrap();
+        let run = |limit_after| {
+            let executor = PausingCounter {
+                calls: Mutex::new(0),
+                dir: None,
+            };
+            let recorder = Recorder {
+                limit_after: Some(limit_after),
+                ..Recorder::new()
+            };
+            let end = run_event_loop_controlled(
+                &state,
+                LoopStart::Fresh(BTreeMap::from([("c.tick".to_string(), json!(1))])),
+                &executor,
+                &NoopTopologyObserver,
+                Pace::Fast,
+                None,
+                Some(&recorder),
+            )
+            .unwrap();
+            (end, executor.calls.into_inner().unwrap())
+        };
+        // Reached while the first tag runs.
+        let (LoopEnd::Paused(saved), 1) = run(1) else {
+            panic!("not paused after the first tag");
+        };
+        assert_eq!(saved.next_tag(), Some((0, 1)));
+        // Already reached at the start: nothing runs, and all of it is saved.
+        let (LoopEnd::Paused(saved), 0) = run(0) else {
+            panic!("work started past the limit");
+        };
+        assert_eq!(saved.completed_tag, None);
+        // Reached during the last of the three tags.
+        assert!(matches!(run(3), (LoopEnd::Completed(_), 3)));
     }
 
     /// A pause at a tag boundary captures the run exactly, and a loop resumed

@@ -500,6 +500,95 @@ mod tests {
         assert!(message.contains("not signed in") && message.contains("omar connect"));
     }
 
+    /// A workflow agent whose limit is nearly spent is told, once, to save
+    /// its work and end its task; the reading is kept for the run.
+    #[tokio::test]
+    async fn a_nearly_spent_limit_tells_a_workflow_agent_to_wrap_up_once() {
+        use crate::backend::events::Event;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[limits]\npause_at = 85\nwrap_up_at = 95\n",
+        )
+        .unwrap();
+        let script = dir.path().join("claude.sh");
+        let seen = dir.path().join("seen");
+        let limit = |used: &str| {
+            format!(
+                r#"printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","unifiedWindows":{{"five_hour":{{"utilization":{used},"resetsAt":99999999999}}}}}}}}'"#
+            )
+        };
+        std::fs::write(
+            &script,
+            format!(
+                r#"read line
+{}
+{}
+read told; printf '%s\n' "$told" >> {seen}
+{}
+printf '%s\n' '{{"type":"result","subtype":"success"}}'
+read more; printf '%s\n' "$more" >> {seen}
+"#,
+                limit("0.94"),
+                limit("0.96"),
+                limit("0.97"),
+                seen = shell_single_quote(&seen.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let mut fake = crate::backend::runner::Fake::new(
+            dir.path(),
+            "claude",
+            crate::backend::runner::sh(&script),
+        );
+        fake.context.topology = Some(
+            serde_json::from_value(
+                json!({"team": "T", "agent": "t.a", "endpoint": "", "token": ""}),
+            )
+            .unwrap(),
+        );
+        let sessions = fake.sessions();
+        let mut claude = Claude {
+            engine: fake.engine(),
+            mapper: Default::default(),
+            session: "chosen".into(),
+            pinned: true,
+            turn: Turn::default(),
+        };
+        let (mut io, _control, _log) = crate::backend::runner::TurnIo::test();
+        io.limits = Some(crate::limits::Watch::new("claude", &fake.context));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            crate::backend::runner::turn(&mut claude, "hi", &sessions, None, &mut io),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = claude.engine.child.kill().await;
+        let told: Vec<_> = io
+            .recorded()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::User { text, origin, .. } if origin == "steer" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("5-hour limit is 96% used") && told[0].contains("Wrap up now"));
+        let wire = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(wire.lines().count(), 1, "{wire}");
+        assert!(wire.contains("Wrap up now"));
+        let policy = crate::limits::Policy::load(dir.path()).unwrap();
+        assert!(crate::limits::pause_reason(
+            policy,
+            dir.path(),
+            [&crate::limits::workflow_scope("claude", "", "t.a")],
+            0
+        )
+        .unwrap()
+        .contains("97%"));
+    }
+
     /// The operator answers an approval, steers the running turn and then
     /// interrupts it: each reaches Claude Code over its protocol, and each
     /// is in the agent's events.

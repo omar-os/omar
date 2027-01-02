@@ -519,3 +519,71 @@ fn an_agent_that_ends_its_tmux_server_ends_nobody_else() {
         .unwrap();
     assert!(status.success());
 }
+
+/// A run stops short of a usage limit on its own, says why and until when,
+/// and `omar resume` continues it once the limit has reset.
+#[test]
+fn a_nearly_spent_usage_limit_pauses_a_run_until_it_is_resumed() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("tmux not installed; skipping");
+        return;
+    }
+    let harness = Harness::new();
+    let home = PathBuf::from(harness.session["directory"].as_str().expect("directory"));
+    let config = home.join("config.toml");
+    let mut settings = std::fs::read_to_string(&config).unwrap_or_default();
+    settings.push_str("\n[limits]\npause_at = 85\n");
+    std::fs::write(&config, settings).expect("write config");
+    harness.start_run();
+    harness.wait_for_status("running", Duration::from_secs(30));
+    wait_for_agents(&harness);
+    // The stub has no protocol runner. Inject a worker-scoped reading using
+    // the same run/agent identity carried by its saved MCP context.
+    let context: Value = serde_json::from_slice(
+        &std::fs::read(home.join("mcp/ea-0/context-topology-Pulse-w.json"))
+            .expect("worker MCP context"),
+    )
+    .unwrap();
+    use sha2::{Digest, Sha256};
+    let identity =
+        serde_json::to_vec(&("stub", context["topology"]["token"].as_str().unwrap(), "w")).unwrap();
+    let cache = home
+        .join("limits/workers")
+        .join(format!("{:x}.json", Sha256::digest(identity)));
+    let reading = |used: u64| {
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let value = serde_json::json!({
+            "generation":"test-worker", "credential":"subscription/login",
+            "windows":{"5-hour":{"name":"5-hour","used":used,"resets_at":99999999999u64}}
+        });
+        let staged = cache.with_extension("new");
+        std::fs::write(&staged, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::rename(staged, &cache).unwrap();
+    };
+    reading(84);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(harness.status()["status"], "running");
+
+    reading(86);
+    harness.wait_for_status("paused", Duration::from_secs(30));
+    assert!(agent_sessions(&harness).is_empty(), "an agent still runs");
+    let record = harness.record();
+    assert!(
+        record.contains("stub's 5-hour limit is 86% used, resets "),
+        "{record}"
+    );
+
+    reading(2);
+    let resumed = harness
+        .omar()
+        .args(["resume", TEAM])
+        .output()
+        .expect("run omar resume");
+    assert!(
+        resumed.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    harness.wait_for_status("running", Duration::from_secs(30));
+    wait_for_agents(&harness);
+}

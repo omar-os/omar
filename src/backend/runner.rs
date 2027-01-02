@@ -109,6 +109,8 @@ pub(crate) struct TurnIo {
     pub(crate) running: Option<crate::usage::Running>,
     /// The last whole message of the turn: at its end, the agent's reply.
     pub(crate) reply: Option<String>,
+    /// The backend's usage limits, and when the agent must wrap up.
+    pub(crate) limits: Option<crate::limits::Watch>,
 }
 
 impl TurnIo {
@@ -131,6 +133,12 @@ impl TurnIo {
             Event::Message {
                 text, delta: false, ..
             } => self.reply = Some(text.clone()),
+            Event::Limits { windows } => {
+                if let Some(watch) = &mut self.limits {
+                    watch.saw(windows, crate::backend::spool::now_secs());
+                }
+                return;
+            }
             _ => {}
         }
         if let Ok(mut log) = self.events.lock() {
@@ -232,6 +240,7 @@ impl TurnIo {
                 usage: None,
                 running: None,
                 reply: None,
+                limits: None,
             },
             sender,
             dir,
@@ -777,6 +786,9 @@ pub(crate) async fn turn(
         Event(E),
         Control(Control),
     }
+    if let Some(watch) = &mut io.limits {
+        watch.turn_started();
+    }
     let outcome = async {
         driver.begin(prompt, sessions).await?;
         loop {
@@ -791,6 +803,15 @@ pub(crate) async fn turn(
                         .await?;
                     if flow.is_break() {
                         return Ok(());
+                    }
+                    // Near a usage limit: told as an operator's message is.
+                    if let Some(text) = io.limits.as_mut().and_then(|watch| watch.wrap_up()) {
+                        let steer = Control::Steer {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            text,
+                            reply: tokio::sync::oneshot::channel().0,
+                        };
+                        dispatch(driver, steer, io).await?;
                     }
                 }
                 Next::Control(control) => dispatch(driver, control, io).await?,
@@ -1041,6 +1062,7 @@ async fn serve(
         usage: Some(crate::usage::Source::new(&config.backend, context)),
         running: None,
         reply: None,
+        limits: Some(crate::limits::Watch::new(&config.backend, context)),
     };
     let inlet = Arc::new(Inlet {
         queue: queue.clone(),
