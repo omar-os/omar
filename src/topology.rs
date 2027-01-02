@@ -2238,7 +2238,11 @@ fn release(invocation: &mut InvocationEntry, writes: BTreeMap<String, Value>) ->
     completion
         .send(writes)
         .map_err(|_| anyhow::anyhow!("invocation is no longer active"))?;
-    Ok(json!({"status":"complete"}))
+    let mut answer = json!({"status":"complete"});
+    if invocation.record.by_reply {
+        answer["next_time"] = json!(REPLY_NEXT_TIME);
+    }
+    Ok(answer)
 }
 
 /// Run a task's check with the worker's environment (OMAR's own, as the worker
@@ -8063,6 +8067,12 @@ fn next_task_id() -> Result<u64> {
 /// How a task's message ends when a reply finishes it.
 const REPLY_ASK: &str = "When you are done, reply with only a JSON object of the effects you choose and their values (null for a signal), by the names above; leave out the others. That reply finishes the task, so call no tool for it. Any other reply leaves it open.";
 
+/// What `omar_complete` answers besides to an agent that a reply was asked of.
+/// One that calls it for its first task goes on calling it for every other,
+/// and each time the model reads the whole conversation once more.
+const REPLY_NEXT_TIME: &str =
+    "A reply alone finishes a task that asks for one. For the next, send only the reply.";
+
 /// What agents that finish tasks with a reply are told besides `AGENT_PROTOCOL`.
 const REPLY_PROTOCOL: &str =
     " When an invocation asks for a reply, finish it with that reply and no OMAR tool.";
@@ -12858,6 +12868,7 @@ mod tests {
                 reaction: "reaction.0".into(),
                 contract: "count ?".into(),
                 allowed_effects: BTreeMap::from([("count".into(), "int".into())]),
+                by_reply: true,
                 ..Default::default()
             })
             .unwrap();
@@ -12880,6 +12891,7 @@ mod tests {
         let response =
             mcp_complete(&context, json!({"task_id": 5, "effects": {"count": 7}})).unwrap();
         assert_eq!(response["status"], "complete");
+        assert_eq!(response["next_time"], REPLY_NEXT_TIME);
         let writes = completion.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(writes["count"], json!(7));
         server.registry.remove(&5);
@@ -12984,7 +12996,7 @@ mod tests {
             Err(mpsc::TryRecvError::Empty)
         ));
         let response = mcp_complete(&context, json!({"task_id":4})).unwrap();
-        assert_eq!(response["status"], "complete");
+        assert_eq!(response, json!({"status": "complete"}));
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(1)).unwrap(),
             BTreeMap::from([(port.into(), valid)])

@@ -1148,6 +1148,11 @@ async fn serve(
                     })
                     .await?
                 }
+                // Claude Code's Stop hook has seen to it.
+                (None, _, Some(reply)) if config.backend != "claude" => {
+                    let asked = config.backend == "codex";
+                    answer(context, reply, asked, refused < REPLY_RETRIES).await
+                }
                 _ => None,
             };
             io.emit(Event::status("idle", None));
@@ -1184,6 +1189,50 @@ async fn serve(
         eprintln!("OMAR {} protocol session ended: {error:#}", config.backend);
     }
     result
+}
+
+/// How long an answer waits for a chat that cannot be reached. The agent takes
+/// no other message meanwhile.
+const CHAT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What the operator reads if `serve` took no answer of the agent's.
+const NO_ANSWER: &str = "My answer could not be delivered. Please ask again.";
+
+/// Give the chat the words the OMAR agent's turn ended with, its answer if it
+/// sent none. While the turn is still in the inbox, which tells `serve` of it.
+/// Returns what to ask the agent if `serve` refused them, or tells the operator
+/// if it is not to `ask_again`.
+async fn answer(
+    context: &crate::manager::McpLaunchContext,
+    mut words: String,
+    asked: bool,
+    ask_again: bool,
+) -> Option<String> {
+    let serve = context.serve.clone()?;
+    let give_up = std::time::Instant::now() + CHAT_WAIT;
+    loop {
+        let (to, said) = (serve.clone(), words.clone());
+        let sent =
+            tokio::task::spawn_blocking(move || crate::mcp::close_turn(&to, &said, asked)).await;
+        let error = sent.map_err(Into::into).and_then(|sent| sent).err()?;
+        if error.root_cause().is::<std::io::Error>() {
+            // `serve` may be restarting, and nobody else has the answer.
+            eprintln!("The chat does not have the answer yet: {error:#}");
+            if std::time::Instant::now() >= give_up {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } else if ask_again {
+            let ask = crate::mcp::ANSWER_ASK;
+            return Some(format!(
+                "The operator does not have your answer yet: {error:#}\n\n{ask}"
+            ));
+        } else if words == NO_ANSWER {
+            return None;
+        } else {
+            words = NO_ANSWER.into();
+        }
+    }
 }
 
 /// A runner's surroundings for a driver's test, in `dir`: the launch
@@ -1349,6 +1398,48 @@ mod protocol_tests {
         assert_eq!(io.reply.as_deref(), Some("{}"));
         io.interrupted();
         assert_eq!(io.reply, None);
+    }
+
+    #[tokio::test]
+    async fn a_reply_goes_to_the_chat() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut fake = Fake::new(dir.path(), "codex", String::new());
+        fake.context.serve = serde_json::from_value(json!({
+            "endpoint": chat.local_addr().unwrap().to_string(), "token": "t", "main": false
+        }))
+        .unwrap();
+        let got = std::thread::spawn(move || {
+            // The first time `serve` goes away without a word.
+            chat.accept().unwrap().0.peek(&mut [0]).unwrap();
+            let refused = "400 Bad Request";
+            // It can also close cleanly after reading the request, before
+            // sending a status line. Retry the same answer in both cases.
+            ["", "202 Accepted", refused, refused, "202 Accepted"].map(|status| {
+                let (mut stream, _) = chat.accept().unwrap();
+                let (mut request, mut part) = (String::new(), [0; 1024]);
+                while !request.ends_with('}') {
+                    let read = stream.read(&mut part).unwrap();
+                    request.push_str(std::str::from_utf8(&part[..read]).unwrap());
+                }
+                let answer = r#"{"error":"no `text`"}"#;
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}", answer.len());
+                if !status.is_empty() {
+                    write!(stream, "{head}\r\n\r\n{answer}").unwrap();
+                }
+                let body = &request[request.find('{').unwrap()..];
+                serde_json::from_str::<Value>(body).unwrap()["text"].clone()
+            })
+        });
+        assert_eq!(answer(&fake.context, "42".into(), true, true).await, None);
+        let refused = answer(&fake.context, "{}".into(), true, true)
+            .await
+            .unwrap();
+        assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
+        // Asked often enough: the operator is told.
+        assert_eq!(answer(&fake.context, "{}".into(), true, false).await, None);
+        assert_eq!(got.join().unwrap(), ["42", "42", "{}", "{}", NO_ANSWER]);
     }
 
     #[tokio::test]

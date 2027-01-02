@@ -112,7 +112,8 @@ must also reach the chat. Use these OMAR **MCP tools**, on the MCP server named
 `mcp__omar__<tool>`:
 
 - `omar_reply` — everything you want the operator to read: questions, reasoning,
-  status. There is no other channel to them.
+  status. There is no other channel to them, except where a message asks for
+  your answer in your final message.
 - `omar_propose_design` — submit a complete OMAR program for approval. Put the entry source in `program` (staged as `program.omar`) and companion files in `files`, keyed by relative path, such as `{"schemas/decision.json": "...JSON schema text..."}`. Include every imported schema; the proposal is compiled with these files and the operator can inspect them in Files.
 - `omar_check_properties` — have Lean check safety properties of a program without proposing it (see Safety properties).
 

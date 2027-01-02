@@ -2933,7 +2933,7 @@ fn ea_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "omar_reply",
-            "Send a message to the operator in Mission Control. This is the only way they see what you say. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn. Set question=true when you cannot go on without the operator's answer, so the chat shows them it needs their input.",
+            "Send a message to the operator in Mission Control. This is the only way they see what you say, unless a message asks for your answer in your final message. Set progress=true for a running commentary while you work — what you are doing and what you have found — so the operator is not left watching a spinner. Leave it unset for anything you want an answer to, or that concludes a turn. Set question=true when you cannot go on without the operator's answer, so the chat shows them it needs their input.",
             json!({
                 "type":"object",
                 "properties":{
@@ -3046,10 +3046,59 @@ fn post_json(endpoint: &str, path: &str, body: &Value) -> Result<()> {
 }
 
 /// Give the chat the words the OMAR agent's turn ended with. They are its answer
-/// if it sent none with `omar_reply`.
-pub(crate) fn close_turn(serve: &crate::manager::ServeMcpContext, words: &str) -> Result<()> {
-    let reply = json!({"token": serve.token, "text": words, "closing": true});
+/// if it sent none with `omar_reply`. `asked` is whether it was sent `ANSWER_ASK`.
+pub(crate) fn close_turn(
+    serve: &crate::manager::ServeMcpContext,
+    words: &str,
+    asked: bool,
+) -> Result<()> {
+    let reply = json!({"token": serve.token, "text": words, "closing": true, "asked": asked});
     post_json(&serve.endpoint, "/v1/agent/reply", &reply)
+}
+
+/// How a chat message ends when a reply answers it. A model that writes its
+/// answer straight away may state a result before it has worked it out.
+pub(crate) const ANSWER_ASK: &str = "When you are done, make your final message only a JSON object: first `working`, in which you work out every figure and check every fact you are going to state, for yourself; then `text`, your answer to the operator in Markdown; and `files`, the absolute path of each file that goes with it, if any. OMAR puts your answer in the chat from there, so do not send it with `omar_reply`.";
+
+/// The answer and its files in the object that `ANSWER_ASK` asks for, or nothing
+/// if `said` is something else, to be shown as it is. The words a turn is
+/// `closing` with were asked for as this object, so part of it is enough to
+/// tell, and one that cannot be read is an error: its `working` is not for the
+/// operator. Some send it with `omar_reply` instead, whose other messages may
+/// hold any JSON, so there it has to be exactly this.
+pub(crate) fn answer_in(said: &str, closing: bool) -> Result<Option<(String, Vec<PathBuf>)>> {
+    #[derive(Deserialize)]
+    struct Answer {
+        text: String,
+        files: Option<Vec<PathBuf>>,
+    }
+    let object = crate::topology::without_fence(said);
+    let meant = match serde_json::from_str::<serde_json::Map<String, Value>>(object) {
+        Ok(fields) => {
+            (closing || fields.get("working").is_some_and(Value::is_string))
+                && fields
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "working" | "text" | "files"))
+        }
+        // A truncated object needs a correction. Plain answers like 42 or
+        // {1, 2} can stand.
+        Err(_) => {
+            closing
+                && object
+                    .strip_prefix('{')
+                    .is_some_and(|rest| rest.trim_start().starts_with('"') || rest.is_empty())
+        }
+    };
+    // Even with words around the object, keep its working out of the chat.
+    let mut after = said.split("\"working\"").skip(1);
+    if !meant && (!closing || !after.any(|rest| rest.trim_start().starts_with(':'))) {
+        return Ok(None);
+    }
+    match serde_json::from_str::<Answer>(object) {
+        Ok(answer) => Ok(Some((answer.text, answer.files.unwrap_or_default()))),
+        Err(error) if closing => Err(error.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `post_json`, waiting up to `timeout` for the answer, which it returns.
@@ -3079,6 +3128,15 @@ fn post_json_within(
     let mut reader = BufReader::new(&mut stream);
     let mut status = String::new();
     reader.read_line(&mut status)?;
+    if !status.ends_with('\n') {
+        // A restart before the status line is a lost connection, not a
+        // refusal that the model should try to correct.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "omar serve closed before sending a status",
+        )
+        .into());
+    }
     let accepted = status.contains(" 200") || status.contains(" 201") || status.contains(" 202");
 
     // The body is the whole point of a rejection. `omar serve` compiles a

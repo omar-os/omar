@@ -443,6 +443,9 @@ struct AgentReply {
     /// These are the words the turn ended with: the answer, if none was sent.
     #[serde(default)]
     closing: bool,
+    /// Its agent was asked for these words as `mcp::ANSWER_ASK` does.
+    #[serde(default)]
+    asked: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5457,7 +5460,14 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 /// message is indistinguishable from any other, and the OMAR agent answers in the
 /// terminal where nobody is looking. Topology agents get an `OMAR INVOCATION`
 /// envelope for the same reason.
-fn mission_control_envelope(text: &str, selection: &[String], live: Option<&LiveRun>) -> String {
+///
+/// `by_reply` is whether the reply that ends its turn is its answer.
+fn mission_control_envelope(
+    text: &str,
+    selection: &[String],
+    live: Option<&LiveRun>,
+    by_reply: bool,
+) -> String {
     // Named on their own line so the OMAR agent can tell the operator's words from the
     // components they had highlighted while writing them.
     let selected = if selection.is_empty() {
@@ -5469,14 +5479,28 @@ fn mission_control_envelope(text: &str, selection: &[String], live: Option<&Live
             selection.join(", ")
         )
     };
+    let (answer, also, ask) = if by_reply {
+        (
+            "Your final message is your answer, and goes to the chat by itself. For a note on the \
+             way, or a question you cannot go on without, call the MCP tool `omar_reply` on the \
+             MCP server named \"omar\". ",
+            "",
+            format!("\n\n{}", crate::mcp::ANSWER_ASK),
+        )
+    } else {
+        (
+            "Answer by CALLING THE MCP TOOL `omar_reply` on the MCP server named \"omar\". ",
+            "Every question, status update, and answer must also go through `omar_reply`. ",
+            String::new(),
+        )
+    };
     format!(
         "OMAR MISSION CONTROL\n\
-         Answer by CALLING THE MCP TOOL `omar_reply` on the MCP server named \"omar\". \
+         {answer}\
          Your backend may list it as `omar__omar_reply` or `mcp__omar__omar_reply`. \
          It is an MCP tool call, NOT a shell command: there is no `omar_reply` \
          executable, and the `omar` CLI cannot send it. Do not search your PATH for it.\n\
-         The operator is in Mission Control and can inspect this terminal. Every \
-         question, status update, and answer must also go through `omar_reply`. \
+         The operator is in Mission Control and can inspect this terminal. {also}\
          Be proactive: explain the next action, expected output and manual handoffs. \
          For a runtime failure, announce that you are trying to solve it, inspect \
          the evidence, attempt safe repairs, and report verified results and next steps. \
@@ -5496,7 +5520,7 @@ fn mission_control_envelope(text: &str, selection: &[String], live: Option<&Live
          social posts. Explain that you will work out the steps and agents and \
          propose an implementation to review and run. Ask focused questions only \
          where needed; do not require a full workflow checklist up front.\n\n\
-         {live}{selected}{text}",
+         {live}{selected}{text}{ask}",
         live = live.map(ToString::to_string).unwrap_or_default(),
     )
 }
@@ -5816,7 +5840,8 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         }
         bail!(no_assistant(context));
     }
-    let envelope = mission_control_envelope(text, selection, live_run(context).as_ref());
+    let live = live_run(context);
+    let envelope = |by_reply| mission_control_envelope(text, selection, live.as_ref(), by_reply);
     // Under the protocol runner the operator's message is marked as theirs,
     // and joins a running turn when the backend can take it mid-turn.
     if let Some(socket) = client
@@ -5824,9 +5849,13 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
         .filter(|socket| socket.exists())
     {
-        return crate::backend::managed::deliver(&socket, &envelope, true);
+        // Codex sends a tool's answer back to the model, which reads the whole
+        // conversation again just to end its turn, and the runner gives the
+        // chat the last message.
+        let by_reply = client.session_backend(&session).as_deref() == Some("codex");
+        return crate::backend::managed::deliver(&socket, &envelope(by_reply), true);
     }
-    client.deliver_prompt(&session, &envelope, &DeliveryOptions::default())?;
+    client.deliver_prompt(&session, &envelope(false), &DeliveryOptions::default())?;
     Ok(())
 }
 
@@ -6038,7 +6067,7 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
         .chat_operation
         .lock()
         .expect("chat operation poisoned");
-    let reply: AgentReply = match serde_json::from_slice(body) {
+    let mut reply: AgentReply = match serde_json::from_slice(body) {
         Ok(reply) => reply,
         Err(error) => return (400, json!({"error": format!("invalid request: {error}")})),
     };
@@ -6048,9 +6077,29 @@ fn agent_reply(context: &Arc<Context_>, body: &[u8]) -> (u16, Value) {
     if reply.closing && !context.awaits_answer() {
         return (200, json!({"status": "answered"}));
     }
-    // The answer ends the turn, so a file it forgot could not follow it.
+    let answer = if reply.progress || reply.question || (reply.closing && !reply.asked) {
+        // Notes, questions and unprompted closing words can quote any JSON.
+        Ok(None)
+    } else {
+        crate::mcp::answer_in(&reply.text, reply.closing)
+    };
+    match answer {
+        Ok(None) => {}
+        Ok(Some((text, files))) => {
+            reply.text = text;
+            reply.files.extend(files);
+        }
+        Err(error) => {
+            return (
+                400,
+                json!({"error": format!("cannot read your answer: {error}")}),
+            );
+        }
+    }
+    // A tool call or a requested final answer can still supply a missing file.
+    let can_retry = !reply.closing || reply.asked;
     let links_a_file = reply.text.contains("](file:") || reply.text.contains("](<file:");
-    if links_a_file && reply.files.is_empty() && !reply.progress && !reply.closing {
+    if links_a_file && reply.files.is_empty() && !reply.progress && can_retry {
         let error =
             "the text links a file, but none is attached: give its absolute path in `files`";
         return (400, json!({ "error": error }));
@@ -10046,11 +10095,29 @@ mod tests {
     }
 
     #[test]
+    fn notes_and_questions_can_quote_a_complete_answer() {
+        let server = test_server();
+        let example = r#"{"working":"example","text":"hello","files":[]}"#;
+        for (progress, question) in [(true, false), (false, true)] {
+            let reply = json!({"token":server.agent_token, "text":example,
+                "progress":progress, "question":question});
+            assert_eq!(
+                agent_reply(&server.context, reply.to_string().as_bytes()).0,
+                202
+            );
+            let history = server.context.history.lock().unwrap();
+            let last = history.active().messages.last().unwrap();
+            assert_eq!(last.text, example);
+            assert_eq!((last.progress, last.question), (progress, question));
+        }
+    }
+
+    #[test]
     fn closing_words_are_the_answer_only_when_none_was_sent() {
         let server = test_server();
         let context = server.context.clone();
         let say = |text: &str, progress: bool, closing: bool| {
-            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "closing": closing});
+            let reply = json!({"token": server.agent_token, "text": text, "progress": progress, "closing": closing, "asked": closing});
             agent_reply(&context, reply.to_string().as_bytes()).0
         };
         let ask = |text: &str| {
@@ -10069,7 +10136,9 @@ mod tests {
 
         ask("Is it done?");
         assert_eq!(say("Looking.", true, false), 202);
-        assert_eq!(say("It is [done](file:done.txt).", false, true), 202);
+        // A legacy close cannot be asked again for a missing attachment.
+        let legacy = json!({"token":server.agent_token, "text":"It is [done](file:done.txt).", "closing":true});
+        assert_eq!(agent_reply(&context, legacy.to_string().as_bytes()).0, 202);
         assert_eq!(last().as_deref(), Some("It is [done](file:done.txt)."));
         assert!(!context.chat.lock().unwrap().busy);
 
@@ -10077,6 +10146,61 @@ mod tests {
         assert_eq!(say("Yes.", false, false), 202);
         assert_eq!(say("I have answered.", false, true), 200);
         assert_eq!(last().as_deref(), Some("Yes."));
+
+        // Of the object that a message asks for, the operator gets the answer.
+        ask("What is 40 + 2?");
+        let said = r#"{"working": "40 + 2", "text": "42", "files": []}"#;
+        let part = r#"Here it is: {"working": "40 + 2"}"#;
+        let no_file = r#"{"working": "", "text": "[It](file:it.txt)"}"#;
+        for refused in [
+            part,
+            &format!("Here it is: {said}"),
+            no_file,
+            "It is [done](file:done.txt).",
+            "{}",
+            r#"{"text":"42""#,
+        ] {
+            assert_eq!(say(refused, false, true), 400, "{refused}");
+        }
+        assert_eq!(say(&format!("```json\n{said}\n```"), false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        assert_eq!(say(r#"{"working": "40 + 2"}"#, false, true), 200);
+        // Claude was not asked for that object, so its words stay as they are.
+        ask("Show me the format.");
+        let own = json!({"token": server.agent_token, "text": part, "closing": true});
+        assert_eq!(agent_reply(&context, own.to_string().as_bytes()).0, 202);
+        assert_eq!(last().as_deref(), Some(part));
+
+        // Without its working, too. Other JSON is what the operator asked for.
+        ask("What is 40 + 2?");
+        let bare = r#"{"text": "42", "files": []}"#;
+        assert_eq!(say(bare, false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        ask("The number only.");
+        assert_eq!(say("42", false, true), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        ask("Which set?");
+        assert_eq!(say("{1, 2}", false, true), 202);
+        assert_eq!(last().as_deref(), Some("{1, 2}"));
+        ask("Only JSON, please.");
+        let other = r#"{"text": "42", "count": 1}"#;
+        assert_eq!(say(other, false, true), 202);
+        assert_eq!(last().as_deref(), Some(other));
+
+        // Sent with the tool it counts as well, but any other JSON is a message.
+        ask("And now?");
+        assert_eq!(say(said, false, false), 202);
+        assert_eq!(last().as_deref(), Some("42"));
+        for example in [
+            r#"Such as {"working": true, "text": "Hi"}."#,
+            r#"{"working": true, "text": "Hi", "count": 5}"#,
+            r#"{"working": "yes", "text": 5}"#,
+            r#"{"working": "#,
+        ] {
+            ask("What does it say?");
+            assert_eq!(say(example, false, false), 202);
+            assert_eq!(last().as_deref(), Some(example));
+        }
 
         // The operator writes again while a turn runs: its words answer what it
         // took in, whether that waited for a turn of its own or joined it.
@@ -11870,7 +11994,7 @@ while True:
     #[test]
     fn operator_messages_are_labelled_with_how_to_answer() {
         // Without this the OMAR agent answers in its pane, where nobody is looking.
-        let envelope = mission_control_envelope("review the release plan", &[], None);
+        let envelope = mission_control_envelope("review the release plan", &[], None, false);
         assert!(envelope.starts_with("OMAR MISSION CONTROL"));
         assert!(envelope.contains("omar_reply"));
         assert!(envelope.contains("omar_propose_design"));
@@ -11880,6 +12004,12 @@ while True:
         assert!(envelope.contains("MCP TOOL"));
         assert!(envelope.contains("mcp__omar__omar_reply"));
         assert!(envelope.contains("NOT a shell command"));
+        assert!(envelope.contains("answer must also go through `omar_reply`"));
+
+        // Where a reply reaches the chat, the tool is for the rest.
+        let envelope = mission_control_envelope("review the release plan", &[], None, true);
+        assert!(!envelope.contains("must also go through"), "{envelope}");
+        assert!(envelope.ends_with(&format!("plan\n\n{}", crate::mcp::ANSWER_ASK)));
     }
 
     #[test]
@@ -11890,6 +12020,7 @@ while True:
             "give this one a retry",
             &["n1.agent".to_string(), "n1.out".to_string()],
             None,
+            false,
         );
 
         assert!(envelope.contains("n1.agent, n1.out"), "{envelope}");
@@ -11910,7 +12041,7 @@ while True:
             status: "running".into(),
             program: PathBuf::from("/state/serve/run-1/Morph.omar"),
         };
-        let envelope = mission_control_envelope("add a keeper", &[], Some(&live));
+        let envelope = mission_control_envelope("add a keeper", &[], Some(&live), false);
         assert!(envelope.contains("`Morph` is running"), "{envelope}");
         assert!(
             envelope.contains("/state/serve/run-1/Morph.omar"),
@@ -11918,17 +12049,17 @@ while True:
         );
         assert!(envelope.contains("keeping `main Morph`"), "{envelope}");
         assert!(envelope.ends_with("add a keeper"), "{envelope}");
-        assert!(!mission_control_envelope("add a keeper", &[], None).contains("Morph"));
+        assert!(!mission_control_envelope("add a keeper", &[], None, false).contains("Morph"));
     }
 
     #[test]
     fn an_empty_selection_adds_nothing_to_the_envelope() {
         // Most messages have no selection; they should read exactly as before.
         assert_eq!(
-            mission_control_envelope("plain question", &[], None),
-            mission_control_envelope("plain question", &[], None),
+            mission_control_envelope("plain question", &[], None, false),
+            mission_control_envelope("plain question", &[], None, false),
         );
-        assert!(!mission_control_envelope("plain question", &[], None).contains("selected"));
+        assert!(!mission_control_envelope("plain question", &[], None, false).contains("selected"));
     }
 
     #[test]
