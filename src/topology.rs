@@ -8120,15 +8120,16 @@ const REPLY_NEXT_TIME: &str =
 const REPLY_PROTOCOL: &str =
     " When an invocation asks for a reply, finish it with that reply and no OMAR tool.";
 
-/// Whether this backend's agents finish tasks with a reply. Codex sends a
-/// tool's answer back to the model, which reads the whole conversation again
-/// just to end its turn, and Claude writes three times as much to call a tool.
+/// Whether this backend's agents finish tasks with a reply: all that OMAR's
+/// protocol runner drives, which reads it. A tool's answer goes back to the
+/// model, which reads the whole conversation again just to end its turn, and
+/// Claude, which need not do that, writes three times as much to call a tool.
 fn replies(backend: &str) -> bool {
     use crate::backend::{by_name, protocol_workflow_agents, Kind};
     by_name(canonical_backend(backend))
         .map(|backend| backend.kind())
         .is_some_and(|kind| {
-            matches!(kind, Kind::Codex | Kind::Claude) && protocol_workflow_agents(kind)
+            !matches!(kind, Kind::Stub | Kind::Jev) && protocol_workflow_agents(kind)
         })
 }
 
@@ -12748,8 +12749,8 @@ mod tests {
         server.registry.remove(&1);
     }
 
-    /// Asked of Codex and Claude agents only, and not for a task that may set
-    /// state or has a check. A reminder's reply counts too.
+    /// Asked of every backend that OMAR's protocol runner drives, and not for a
+    /// task that may set state or has a check. A reminder's reply counts too.
     #[test]
     fn a_task_asks_for_a_reply_when_one_can_finish_it() {
         let mut spec = deadline_spec("memo", None);
@@ -12763,8 +12764,10 @@ mod tests {
         let message = invocation_message(&spec, "Decide.", false).unwrap();
         assert_eq!(reply_task(&message), None);
 
-        assert!(takes_reply("Codex", &spec));
-        assert!(takes_reply("Claude", &spec) && !takes_reply("Stub", &spec));
+        for backend in ["Codex", "Claude", "OpenCode", "Pi", "Cursor", "Antigravity"] {
+            assert!(takes_reply(backend, &spec), "{backend}");
+        }
+        assert!(!takes_reply("Stub", &spec) && !takes_reply("Jev", &spec));
         spec.check = Some("true".into());
         assert!(!takes_reply("Codex", &spec));
         spec.check = None;

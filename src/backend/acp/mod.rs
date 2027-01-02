@@ -212,7 +212,7 @@ impl Driver for Acp {
     async fn handle(
         &mut self,
         message: Value,
-        _sessions: &Sessions<'_>,
+        sessions: &Sessions<'_>,
         trace: Option<&mut crate::trace::ProviderTurn>,
         io: &mut crate::backend::runner::TurnIo,
     ) -> Result<ControlFlow<()>> {
@@ -229,11 +229,19 @@ impl Driver for Acp {
                 io.interrupted();
                 return Ok(ControlFlow::Break(()));
             }
+            let stop = &message["result"]["stopReason"];
             anyhow::ensure!(
-                message["result"]["stopReason"] != "cancelled",
+                stop != "cancelled",
                 "{} cancelled the turn; message remains pending",
                 self.name
             );
+            if stop != "end_turn" {
+                io.reply = None;
+                // A task gets a reminder. A waiting chat needs to see the failure.
+                if sessions.context.is_assistant() {
+                    bail!("{} stopped the turn: {stop}", self.name);
+                }
+            }
             return Ok(ControlFlow::Break(()));
         }
         match message["method"].as_str() {
@@ -340,6 +348,35 @@ mod tests {
         );
         assert!(allows_everything("agy --dangerously-skip-permissions"));
         assert!(!allows_everything("cursor-agent --trust"));
+    }
+
+    #[tokio::test]
+    async fn only_end_turn_hands_in_the_last_message() {
+        use crate::backend::runner::{Fake, TurnIo};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new(dir.path(), "cursor", "cat".into());
+        let sessions = fake.sessions();
+        let mut acp = Acp {
+            engine: fake.engine(),
+            session: "s".into(),
+            mapper: events::Mapper::new("s"),
+            name: "Cursor",
+            host_approvals: false,
+            capabilities: &CURSOR,
+            turn: Turn::default(),
+        };
+        let chunk = json!({"method":"session/update","params":{"update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{}"}
+        }}});
+        for stop in ["max_turn_requests", "max_tokens", "end_turn"] {
+            let (mut io, _controls, _events) = TurnIo::test();
+            acp.mapper.map(&chunk);
+            let end = json!({"id":0, "result":{"stopReason":stop}});
+            let flow = acp.handle(end, &sessions, None, &mut io).await.unwrap();
+            assert!(flow.is_break());
+            assert_eq!(io.reply.as_deref(), (stop == "end_turn").then_some("{}"));
+        }
+        acp.engine.child.kill().await.unwrap();
     }
 
     /// A steer is refused as `Unsupported`, an operator's allow answers with

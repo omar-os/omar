@@ -109,6 +109,11 @@ pub(crate) struct TurnIo {
     pub(crate) running: Option<crate::usage::Running>,
     /// The last whole message of the turn: at its end, the agent's reply.
     pub(crate) reply: Option<String>,
+    workflow: bool,
+    /// Texts begun since the last tool call, and those begun before it.
+    begun: Vec<String>,
+    drafts: Vec<String>,
+    answer_asked: bool,
     /// The backend's usage limits, and when the agent must wrap up.
     pub(crate) limits: Option<crate::limits::Watch>,
 }
@@ -130,9 +135,29 @@ impl TurnIo {
             }
             Event::Usage { .. } => self.record_usage(&event, true),
             Event::UsageSoFar(usage) => return self.record_usage(usage, false),
+            Event::User { text, origin, .. } => {
+                // A steer joins the current turn. Other messages start a new one.
+                self.answer_asked = text.ends_with(crate::mcp::ANSWER_ASK)
+                    || (origin == "steer" && self.answer_asked);
+            }
             Event::Message {
-                text, delta: false, ..
-            } => self.reply = Some(text.clone()),
+                id, delta: true, ..
+            } if self.workflow => {
+                if !self.begun.contains(id) {
+                    self.begun.push(id.clone());
+                }
+            }
+            Event::Message {
+                id,
+                text,
+                delta: false,
+            } if !self.drafts.contains(id) => self.reply = Some(text.clone()),
+            // A task needs a reply after its last tool. OpenCode can report the
+            // text before it only after its result. Chat keeps it.
+            Event::ToolCall { .. } if self.workflow => {
+                self.reply = None;
+                self.drafts.append(&mut self.begun);
+            }
             Event::Limits { windows } => {
                 if let Some(watch) = &mut self.limits {
                     watch.saw(windows, crate::backend::spool::now_secs());
@@ -240,6 +265,10 @@ impl TurnIo {
                 usage: None,
                 running: None,
                 reply: None,
+                workflow: false,
+                begun: Vec::new(),
+                drafts: Vec::new(),
+                answer_asked: false,
                 limits: None,
             },
             sender,
@@ -1062,6 +1091,10 @@ async fn serve(
         usage: Some(crate::usage::Source::new(&config.backend, context)),
         running: None,
         reply: None,
+        workflow: context.topology.is_some(),
+        begun: Vec::new(),
+        drafts: Vec::new(),
+        answer_asked: false,
         limits: Some(crate::limits::Watch::new(&config.backend, context)),
     };
     let inlet = Arc::new(Inlet {
@@ -1148,6 +1181,7 @@ async fn serve(
             *inlet.busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
             asked = crate::topology::reply_task(&message.text).or(asked);
             io.reply = None;
+            (io.begun, io.drafts) = Default::default();
             let outcome = turn(driver, &prompt, sessions, trace.as_mut(), &mut io).await;
             {
                 // Controls meant for a turn that ended go unanswered: their
@@ -1172,8 +1206,7 @@ async fn serve(
                 }
                 // Claude Code's Stop hook has seen to it.
                 (None, _, Some(reply)) if config.backend != "claude" => {
-                    let asked = config.backend == "codex";
-                    answer(context, reply, asked, refused < REPLY_RETRIES).await
+                    answer(context, reply, io.answer_asked, refused < REPLY_RETRIES).await
                 }
                 _ => None,
             };
@@ -1422,6 +1455,57 @@ mod protocol_tests {
         assert_eq!(io.reply, None);
     }
 
+    #[test]
+    fn a_task_needs_a_reply_after_the_last_tool() {
+        use crate::backend::events::Event;
+        let (mut io, _control, _dir) = TurnIo::test();
+        let call = Event::ToolCall {
+            id: "t".into(),
+            name: "read".into(),
+            input: json!({}),
+        };
+        for workflow in [false, true] {
+            io.workflow = workflow;
+            let draft = (!workflow).then_some("{}");
+            io.emit(Event::message("a", "{}", false));
+            io.emit(call.clone());
+            assert_eq!(io.reply.as_deref(), draft);
+            // OpenCode may end a text only after the tool that came after it.
+            io.reply = None;
+            io.emit(Event::message("b", "{}", true));
+            io.emit(call.clone());
+            io.emit(Event::tool_result("t", "missing", None, true));
+            io.emit(Event::message("b", "{}", false));
+            assert_eq!(io.reply.as_deref(), draft);
+            io.emit(Event::message("c", r#"{"out":1}"#, true));
+            io.emit(Event::message("c", r#"{"out":1}"#, false));
+            // The end of a call left open, or of a process left running.
+            io.emit(Event::tool_result("t", "turn ended", None, true));
+            assert_eq!(io.reply.as_deref(), Some(r#"{"out":1}"#));
+        }
+    }
+
+    #[test]
+    fn only_a_turn_asked_for_an_answer_decodes_json() {
+        use crate::mcp::ANSWER_ASK;
+        let (mut io, _control, _dir) = TurnIo::test();
+        for (origin, text, asked) in [
+            ("operator", ANSWER_ASK, true),
+            ("steer", "one more thing", true),
+            ("operator", "show literal JSON", false),
+            ("steer", ANSWER_ASK, true),
+            ("omar", "an event", false),
+            ("omar", ANSWER_ASK, true),
+        ] {
+            io.emit(crate::backend::events::Event::User {
+                id: "u".into(),
+                text: text.into(),
+                origin: origin.into(),
+            });
+            assert_eq!(io.answer_asked, asked);
+        }
+    }
+
     #[tokio::test]
     async fn a_reply_goes_to_the_chat() {
         use std::io::{Read, Write};
@@ -1451,17 +1535,27 @@ mod protocol_tests {
                     write!(stream, "{head}\r\n\r\n{answer}").unwrap();
                 }
                 let body = &request[request.find('{').unwrap()..];
-                serde_json::from_str::<Value>(body).unwrap()["text"].clone()
+                let reply = serde_json::from_str::<Value>(body).unwrap();
+                (reply["text"].clone(), reply["asked"].clone())
             })
         });
-        assert_eq!(answer(&fake.context, "42".into(), true, true).await, None);
+        let literal = r#"{"text":"literal"}"#;
+        assert_eq!(
+            answer(&fake.context, literal.into(), false, true).await,
+            None
+        );
         let refused = answer(&fake.context, "{}".into(), true, true)
             .await
             .unwrap();
         assert!(refused.contains("no `text`") && refused.ends_with(crate::mcp::ANSWER_ASK));
         // Asked often enough: the operator is told.
         assert_eq!(answer(&fake.context, "{}".into(), true, false).await, None);
-        assert_eq!(got.join().unwrap(), ["42", "42", "{}", "{}", NO_ANSWER]);
+        let replies = got.join().unwrap();
+        assert_eq!(
+            replies.each_ref().map(|r| &r.0),
+            [literal, literal, "{}", "{}", NO_ANSWER]
+        );
+        assert_eq!(replies.map(|r| r.1), [false, false, true, true, true]);
     }
 
     #[tokio::test]

@@ -5849,10 +5849,10 @@ fn deliver_to_ea(context: &Arc<Context_>, text: &str, selection: &[String]) -> R
         .and_then(|stamp| crate::backend::managed::from_stamp(&stamp))
         .filter(|socket| socket.exists())
     {
-        // Codex sends a tool's answer back to the model, which reads the whole
+        // A tool's answer goes back to the model, which reads the whole
         // conversation again just to end its turn, and the runner gives the
-        // chat the last message.
-        let by_reply = client.session_backend(&session).as_deref() == Some("codex");
+        // chat the last message. Claude Code's turn ends at the tool.
+        let by_reply = client.session_backend(&session).as_deref() != Some("claude");
         return crate::backend::managed::deliver(&socket, &envelope(by_reply), true);
     }
     client.deliver_prompt(&session, &envelope(false), &DeliveryOptions::default())?;
